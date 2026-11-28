@@ -133,10 +133,21 @@ def ends_in_form(forms, tail):
     return False
 
 
+_HEX = b"0123456789abcdefABCDEF"
+
+
 def starts_in_form_dec(forms, head):
-    """`starts_in_form`, also on the percent-decoded head."""
-    return starts_in_form(forms, head) or (
-        b"%" in head and starts_in_form(forms, urllib.parse.unquote_to_bytes(head).lower()))
+    """`starts_in_form`, also on the percent-decoded head, and on the head with one or two leading hex digits
+    removed (a body that starts inside an escape: `3uper...` or `53uper...` after a cut `%`/`%5`)."""
+    cands = [head]
+    if head[:1] and head[0] in _HEX:
+        cands.append(head[1:])
+        if head[1:2] and head[1] in _HEX:
+            cands.append(head[2:])
+    for c in cands:
+        if starts_in_form(forms, c) or (b"%" in c and starts_in_form(forms, urllib.parse.unquote_to_bytes(c).lower())):
+            return True
+    return False
 
 
 _OPEN_ESCAPE = re.compile(rb"%[0-9A-Fa-f]?$")
@@ -338,6 +349,7 @@ class Masker:
             return WITHHELD
         text = self.mask(raw.decode("utf-8", "replace"))
         text = self.mask_head(text)
+        text = self._mask_partial_head(text)
         enc = text.encode("utf-8")
         if len(enc) > cut:
             text = enc[:cut].decode("utf-8", "ignore")
@@ -345,6 +357,28 @@ class Masker:
             # the read went past the cut, so the end of what we hold may be the middle of a secret - whether we
             # cut it just now or earlier replacements shrank the text below the cut: mask the longest partial
             text = self.mask_tail(text)
+            text = self._mask_partial_tail(text)
+        return text
+
+    def _partial_window(self):
+        """Characters that can hold a form's partial, however it is percent-encoded (3 bytes per byte, plus an
+        escape cut in two)."""
+        return 3 * max((len(f.encode("utf-8", "replace")) for f in self.forms), default=1) + 2
+
+    def _mask_partial_head(self, text):
+        """The same rule as the binary path (`starts_in_form_dec`: 8+ bytes, decoded, or starting inside an
+        escape). On a hit the whole window at the start is replaced: a conservative region, never an exact one."""
+        w = self._partial_window()
+        if starts_in_form_dec(self._bforms, text[:w].encode("utf-8", "replace").lower()):
+            return MARK + text[w:]
+        return text
+
+    def _mask_partial_tail(self, text):
+        """The same rule as the binary path (`ends_in_form_dec`) for the end of a cut body; the window at the end
+        is replaced on a hit."""
+        w = self._partial_window()
+        if ends_in_form_dec(self._bforms, text[-w:].encode("utf-8", "replace").lower()):
+            return text[:-w] + MARK if len(text) > w else MARK
         return text
 
 

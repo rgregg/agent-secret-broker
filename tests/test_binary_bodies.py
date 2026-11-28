@@ -223,6 +223,34 @@ class Unit(unittest.TestCase):
         sc.feed(b"\xff" * 50 + b"Super%7")                      # under 8 bytes of overlap: not a hit
         self.assertIsNotNone(sc.finish(True))
 
+    HEADS = (b"3uperSecretToken12345\xff\xfe", b"53uperSecretToken12345\xff\xfe",
+             b"5" + b"".join(b"%%%02X" % c for c in b"SuperSecretToken12345"[1:]) + b"\xff")
+
+    def test_binary_head_inside_an_escape_is_refused(self):
+        m = masking.get_masker(["SuperSecretToken12345"])
+        for raw in self.HEADS:
+            with self.assertRaises(masking.CredentialInBody, msg=raw):
+                masking.response_body(m, raw, 1000, 10000)
+            sc = masking.StreamScanner(m)
+            r = sc.feed(raw)
+            self.assertTrue(r is None or sc.finish(False) is None, raw)
+
+    def test_text_partials_are_masked_like_the_binary_ones(self):
+        m = masking.get_masker(["SuperSecretToken12345"])
+        for raw in (b"3uperSecretToken12345 x", b"53uperSecretToken12345 x", b"%75perSecretToken12345 x",
+                    self.HEADS[2][:-1] + b" x"):
+            body = m.body(raw, 1000)
+            self.assertNotIn("uperSecret", body, raw)
+            self.assertTrue(body.startswith("***"), (raw, body))
+        for raw, cut in ((b"x %53uperSecre%7", 15), (b"x %53uperSecre%74", 16), (b"x %53uperSecretT", 15),
+                         (b"x SuperSecre%7", 13)):
+            body = m.body(raw + b" tail" * 3, cut)
+            for part in ("uperSecre", "%53uper", "SuperSecre"):
+                self.assertNotIn(part, body, (raw, body))
+        # nothing to mask: unchanged
+        self.assertEqual(m.body(b"3uper then plain text", 1000), "3uper then plain text")
+        self.assertEqual(m.body(b"x %53upe%7 and more text here", 12), "x %53upe%7 a")
+
     def test_transfer_encoding(self):
         masking.check_encoding([("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "identity")])
         masking.check_encoding([("Transfer-Encoding", "Chunked")])
