@@ -4933,10 +4933,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         try:
             out = _do_http(req.spec, env, self._tls_policy(req.names), self.dest_guard,
                            self._dest_entries(req.names), secret_vals=self.secret_values(req.names, env))
-        except masking.CredentialInBody as e:
+        except masking.RefusedBody as e:
             self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
-                       refused="credential_in_binary", duration_ms=int((time.time() - t0) * 1000))
-            raise errclass.ReleaseFailed(errclass.CREDENTIAL_IN_RESPONSE) from None
+                       refused=e.refused, duration_ms=int((time.time() - t0) * 1000))
+            raise errclass.ReleaseFailed(e.label) from None
         except Exception as e:  # noqa: BLE001 -- the text of an exception here can hold a filled value
             cat = errclass.classify(e)
         if cat is not None:     # raised outside the handler: nothing is chained to the original exception
@@ -5160,8 +5160,9 @@ def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, ent
         status, headers, body = e.code, dict(e.headers), e.read(want)
     headers = {k: v for k, v in headers.items() if k.lower() not in ("set-cookie", "set-cookie2")}
     try:
-        shaped = masking.response_body(masker, body, MAX_RESPONSE_BYTES)
-    except masking.CredentialInBody as e:
+        masking.check_encoding(headers.items())
+        shaped = masking.response_body(masker, body, MAX_RESPONSE_BYTES, want)
+    except masking.RefusedBody as e:
         e.status = status           # for the operator audit; the caller refuses the call
         raise
     return {

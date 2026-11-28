@@ -102,6 +102,36 @@ def forms_of(value):
     return raw | der
 
 
+def _forms_in(forms, buf):
+    """True when any (lowercase) form occurs in `buf`, ASCII case-insensitively, as is or, when `buf` holds a
+    percent sign, percent-decoded (the text masker's second pass)."""
+    low = buf.lower()
+    if any(low.find(f) >= 0 for f in forms):
+        return True
+    if b"%" in buf:
+        dec = urllib.parse.unquote_to_bytes(buf).lower()
+        return any(dec.find(f) >= 0 for f in forms)
+    return False
+
+
+def starts_in_form(forms, head):
+    """True when `head` (lowercase) begins with the last MIN_LEN or more bytes of some form."""
+    for f in forms:
+        for k in range(MIN_LEN, min(len(f) - 1, len(head)) + 1):
+            if head.startswith(f[-k:]):
+                return True
+    return False
+
+
+def ends_in_form(forms, tail):
+    """True when `tail` (lowercase) ends with the first MIN_LEN or more bytes of some form."""
+    for f in forms:
+        for k in range(MIN_LEN, min(len(f) - 1, len(tail)) + 1):
+            if tail.endswith(f[:k]):
+                return True
+    return False
+
+
 class Masker:
     """Plain, auditable matching: for each form, find ALL its occurrences in the ORIGINAL text with
     `str.find`, merge the overlapping and adjacent spans, replace the merged spans with the mark in one pass.
@@ -235,8 +265,7 @@ class Masker:
         """True when any form occurs in `buf` (ASCII case-insensitive). An over-budget masker is always a hit."""
         if self.over_budget:
             return True
-        low = buf.lower()
-        return any(low.find(f) >= 0 for f in self._bforms)
+        return _forms_in(self._bforms, buf)
 
     def tail_prefix_len_ci(self, text, min_len=TAIL_MIN):
         """`tail_prefix_len`, also counting a differently-cased spelling (the longer of the two)."""
@@ -310,25 +339,20 @@ class StreamScanner:
     def __init__(self, masker):
         self._m = masker
         self._forms = masker._bforms
-        self._hold = max((len(f) for f in self._forms), default=1) - 1
+        # a form may arrive fully percent-encoded (3 bytes per byte): hold enough to see all of it
+        self._hold = 3 * max((len(f) for f in self._forms), default=1) - 1
         self._tail = b""
         self._head = b""            # the first `hold` bytes, for the leading-suffix check
         self._head_done = False
         self._hit = masker.over_budget
 
     def _starts_in_form(self, head):
-        for f in self._forms:
-            for k in range(MIN_LEN, min(len(f) - 1, len(head)) + 1):
-                if head.startswith(f[-k:]):
-                    return True
-        return False
+        return starts_in_form(self._forms, head) or (
+            b"%" in head and starts_in_form(self._forms, urllib.parse.unquote_to_bytes(head)))
 
     def _ends_in_form(self, tail):
-        for f in self._forms:
-            for k in range(MIN_LEN, min(len(f) - 1, len(tail)) + 1):
-                if tail.endswith(f[:k]):
-                    return True
-        return False
+        return ends_in_form(self._forms, tail) or (
+            b"%" in tail and ends_in_form(self._forms, urllib.parse.unquote_to_bytes(tail)))
 
     def _fail(self):
         self._hit, self._tail, self._head = True, b"", b""
@@ -338,8 +362,7 @@ class StreamScanner:
         if self._hit:
             return None
         window = self._tail + chunk
-        low = window.lower()
-        if any(low.find(f) >= 0 for f in self._forms):
+        if _forms_in(self._forms, window):
             return self._fail()
         if not self._head_done:
             self._head = (self._head + chunk)[:self._hold]
@@ -366,30 +389,55 @@ class StreamScanner:
         return out
 
 
-class CredentialInBody(Exception):
-    """A binary (non-UTF-8) body that holds a credential form. Carries no text: the body is never shown."""
+class RefusedBody(Exception):
+    """An in-memory response that is never shown. Carries no text; `refused` is the audit word and `label` the
+    errclass label (both fixed)."""
+    refused = label = ""
+    status = 0
 
 
-def response_body(masker, raw, cut):
-    """The agent-facing shape of one in-memory response body (`raw` was read up to cut + margin bytes).
+class CredentialInBody(RefusedBody):
+    """A binary (non-UTF-8) body that holds a credential form."""
+    refused, label = "credential_in_binary", "credential_in_response"
+
+
+class EncodedBody(RefusedBody):
+    """A response with a Content-Encoding other than identity: its bytes cannot be matched against the forms."""
+    refused, label = "encoded_response", "encoded_response"
+
+
+def check_encoding(headers):
+    """Raise EncodedBody when `headers` (an iterable of (name, value)) has a Content-Encoding that is not
+    `identity`. The broker never sends Accept-Encoding, so a well-behaved upstream never compresses."""
+    for k, v in headers:
+        if k.lower() == "content-encoding" and str(v).strip().lower() != "identity":
+            raise EncodedBody()
+
+
+def response_body(masker, raw, cut, limit):
+    """The agent-facing shape of one in-memory response body (`raw` was read with a read limit of `limit` bytes,
+    cut + margin).
 
     A body that decodes as UTF-8 is text: `{"body": str}`, masked and cut by `Masker.body`. Anything else is
     binary: `{"body_b64": str}` with the exact bytes cut at `cut`, refused (CredentialInBody) when any
-    credential form occurs in it (a binary cannot be masked without corrupting it). Always `truncated`
-    (more bytes were sent than `cut`) and `body_bytes` (what the agent receives). A read that ended inside a
-    multi-byte character because it hit the limit is still text."""
+    credential form occurs in it, as is or percent-decoded, or when it starts inside a form or the cut ends
+    inside one (overlap of MIN_LEN bytes or more, as StreamScanner does): a binary cannot be masked without
+    corrupting it. Always `truncated` (more bytes were sent than `cut`) and `body_bytes` (what the agent
+    receives). The text decision is strict at a real end of data; only a read that stopped at `limit` may end
+    inside a multi-byte character and still be text."""
     more = len(raw) > cut
     try:
-        codecs.getincrementaldecoder("utf-8")().decode(raw, final=not more)
+        codecs.getincrementaldecoder("utf-8")().decode(raw, final=len(raw) < limit)
         text = True
     except UnicodeDecodeError:
         text = False
     if text:
         body = masker.body(raw, cut)
         return {"body": body, "truncated": more, "body_bytes": len(body.encode("utf-8"))}
-    if masker.hit_in_bytes(raw):
-        raise CredentialInBody()
     kept = raw[:cut]
+    if (masker.hit_in_bytes(raw) or starts_in_form(masker._bforms, raw.lower())
+            or (more and ends_in_form(masker._bforms, kept.lower()))):
+        raise CredentialInBody()
     return {"body_b64": base64.b64encode(kept).decode("ascii"), "truncated": more, "body_bytes": len(kept)}
 
 

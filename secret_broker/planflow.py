@@ -44,6 +44,7 @@ _RELEASE_TEXT = {"timeout": "release failed: timeout", "tls": "release failed: t
                  "invalid request": "release failed: invalid request",
                  "destination not allowed": "release failed: destination not allowed",
                  "credential_in_response": "release failed: credential_in_response",
+                 "encoded_response": "release failed: encoded_response",
                  "ended": "release failed: plan or client ended",
                  "nomatch": "release failed: the request no longer matches the plan"}
 
@@ -375,10 +376,10 @@ class PlansMixin:
             out = _exchange_frozen(done, self.secret_values(req.names, env), self._tls_policy(req.names),
                                    timeout=max(1, min(30, math.ceil(left))), guard=self.dest_guard,
                                    entries=self._dest_entries(req.names))
-        except masking.CredentialInBody as e:
+        except masking.RefusedBody as e:
             self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
-                       refused="credential_in_binary", duration_ms=int((time.time() - t0) * 1000))
-            raise errclass.ReleaseFailed(errclass.CREDENTIAL_IN_RESPONSE) from None
+                       refused=e.refused, duration_ms=int((time.time() - t0) * 1000))
+            raise errclass.ReleaseFailed(e.label) from None
         over = out.pop("_over_budget", False)
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
                    response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))

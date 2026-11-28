@@ -26,6 +26,28 @@ def run(masker, body, size, cut=False):
     return b"".join(out), False
 
 
+class PercentTests(unittest.TestCase):
+    SECRET = "Tok3n/Value_9999"
+
+    def test_percent_encoded_form_is_a_hit_in_bytes_and_stream(self):
+        m = get_masker([self.SECRET])
+        enc = b"Tok3n%2FValue_9999"
+        self.assertTrue(m.hit_in_bytes(b"\xff" + enc + b"\xfe"))
+        self.assertTrue(m.hit_in_bytes(b"\xff" + enc.replace(b"%2F", b"%2f")))
+        self.assertFalse(m.hit_in_bytes(b"\xff Tok3n%2FValue_9998 %"))
+
+    def test_encoded_form_straddling_chunks_aborts_and_clean_bytes_stay_original(self):
+        m = get_masker([self.SECRET])
+        full = b"".join(b"%%%02X" % c for c in self.SECRET.encode())     # every byte encoded: 3x
+        for off in range(0, 60, 3):
+            for size in (1, 5, 17):
+                out, hit = run(m, b"." * off + full + b"." * 200, size)
+                self.assertTrue(hit, (off, size))
+                self.assertNotIn(b"%54%6F", out.upper())
+        clean = b"%41%42 and %ZZ %" * 500 + b"\xff"
+        self.assertEqual(run(m, clean, 7), (clean, False))             # emitted bytes are the original ones
+
+
 class ScannerTests(unittest.TestCase):
     def test_clean_stream_round_trips(self):
         m = get_masker([SECRET])

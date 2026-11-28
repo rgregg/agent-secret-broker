@@ -6,6 +6,7 @@ CLI cases run the real Rust binary (the Python client gets no new features).
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
+import gzip
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ except UnicodeDecodeError:
 LEAKY = b"\xff\xd8\xff\xe0" + b"junk" + ts.PASSWORD.encode() + b"\x80\x81" * 50
 PLAN_LEAKY = b"\xff\xd8\xff\xe0" + plan_base.SVC_VALUE.encode() + b"\x80\x81" * 50
 TEXT = b"a" * 1_500_000
+GZ = gzip.compress(b"hello hello hello")
 
 
 def routes(handler, path, secret):
@@ -41,6 +43,8 @@ def routes(handler, path, secret):
         return handler._send(200, None, raw=PLAN_LEAKY if secret == "plan" else LEAKY)
     if path == "/text":
         return handler._send(200, None, raw=TEXT)
+    if path == "/gz":
+        return handler._send(200, None, [("Content-Encoding", "gzip")], raw=GZ)
     return None
 
 
@@ -53,6 +57,13 @@ class BinUnifi(ts.Unifi):
 class BinStub(plan_base.Stub):
     def _handle(self):
         path = self.path.split("?")[0]
+        if self.command == "GET" and path == "/v1/accounts/gz":
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(GZ)))
+            self.end_headers()
+            self.wfile.write(GZ)
+            return
         if self.command == "GET" and path in ("/v1/accounts/jpeg", "/v1/accounts/leaky", "/v1/accounts/text"):
             n = int(self.headers.get("Content-Length", 0))
             self.rfile.read(n) if n else b""
@@ -112,6 +123,18 @@ class Sessions(ts.SBase):
         self.assertEqual(self.events("http_executed")[-1]["refused"], "credential_in_binary")
         self.assertNotIn(ts.PASSWORD, self.audit_text())
 
+    def test_gzip_response_refused(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        res = self.plain("/gz")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("encoded_response", res["error"])
+        self.assertEqual(self.events("http_executed")[-1]["refused"], "encoded_response")
+        sid = self.open()
+        code, res = self.call(sid, "GET", "/gz")
+        self.assertIn("encoded_response", json.dumps(res))
+        self.assertNotIn("http", res)
+        self.assertEqual(self.events("http_executed")[-1]["refused"], "encoded_response")
+
     def test_text_unchanged_and_truncated_flag(self):
         self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
         h = unwrap(self.plain("/text"))
@@ -143,19 +166,47 @@ class Plans(plan_base.PBase):
         self.assertIn("credential_in_response", r["error"])
         self.assertNotIn(plan_base.SVC_VALUE, json.dumps(r))
         self.assertEqual(self.events("http_executed")[-1]["refused"], "credential_in_binary")
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/gz", headers=hdr)
+        self.assertEqual(r["status"], "failed", r)
+        self.assertIn("encoded_response", r["error"])
+        self.assertEqual(self.events("http_executed")[-1]["refused"], "encoded_response")
 
 
 class Unit(unittest.TestCase):
     def test_response_body_shapes(self):
         m = masking.get_masker(["SECRETSECRET1"])
-        self.assertEqual(masking.response_body(m, b"hi", 10), {"body": "hi", "truncated": False, "body_bytes": 2})
-        b = masking.response_body(m, JPEG, 100)
+        self.assertEqual(masking.response_body(m, b"hi", 10, 100), {"body": "hi", "truncated": False, "body_bytes": 2})
+        b = masking.response_body(m, JPEG, 100, 1000)
         self.assertEqual((base64.b64decode(b["body_b64"]), b["truncated"], b["body_bytes"]), (JPEG[:100], True, 100))
         with self.assertRaises(masking.CredentialInBody):
-            masking.response_body(m, b"\xff\xfeSECRETSECRET1", 100)
+            masking.response_body(m, b"\xff\xfeSECRETSECRET1", 100, 1000)
         # a text body cut mid-character by the read limit is still text
-        t = masking.response_body(m, ("é" * 10).encode()[:-1], 5)
-        self.assertIn("body", t)
+        raw = ("é" * 10).encode()[:-1]
+        self.assertIn("body", masking.response_body(m, raw, 5, len(raw)))
+        # ... but the same bytes at a real end of data are binary
+        self.assertIn("body_b64", masking.response_body(m, raw, 5, len(raw) + 1))
+
+    def test_binary_partial_forms_are_refused(self):
+        m = masking.get_masker(["SuperSecretToken12345"])
+        with self.assertRaises(masking.CredentialInBody):       # leading suffix (15 bytes)
+            masking.response_body(m, b"ecretToken12345\xff\xfe\x00", 100, 1000)
+        with self.assertRaises(masking.CredentialInBody):       # prefix at the cut, inside the margin
+            masking.response_body(m, b"\xff" * 90 + b"SuperSecretT", 100, 1000)
+        # an overlap under 8 bytes is not a hit; a prefix at real EOF (nothing cut) is just bytes
+        self.assertIn("body_b64", masking.response_body(m, b"\xff\xfeken12345\xff", 100, 1000))
+        self.assertIn("body_b64", masking.response_body(m, b"\xff" * 90 + b"SuperSecretT", 200, 1000))
+
+    def test_binary_percent_encoded_secret_is_refused(self):
+        m = masking.get_masker(["Tok3n/Value_9999"])
+        with self.assertRaises(masking.CredentialInBody):
+            masking.response_body(m, b"\xff\xfe Tok3n%2FValue_9999 \xff", 100, 1000)
+
+    def test_content_encoding(self):
+        masking.check_encoding([("Content-Encoding", "identity"), ("X", "gzip")])
+        masking.check_encoding([("content-type", "gzip")])
+        for v in ("gzip", "GZIP", " br "):
+            with self.assertRaises(masking.EncodedBody):
+                masking.check_encoding([("Content-ENCODING", v)])
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")

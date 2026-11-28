@@ -781,8 +781,9 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state, secret
             continue
         out_headers[k] = masker.mask(v)
     try:
-        shaped = masking.response_body(masker, body, READ_LIMIT)
-    except masking.CredentialInBody as e:
+        masking.check_encoding(msg.items())
+        shaped = masking.response_body(masker, body, READ_LIMIT, READ_LIMIT + margin)
+    except masking.RefusedBody as e:
         e.status = status           # for the operator audit; the caller refuses the call
         raise
     out = {"status": status, "headers": out_headers, **shaped}
@@ -1490,11 +1491,11 @@ class SessionsMixin:
         except Exception as e:  # noqa: BLE001 -- class only, never the exception's text
             with s.lock:                            # revoked, closed or past the deadline: say so (exit 7), not a timeout
                 _alive(s, self.sessions_clock)
-            if isinstance(e, masking.CredentialInBody):
+            if isinstance(e, masking.RefusedBody):
                 self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
-                           refused="credential_in_binary", duration_ms=int((clock_mod.now() - t0) * 1000), session=s.pid)
-                err = OSError("upstream call failed (credential_in_response)")
-                err.public = "upstream call failed (credential_in_response)"
+                           refused=e.refused, duration_ms=int((clock_mod.now() - t0) * 1000), session=s.pid)
+                err = OSError("upstream call failed (" + e.label + ")")
+                err.public = "upstream call failed (" + e.label + ")"
                 raise err from None
             real = coarse_class(e)
             cls = "connection" if real == "destination not allowed" else real    # the agent never learns a guard refusal
