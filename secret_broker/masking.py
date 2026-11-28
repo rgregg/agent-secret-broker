@@ -420,13 +420,26 @@ class Masker:
     def mask_head_window(self, text, w):
         """`text` with its first `w` characters masked, decided as `body` decides: the forms are found on the text
         as received and merged with the window, so a form that overlaps the window is masked whole (never cut so
-        that only its end is left). MARK when over budget or the text cannot be mapped."""
+        that only its end is left), and a form that starts inside the window and is unfinished at the end of the
+        text (a literal or percent-decoded trailing prefix) is masked to the end. MARK when over budget or the
+        text cannot be mapped."""
         if self.over_budget:
             return MARK
         marks = self._text_marks(text)
         if marks is None:
             return MARK
-        return _render(text, len(text), marks + [(0, min(len(text), w))])
+        n = len(text)
+        # A secret that starts inside the window and is still unfinished at the end of the text: the MARK would
+        # hide its start from the hold logic, so mask it through to the end (the guard masks its continuation).
+        st = n - self.tail_prefix_len_ci(text, 1)
+        if "%" in text:
+            tb = text.encode("utf-8", "surrogatepass")
+            b = tail_prefix_start(self._bforms, tb)
+            if b is not None:
+                st = min(st, len(tb[:b].decode("utf-8", "ignore")))
+        if st < min(n, w):
+            marks = marks + [(st, n)]
+        return _render(text, n, marks + [(0, min(n, w))])
 
     def _partial_window(self):
         """Bytes that can hold a form's partial, however it is percent-encoded (3 bytes per byte, plus an escape

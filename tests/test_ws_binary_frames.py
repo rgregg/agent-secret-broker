@@ -265,6 +265,23 @@ class CrossFrame(unittest.TestCase):
                 x.text(rest + "." * (start - len(rest)) + SEC + " tail")
                 self.assertLessEqual(longest_piece(x.delivered()), 7, (first, start))
 
+    def test_a_head_hit_then_a_secret_straddling_the_window_and_cut_at_the_frame_end(self):
+        w = Session().s.guard.window
+        pct = "".join("%%%02X" % c for c in SEC.encode())
+        for form, dec in ((SEC, False), (pct, True)):
+            for start in (w - 20, w - 5, w - 1):
+                for cut in range(1, len(form)):
+                    if start + cut <= w:
+                        continue                                   # the frame must end after the window
+                    x = Session()
+                    x.binary(b"\xff" + SEC[:10].encode())
+                    x.text(SEC[10:] + "." * (start - 14) + form[:cut])
+                    x.text(form[cut:] + " tail")
+                    got = x.delivered()
+                    if dec:
+                        got = __import__("urllib.parse").parse.unquote_to_bytes(got)
+                    self.assertLessEqual(longest_piece(got), 7, (dec, start, cut))
+
     def test_after_a_head_hit_the_hold_matches_the_buffer(self):
         x = Session()
         x.binary(b"\xff" + SEC[:10].encode())
