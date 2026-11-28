@@ -27,6 +27,7 @@ Invariants (tests/test_ws_sessions.py):
     fixed labels of wsproto.py and errclass.py. The audit log records open, close, refusal, counts and byte
     totals, never frame contents.
 """
+import base64
 import html
 import json
 import re
@@ -518,6 +519,7 @@ class WsSession(S.Session):
         self.masker = masking.get_masker(values)
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
         self.deny_send = frozenset(deny_send)
+        self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
         self.cond = threading.Condition(self.lock)
         self.queue, self.qbytes = deque(), 0
@@ -661,7 +663,14 @@ class WsSession(S.Session):
                     size = len(text.encode("utf-8", "replace"))
                     entry = {"type": "text", "data": text}
                 else:
-                    size, entry = 0, {"type": "binary", "bytes": msg[1]}
+                    raw = msg[2]
+                    if masking.frame_hit(self.masker, raw):     # never shown, and the agent is told why
+                        size, entry = 0, {"type": "binary", "bytes": msg[1], "withheld": "credential"}
+                        if self.on_withheld:
+                            self.on_withheld(msg[1])
+                    else:
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        size, entry = len(b64), {"type": "binary", "bytes": msg[1], "b64": b64}
                 with self.cond:
                     if self.dead:
                         return
@@ -926,6 +935,7 @@ class WsMixin:
                           lambda: self.sessions_clock(), conn,
                           self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
+            s.on_withheld = lambda n, pid=s.pid: self.log("ws_frame_withheld", session=pid, bytes=n)
             self._sess[self._skey(sid)] = s
         s.start()
         self.audit("ws_session_opened", req, session=s.pid, host=hostport(host, port), ttl_s=ttl, max_frames=frames,

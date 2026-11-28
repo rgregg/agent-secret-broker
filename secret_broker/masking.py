@@ -592,6 +592,12 @@ def binary_hit(masker, raw, cut):
             or (len(raw) > cut and ends_in_form_dec(masker._bforms, raw[:cut].lower())))
 
 
+def frame_hit(masker, frame):
+    """True when a WebSocket binary frame cannot be handed over: it is checked as if it were cut at both ends,
+    because a secret may straddle two frames (a form anywhere, a start inside one, or an end inside one)."""
+    return binary_hit(masker, frame, len(frame)) or ends_in_form_dec(masker._bforms, frame.lower())
+
+
 def response_body(masker, raw, cut, limit):
     """The agent-facing shape of one in-memory response body (`raw` was read with a read limit of `limit` bytes,
     cut + margin).

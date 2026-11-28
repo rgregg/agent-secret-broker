@@ -328,8 +328,9 @@ it. Details, limits, the threat model and the audit events are in
 For services that speak WebSocket (Home Assistant's `/api/websocket`). The broker connects, signs in with the credential's
 operator-configured handshake and relays **text** frames; the token never reaches you. The card is always high risk and is
 never auto-approved. Once approved, **what you send is not filtered**, so send only what the task needs. `export
-ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked; binary frames are not
-shown (a note with the length goes to stderr); `recv` says when the broker paused reading because the buffer was full
+ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked; binary frames arrive only with
+`recv --json` (base64 in `b64`), or as `withheld: "credential"` when they carried the credential or part of it (a note
+with the length goes to stderr otherwise); `recv` says when the broker paused reading because the buffer was full
 (nothing is dropped). In the line relay, newlines inside a received frame print as spaces.
 
     ID=$(asb ws ha wss://ha.example.com:8123/api/websocket --ttl 10m)

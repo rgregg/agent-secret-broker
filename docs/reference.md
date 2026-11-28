@@ -3274,8 +3274,9 @@ named literally `send`, `recv` or `close` cannot be opened with the shell form. 
 `{"mode":"session","kind":"ws","names":[NAME],"url":URL,"ttl_s":N,"max_frames":N}`, then `POST /v1/ws/send`
 `{"session","text"}` and `POST /v1/ws/recv` `{"session","wait","max"}` (long-poll, at most 25 s) returning
 `{"frames":[{"seq","type":"text","data"}|{"seq","type":"binary","bytes":N}],"queued","truncated","closed","close_reason",
-"expires_in","frames_left"}`; close uses `{"mode":"session_close"}`. Text frames only go out; binary frames are never shown
-(a marker with the length). Fragmented messages are reassembled; pings are answered by the broker; a close frame ends the session
+"expires_in","frames_left"}`; close uses `{"mode":"session_close"}`. Text frames only go out; a binary frame arrives as `{"type":"binary","bytes":N,"b64":...}`, or
+`"withheld":"credential"` instead of `b64` (audited `ws_frame_withheld`) when it holds the credential in any form, starts
+or ends inside one (8+ bytes; a secret may straddle two frames). Fragmented messages are reassembled; pings are answered by the broker; a close frame ends the session
 once the queued frames are read.
 
 **Limits** (config `"ws_sessions"`, validated at startup with hard ceilings; defaults in parentheses): `enabled` (true),

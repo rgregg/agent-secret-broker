@@ -228,6 +228,8 @@ class WsStub:
     def command(self, c, t):
         if t == "BIN":
             c.send_frame(2, b"\x00\x01\x02\x03secret?")
+        elif t.startswith("BINB64:"):
+            c.send_frame(2, base64.b64decode(t[7:]))      # one binary frame of exactly these bytes
         elif t == "FRAG":
             c.send_frame(1, b"ab", fin=False)
             c.send_frame(9, b"mid")             # a ping may sit between fragments
