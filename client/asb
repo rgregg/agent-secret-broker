@@ -3755,7 +3755,12 @@ def main(argv):
                         + (f"; NOT captured (not found) {','.join(si['missing'])}" if si.get("missing") else ""))
                 print(note, file=sys.stderr)
         print(f"HTTP {r['status']}", file=sys.stderr)
-        sys.stdout.write(r["body"])
+        body = r.get("body")
+        if body is None:            # a binary response (body_b64)
+            print("asb: binary response not shown (this Python client is deprecated; use the Rust asb)",
+                  file=sys.stderr)
+        else:
+            sys.stdout.write(body)
         return 0 if r["status"] < 400 else EXIT_HTTP_ERROR
 
     if "--" not in argv:

@@ -7,12 +7,14 @@ CLI cases run the real Rust binary (the Python client gets no new features).
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
 import gzip
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -420,6 +422,57 @@ class RustCli(ts.SBase):
         self.assertEqual(p.stdout, TEXT[:1_000_000])
         self.assertIn(b"asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body",
                       p.stderr)
+
+
+class _BinaryAnswer(http.server.BaseHTTPRequestHandler):
+    """A broker that approves at once and answers with a binary (body_b64-only) http result."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self._json(202, {"id": "req-bin-1", "status": "approved", "expires_in": 60})
+
+    def do_GET(self):
+        http_result = {"status": self.server.status, "headers": {}, "body_b64": base64.b64encode(JPEG).decode(),
+                       "truncated": False, "body_bytes": len(JPEG)}
+        self._json(200, {"status": "approved", "http": http_result})
+
+
+class DeprecatedPythonClient(unittest.TestCase):
+    def run_client(self, status):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BinaryAnswer)
+        srv.daemon_threads, srv.status = True, status
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        env = {"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(),
+               "SECRET_BROKER_URL": f"http://127.0.0.1:{srv.server_address[1]}", "SECRET_BROKER_KEY": "asbc1_FAKE"}
+        # the Python client itself, also when tools/run_tests_against_rust_cli.py has put a shim at client/asb
+        script = os.path.join(ROOT, "client", "asb_python")
+        if not os.path.exists(script):
+            script = os.path.join(ROOT, "client", "asb")
+        return subprocess.run([sys.executable, script, "http", "unifi", "GET", "https://example.test/jpeg"],
+                              env=env, capture_output=True, timeout=60)
+
+    def test_a_binary_response_is_not_shown_and_says_why(self):
+        for status, code in ((200, 0), (404, 22)):
+            p = self.run_client(status)
+            self.assertEqual(p.returncode, code, p.stderr)
+            self.assertEqual(p.stdout, b"")
+            self.assertIn(b"asb: binary response not shown (this Python client is deprecated; use the Rust asb)",
+                          p.stderr)
+            self.assertNotIn(b"Traceback", p.stderr)
 
 
 if __name__ == "__main__":
