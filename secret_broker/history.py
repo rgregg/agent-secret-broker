@@ -168,6 +168,7 @@ class History:
                 "exec_host": _clean(rec.get("host")) if rec.get("mode") == "exec" else None,
                 "script_digest": _clean(rec.get("script_digest")) if rec.get("mode") == "exec" else None, "risk_reasons": None, "risk_model": None,
                 "aliases_used": _aliases(rec.get("aliases_used")),
+                "download": rec.get("download") is True,    # `asb http -o FILE`: a streamed download
             }
             self._events[rid] = []
             while len(self._rows) > self._max:

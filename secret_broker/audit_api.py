@@ -49,7 +49,7 @@ _ERR = "errclass"   # free text reduced to a coarse class
 WHITELIST = {
     "requested": {"names": ("names", _L), "mode": ("mode", _S), "source": ("source", _S),
                   "peer": ("peer", _S), "method": ("method", _S), "url": ("url", _S),
-                  "argv": ("argv", _L), "op": ("op", _S), "field": ("field", _S),
+                  "download": ("download", _B), "argv": ("argv", _L), "op": ("op", _S), "field": ("field", _S),
                   "ssh_kind": ("ssh_kind", _S), "fingerprint": ("ssh_fingerprint", _S),
                   "cred_kind": ("cred_kind", _S),
                   # env mode scripts the client reported: paths, hashes, sizes and marker
@@ -78,6 +78,8 @@ WHITELIST = {
                       "response_bytes": ("response_bytes", _I), "duration_ms": ("duration_ms", _I),
                       "refused": ("refused", _S)},
     "http_failed": {"error_class": ("error", _ERR)},
+    # a download's release: a ticket was issued (never the ticket itself), no upstream call was made
+    "http_download_ticket": {"ticket_ttl_s": ("ticket_ttl_s", _I)},
     "stored": {"names": ("names", _L), "op": ("op", _S), "field": ("field", _S),
                "duration_ms": ("duration_ms", _I)},
     "ssh_signed": {"fingerprint": ("ssh_fingerprint", _S), "host_fp": ("host_fp", _S),

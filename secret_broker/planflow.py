@@ -360,6 +360,8 @@ class PlansMixin:
         live = self._plan_live(req.names[0])
         if live is None:
             raise BackendError("credential is gone")
+        if req.spec.get("download"):
+            return self._plan_download(req, m)
         env = self._read_env(req)
         done = plans_mod.substitute(req.frozen, env, m.rule, self.plans_cfg, live["vars"])
         # Liveness immediately before sending (the vault read above can take seconds): a revoke, close,
@@ -389,6 +391,18 @@ class PlansMixin:
             out = None
             raise PlanEnded()
         return {"http": out}
+
+    def _plan_download(self, req, m):
+        """A plan download: the use is consumed now (try_use reserved it), and a ticket is issued instead of the
+        upstream call. The relay reads the values, substitutes, re-matches and sends the frozen request."""
+        if self.plans.time_left(m.plan_id) is None or not self.clients.is_active(req.client["id"]):
+            m.refund()
+            raise PlanEnded()
+        self.log("plan_used", id=req.id, plan_id=m.plan_id, rule=m.rule_index,
+                 uses_left_rule=m.uses_left_rule, uses_left_plan=m.uses_left_plan, left_s=m.left_s,
+                 **self._client_fields(req.client))
+        return self.issue_download(req, {"kind": "plan", "names": list(req.names), "spec": dict(req.spec),
+                                         "frozen": req.frozen, "match": m})
 
     # -- the owner's own views ------------------------------------------------------------
     @staticmethod

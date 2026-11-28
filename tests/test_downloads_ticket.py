@@ -1,0 +1,262 @@
+"""Streamed downloads, the request side: the `downloads` config, the single-use ticket an approval issues
+instead of an upstream call, its delivery, and how long the request is kept for the outcome lookup.
+
+The relay (`GET /v1/requests/{id}/body`) is Task 7; nothing here makes an upstream call for a download.
+"""
+import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import json
+import os
+import sys
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import plan_base  # noqa: E402
+import test_sessions as ts  # noqa: E402
+from secret_broker import broker as broker_mod, downloads  # noqa: E402
+
+
+class Config(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(downloads.parse_config(None), {"max_bytes": 268435456, "ticket_ttl_s": 60})
+        self.assertEqual(downloads.parse_config({}), {"max_bytes": 268435456, "ticket_ttl_s": 60})
+
+    def test_bounds(self):
+        for ok in (1_048_576, 4_294_967_296):
+            self.assertEqual(downloads.parse_config({"max_bytes": ok})["max_bytes"], ok)
+        for bad in (1_048_575, 4_294_967_297, True, "268435456", 2.5e8):
+            with self.assertRaises(ValueError) as cm:
+                downloads.parse_config({"max_bytes": bad})
+            self.assertIn("downloads.max_bytes", str(cm.exception))
+        for ok in (10, 600):
+            self.assertEqual(downloads.parse_config({"ticket_ttl_s": ok})["ticket_ttl_s"], ok)
+        for bad in (9, 601, False, None, "60"):
+            with self.assertRaises(ValueError) as cm:
+                downloads.parse_config({"ticket_ttl_s": bad})
+            self.assertIn("downloads.ticket_ttl_s", str(cm.exception))
+
+    def test_unknown_key_and_shape(self):
+        with self.assertRaises(ValueError) as cm:
+            downloads.parse_config({"enabled": True})
+        self.assertIn("downloads.enabled", str(cm.exception))
+        with self.assertRaises(ValueError):
+            downloads.parse_config([])
+
+    def test_startup_refuses_a_bad_block(self):
+        cfg = {"downloads": {"ticket_ttl_s": 5}, "backend": {"type": "nope"}}
+        with mock.patch.object(sys, "argv", ["secret_broker"]), \
+                mock.patch.dict(os.environ, {"BROKER_CONFIG": json.dumps(cfg)}):
+            from secret_broker import __main__ as main_mod
+            with self.assertRaises((SystemExit, ValueError)) as cm:
+                main_mod.main()
+        self.assertIn("downloads.ticket_ttl_s", str(cm.exception))
+
+    def test_outcome_labels(self):
+        self.assertEqual(downloads.OUTCOMES, {"complete", "credential_in_response", "too_large", "upstream_error",
+                                              "upstream_timeout", "client_gone", "encoded_response"})
+
+
+class TicketUnit(unittest.TestCase):
+    def setUp(self):
+        self.t = downloads.Tickets(60)
+        self.spec = {"kind": "http", "names": ["x"], "spec": {"method": "GET"}}
+
+    def test_redeem_once(self):
+        tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.assertGreaterEqual(len(tk), 43)
+        self.assertEqual(self.t.redeem("rid1", "c-1", tk, 1001.0), self.spec)
+        self.assertIsNone(self.t.redeem("rid1", "c-1", tk, 1001.0))
+
+    def test_late(self):
+        tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.assertIsNone(self.t.redeem("rid1", "c-1", tk, 1060.0))
+        self.assertIsNone(self.t.redeem("rid1", "c-1", tk, 1001.0))       # dropped once late
+
+    def test_other_client_and_wrong_ticket_do_not_burn_it(self):
+        tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.assertIsNone(self.t.redeem("rid1", "c-2", tk, 1001.0))
+        self.assertIsNone(self.t.redeem("rid1", "c-1", tk[:-1] + ("A" if tk[-1] != "A" else "B"), 1001.0))
+        self.assertIsNone(self.t.redeem("rid2", "c-1", tk, 1001.0))
+        self.assertIsNone(self.t.redeem("rid1", "c-1", None, 1001.0))
+        self.assertEqual(self.t.redeem("rid1", "c-1", tk, 1001.0), self.spec)
+
+    def test_record_and_outcome(self):
+        tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.assertIsNone(self.t.outcome("rid1"))
+        self.t.redeem("rid1", "c-1", tk, 1001.0)
+        self.assertTrue(self.t.holds("rid1", 10 ** 12))         # running: held however long it takes
+        self.t.record("rid1", "too_large", 5)
+        self.assertEqual(self.t.outcome("rid1"), {"outcome": "too_large", "bytes": 5})
+        with self.assertRaises(ValueError):
+            self.t.record("rid1", "exploded", 0)
+        self.t.forget("rid1")
+        self.assertIsNone(self.t.outcome("rid1"))
+
+
+class Requests(ts.SBase):
+    def ask_download(self, path="/api/self", extra=None, key=ts.KEY):
+        body = {"mode": "http", "names": ["unifi"], "method": "GET", "url": self.url(path), "headers": {},
+                "source": "t@box", "download": True}
+        body.update(extra or {})
+        return self.as_client(key, "POST", "/v1/requests", body)
+
+    def test_policy_release_issues_a_ticket_and_calls_nothing(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        code, text = self.ask_download()
+        self.assertEqual(code, 202, text)
+        rid = json.loads(text)["id"]
+        res = self.result(rid)
+        self.assertEqual(res["status"], "approved", res)
+        self.assertEqual(set(res), {"status", "download"})
+        tk = res["download"]["ticket"]
+        self.assertIsInstance(tk, str)
+        self.assertEqual(self.st["seen"], [])                       # no upstream request at all
+        self.assertEqual(self.events("http_executed"), [])
+        ev = self.events("http_download_ticket")
+        self.assertEqual(len(ev), 1)
+        self.assertNotIn(tk, self.audit_text())
+        self.assertEqual(self.events("delivered")[-1]["kind"], "download_ticket")
+        self.assertTrue(self.events("requested")[-1]["download"])
+        # afterwards: released, with the (not yet recorded) outcome
+        self.assertEqual(self.result(rid), {"status": "released", "download_outcome": None})
+        cid = self.broker._by_id[rid].client["id"]
+        spec = self.broker.downloads.redeem(rid, cid, tk, time.time())
+        self.assertEqual(spec["kind"], "http")
+        self.assertEqual(spec["names"], ["unifi"])
+        self.assertEqual(spec["spec"]["url"], self.url("/api/self"))
+        self.assertIsNone(self.broker.downloads.redeem(rid, cid, tk, time.time()))
+        self.broker.downloads.record(rid, "credential_in_response", 0)
+        self.assertEqual(self.result(rid), {"status": "released", "download_outcome": "credential_in_response"})
+        self.assertEqual(self.st["seen"], [])
+
+    def test_human_approval_issues_a_ticket(self):
+        code, text = self.ask_download()
+        self.assertEqual(code, 202, text)
+        rid = json.loads(text)["id"]
+        self.broker.flush_notifications(10)
+        msg = self.notifier.sent[-1]["message"]
+        self.assertIn(downloads.MARK, msg)
+        what, _ = broker_mod._describe(self.broker._by_id[rid])
+        self.assertIn(downloads.MARK, what)
+        self.approve(rid)
+        res = self.result(rid)
+        self.assertEqual(res["status"], "approved", res)
+        self.assertIn("ticket", res["download"])
+        self.assertEqual(self.st["seen"], [])
+        row = next(r for r in self.broker.history.rows() if r["id"] == rid)
+        self.assertTrue(row["download"])
+
+    def test_download_must_be_true(self):
+        for v in (False, "true", 1, None, {}):
+            code, text = self.ask_download(extra={"download": v})
+            self.assertEqual(code, 400, (v, text))
+        code, text = self.as_client(ts.KEY, "POST", "/v1/requests", {
+            "mode": "env", "names": ["unifi"], "argv": ["true"], "source": "t@box", "download": True})
+        self.assertEqual(code, 400, text)
+
+    def test_session_download_is_charged_once_and_calls_nothing(self):
+        sid = self.open()
+        s = self.sess(sid)
+        seen = len(self.st["seen"])
+        payload = {"mode": "http", "names": ["unifi"], "method": "GET", "url": self.url("/api/self"),
+                   "headers": {}, "session": sid, "source": "t@box", "download": True,
+                   "capture": ["CSRF=header:X-CSRF-Token"]}
+        code, text = self.as_client(ts.KEY, "POST", "/v1/requests", payload)
+        self.assertEqual(code, 202, text)
+        rid = json.loads(text)["id"]
+        res = self.result(rid)
+        self.assertEqual(res["status"], "approved", res)
+        self.assertIn("ticket", res["download"])
+        self.assertEqual(len(self.st["seen"]), seen)
+        self.assertEqual(s.calls, 1)
+        spec = self.broker.downloads.redeem(rid, self.broker._by_id[rid].client["id"], res["download"]["ticket"],
+                                            time.time())
+        self.assertEqual(spec["kind"], "session")
+        self.assertEqual(spec["session"], sid)
+        self.assertEqual(spec["spec"]["capture_expr"], [("CSRF", "header", "x-csrf-token")])
+        self.assertEqual(spec["spec"]["url"], self.url("/api/self"))
+        self.assertIs(self.broker.download_session(sid, self.broker._by_id[rid].client["id"]), s)
+        self.assertNotIn(sid, self.audit_text())
+
+    def test_session_download_with_a_json_capture_is_invalid(self):
+        sid = self.open()
+        payload = {"mode": "http", "names": ["unifi"], "method": "GET", "url": self.url("/api/self"),
+                   "headers": {}, "session": sid, "source": "t@box", "download": True,
+                   "capture": ["X=json:$.data"]}
+        code, text = self.as_client(ts.KEY, "POST", "/v1/requests", payload)
+        self.assertEqual(code, 400, text)
+        self.assertEqual(self.sess(sid).calls, 0)
+
+    def test_download_session_rechecks_life(self):
+        sid = self.open()
+        cid = self.sess(sid).cid
+        self.assertIsNotNone(self.broker.download_session(sid, cid))
+        with self.assertRaises(ts.S.SessionError):
+            self.broker.download_session(sid, "c-other")
+        self.assertEqual(self.broker.session_close(sid, {"id": cid}), "done")
+        with self.assertRaises(ts.S.SessionError):
+            self.broker.download_session(sid, cid)
+
+    def test_request_kept_while_its_download_runs(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        code, text = self.ask_download()
+        rid = json.loads(text)["id"]
+        res = self.result(rid)
+        req = self.broker._by_id[rid]
+        self.assertIsNotNone(self.broker.downloads.redeem(rid, req.client["id"], res["download"]["ticket"],
+                                                          time.time()))
+        req.expires = time.time() - 400
+        with self.broker._lock:
+            self.broker._expire_locked()
+        self.assertIn(rid, self.broker._by_id)                      # running: kept
+        self.broker.downloads.record(rid, "complete", 10)
+        with self.broker._lock:
+            self.broker._expire_locked()
+        self.assertIn(rid, self.broker._by_id)                      # outcome not read yet: kept
+        self.assertEqual(self.result(rid)["download_outcome"], "complete")
+        with self.broker._lock:
+            self.broker._expire_locked()
+        self.assertNotIn(rid, self.broker._by_id)                   # read: dropped, and its state with it
+        self.assertIsNone(self.broker.downloads.outcome(rid))
+
+    def test_live_ticket_keeps_the_request(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        code, text = self.ask_download()
+        rid = json.loads(text)["id"]
+        self.result(rid)
+        self.broker._by_id[rid].expires = time.time() - 400
+        with self.broker._lock:
+            self.broker._expire_locked()
+        self.assertIn(rid, self.broker._by_id)                      # the ticket is still live
+        with mock.patch("time.time", lambda: 10 ** 11):
+            with self.broker._lock:
+                self.broker._expire_locked()
+        self.assertNotIn(rid, self.broker._by_id)
+
+
+class Plans(plan_base.PBase):
+    def test_plan_download_issues_a_ticket(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(path_prefix="/v1/accounts", max_uses=9)]))
+        hdr = {"Authorization": "Bearer {{SVC_TOKEN}}"}
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/x", headers=hdr, extra={"download": True})
+        self.assertEqual(code, 202, r)
+        self.assertEqual(r["status"], "approved", r)
+        tk = r["download"]["ticket"]
+        self.assertEqual(self.upstream(), [])
+        self.assertEqual(self.events("http_executed"), [])
+        self.assertEqual(len(self.events("http_download_ticket")), 1)
+        self.assertEqual(self.events("plan_used")[-1]["plan_id"], pid)
+        rid = self.events("http_download_ticket")[-1]["id"]
+        spec = self.broker.downloads.redeem(rid, self.client["id"], tk, time.time())
+        self.assertEqual(spec["kind"], "plan")
+        self.assertEqual(spec["names"], ["svc"])
+        self.assertEqual((spec["frozen"].method, spec["frozen"].url),
+                         ("GET", f"http://127.0.0.1:{self.port}/v1/accounts/x"))
+        self.assertEqual(spec["match"].plan_id, pid)
+        self.assertNotIn(plan_base.SVC_VALUE, json.dumps(r))
+
+
+if __name__ == "__main__":
+    unittest.main()

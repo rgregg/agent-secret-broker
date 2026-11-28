@@ -1365,6 +1365,9 @@ class SessionsMixin:
             raise ValueError("bad capture expression") from None
         if len(expr) > MAX_CAPTURE_EXPRS or len({e[0] for e in expr}) != len(expr):
             raise ValueError("too many or repeated capture names")
+        download = spec.get("download") is True
+        if download and any(e[1] == "json" for e in expr):     # a streamed body is never parsed
+            raise ValueError("a download cannot use a json: capture")
         if spec.get("body_b64") is not None:
             import base64
             import binascii
@@ -1423,8 +1426,11 @@ class SessionsMixin:
             self._refuse(client, s, kind, text, method=method[:16], host=shown)
         req = self._new_request("http", list(names), {
             "method": method, "url": spec["url"], "headers": dict(spec["headers"]), "body": spec.get("body"),
-            "body_b64": spec.get("body_b64"), "capture_expr": expr}, source, CALL_TIMEOUT_S, peer, client)
+            "body_b64": spec.get("body_b64"), "capture_expr": expr, **({"download": True} if download else {})},
+            source, CALL_TIMEOUT_S, peer, client)
         req.session = s
+        if download:
+            req.download_sid = sid          # the relay looks the session up again (download_session)
         req.sess_state = {"sent": False}
         req.status = "running"      # never "pending": a session call is not waiting for anyone and no one can decide it
         with self._lock:
@@ -1435,7 +1441,7 @@ class SessionsMixin:
         self._retain_details(req)
         # the broker keeps no copy of the body or headers once the details are retained: only the call itself holds them
         req.call_spec, req.spec = req.spec, {"method": method, "url": req.spec["url"], "headers": {}, "body": None,
-                                             "body_b64": None}
+                                             "body_b64": None, **({"download": True} if download else {})}
         self.audit("session_used", req, session=s.pid, host=shown or "", calls=calls_now, max_calls=max_calls,
                    left_s=max(0, int(s.expires - self.sessions_clock())))
         try:
@@ -1508,6 +1514,18 @@ class SessionsMixin:
                    duration_ms=int((clock_mod.now() - t0) * 1000), session=s.pid)
         left = max(0, int(s.expires - self.sessions_clock()))
         return {"http": out, "session": {**info, "calls_left": max(0, s.max_calls - s.calls), "expires_in": left}}
+
+    def download_session(self, sid, cid):
+        """The live http session `sid` of client `cid`, for redeeming a session download ticket; SessionError (the
+        fixed ended/unknown text) when it is gone, another client's, a WebSocket session or past its deadline.
+        The call was charged when the ticket was issued: this charges nothing."""
+        with self._sess_lock:
+            s, state = self._sess_lookup(sid, cid, self.sessions_clock())
+        if s is None or getattr(s, "kind", "http") != "http" or not self.clients.is_active(cid):
+            raise SessionError(*ENDED[state if s is None and state in ENDED else "unknown"])
+        with s.lock:
+            _alive(s, self.sessions_clock)
+        return s
 
     # -- ending ----------------------------------------------------------------------
     def session_close(self, sid, client):

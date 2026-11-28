@@ -45,6 +45,7 @@ from .backends import base as backend_base
 from . import audit_api
 from . import clientver
 from . import destguard
+from . import downloads as downloads_mod
 from . import errclass
 from . import httpcheck
 from . import masking
@@ -244,6 +245,7 @@ class Request:
         self.call_spec = None     # session call: the full call (bodies included) until it has been sent; then None
         self.sess_state = None    # session call: {"sent": bool}, whether the request left the broker
         self.session = None       # http session this call runs in (sessions.py); None for a normal request
+        self.download_sid = None  # session download: the agent's session id, for the ticket (downloads.Tickets.issue)
         self.gclasses = {}        # guidance proposal: failed entry name -> error class (approver only)
         self.done = threading.Event()
 
@@ -342,6 +344,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.credreq_cfg = credreq_mod.parse_config(config.get("credential_requests"))
         self.sudo_cfg = sudo_mod.parse_config(config.get("sudo"))
         self.exec_cfg = exec_mod.parse_config(config.get("exec"))        # (a property: sizes the run slots)
+        self.downloads_cfg = downloads_mod.parse_config(config.get("downloads"))
+        self.downloads = downloads_mod.Tickets(self.downloads_cfg["ticket_ttl_s"])   # its own lock
         self._exec_prober = execprobe_mod.Prober(self.dest_guard, lambda: self.exec_cfg)
         self.exec_probe = self._exec_prober.probe       # (host, port, client_id) -> keys or {"label"}; tests replace it
         if self.exec_cfg["enabled"] and self._exec_state_dir():
@@ -1034,6 +1038,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             rec["risk"] = req.risk["level"]
         if req.mode == "http":
             rec["method"], rec["url"] = req.spec["method"], req.spec["url"]
+            if req.spec.get("download"):
+                rec["download"] = True
             if req.session is not None:
                 rec["session"] = req.session.pid
         elif req.mode == "store":
@@ -3344,6 +3350,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         url = f"{self.cfg['approve_base_url'].rstrip('/')}/a/{req.nonce}"
         if req.mode == "http":
             what = f"{req.spec['method']} {req.spec['url']}"
+            if req.spec.get("download"):
+                what += f" ({downloads_mod.MARK})"
         elif req.mode == "store":
             sp = req.spec
             if sp.get("hosts_after") is not None:
@@ -3687,9 +3695,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self._resolved(r, "expired")
                 r.done.set()
         for rid in [k for k, r in self._by_id.items()
-                    if r.status != "running" and now > r.expires + (30 if r.session is not None else 300)]:
+                    if r.status != "running" and now > r.expires + (30 if r.session is not None else 300)
+                    and not self.downloads.holds(k, now)]:      # a live ticket, a running download, an unread outcome
             r = self._by_id.pop(rid)
             self._by_nonce.pop(r.nonce, None)
+            self.downloads.forget(rid)
         self._gretry_sweep()
 
     def _finish(self, req, status, error=None, result=None, **extra):
@@ -4923,6 +4933,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return self._store(req)
         if req.mode == "ssh_sign":
             return self._ssh_sign(req)
+        if req.mode == "http" and req.spec.get("download"):
+            return self._download_ticket(req)       # no upstream call, no vault read: the relay does both
         env = self._read_env(req)
         if req.mode == "env":
             return {"env": env}
@@ -4946,6 +4958,24 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
                    response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))
         return {"http": out}
+
+    def _download_ticket(self, req):
+        """Release a plain http or session download: a single-use ticket instead of the upstream call. A session
+        call was charged against max_calls when it was made (`_session_call`); it is not charged again."""
+        if req.session is not None:
+            with req.session.lock:                  # revoked, closed or past its deadline: the fixed ended error
+                sessions_mod._alive(req.session, self.sessions_clock)
+            stored = {"kind": "session", "names": list(req.names), "spec": dict(req.call_spec),
+                      "session": req.download_sid}
+        else:
+            stored = {"kind": "http", "names": list(req.names), "spec": dict(req.spec)}
+        return self.issue_download(req, stored)
+
+    def issue_download(self, req, stored):
+        """Store `stored` (see downloads.Tickets.issue) under a new ticket for `req`; the release result."""
+        ticket = self.downloads.issue(req.id, req.client["id"], stored, time.time())
+        self.audit("http_download_ticket", req, ticket_ttl_s=self.downloads.ttl_s)    # never the ticket
+        return {"download": {"ticket": ticket}}
 
     def allowed_entries(self, name):
         """The allowed_hosts entries of one credential as the port rule reads them. With `ip_literal_any_port`
@@ -5049,6 +5079,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 delivered = True
             else:
                 delivered = False
+        if delivered and req.mode == "http" and isinstance(out, dict) and "download" in out:
+            self.audit("delivered", req, to_peer=peer, kind="download_ticket")
+            return {"status": "approved", "download": dict(out["download"])}
         if delivered:
             self.audit("delivered", req, to_peer=peer, kind={"env": "env", "ssh_sign": "ssh_signature",
                                                              "credential": "stored", "session": "session",
@@ -5058,6 +5091,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return {"status": "released" if req.mode == "exec" else "approved", **(out or {})}
         if req.mode == "exec" and req.status == "deciding":
             return {"status": "running"}        # approved, and being run
+        if req.status == "released" and req.mode == "http" and req.spec.get("download"):
+            o = self.downloads.outcome(req.id)      # null until the relay has recorded how the transfer ended
+            if o is not None:
+                self.downloads.mark_read(req.id)
+            return {"status": "released", "download_outcome": None if o is None else o["outcome"]}
         if req.status == "released":
             return {"status": "released"}
         return {"status": req.status, "error": req.error}
@@ -6291,7 +6329,8 @@ def _host_change_text(sp):
 def _describe(req):
     """(what_html, note_html) for a request, escaped."""
     if req.mode == "http":
-        return (f"{html.escape(details_mod._clean(req.spec['method']))} {html.escape(details_mod._clean(req.spec['url']))}",
+        dl = f"<br><b>{html.escape(downloads_mod.MARK)}</b>" if req.spec.get("download") else ""
+        return (f"{html.escape(details_mod._clean(req.spec['method']))} {html.escape(details_mod._clean(req.spec['url']))}{dl}",
                 "The broker will make this call itself; the secret never leaves it.")
     if req.mode == "store":
         sp = req.spec
@@ -6637,7 +6676,8 @@ def _detail_html(r, evs, retained=""):
         add("Requested as", ", ".join(f"{a} (a former name of {c})" for a, c in sorted(used.items())))
     add("Mode", r["mode"])
     if r["mode"] == "http":
-        add("Request", f"{r['method'] or ''} {r['url'] or ''}".strip())
+        add("Request", f"{r['method'] or ''} {r['url'] or ''}".strip()
+            + (f" ({downloads_mod.MARK})" if r.get("download") else ""))
         if first("session_used"):
             add("Released by", f"http session {first('session_used').get('session')} (no prompt; "
                 f"call {first('session_used').get('calls')} of {first('session_used').get('max_calls')})")
@@ -7082,6 +7122,10 @@ def client_handler(broker, client_key):
                             "bind_overflow": body.get("bind_overflow") is True}
                 else:
                     raise ValueError("bad mode")
+                if "download" in body:     # `asb http -o FILE`: exactly true, and only on an http request
+                    if mode != "http" or body["download"] is not True:
+                        raise ValueError("download must be true, and only on an http request")
+                    spec["download"] = True
                 if mode != "env" and body.get("scripts") is not None:
                     raise ValueError("scripts are only allowed for env requests")
                 req = broker.create(mode, names, spec, str(body.get("source", self._ip))[:80],
@@ -7413,6 +7457,8 @@ def approval_handler(broker):
             for r in rows:
                 if r["mode"] == "http":
                     what = f"{r['method'] or ''} {r['url'] or ''}".strip()
+                    if r.get("download"):
+                        what += f" ({downloads_mod.MARK})"
                 elif r["mode"] == "store":
                     what = ("change allowed hosts" if r.get("hosts_added") or r.get("hosts_removed")
                             else f"{r['op'] or 'store'} credential")
