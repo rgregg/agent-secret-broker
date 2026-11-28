@@ -1311,6 +1311,13 @@ class PlanStore:
         self._emit(ev)
         return ok
 
+    def stopped(self, pid):
+        """True when the plan was revoked (by a human, or with its client) or closed by its owner. A plan that ran
+        out of time is not stopped: a download it started may finish."""
+        with self._lock:
+            p = self._plans.get(pid)
+            return p is not None and p.state in ("revoked", "closed")
+
     def time_left(self, pid):
         """Seconds the plan may still send, or None when it may not (not active/exhausted, or past its deadline
         on either clock)."""

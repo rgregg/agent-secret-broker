@@ -55,7 +55,7 @@ class Config(unittest.TestCase):
 
     def test_outcome_labels(self):
         self.assertEqual(downloads.OUTCOMES, {"complete", "credential_in_response", "too_large", "upstream_error",
-                                              "upstream_timeout", "client_gone", "encoded_response"})
+                                              "upstream_timeout", "client_gone", "encoded_response", "revoked"})
 
 
 class TicketUnit(unittest.TestCase):

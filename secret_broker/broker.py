@@ -5028,18 +5028,32 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         def fail(code, obj, outcome="upstream_error"):
             res["outcome"], res["answered"] = outcome, True
             h.close_connection = True
-            _json(h, code, obj)
+            try:
+                _json(h, code, obj)
+            except OSError:
+                res["outcome"] = "client_gone"
+
+        def ended_text():
+            return planflow._RELEASE_TEXT["ended"] if m is not None else "this client was revoked"
+
+        def stopped():
+            """A plan, session or client a human (or the client's revocation, or its owner) ended. Not a deadline."""
+            if not self.clients.is_active(cid):
+                return True
+            if m is not None and self.plans.stopped(m.plan_id):
+                return True
+            return sess is not None and sess.dead and sess.end_reason in ("revoked", "closed")
 
         def failed(e):
             cat = errclass.classify(e)
             return fail(502, {"error": "release failed: " + errclass.public(cat)},
                         "upstream_timeout" if cat == errclass.TIMEOUT else "upstream_error")
 
+        cid = req.client["id"]
+        sess = live = None
         try:
-            if not self.clients.is_active(req.client["id"]):
-                return fail(403, {"error": planflow._RELEASE_TEXT["ended"] if m is not None
-                                  else "this client was revoked"})
-            sess = live = None
+            if not self.clients.is_active(cid):
+                return fail(403, {"error": ended_text()})
             if kind == "session":
                 try:
                     sess = self.download_session(stored["session"], req.client["id"])
@@ -5077,6 +5091,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             except Exception as e:  # noqa: BLE001 -- a filled value broke the request: class only
                 return failed(e)
             opener = _opener_for(self._tls_policy(names), self.dest_guard, self._dest_entries(names))
+            # Liveness immediately before sending (the vault read above can take seconds), as the in-memory paths:
+            # a revoked client, or a plan revoked, closed or out of time in that window stops the call unsent.
+            if not self.clients.is_active(cid) or (m is not None and self.plans.time_left(m.plan_id) is None):
+                return fail(403, {"error": ended_text()})
             sent = True
             try:
                 try:
@@ -5091,7 +5109,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self.audit("http_download_started", req, upstream_status=status,
                        content_length=downloads_mod.content_length(msg))
             if finish is not None:          # the jar and the captures, from the headers, before any body byte
-                masker, out_headers, _ = finish(msg, None, recheck=False)
+                try:            # a session that ended while the upstream answered gets no response (in-memory rule)
+                    masker, out_headers, _ = finish(msg, None, recheck=True)
+                except sessions_mod.SessionError as e:
+                    return fail(e.http, {"error": str(e), "code": e.code},
+                                "revoked" if sess.end_reason in ("revoked", "closed") else "upstream_error")
             else:
                 masker = masking.get_masker(list(dict.fromkeys(secret_vals + list(self.dest_guard.mask_values))))
                 out_headers = {k: masker.mask(v) for k, v in msg.items()
@@ -5102,7 +5124,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return fail(502, {"error": "release failed: " + e.label}, "encoded_response")
             res["answered"] = True
             res["outcome"], res["bytes"] = downloads_mod.relay(
-                h, resp, masking.StreamScanner(masker), self.downloads_cfg["max_bytes"], out_headers, status)
+                h, resp, masking.StreamScanner(masker), self.downloads_cfg["max_bytes"], out_headers, status,
+                alive=lambda: not stopped())
         finally:
             if resp is not None:
                 try:
@@ -5110,7 +5133,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 except Exception:  # noqa: BLE001
                     pass
             if not sent and kind == "session" and not state["sent"]:
+                # it never left the broker: not charged, but metered and audited (as the in-memory session call)
                 self.refund_download_call(stored["session"])
+                if sess is not None:
+                    host = sessions_mod._origin(spec["url"])[1][:sessions_mod.MAX_HOST_LOG] or None
+                    self._log_refusal(sess.pid, session=sess.pid, reason_class="presend", client_id=cid,
+                                      client_name=req.client["name"], method=str(spec["method"])[:16], host=host)
+                    self._meter_refusal(sess)
             if m is not None:
                 if not sent:
                     m.refund()

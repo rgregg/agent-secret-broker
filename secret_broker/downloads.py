@@ -14,6 +14,7 @@ import json
 import secrets
 import socket
 import threading
+import time
 
 DEFAULTS = {"max_bytes": 268435456, "ticket_ttl_s": 60}
 MAX_BYTES_MIN, MAX_BYTES_MAX = 1_048_576, 4_294_967_296
@@ -23,10 +24,12 @@ RUNNING_CEILING_S = 6 * 3600    # a running download holds its request at most t
 
 # the closed set of outcome labels a finished (or aborted) download is recorded with
 OUTCOMES = frozenset({"complete", "credential_in_response", "too_large", "upstream_error", "upstream_timeout",
-                      "client_gone", "encoded_response"})
+                      "client_gone", "encoded_response", "revoked"})
 
 CHUNK = 65536               # bytes read from the upstream (and at most written to the client) at a time
 READ_TIMEOUT_S = 30         # per read from the upstream, and per write to the client; never the whole transfer
+LIVENESS_S = 1.0            # how often a running relay asks whether its plan, session or client was revoked/closed
+MAX_UPSTREAM_HEADERS_JSON = 65536   # bytes of X-Asb-Upstream-Headers JSON at most
 
 # what the approval card, the notification and the history say about a download (a fixed string)
 MARK = "download (streamed to a file)"
@@ -203,6 +206,24 @@ def content_length(msg):
     return int(v) if v.isascii() and v.isdigit() else None
 
 
+def headers_json(masked_headers):
+    """The X-Asb-Upstream-Headers value: compact ASCII JSON of `masked_headers`, at most MAX_UPSTREAM_HEADERS_JSON
+    bytes. When the whole object is larger it is {"_truncated": true} plus as many whole entries (in order) as
+    fit."""
+    whole = json.dumps(masked_headers, ensure_ascii=True, separators=(",", ":"))
+    if len(whole) <= MAX_UPSTREAM_HEADERS_JSON:
+        return whole
+    parts = ['"_truncated":true']
+    size = len(parts[0]) + 2                # the braces
+    for k, v in masked_headers.items():
+        ent = json.dumps(k, ensure_ascii=True) + ":" + json.dumps(v, ensure_ascii=True)
+        if size + 1 + len(ent) > MAX_UPSTREAM_HEADERS_JSON:
+            continue
+        parts.append(ent)
+        size += 1 + len(ent)
+    return "{" + ",".join(parts) + "}"
+
+
 def _json_error(handler, code, obj):
     raw = json.dumps(obj).encode()
     handler.close_connection = True
@@ -214,7 +235,7 @@ def _json_error(handler, code, obj):
     handler.wfile.write(raw)
 
 
-def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status):
+def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status, alive=None):
     """Send the upstream body to the client of `handler` (a BaseHTTPRequestHandler on an HTTP/1.0 server) as one
     HTTP/1.1 chunked response, through `scanner` (a masking.StreamScanner). Returns (outcome, bytes sent).
 
@@ -223,7 +244,10 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
     Set-Cookie), then CHUNK-sized chunks. Only a complete body ends with the terminating chunk; on any other
     outcome the connection is closed without it, so the client sees an incomplete body, never a clean end. A
     206 or a Content-Range is a cut body: a form begun at its end counts (`scanner.finish(cut=True)`). Never
-    raises for a socket failure on either side; holds no lock."""
+    raises for a socket failure on either side; holds no lock.
+
+    `alive()`, when given, is asked between chunks at most every LIVENESS_S seconds; False (the plan, session or
+    client was revoked or closed) stops the relay with outcome `revoked`. A deadline passing does not stop it."""
     msg = upstream_response.headers
     handler.close_connection = True
     cl = content_length(msg)
@@ -244,8 +268,7 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n"
             f"X-Asb-Upstream-Status: {int(status)}\r\n"
-            "X-Asb-Upstream-Headers: " + json.dumps(masked_headers, ensure_ascii=True, separators=(",", ":"))
-            + "\r\n\r\n")
+            "X-Asb-Upstream-Headers: " + headers_json(masked_headers) + "\r\n\r\n")
     wfile = handler.wfile
     sent = 0
 
@@ -260,7 +283,12 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
     declared = getattr(upstream_response, "length", None)      # http.client's: 0 for HEAD/204/304, None if unknown
     declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else None
     total = 0
+    checked = time.monotonic()
     while True:
+        if alive is not None and time.monotonic() - checked >= LIVENESS_S:
+            checked = time.monotonic()
+            if not alive():
+                return "revoked", sent
         try:
             data = read(min(CHUNK, max_bytes + 1 - total))
         except (socket.timeout, TimeoutError):
