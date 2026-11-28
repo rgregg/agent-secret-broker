@@ -342,14 +342,13 @@ class Relay(DBase):
 
     def test_upstream_headers_json_is_capped(self):
         rid, tk = self.ticket("/b/1000/5/bighdrs=20")               # about 160 KB of headers
-        with mock.patch.object(http.client, "_MAXLINE", 1 << 20):   # (the test reader's own line limit)
-            out = self.fetch(rid, tk, ts.KEY)
+        out = self.fetch(rid, tk, ts.KEY)                           # stock http.client limits: the line is accepted
         raw = out["headers"]["X-Asb-Upstream-Headers"]
         self.assertLessEqual(len(raw), downloads.MAX_UPSTREAM_HEADERS_JSON)
         hdrs = json.loads(raw)
         self.assertIs(hdrs["_truncated"], True)
         big = {k: v for k, v in hdrs.items() if k.startswith("X-Big-")}
-        self.assertGreaterEqual(len(big), 7)
+        self.assertGreaterEqual(len(big), 3)
         for k, v in big.items():                                    # whole entries only
             self.assertEqual(v, chr(65 + int(k[-2:]) % 26) * 8000)
         self.assertTrue(out["complete"])

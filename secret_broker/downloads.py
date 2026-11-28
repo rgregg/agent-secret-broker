@@ -29,7 +29,7 @@ OUTCOMES = frozenset({"complete", "credential_in_response", "too_large", "upstre
 CHUNK = 65536               # bytes read from the upstream (and at most written to the client) at a time
 READ_TIMEOUT_S = 30         # per read from the upstream, and per write to the client; never the whole transfer
 LIVENESS_S = 1.0            # how often a running relay asks whether its plan, session or client was revoked/closed
-MAX_UPSTREAM_HEADERS_JSON = 65536   # bytes of X-Asb-Upstream-Headers JSON at most
+MAX_UPSTREAM_HEADERS_JSON = 32768   # bytes of X-Asb-Upstream-Headers JSON at most (the line stays well under 64 KiB)
 
 # what the approval card, the notification and the history say about a download (a fixed string)
 MARK = "download (streamed to a file)"
