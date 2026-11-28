@@ -1095,9 +1095,17 @@ class Match:
         self.client_id = plan.client_id
         self.uses_left_rule, self.uses_left_plan, self.left_s = left_rule, left_plan, left_s
         self.ticket = ticket
+        self.handed_off = False         # a download ticket owns the reservation (hand_off)
 
     def release(self):
         self.store._release_ticket(self.plan_id, self.ticket)
+
+    def hand_off(self):
+        """A download ticket takes over this reservation: it stays in flight after the request thread ends (the
+        sweep no longer reconciles it against that thread) until the relay, or the ticket's abandonment,
+        calls `release()`."""
+        self.store._hand_off_ticket(self.ticket)
+        self.handed_off = True
 
     def refund(self):
         """Give the reserved use back: the call was stopped before anything was sent."""
@@ -1415,6 +1423,10 @@ class PlanStore:
             # (the plan turns "exhausted" only once nothing is in flight: see _maybe_exhaust_locked)
             return Match(self, p, idx, p.rules[idx], t, left_rule, left_plan, self._left_locked(p))
 
+    def _hand_off_ticket(self, ticket):
+        with self._lock:
+            ticket.thread = None            # owned by a download ticket, not by a thread
+
     def _release_ticket(self, pid, ticket):
         ev = []
         with self._lock:
@@ -1554,7 +1566,7 @@ class PlanStore:
                 self._tick_locked(p, ev)
                 n += p.state != before
                 for t in list(p.tickets):
-                    if not t.thread.is_alive() and not t.done:
+                    if t.thread is not None and not t.thread.is_alive() and not t.done:
                         t.done = True
                         p.tickets.discard(t)
                         p.inflight = max(0, p.inflight - 1)

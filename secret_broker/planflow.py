@@ -348,7 +348,8 @@ class PlansMixin:
                 self._finish(req, "approved", result=result, **extra)
             return req
         finally:
-            m.release()
+            if not m.handed_off:        # a download ticket keeps the in-flight slot until its relay ends
+                m.release()
 
     def _plan_release(self, req, m):
         """Substitute the validated placeholder headers, match the filled request once more, send
@@ -401,8 +402,10 @@ class PlansMixin:
         self.log("plan_used", id=req.id, plan_id=m.plan_id, rule=m.rule_index,
                  uses_left_rule=m.uses_left_rule, uses_left_plan=m.uses_left_plan, left_s=m.left_s,
                  **self._client_fields(req.client))
-        return self.issue_download(req, {"kind": "plan", "names": list(req.names), "spec": dict(req.spec),
-                                         "frozen": req.frozen, "match": m})
+        out = self.issue_download(req, {"kind": "plan", "names": list(req.names), "spec": dict(req.spec),
+                                        "frozen": req.frozen, "match": m})
+        m.hand_off()                    # the ticket owns the reservation (in-flight slot) from here on
+        return out
 
     # -- the owner's own views ------------------------------------------------------------
     @staticmethod

@@ -86,13 +86,49 @@ class TicketUnit(unittest.TestCase):
         tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
         self.assertIsNone(self.t.outcome("rid1"))
         self.t.redeem("rid1", "c-1", tk, 1001.0)
-        self.assertTrue(self.t.holds("rid1", 10 ** 12))         # running: held however long it takes
-        self.t.record("rid1", "too_large", 5)
+        self.assertTrue(self.t.holds("rid1", 5000.0))            # running: held (up to RUNNING_CEILING_S)
+        self.t.record("rid1", "too_large", 5, 1002.0)
+        self.assertEqual(self.t.outcome("rid1"), {"outcome": "too_large", "bytes": 5})
+        self.t.record("rid1", "complete", 9, 1003.0)                # no longer running: ignored
         self.assertEqual(self.t.outcome("rid1"), {"outcome": "too_large", "bytes": 5})
         with self.assertRaises(ValueError):
-            self.t.record("rid1", "exploded", 0)
+            self.t.record("rid1", "exploded", 0, 1003.0)
         self.t.forget("rid1")
         self.assertIsNone(self.t.outcome("rid1"))
+
+
+    def test_record_needs_a_running_download(self):
+        self.t.record("never", "complete", 1, 1000.0)
+        self.assertIsNone(self.t.outcome("never"))
+        self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.t.record("rid1", "complete", 1, 1000.0)                # issued, not redeemed: ignored
+        self.assertIsNone(self.t.outcome("rid1"))
+
+    def test_running_ceiling(self):
+        tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
+        self.t.redeem("rid1", "c-1", tk, 1001.0)
+        self.assertTrue(self.t.holds("rid1", 1001.0 + downloads.RUNNING_CEILING_S - 1))
+        self.assertFalse(self.t.holds("rid1", 1001.0 + downloads.RUNNING_CEILING_S))
+        self.assertEqual(downloads.RUNNING_CEILING_S, 6 * 3600)
+
+    def test_abandoned_tickets_are_reported(self):
+        gone = []
+        t = downloads.Tickets(60, on_abandon=gone.append)
+        a, b, c = ({"kind": "plan", "n": i} for i in range(3))
+        tk = t.issue("r1", "c-1", a, 1000.0)
+        t.redeem("r1", "c-1", tk, 1001.0)                          # redeemed: never abandoned
+        t.forget("r1")
+        t.issue("r2", "c-1", b, 1000.0)
+        t.sweep(1059.0)
+        self.assertEqual(gone, [])
+        t.sweep(1060.0)                                             # expired unredeemed
+        self.assertEqual(gone, [b])
+        tk = t.issue("r3", "c-1", c, 1000.0)
+        self.assertIsNone(t.redeem("r3", "c-1", tk, 1060.0))        # late
+        self.assertEqual(gone, [b, c])
+        t.issue("r4", "c-1", a, 1000.0)
+        t.forget("r4")
+        self.assertEqual(gone, [b, c, a])
 
 
 class Requests(ts.SBase):
@@ -127,7 +163,7 @@ class Requests(ts.SBase):
         self.assertEqual(spec["names"], ["unifi"])
         self.assertEqual(spec["spec"]["url"], self.url("/api/self"))
         self.assertIsNone(self.broker.downloads.redeem(rid, cid, tk, time.time()))
-        self.broker.downloads.record(rid, "credential_in_response", 0)
+        self.broker.downloads.record(rid, "credential_in_response", 0, time.time())
         self.assertEqual(self.result(rid), {"status": "released", "download_outcome": "credential_in_response"})
         self.assertEqual(self.st["seen"], [])
 
@@ -211,7 +247,7 @@ class Requests(ts.SBase):
         with self.broker._lock:
             self.broker._expire_locked()
         self.assertIn(rid, self.broker._by_id)                      # running: kept
-        self.broker.downloads.record(rid, "complete", 10)
+        self.broker.downloads.record(rid, "complete", 10, time.time())
         with self.broker._lock:
             self.broker._expire_locked()
         self.assertIn(rid, self.broker._by_id)                      # outcome not read yet: kept
@@ -256,6 +292,51 @@ class Plans(plan_base.PBase):
                          ("GET", f"http://127.0.0.1:{self.port}/v1/accounts/x"))
         self.assertEqual(spec["match"].plan_id, pid)
         self.assertNotIn(plan_base.SVC_VALUE, json.dumps(r))
+
+    def plan(self, pid):
+        return self.broker.plans._plans[pid]
+
+    def download(self, pid):
+        return self.call(pid, "svc", "GET", "/v1/accounts/x", headers={"Authorization": "Bearer {{SVC_TOKEN}}"},
+                         extra={"download": True})
+
+    def test_last_use_stays_usable_until_the_relay_ends(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(path_prefix="/v1/accounts", max_uses=1)]))
+        code, r = self.download(pid)
+        self.assertEqual(r["status"], "approved", r)
+        self.broker.plans.sweep()                                   # the request thread is gone: still in flight
+        p = self.plan(pid)
+        self.assertEqual((p.state, p.inflight, p.uses_total), ("active", 1, 1))
+        self.assertIsNotNone(self.broker.plans.time_left(pid))      # the relay's re-check passes
+        rid = self.events("http_download_ticket")[-1]["id"]
+        spec = self.broker.downloads.redeem(rid, self.client["id"], r["download"]["ticket"], time.time())
+        spec["match"].release()                                     # what the relay does in its finally
+        self.assertEqual((p.state, p.inflight), ("exhausted", 0))
+
+    def test_unredeemed_ticket_gives_the_last_use_back(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(path_prefix="/v1/accounts", max_uses=1)]))
+        code, r = self.download(pid)
+        self.assertEqual(r["status"], "approved", r)
+        p = self.plan(pid)
+        self.broker.downloads.sweep(time.time() + self.broker.downloads.ttl_s + 1)
+        self.assertEqual((p.state, p.inflight, p.uses_total), ("active", 0, 0))
+        code, r = self.download(pid)                                # the use is there again
+        self.assertEqual(r["status"], "approved", r)
+        self.assertEqual(self.upstream(), [])
+
+
+class PlanInflight(plan_base.PBase):
+    plans_cfg = {"max_inflight": 1}
+
+    def test_outstanding_ticket_counts_against_max_inflight(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(path_prefix="/v1/accounts", max_uses=9)]))
+        hdr = {"Authorization": "Bearer {{SVC_TOKEN}}"}
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/x", headers=hdr, extra={"download": True})
+        self.assertEqual(r["status"], "approved", r)
+        self.broker.plans.sweep()
+        code, r2 = self.call(pid, "svc", "GET", "/v1/accounts/x", headers=hdr, extra={"download": True})
+        self.assertEqual(code, 429, r2)
+        self.assertEqual(r2.get("reason"), "inflight_limit", r2)
 
 
 if __name__ == "__main__":

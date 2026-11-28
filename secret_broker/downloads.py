@@ -12,12 +12,12 @@ broker may call it while holding `_lock` (lock order: broker `_lock`, then `Tick
 import hashlib
 import secrets
 import threading
-import time
 
 DEFAULTS = {"max_bytes": 268435456, "ticket_ttl_s": 60}
 MAX_BYTES_MIN, MAX_BYTES_MAX = 1_048_576, 4_294_967_296
 TTL_MIN, TTL_MAX = 10, 600
 GRACE_S = 300               # how long a recorded outcome waits to be read before its request may be dropped
+RUNNING_CEILING_S = 6 * 3600    # a running download holds its request at most this long (a relay that never records)
 
 # the closed set of outcome labels a finished (or aborted) download is recorded with
 OUTCOMES = frozenset({"complete", "credential_in_response", "too_large", "upstream_error", "upstream_timeout",
@@ -58,17 +58,28 @@ class Tickets:
 
     Per request id, at most one of:
       * an issued ticket, not yet redeemed (`issue`), live until `ticket_ttl_s` after issue;
-      * a running download (`redeem` succeeded, `record` not yet called);
+      * a running download (`redeem` succeeded, `record` not yet called), held at most RUNNING_CEILING_S;
       * a recorded outcome (`record`), kept until `forget`.
+
+    `on_abandon(spec)` is called (outside this lock) with the stored spec of every ticket dropped without being
+    redeemed: late, swept, forgotten or replaced. The broker uses it to give a plan's reserved use back.
     """
 
-    def __init__(self, ttl_s=DEFAULTS["ticket_ttl_s"], clock=time.time):
+    def __init__(self, ttl_s=DEFAULTS["ticket_ttl_s"], on_abandon=None):
         self.ttl_s = ttl_s
-        self._clock = clock
+        self._on_abandon = on_abandon
         self._lock = threading.Lock()
         self._issued = {}           # rid -> {"client", "digest", "spec", "expires"}
-        self._running = set()       # rids redeemed and not yet recorded
+        self._running = {}          # rid -> time redeemed (not yet recorded)
         self._outcomes = {}         # rid -> {"outcome", "bytes", "at", "read"}
+
+    def _abandon(self, specs):
+        for spec in specs:
+            if self._on_abandon is not None:
+                try:
+                    self._on_abandon(spec)
+                except Exception:  # noqa: BLE001 -- dropping a ticket must never fail its caller
+                    pass
 
     def issue(self, rid, client_id, spec, now):
         """A new single-use ticket for request `rid` of client `client_id`; returns it. Only its sha256 is kept.
@@ -85,17 +96,21 @@ class Tickets:
             `Broker.download_session` does that and re-checks the session is alive). The call was ALREADY charged
             against the session's max_calls when the ticket was issued; the relay must not charge it again.
           * kind "plan" only: "frozen": the `plans.Frozen` request that matched, and "match": the `plans.Match`
-            (plan_id, rule_index, rule, client_id). The plan use was ALREADY consumed and the match's in-flight
-            slot already released when the ticket was issued: the relay must not call `release()` or `refund()`;
-            it re-checks `plans.time_left(match.plan_id)`, substitutes with `plans.substitute(frozen, env,
+            (plan_id, rule_index, rule, client_id). The use is consumed and the match STILL HOLDS its in-flight
+            slot (handed off from the request thread, `Match.hand_off`): the plan's max_inflight counts the
+            download until the relay calls `match.release()` in its `finally` (and `match.refund()` first when
+            nothing was sent). An unredeemed ticket that is dropped is refunded and released by `on_abandon`.
+            The relay re-checks `plans.time_left(match.plan_id)`, substitutes with `plans.substitute(frozen, env,
             match.rule, plans_cfg, live_vars)` and sends that object exactly (`plans.assert_sent_is_matched`).
         """
         ticket = secrets.token_urlsafe(32)
         with self._lock:
             self._outcomes.pop(rid, None)
-            self._running.discard(rid)
+            self._running.pop(rid, None)
+            old = self._issued.pop(rid, None)
             self._issued[rid] = {"client": client_id, "digest": _digest(ticket), "spec": spec,
                                  "expires": now + self.ttl_s}
+        self._abandon([old["spec"]] if old else [])
         return ticket
 
     def redeem(self, rid, client_id, ticket, now):
@@ -104,27 +119,33 @@ class Tickets:
         from another client must not cancel the owner's download)."""
         if not isinstance(ticket, str) or not isinstance(rid, str):
             return None
-        with self._lock:
-            ent = self._issued.get(rid)
-            if ent is None:
-                return None
-            if now >= ent["expires"]:
+        late = []
+        try:
+            with self._lock:
+                ent = self._issued.get(rid)
+                if ent is None:
+                    return None
+                if now >= ent["expires"]:
+                    late.append(self._issued.pop(rid)["spec"])
+                    return None
+                ok = secrets.compare_digest(_digest(ticket), ent["digest"])
+                if not ok or not secrets.compare_digest(str(client_id).encode(), str(ent["client"]).encode()):
+                    return None
                 self._issued.pop(rid, None)
-                return None
-            ok = secrets.compare_digest(_digest(ticket), ent["digest"])
-            if not ok or not secrets.compare_digest(str(client_id).encode(), str(ent["client"]).encode()):
-                return None
-            self._issued.pop(rid, None)
-            self._running.add(rid)
-            return ent["spec"]
+                self._running[rid] = now
+                return ent["spec"]
+        finally:
+            self._abandon(late)
 
-    def record(self, rid, outcome, bytes_):
-        """Record how the download of `rid` ended (a label from OUTCOMES) and how many body bytes were sent."""
+    def record(self, rid, outcome, bytes_, now):
+        """Record how the running download of `rid` ended (a label from OUTCOMES) and how many body bytes were
+        sent. Does nothing unless `rid` is running (redeemed and not yet recorded)."""
         if outcome not in OUTCOMES:
             raise ValueError("unknown download outcome")
         with self._lock:
-            self._running.discard(rid)
-            self._outcomes[rid] = {"outcome": outcome, "bytes": int(bytes_), "at": self._clock(), "read": False}
+            if self._running.pop(rid, None) is None:
+                return
+            self._outcomes[rid] = {"outcome": outcome, "bytes": int(bytes_), "at": now, "read": False}
 
     def outcome(self, rid):
         """{"outcome", "bytes"} once the download of `rid` has been recorded, else None."""
@@ -140,20 +161,29 @@ class Tickets:
                 o["read"] = True
 
     def holds(self, rid, now):
-        """True while request `rid` must stay: its ticket is live, its download is running, or its outcome was
-        recorded less than GRACE_S ago and has not been read."""
+        """True while request `rid` must stay: its ticket is live, its download is running (for at most
+        RUNNING_CEILING_S after redeem), or its outcome was recorded less than GRACE_S ago and has not been read."""
         with self._lock:
             ent = self._issued.get(rid)
             if ent is not None and now < ent["expires"]:
                 return True
-            if rid in self._running:
+            started = self._running.get(rid)
+            if started is not None and now < started + RUNNING_CEILING_S:
                 return True
             o = self._outcomes.get(rid)
             return o is not None and not o["read"] and now < o["at"] + GRACE_S
 
+    def sweep(self, now):
+        """Drop every issued ticket past its expiry (abandoned: `on_abandon` gives a plan use back)."""
+        with self._lock:
+            late = [rid for rid, ent in self._issued.items() if now >= ent["expires"]]
+            specs = [self._issued.pop(rid)["spec"] for rid in late]
+        self._abandon(specs)
+
     def forget(self, rid):
         """Drop everything about `rid` (its request is being dropped)."""
         with self._lock:
-            self._issued.pop(rid, None)
-            self._running.discard(rid)
+            old = self._issued.pop(rid, None)
+            self._running.pop(rid, None)
             self._outcomes.pop(rid, None)
+        self._abandon([old["spec"]] if old else [])

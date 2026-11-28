@@ -345,7 +345,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.sudo_cfg = sudo_mod.parse_config(config.get("sudo"))
         self.exec_cfg = exec_mod.parse_config(config.get("exec"))        # (a property: sizes the run slots)
         self.downloads_cfg = downloads_mod.parse_config(config.get("downloads"))
-        self.downloads = downloads_mod.Tickets(self.downloads_cfg["ticket_ttl_s"])   # its own lock
+        self.downloads = downloads_mod.Tickets(self.downloads_cfg["ticket_ttl_s"],    # its own lock
+                                               on_abandon=self._download_abandoned)
         self._exec_prober = execprobe_mod.Prober(self.dest_guard, lambda: self.exec_cfg)
         self.exec_probe = self._exec_prober.probe       # (host, port, client_id) -> keys or {"label"}; tests replace it
         if self.exec_cfg["enabled"] and self._exec_state_dir():
@@ -3700,6 +3701,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             r = self._by_id.pop(rid)
             self._by_nonce.pop(r.nonce, None)
             self.downloads.forget(rid)
+        self.downloads.sweep(now)           # expired unredeemed tickets: a plan use is given back
         self._gretry_sweep()
 
     def _finish(self, req, status, error=None, result=None, **extra):
@@ -4970,6 +4972,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             stored = {"kind": "http", "names": list(req.names), "spec": dict(req.spec)}
         return self.issue_download(req, stored)
+
+    @staticmethod
+    def _download_abandoned(stored):
+        """An issued ticket dropped unredeemed: nothing was sent, so a plan's reserved use is given back and its
+        in-flight slot freed (both idempotent)."""
+        m = stored.get("match") if stored.get("kind") == "plan" else None
+        if m is not None:
+            m.refund()
+            m.release()
 
     def issue_download(self, req, stored):
         """Store `stored` (see downloads.Tickets.issue) under a new ticket for `req`; the release result."""
