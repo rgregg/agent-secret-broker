@@ -24,6 +24,7 @@ import base64
 import codecs
 import html
 import json
+import re
 import threading
 from collections import OrderedDict
 import urllib.parse
@@ -129,6 +130,28 @@ def ends_in_form(forms, tail):
         for k in range(MIN_LEN, min(len(f) - 1, len(tail)) + 1):
             if tail.endswith(f[:k]):
                 return True
+    return False
+
+
+def starts_in_form_dec(forms, head):
+    """`starts_in_form`, also on the percent-decoded head."""
+    return starts_in_form(forms, head) or (
+        b"%" in head and starts_in_form(forms, urllib.parse.unquote_to_bytes(head).lower()))
+
+
+_OPEN_ESCAPE = re.compile(rb"%[0-9A-Fa-f]?$")
+
+
+def ends_in_form_dec(forms, tail):
+    """`ends_in_form`, also on the percent-decoded tail, and on the tail without a trailing `%` or `%X` (a cut
+    that landed inside an escape)."""
+    cands = [tail]
+    m = _OPEN_ESCAPE.search(tail)
+    if m:
+        cands.append(tail[:m.start()])
+    for c in cands:
+        if ends_in_form(forms, c) or (b"%" in c and ends_in_form(forms, urllib.parse.unquote_to_bytes(c).lower())):
+            return True
     return False
 
 
@@ -347,12 +370,10 @@ class StreamScanner:
         self._hit = masker.over_budget
 
     def _starts_in_form(self, head):
-        return starts_in_form(self._forms, head) or (
-            b"%" in head and starts_in_form(self._forms, urllib.parse.unquote_to_bytes(head)))
+        return starts_in_form_dec(self._forms, head)
 
     def _ends_in_form(self, tail):
-        return ends_in_form(self._forms, tail) or (
-            b"%" in tail and ends_in_form(self._forms, urllib.parse.unquote_to_bytes(tail)))
+        return ends_in_form_dec(self._forms, tail)
 
     def _fail(self):
         self._hit, self._tail, self._head = True, b"", b""
@@ -407,10 +428,13 @@ class EncodedBody(RefusedBody):
 
 
 def check_encoding(headers):
-    """Raise EncodedBody when `headers` (an iterable of (name, value)) has a Content-Encoding that is not
-    `identity`. The broker never sends Accept-Encoding, so a well-behaved upstream never compresses."""
+    """Raise EncodedBody when `headers` (every (name, value) of the message, repeats included) has a
+    Content-Encoding that is not `identity` or a Transfer-Encoding other than chunked/identity. The broker never sends Accept-Encoding, so a well-behaved upstream never compresses."""
     for k, v in headers:
-        if k.lower() == "content-encoding" and str(v).strip().lower() != "identity":
+        k, v = k.lower(), str(v).strip().lower()
+        if k == "content-encoding" and v != "identity":
+            raise EncodedBody()
+        if k == "transfer-encoding" and any(t.strip() not in ("chunked", "identity") for t in v.split(",")):
             raise EncodedBody()
 
 
@@ -435,8 +459,8 @@ def response_body(masker, raw, cut, limit):
         body = masker.body(raw, cut)
         return {"body": body, "truncated": more, "body_bytes": len(body.encode("utf-8"))}
     kept = raw[:cut]
-    if (masker.hit_in_bytes(raw) or starts_in_form(masker._bforms, raw.lower())
-            or (more and ends_in_form(masker._bforms, kept.lower()))):
+    if (masker.hit_in_bytes(raw) or starts_in_form_dec(masker._bforms, raw.lower())
+            or (more and ends_in_form_dec(masker._bforms, kept.lower()))):
         raise CredentialInBody()
     return {"body_b64": base64.b64encode(kept).decode("ascii"), "truncated": more, "body_bytes": len(kept)}
 

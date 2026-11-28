@@ -43,6 +43,8 @@ def routes(handler, path, secret):
         return handler._send(200, None, raw=PLAN_LEAKY if secret == "plan" else LEAKY)
     if path == "/text":
         return handler._send(200, None, raw=TEXT)
+    if path == "/dupenc":
+        return handler._send(200, None, [("Content-Encoding", "identity"), ("Content-Encoding", "gzip")], raw=GZ)
     if path == "/gz":
         return handler._send(200, None, [("Content-Encoding", "gzip")], raw=GZ)
     return None
@@ -135,6 +137,12 @@ class Sessions(ts.SBase):
         self.assertNotIn("http", res)
         self.assertEqual(self.events("http_executed")[-1]["refused"], "encoded_response")
 
+    def test_duplicate_content_encoding_header_refused(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        res = self.plain("/dupenc")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("encoded_response", res["error"])
+
     def test_text_unchanged_and_truncated_flag(self):
         self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
         h = unwrap(self.plain("/text"))
@@ -195,6 +203,32 @@ class Unit(unittest.TestCase):
         # an overlap under 8 bytes is not a hit; a prefix at real EOF (nothing cut) is just bytes
         self.assertIn("body_b64", masking.response_body(m, b"\xff\xfeken12345\xff", 100, 1000))
         self.assertIn("body_b64", masking.response_body(m, b"\xff" * 90 + b"SuperSecretT", 200, 1000))
+
+    def test_binary_percent_encoded_partials_are_refused(self):
+        m = masking.get_masker(["SuperSecretToken12345"])
+        for raw in (b"%65cretToken12345\xff\xfe",                     # leading suffix, first byte encoded
+                    b"\xff" * 90 + b"%53uperSecretT",                 # prefix at the cut, encoded
+                    b"\xff" * 90 + b"SuperSecre%7",                   # cut inside an escape
+                    b"\xff" * 90 + b"SuperSecre%"):
+            with self.assertRaises(masking.CredentialInBody, msg=raw):
+                masking.response_body(m, raw, 100, 10000)
+
+    def test_cut_inside_an_escape_through_the_stream_scanner(self):
+        m = masking.get_masker(["SuperSecretToken12345"])
+        for tail in (b"SuperSecre%7", b"SuperSecre%", b"SuperSecre%74"):
+            sc = masking.StreamScanner(m)
+            sc.feed(b"\xff" * 50 + tail)
+            self.assertIsNone(sc.finish(True), tail)
+        sc = masking.StreamScanner(m)
+        sc.feed(b"\xff" * 50 + b"Super%7")                      # under 8 bytes of overlap: not a hit
+        self.assertIsNotNone(sc.finish(True))
+
+    def test_transfer_encoding(self):
+        masking.check_encoding([("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "identity")])
+        masking.check_encoding([("Transfer-Encoding", "Chunked")])
+        for v in ("gzip", "gzip, chunked", "compress"):
+            with self.assertRaises(masking.EncodedBody):
+                masking.check_encoding([("transfer-encoding", v)])
 
     def test_binary_percent_encoded_secret_is_refused(self):
         m = masking.get_masker(["Tok3n/Value_9999"])

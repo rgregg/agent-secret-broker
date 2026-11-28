@@ -5156,11 +5156,13 @@ def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, ent
     try:
         with _opener_for(tls, guard, entries).open(req, timeout=timeout) as r:
             status, headers, body = r.status, dict(r.headers), r.read(want)
+            every = list(r.headers.items())         # repeats included: the dict above keeps one of each
     except urllib.error.HTTPError as e:
         status, headers, body = e.code, dict(e.headers), e.read(want)
+        every = list(e.headers.items())
     headers = {k: v for k, v in headers.items() if k.lower() not in ("set-cookie", "set-cookie2")}
     try:
-        masking.check_encoding(headers.items())
+        masking.check_encoding(every)
         shaped = masking.response_body(masker, body, MAX_RESPONSE_BYTES, want)
     except masking.RefusedBody as e:
         e.status = status           # for the operator audit; the caller refuses the call
