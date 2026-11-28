@@ -2,15 +2,17 @@
 
 A download is approved like any http call (plain, session or plan). The release makes NO upstream call: it
 issues a ticket (32 random bytes, urlsafe base64) tied to the request id and the client id. The client redeems
-it once on `GET /v1/requests/{id}/body`, where the broker makes the upstream call and relays the body (the relay
-is not in this module yet). After a broken transfer the client reads the outcome label once through
-`GET /v1/requests/{id}`.
+it once on `GET /v1/requests/{id}/body`, where the broker makes the upstream call and `relay` sends the body on.
+After a broken transfer the client reads the outcome label once through `GET /v1/requests/{id}`.
 
 Nothing here touches the broker's locks: `Tickets` has its own, and never calls back into the broker, so the
 broker may call it while holding `_lock` (lock order: broker `_lock`, then `Tickets._lock`).
 """
 import hashlib
+import http.client
+import json
 import secrets
+import socket
 import threading
 
 DEFAULTS = {"max_bytes": 268435456, "ticket_ttl_s": 60}
@@ -22,6 +24,9 @@ RUNNING_CEILING_S = 6 * 3600    # a running download holds its request at most t
 # the closed set of outcome labels a finished (or aborted) download is recorded with
 OUTCOMES = frozenset({"complete", "credential_in_response", "too_large", "upstream_error", "upstream_timeout",
                       "client_gone", "encoded_response"})
+
+CHUNK = 65536               # bytes read from the upstream (and at most written to the client) at a time
+READ_TIMEOUT_S = 30         # per read from the upstream, and per write to the client; never the whole transfer
 
 # what the approval card, the notification and the history say about a download (a fixed string)
 MARK = "download (streamed to a file)"
@@ -187,3 +192,105 @@ class Tickets:
             self._running.pop(rid, None)
             self._outcomes.pop(rid, None)
         self._abandon([old["spec"]] if old else [])
+
+
+def content_length(msg):
+    """The upstream's Content-Length as an int, or None (absent, or not one plain number)."""
+    vals = msg.get_all("Content-Length") or []
+    if len(set(v.strip() for v in vals)) != 1:
+        return None
+    v = vals[0].strip()
+    return int(v) if v.isascii() and v.isdigit() else None
+
+
+def _json_error(handler, code, obj):
+    raw = json.dumps(obj).encode()
+    handler.close_connection = True
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status):
+    """Send the upstream body to the client of `handler` (a BaseHTTPRequestHandler on an HTTP/1.0 server) as one
+    HTTP/1.1 chunked response, through `scanner` (a masking.StreamScanner). Returns (outcome, bytes sent).
+
+    A Content-Length over `max_bytes` answers 413 {"error": "too_large"} before any body. Otherwise the answer
+    is 200 with `X-Asb-Upstream-Status` and `X-Asb-Upstream-Headers` (JSON of `masked_headers`, which carry no
+    Set-Cookie), then CHUNK-sized chunks. Only a complete body ends with the terminating chunk; on any other
+    outcome the connection is closed without it, so the client sees an incomplete body, never a clean end. A
+    206 or a Content-Range is a cut body: a form begun at its end counts (`scanner.finish(cut=True)`). Never
+    raises for a socket failure on either side; holds no lock."""
+    msg = upstream_response.headers
+    handler.close_connection = True
+    cl = content_length(msg)
+    if cl is not None and cl > max_bytes:
+        try:
+            _json_error(handler, 413, {"error": "too_large"})
+        except OSError:
+            pass
+        return "too_large", 0
+    cut = int(status) == 206 or any(k.lower() == "content-range" for k in msg.keys())
+    try:
+        handler.connection.settimeout(READ_TIMEOUT_S)       # a client that stops reading is a client gone
+    except (OSError, AttributeError):
+        pass
+    head = ("HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n"
+            f"X-Asb-Upstream-Status: {int(status)}\r\n"
+            "X-Asb-Upstream-Headers: " + json.dumps(masked_headers, ensure_ascii=True, separators=(",", ":"))
+            + "\r\n\r\n")
+    wfile = handler.wfile
+    sent = 0
+
+    def chunk(data):
+        wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+
+    try:
+        wfile.write(head.encode("ascii"))
+    except OSError:
+        return "client_gone", 0
+    read = getattr(upstream_response, "read1", None) or upstream_response.read
+    declared = getattr(upstream_response, "length", None)      # http.client's: 0 for HEAD/204/304, None if unknown
+    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else None
+    total = 0
+    while True:
+        try:
+            data = read(min(CHUNK, max_bytes + 1 - total))
+        except (socket.timeout, TimeoutError):
+            return "upstream_timeout", sent
+        except (OSError, http.client.HTTPException, ValueError):
+            return "upstream_error", sent
+        if not data:
+            break
+        total += len(data)
+        if total > max_bytes:
+            return "too_large", sent
+        out = scanner.feed(data)
+        if out is None:
+            return "credential_in_response", sent
+        if out:
+            try:
+                chunk(out)
+            except OSError:
+                return "client_gone", sent
+            sent += len(out)
+    if declared is not None and total < declared:
+        return "upstream_error", sent       # the upstream closed before the length it declared
+    tail = scanner.finish(cut)
+    if tail is None:
+        return "credential_in_response", sent
+    try:
+        if tail:
+            chunk(tail)
+            sent += len(tail)
+        wfile.write(b"0\r\n\r\n")
+    except OSError:
+        return "client_gone", sent
+    return "complete", sent

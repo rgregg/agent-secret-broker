@@ -80,6 +80,9 @@ WHITELIST = {
     "http_failed": {"error_class": ("error", _ERR)},
     # a download's release: a ticket was issued (never the ticket itself), no upstream call was made
     "http_download_ticket": {"ticket_ttl_s": ("ticket_ttl_s", _I)},
+    # the relay: the upstream answered (its status and declared length), and how the transfer ended
+    "http_download_started": {"upstream_status": ("upstream_status", _I), "content_length": ("content_length", _I)},
+    "http_download_finished": {"outcome": ("outcome", _S), "bytes": ("bytes", _I), "duration_ms": ("duration_ms", _I)},
     "stored": {"names": ("names", _L), "op": ("op", _S), "field": ("field", _S),
                "duration_ms": ("duration_ms", _I)},
     "ssh_signed": {"fingerprint": ("ssh_fingerprint", _S), "host_fp": ("host_fp", _S),

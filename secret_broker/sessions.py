@@ -663,6 +663,52 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state, secret
     charged whatever happens, so no outcome that depends on a secret's content is free. The session is
     re-checked after the upstream answers: a response that arrives after a revoke, close or the deadline
     is discarded and the fixed error raised."""
+    r, finish_headers = prepare_http(sess, spec, env, allowed_now, clock, state, secret_env_values)
+    with sess.lock:
+        _alive(sess, clock)
+        timeout = min(CALL_TIMEOUT_S, max(0.1, sess.expires - clock()))
+    t0 = time.monotonic()
+    margin = finish_headers.margin + 4096       # read past the cut: mask, then cut
+    try:
+        with opener_for(tls).open(r, timeout=timeout) as resp:
+            status, msg, body = resp.status, resp.headers, _read_bounded(resp, sess, clock, t0, READ_LIMIT + margin)
+    except urllib.error.HTTPError as e:
+        try:
+            status, msg, body = e.code, e.headers, _read_bounded(e, sess, clock, t0, READ_LIMIT + margin)
+        finally:
+            e.close()
+    masker, out_headers, info = finish_headers(msg, body)
+    try:
+        masking.check_encoding(msg.items())
+        shaped = masking.response_body(masker, body, READ_LIMIT, READ_LIMIT + margin)
+    except masking.RefusedBody as e:
+        e.status = status           # for the operator audit; the caller refuses the call
+        raise
+    out = {"status": status, "headers": out_headers, **shaped}
+    return out, info
+
+
+class _FinishHeaders:
+    """What `prepare_http` hands back for the response: called with the response headers (and the body, for a
+    `json:` capture), it updates the session's jar and captures and returns (masker, masked headers, info).
+    `margin` is the masker margin of the values known before the call (how far past a cut to read)."""
+
+    def __init__(self, fn, margin):
+        self._fn, self.margin = fn, margin
+
+    def __call__(self, msg, body=None, recheck=True):
+        return self._fn(msg, body, recheck)
+
+
+def prepare_http(sess, spec, env, allowed_now, clock, state, secret_env_values=None):
+    """Build one session call without sending it: (urllib.request.Request, finish_headers). Every check
+    `run_http` makes before sending is made here, the jar's cookie is added, and `state["sent"]` is set as in
+    `run_http`. `finish_headers(msg, body=None, recheck=True)` takes the response headers (an
+    http.client.HTTPMessage): it reads the header and cookie captures, stores the response's cookies in the
+    jar, and returns (masker, headers with Set-Cookie removed and every value masked, info) where info is
+    {"captured", "missing", "_over_budget"}. A `json:` capture reads `body` (a download has none and refuses
+    such a capture before this). With `recheck` (the in-memory call) the session must still be alive when the
+    response arrives; a download re-checks only when it is redeemed and passes recheck=False."""
     if secret_env_values is None:
         secret_env_values = list(env.values())
     with sess.lock:
@@ -720,74 +766,62 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state, secret
         headers[have or "Cookie"] = (headers[have] + "; " + cookie) if have else cookie
     with sess.lock:
         _alive(sess, clock)
-        timeout = min(CALL_TIMEOUT_S, max(0.1, sess.expires - clock()))
     r = urllib.request.Request(url, data=data, method=method, headers=headers)
-    t0 = time.monotonic()
-    margin = masking.get_masker(secret_env_values + before).margin + 4096    # read past the cut: mask, then cut
-    try:
-        with opener_for(tls).open(r, timeout=timeout) as resp:
-            status, msg, body = resp.status, resp.headers, _read_bounded(resp, sess, clock, t0, READ_LIMIT + margin)
-    except urllib.error.HTTPError as e:
-        try:
-            status, msg, body = e.code, e.headers, _read_bounded(e, sess, clock, t0, READ_LIMIT + margin)
-        finally:
-            e.close()
-    caps, missing = {}, []
-    parsed = None
     exprs = spec.get("capture_expr") or []
-    found = {}
-    for name, kind, arg in exprs:          # read what the response offers before touching the session
-        if kind == "header":
-            found[name] = msg.get(arg)
-        elif kind == "json":
-            if parsed is None:
-                try:
-                    parsed = [json.loads(body.decode("utf-8"))]
-                except (ValueError, UnicodeDecodeError, RecursionError):
-                    parsed = [None]
-            found[name] = json_value(parsed[0], arg)
-    set_cookies = msg.get_all("Set-Cookie") or []
-    seen_values = [v for raw in set_cookies for v in [(Jar._parse(raw) or (None, None, None))[1]] if v]
-    seen_values += [v for v in found.values() if isinstance(v, str)]
-    with sess.lock:
-        _alive(sess, clock)                 # revoked, closed or past the deadline meanwhile: discard it all
-        sess.jar.store(host, path.split("?")[0], https, set_cookies)
-        for name, kind, arg in exprs:
-            if kind == "cookie":
-                val, _ = sess.jar.get(host, arg, https)
-                if val:
-                    seen_values.append(val)
-            else:
-                val = found.get(name)
-            if storable(val) and not _has_method_text(val):     # a value that would later trip the override rule is not kept
-                caps[name] = val
-            else:
-                missing.append(name)
-        for name, val in list(caps.items()):
-            if name in sess.captures or len(sess.captures) < MAX_CAPTURES:
-                sess.captures[name] = val
-                (sess.https_only.add if https else sess.https_only.discard)(name)
-            else:
-                del caps[name]
-                missing.append(name)
-        # mask what was held BEFORE this response (a cookie it deletes or a token it rotates may be echoed), what it
-        # set or offered (even if a cap or rule rejected it), and what is held now
-        secret_values = (secret_env_values + before + seen_values + sess.jar.values()
-                         + list(sess.captures.values()))
-    masker = masking.get_masker(secret_values)
-    out_headers = {}
-    for k, v in msg.items():
-        if k.lower() in ("set-cookie", "set-cookie2"):
-            continue
-        out_headers[k] = masker.mask(v)
-    try:
-        masking.check_encoding(msg.items())
-        shaped = masking.response_body(masker, body, READ_LIMIT, READ_LIMIT + margin)
-    except masking.RefusedBody as e:
-        e.status = status           # for the operator audit; the caller refuses the call
-        raise
-    out = {"status": status, "headers": out_headers, **shaped}
-    return out, {"captured": sorted(caps), "missing": sorted(set(missing)), "_over_budget": masker.over_budget}
+
+    def finish(msg, body, recheck):
+        caps, missing = {}, []
+        parsed = None
+        found = {}
+        for name, kind, arg in exprs:          # read what the response offers before touching the session
+            if kind == "header":
+                found[name] = msg.get(arg)
+            elif kind == "json":
+                if parsed is None:
+                    try:
+                        parsed = [json.loads(body.decode("utf-8"))] if body is not None else [None]
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        parsed = [None]
+                found[name] = json_value(parsed[0], arg)
+        set_cookies = msg.get_all("Set-Cookie") or []
+        seen_values = [v for raw in set_cookies for v in [(Jar._parse(raw) or (None, None, None))[1]] if v]
+        seen_values += [v for v in found.values() if isinstance(v, str)]
+        with sess.lock:
+            if recheck:
+                _alive(sess, clock)             # revoked, closed or past the deadline meanwhile: discard it all
+            sess.jar.store(host, path.split("?")[0], https, set_cookies)
+            for name, kind, arg in exprs:
+                if kind == "cookie":
+                    val, _ = sess.jar.get(host, arg, https)
+                    if val:
+                        seen_values.append(val)
+                else:
+                    val = found.get(name)
+                if storable(val) and not _has_method_text(val):     # a value that would later trip the override rule is not kept
+                    caps[name] = val
+                else:
+                    missing.append(name)
+            for name, val in list(caps.items()):
+                if name in sess.captures or len(sess.captures) < MAX_CAPTURES:
+                    sess.captures[name] = val
+                    (sess.https_only.add if https else sess.https_only.discard)(name)
+                else:
+                    del caps[name]
+                    missing.append(name)
+            # mask what was held BEFORE this response (a cookie it deletes or a token it rotates may be echoed), what it
+            # set or offered (even if a cap or rule rejected it), and what is held now
+            secret_values = (secret_env_values + before + seen_values + sess.jar.values()
+                             + list(sess.captures.values()))
+        masker = masking.get_masker(secret_values)
+        out_headers = {}
+        for k, v in msg.items():
+            if k.lower() in ("set-cookie", "set-cookie2"):
+                continue
+            out_headers[k] = masker.mask(v)
+        return masker, out_headers, {"captured": sorted(caps), "missing": sorted(set(missing)),
+                                     "_over_budget": masker.over_budget}
+
+    return r, _FinishHeaders(finish, masking.get_masker(secret_env_values + before).margin)
 
 
 def scope_problem(s, sc, names, method, spec, capture_names=(), allowed=destguard.entry_allows):
@@ -1526,6 +1560,16 @@ class SessionsMixin:
         with s.lock:
             _alive(s, self.sessions_clock)
         return s
+
+    def refund_download_call(self, sid):
+        """Give back the call a session download ticket was charged when nothing was sent for it (the ticket was
+        never redeemed, or the relay stopped before sending). Nothing for an ended session or an unknown id."""
+        if not isinstance(sid, str) or not SID_RE.match(sid):
+            return
+        with self._sess_lock:
+            s = self._sess.get(self._skey(sid))
+            if s is not None and not s.dead and hmac.compare_digest(s.id.encode(), sid.encode()):
+                s.calls = max(0, s.calls - 1)
 
     # -- ending ----------------------------------------------------------------------
     def session_close(self, sid, client):
