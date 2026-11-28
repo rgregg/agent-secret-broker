@@ -1882,7 +1882,7 @@ class Masking(SBase):
         echoed = json.loads(r["http"]["body"])["body"]
         self.assertEqual(echoed, "abc ***")                         # 3 characters: left alone; 8+: masked
         self.assertEqual(S.mask_values("a wxyz1234 abcdefg", ["wxyz1234", "abcdefg", ""]), "a *** abcdefg")
-        self.assertIn("8 or more characters", self.get("/")[1] if self.ask() else "")
+        self.assertIn("8 or more bytes", self.get("/")[1] if self.ask() else "")
 
     def test_session_refused_logs_a_capped_host(self):
         sid = self.open()

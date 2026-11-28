@@ -135,6 +135,16 @@ class CliDownload(tdr.DBase):
         self.assertEqual(os.listdir(self.tmp), [])
         self.assertEqual([r for r in self.requested() if r.get("download")], [])
 
+    def test_a_directory_as_the_target_is_a_usage_error_before_any_request(self):
+        before = len(self.requested())
+        d = os.path.join(self.tmp, "adir")
+        os.mkdir(d)
+        p = self.asb("/b/10/1", "-o", d)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn(b"is a directory", p.stderr)
+        self.assertEqual(os.listdir(d), [])
+        self.assertEqual(len(self.requested()), before)
+
     def test_unwritable_directory_fails_before_any_request(self):
         before = len(self.requested())
         p = self.asb("/b/10/1", "-o", os.path.join(self.tmp, "missing", "out.bin"))

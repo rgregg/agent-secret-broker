@@ -86,7 +86,10 @@ class Base(unittest.TestCase):
         if "USER" not in drop:
             env["USER"] = "localuser"
         env.update(env_extra or {})
-        return subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
+        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
+        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
+        return p
 
     def run_ok(self, *argv, gets=(released("ok\n"),)):
         s = self.stub(list(gets))

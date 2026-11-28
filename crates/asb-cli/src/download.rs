@@ -122,6 +122,13 @@ impl Target {
             Some(b) if !dest.ends_with('/') => b.to_string(),
             _ => return Err(die("-o needs a file name (or - for stdout)", USAGE)),
         };
+        if path.is_dir() {
+            // renaming a file over a directory can only fail, after the whole download: say so before any request
+            return Err(die(
+                format!("-o {dest} is a directory; give a file name (or - for stdout)"),
+                USAGE,
+            ));
+        }
         let dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -352,6 +359,16 @@ mod tests {
         for other in [Some("client_gone"), Some("\x1b[31mnew"), None] {
             assert_eq!(outcome_text(other), "the transfer was interrupted");
         }
+    }
+
+    #[test]
+    fn a_directory_is_refused_with_a_usage_error_and_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("asb-dl-dir-{}", suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let err = Target::prepare(dir.to_str().unwrap()).err().unwrap();
+        assert_eq!(err.0, USAGE);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

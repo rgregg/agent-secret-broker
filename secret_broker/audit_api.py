@@ -112,6 +112,8 @@ WHITELIST = {
     "ws_session_closed": {"session": ("session", _S), "reason": ("reason", _S), "frames_in": ("frames_in", _I),
                           "frames_out": ("frames_out", _I), "bytes_in": ("bytes_in", _I),
                           "bytes_out": ("bytes_out", _I)},
+    # a binary frame held back because it carried (part of) a credential: the session and its length, never the frame
+    "ws_frame_withheld": {"session": ("session", _S), "bytes": ("bytes", _I)},
     "backend_ready": {"duration_ms": ("duration_ms", _I)},
     # plans (the agent's own, scoped by client id like every event). The agent sees that its plan
     # was issued, ended, revoked, used or missed: the plan id, the rule index, the uses left and a

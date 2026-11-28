@@ -975,7 +975,8 @@ class WsMixin:
                           lambda: self.sessions_clock(), conn,
                           self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
-            s.on_withheld = lambda n, pid=s.pid: self.log("ws_frame_withheld", session=pid, bytes=n)
+            s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
+                                                    bytes=n)       # a count, never the frame
             self._sess[self._skey(sid)] = s
         s.start()
         self.audit("ws_session_opened", req, session=s.pid, host=hostport(host, port), ttl_s=ttl, max_frames=frames,

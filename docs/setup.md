@@ -115,6 +115,20 @@ the history pop-over in a separate file next to the audit log; credential-like h
 that are not `{{PLACEHOLDERS}}` are masked; see the reference). All keys are in
 `deploy/config.example.json`.
 
+Optional: large downloads (`asb http ... -o FILE`). Without this block the defaults apply, so there is nothing to
+configure unless a limit needs to change:
+
+```json
+"downloads": {"max_bytes": 268435456, "ticket_ttl_s": 60}
+```
+
+`max_bytes` (1,048,576 to 4,294,967,296; default 256 MB) is the most one download may relay: a longer one is cut and
+the agent sees `too_large`. `ticket_ttl_s` (10 to 600; default 60) is how long the agent has, after approval, to start
+the transfer. A bad value stops the broker at startup, naming the field. The relay holds only a few 64 KiB chunks per
+download, so a large `max_bytes` does not raise the broker's memory. If a reverse proxy sits in front of the client API
+it must pass chunked responses through unbuffered and propagate an upstream that closes early (Caddy does). See
+[Responses](reference.md#downloads-asb-http--o-file).
+
 Leave `serve: true` in the `backend` block: the broker then keeps one long-lived
 vault session and cannot trip the vault's login rate limit.
 

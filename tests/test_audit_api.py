@@ -78,6 +78,19 @@ class Redaction(unittest.TestCase):
             self.assertLessEqual(set(out), allowed, ev)
             self.assertNotIn("POISON", json.dumps(out), ev)
 
+    def test_download_and_withheld_frame_events_show_counts_never_a_ticket_or_body(self):
+        extra = dict(ticket="TICKET", body="BODY", b64="B64", url="https://x/y")
+        for ev, fields, shown in (
+                ("http_download_ticket", dict(ticket_ttl_s=60), {"ticket_ttl_s"}),
+                ("http_download_started", dict(upstream_status=200, content_length=9), {"upstream_status", "content_length"}),
+                ("http_download_finished", dict(outcome="complete", bytes=9, duration_ms=4), {"outcome", "bytes", "duration_ms"}),
+                ("ws_frame_withheld", dict(session="abcd1234", bytes=30), {"session", "bytes"})):
+            with self.subTest(ev=ev):
+                out = audit_api.redact(rec(ev, id="r1", **fields, **extra))
+                self.assertEqual(set(out), ENVELOPE | shown)
+                self.assertNotIn("TICKET", json.dumps(out))
+                self.assertNotIn("BODY", json.dumps(out))
+
     def test_poisoned_extra_fields_are_dropped(self):
         out = audit_api.redact(rec("http_executed", id="r1", upstream_status=200, response_bytes=5,
                                    duration_ms=3, **POISON))

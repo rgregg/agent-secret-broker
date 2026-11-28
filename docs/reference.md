@@ -19,7 +19,10 @@ How the broker works, in detail. For installing and configuring it see
 - **`http` (enforced).** The broker makes the call itself, only to the secret's
   `allowed_hosts`, never follows redirects, and masks the secret in the response.
   `{{VAR}}` placeholders are substituted inside the broker in the URL, headers
-  and body. The value never leaves the broker. Only `{{UPPER_SNAKE}}` credential
+  and body. The value never leaves the broker. A response over the 1,000,000-byte
+  in-memory cap, or one that must arrive byte for byte, is streamed with `-o FILE`;
+  a binary body arrives exactly (`body_b64`). See
+  [Responses](#responses-one-masking-rule-binary-bodies-and-downloads). Only `{{UPPER_SNAKE}}` credential
   variables and `{{session.NAME}}` are placeholders; any other `{{ ... }}` (a Jinja
   template, say) is sent as written, and `{{{{` writes a literal `{{`.
 - **env (advisory).** The value is released to the requesting host and injected
@@ -473,6 +476,188 @@ warn, because secret mounts are often 0444).
 | `export-names` | Names only, one per line. |
 
 Day to day, `asb store` and `asb update` work unchanged against the local backend.
+
+## Responses: one masking rule, binary bodies and downloads
+
+What `asb http` hands the agent, whether the call is plain, `--session`, `--plan` or a WebSocket frame, with or
+without `-o`. The rule is the same everywhere (`secret_broker/masking.py`); the connection method changes nothing.
+
+### The masking rule
+
+- **Only secret values count.** Every variable of the credential is secret except a login's `username` field and a
+  variable whose metadata says `"secret": false` (a per-variable flag in the credential editor, for something like a
+  `client_id` key inside a structured value). Bitwarden custom text fields are secret: tokens are often pasted
+  into them. The proxy secret is always secret. A session's captured values and cookie-jar values are secret.
+  An echoed username or a `"secret": false` value reaches the agent as it is. Clearing the secret flag on a
+  variable is a widening in the credential editor (`secret_cleared`): the save needs the confirmation tick,
+  because a value that was masked may now appear in a response.
+- **Only spellings of 8 bytes or more count.** The raw value, each line of a multi-line value, and every derived
+  spelling (JSON- and URL-escaped, HTML entities, base32, hex, base64 at its three alignments, with and without
+  `Bearer `/`Token `/`Basic `) must be at least 8 bytes, counted as UTF-8 bytes. Case-folded spellings
+  (an ASCII pass, plus a Unicode lower-case pass for text) and percent-decoded spellings count too: a text
+  body, or any body containing `%`, is also checked once percent-decoded.
+- **Partial matches at the edges.** A response that starts inside a secret (the upstream started mid-value) or is cut
+  inside one has that fragment masked (text) or is refused (binary, download), at the 8-byte rule. Text keeps its
+  older, stricter partial masking of 4 or more characters at the start of a body and at the cut; binary and downloads
+  use 8 bytes, because a random 4-byte hit in a large binary is likely and would abort it for nothing.
+- **Over budget.** Beyond 200 values, 2000 forms, 400000 summed form characters or 200000 occurrences the response is
+  withheld whole (text: `*** (response withheld: too many credential values to mask it safely)`; binary and
+  downloads: refused). It is never partly masked.
+
+A secret shorter than 8 bytes (a short PIN) is therefore not masked if the upstream echoes it.
+
+### Text and binary bodies (without `-o`)
+
+The broker reads at most 1,000,000 bytes. A body that decodes as strict UTF-8 is text; anything else is binary.
+
+| | what the agent gets |
+|---|---|
+| text | `{"body": "..."}`, credential spellings replaced by `***` |
+| binary | `{"body_b64": "..."}`, the exact bytes. If any credential spelling occurs in it, or it starts or ends (at the cut) inside one, nothing is returned and the call fails with `credential_in_response` (audit `http_executed` with `refused: "credential_in_binary"`). A binary body is never altered with `***`. |
+
+Both carry `truncated` (the upstream sent more than the cap) and `body_bytes` (the bytes delivered; for text this
+counts the masked body, so `***` replaces the value's length). Headers are always masked as text. Rust `asb` writes
+`body_b64` decoded, raw, to stdout and prints `asb: response truncated at the broker's 1000000-byte cap; use -o FILE
+for the whole body` on stderr when `truncated` is true; the exit code is still decided by the status. The Python
+client shows neither.
+
+A response with a `Content-Encoding` other than `identity`, or a `Transfer-Encoding` other than `chunked` (or
+`identity`), is refused with `encoded_response`: bytes the broker cannot match are never passed on. Every header of
+that name counts, repeats included. The broker never sends `Accept-Encoding`, so a well-behaved upstream does not
+compress. Plain, session and plan calls fail the same way (`release failed: encoded_response`).
+
+### Downloads (`asb http ... -o FILE`)
+
+A body larger than the in-memory cap, or one that must arrive byte for byte, is streamed. The agent adds
+`"download": true` to the `http` request (plain, `--session` or `--plan`; a `json:` capture is refused with it).
+Everything up to approval is the same as for any call: the same card (which says "download (streamed to a file)"),
+rules, policies and risk check.
+
+1. **Ticket.** Approval makes no upstream call. The release stores a single-use ticket (32 random bytes, urlsafe
+   base64, tied to the request and the client, live for `downloads.ticket_ttl_s`), and the agent's poll returns
+   `{"status": "approved", "download": {"ticket": "..."}}` once (audit `http_download_ticket`, then `delivered` with
+   `kind: "download_ticket"`). The ticket is never in an audit record, log or card.
+2. **Pickup.** `GET /v1/requests/{id}/body` with `X-Client-Key` and `X-Asb-Ticket: <ticket>`. The broker redeems the
+   ticket (constant-time compare; a wrong, reused, late or other client's ticket, or an unknown id, is a `404
+   {"error": "unknown request"}`), re-reads the credential, builds the request exactly as an in-memory call would,
+   sends it through the same destination guard, TLS policy and no-redirect opener, and relays the body. The
+   upstream read timeout is 30 s per read, not for the whole transfer.
+3. **Wire format.** HTTP/1.1, chunked:
+
+        HTTP/1.1 200 OK
+        Content-Type: application/octet-stream
+        Transfer-Encoding: chunked
+        Cache-Control: no-store
+        Connection: close
+        X-Asb-Upstream-Status: 200
+        X-Asb-Upstream-Headers: {"content-type":"image/jpeg",...}
+
+   `X-Asb-Upstream-Headers` is compact ASCII JSON of the upstream headers, masked as text, with `Set-Cookie` removed
+   (a session's cookies go to its jar). It is capped at 32 KiB so that a stock HTTP client's header line limit is
+   never hit; when the headers do not fit, entries are dropped and the object carries `"_truncated": true` (compare
+   with `is True`; an upstream header may be called `_truncated` too). An upstream 3xx, 4xx or 5xx is relayed as a
+   body, its code in `X-Asb-Upstream-Status`. Chunks are at most 64 KiB and never empty. Memory stays flat: the
+   body is never held whole and never written to the broker's disk.
+4. **Scanning.** Every chunk goes through the stream scanner, which holds back enough bytes to see a spelling that
+   straddles two chunks. A download is never masked, text or binary: the first credential hit aborts it. An upstream
+   `206` or any `Content-Range` is treated as a cut (a partial at the end also aborts). The relay stops counting
+   at `downloads.max_bytes`.
+5. **Ending.** A clean end writes the terminating `0\r\n\r\n`. Any abort closes the connection without it, so the
+   client never sees a clean end. The broker records the outcome (below) before the terminator on a clean end.
+
+**Errors before the first body byte** are JSON with a fixed label, `Connection: close`:
+
+| HTTP | body | when |
+|---|---|---|
+| 404 | `{"error": "unknown request"}` | ticket wrong, reused, late, another client's, or no such request |
+| 413 | `{"error": "too_large"}` | the upstream's `Content-Length` is over `downloads.max_bytes` |
+| 502 | `{"error": "release failed: <label>"}` | `connection` (also a destination the guard refused), `timeout`, `tls`, `dns`, `invalid request`, `vault`, `other`, or `encoded_response` |
+| 403 | `{"error": "release failed: plan or client ended"}` / `"release failed: the request no longer matches the plan"` / `"this client was revoked"` | the plan, client or match was no longer valid at pickup |
+| 404/410 | `{"error": <the fixed session text>, "code": <session code>}` | the session was gone at pickup (same codes as any session refusal) |
+
+**The outcome.** The client cannot read a reason from a cut connection, and some HTTP clients report a connection
+cut inside a chunk as a clean end, so the broker's record is authoritative. `GET /v1/requests/{id}?wait=N` on a
+released download returns `{"status": "released", "download_outcome": {"outcome": "<label>", "bytes": N}}`, or
+`"download_outcome": null` while nothing is recorded. It long-polls (up to `wait`) while a ticket is live, the
+download is running, or an outcome has been recorded but the relay is still releasing its plan slot or session
+call. A client keeps the file only when `outcome` is `complete` and `bytes` equals the bytes it received.
+
+The closed set of outcomes:
+
+| outcome | meaning |
+|---|---|
+| `complete` | every byte was relayed, with `bytes` exact |
+| `credential_in_response` | the scanner found a credential spelling (or a partial of 8+ bytes at a cut) |
+| `too_large` | over `downloads.max_bytes` (declared, or reached while reading) |
+| `upstream_error` | the upstream read failed, ended early, or the call was refused at pickup |
+| `upstream_timeout` | an upstream read took over 30 s |
+| `client_gone` | writing to the client failed or stalled for 30 s |
+| `encoded_response` | `Content-Encoding` other than identity (or an unsupported `Transfer-Encoding`) |
+| `revoked` | the plan, session or client was revoked or closed while it ran (a session ended for refusals counts) |
+
+**Config.** `"downloads": {"max_bytes": 268435456, "ticket_ttl_s": 60}`, validated at startup naming the field.
+`max_bytes` is 1,048,576 to 4,294,967,296 (default 256 MB); `ticket_ttl_s` is 10 to 600 (default 60). There is no
+`enabled` switch: a download needs the same approval as any call.
+
+**Plans and sessions.** The charge happens when the ticket is issued, as for an in-memory call: a plan reserves the
+matched rule's use and its in-flight slot, and a session spends one call. The slot stays held until the relay
+ends (it is released after the outcome is settled, so a client that moves on at once never finds it still taken). A ticket that is never
+redeemed is abandoned at its expiry and gives the plan use and slot, or the session call, back. A download that
+is refused at pickup before anything was sent upstream refunds in the same way. A session download applies the response's
+header and cookie captures and updates the jar before the body is relayed; a `json:` capture would need the body and is
+refused.
+
+**Deadlines versus revoke.** A plan's or session's deadline, or a session that ran out of calls, does not cut a
+download that has started: like any in-flight call it may finish after the deadline. A download whose plan or
+session had already run out of time when the upstream answered (the headers arrive late) is refused, as an in-memory
+call would be. A human revoke or close, a revoked client, or a session ended by the broker for misbehaviour cuts a
+running download at the next chunk (outcome `revoked`), also when the plan or session had already ended: no byte
+read after the revoke is relayed. `RUNNING_CEILING_S` (6 hours) bounds a running download: its request is kept
+for the outcome lookup at most that long.
+
+**Audit** (never a body, ticket or header value):
+`http_download_ticket` (`ticket_ttl_s`), `delivered` (`kind: "download_ticket"`), `http_download_started`
+(`upstream_status`, `content_length` when declared) and `http_download_finished` (`outcome`, `bytes`, `duration_ms`).
+A credential hit is `outcome: "credential_in_response"` in the log and in the request's history; there is no notification
+for it. An in-memory binary refusal is `http_executed` with `refused`. The agent's own `GET /v1/audit` shows all of
+these. The relay runs on the client API's handler thread and holds no broker lock while it transfers, so the watchdog
+never sees a long download as a hang.
+
+### WebSocket frames
+
+The same rule applies to a session's frames (see [WebSocket sessions](#websocket-sessions-the-broker-holds-the-connection)):
+
+- A text frame is masked as above, and across frames: the end of a message that may still become the start of a secret
+  (a prefix of 8+ bytes of any spelling, literal or percent-encoded) is held and joined to the next.
+- A binary frame arrives as `{"seq","type":"binary","bytes":N,"b64":"..."}`, the exact bytes. If it holds a credential
+  spelling, or starts or ends inside one, it is not shown: `{"seq","type":"binary","bytes":N,"withheld":"credential"}`,
+  and the broker audits `ws_frame_withheld` (`session`, `bytes`; never the frame). The session stays open.
+- **Rolling check.** One buffer per session holds the last bytes the upstream sent, text and binary frames together
+  (about three times the longest spelling), so a secret split over any number of frames of either type is seen whole.
+  A frame is judged on buffer plus frame. Of one occurrence sent without other bytes inside it, at most its first 7
+  bytes can reach the agent before the frames carrying the rest are withheld or masked. A text frame that is still
+  holding a possible secret when a binary frame arrives has that hold flushed as `***`.
+- **Head-window masking, and its cost.** When a secret began in an earlier frame and runs into a text frame, the
+  start of that frame (the window, about three times the longest spelling) is masked, plus anything unfinished at
+  its end. A long span of masked text at the head of a frame is that cost: the broker prefers to mask too much.
+- `asb ws recv --json` keeps its whole-response shape: one JSON object with `frames` nested, the binary frames carrying
+  `b64` or `withheld` inside it. (Without `--json`, a binary frame prints a note with its length; the frame itself
+  is shown only with `--json`.)
+
+### Known limits
+
+- A secret split by other bytes (a prefix, junk, then the rest) is not an occurrence of any spelling and is not
+  caught; the checks are whole spellings plus partials at the start, end and cut.
+- A secret inside a container (zip, pdf, an encrypted or compressed blob inside a binary) cannot be detected by
+  byte scanning. A compressed HTTP transfer encoding is refused, but compression inside the body is not visible.
+- Values shorter than 8 bytes are not masked, in any spelling, text or binary.
+- Case gaps outside ASCII: the case-folded byte forms are ASCII-folded, so a non-ASCII value echoed in a different
+  case is caught only by the text pass (a Unicode lower-case pass), never in binary or a download; a text containing a
+  character whose lower-case form has a different length (U+0130) is still checked by the ASCII pass but not by the
+  Unicode one. The Kelvin sign as an alternative spelling of `K` is caught only by the text Unicode pass.
+- A text body that is percent-decoded to find a match is returned decoded when it hits; this can break a JSON body
+  that had escapes.
+- Other transformations (rot13, a server's own encoding) defeat exact-match masking, as before.
 
 ## The vault is the catalog
 
@@ -2862,6 +3047,9 @@ the filled header values treated as opaque).
   every use**. Scheme must equal the rule's; plain `http` only for a private/loopback/link-local IP literal
   (a name such as `.lan` is never "private" for plans). **Redirects are never followed**: the 3xx comes back
   masked, without `Set-Cookie`, and a follow-up is a new call that needs its own rule.
+- **Downloads.** A matched call may be a download (`-o FILE`): the use and the in-flight slot are taken when the ticket
+  is issued, kept until the stream ends and given back for a ticket that is never redeemed (see
+  [Responses](#downloads-asb-http--o-file)). The frozen request is sent exactly as matched.
 - **Method.** Exact and uppercase, one method per rule.
 - **Path.** `path_prefix` is absolute, segment aligned (the path equals it or continues after a `/`), as
   sent. Refused: dot segments, an empty segment (`//`), `;`, backslash, any control character or whitespace.
@@ -3169,6 +3357,9 @@ ends its sessions at once.
   repeating a name replaces it, which is how a rotating CSRF token is followed. They are used as `{{session.NAME}}` in the
   URL, headers and body (substituted in one pass), never returned. A capture that finds nothing is reported by name
   (`NOT captured`), and a `{{session.NAME}}` that was never captured refuses the call. A value must be printable ASCII (anything else is not stored and is reported as not captured).
+- A session call can stream its body too (`asb http ... --session ID -o FILE`): the same ticket and relay as a plain
+  download (see [Responses](#downloads-asb-http--o-file)); it costs one call, charged when the ticket is issued and given
+  back if the ticket is never used. Header and cookie captures work; a `json:` capture does not.
 - Credential, cookie and captured values are masked in the response body and headers if the upstream echoes them
   (exact-match masking like http mode, but for values of 8 or more bytes; shorter values are not masked because that would corrupt ordinary words and numbers in a response, and the card says so). A response header the agent did not
   capture (for example a CSRF header) is an ordinary header and is visible.
@@ -3273,7 +3464,7 @@ separate variable from `ASB_SESSION`, so `asb http` is never turned into a call 
 named literally `send`, `recv` or `close` cannot be opened with the shell form. API: `POST /v1/requests` with
 `{"mode":"session","kind":"ws","names":[NAME],"url":URL,"ttl_s":N,"max_frames":N}`, then `POST /v1/ws/send`
 `{"session","text"}` and `POST /v1/ws/recv` `{"session","wait","max"}` (long-poll, at most 25 s) returning
-`{"frames":[{"seq","type":"text","data"}|{"seq","type":"binary","bytes":N}],"queued","truncated","closed","close_reason",
+`{"frames":[{"seq","type":"text","data"}|{"seq","type":"binary","bytes":N,"b64"|"withheld"}],"queued","truncated","closed","close_reason",
 "expires_in","frames_left"}`; close uses `{"mode":"session_close"}`. Text frames only go out; a binary frame arrives as `{"type":"binary","bytes":N,"b64":...}`, or
 `"withheld":"credential"` instead of `b64` (audited `ws_frame_withheld`) when it holds the credential in any form, starts
 or ends inside one (8+ bytes; a secret may straddle two frames). Fragmented messages are reassembled; pings are answered by the broker; a close frame ends the session
@@ -3304,7 +3495,8 @@ the name is resolved once, every address must pass (no loopback, link-local, met
 own ports, `destination_deny_cidrs`), and the socket goes to the validated address. No redirect, no environment proxy. The
 agent learns only `connection` for a refusal.
 
-**Masking and what is never exposed.** Every text frame returned is masked by the shared masker (`masking.py`: the credential's
+**Masking and what is never exposed.** (Binary frames, the rolling cross-frame check and head-window masking are described under
+[Responses](#websocket-frames).) Every text frame returned is masked by the shared masker (`masking.py`: the credential's
 values in their usual encodings), and additionally: a JSON frame is parsed and every decoded string and key masked (so mixed
 `\uXXXX` escapes are seen through; the frame is re-serialised only when something was masked), matching is also done
 case-insensitively, and a partly percent-encoded spelling is masked. **Across messages** the broker holds back the end of a
@@ -3773,7 +3965,7 @@ values, header values or bodies (those live in the separate, short-lived
 
 Events: `startup` (policies in force), `requested`, `assessed`, `notified`,
 `secret_read`, `approved`/`denied`/`expired`/`failed` (with `via` user or
-policy, approver, reported client IP, latency), `http_executed`, `delivered`,
+policy, approver, reported client IP, latency), `http_executed`, `http_download_ticket`/`http_download_started`/`http_download_finished` (see [Responses](#downloads-asb-http--o-file)), `ws_frame_withheld` (a binary WebSocket frame held back; session and byte count), `delivered`,
 `escalated`, `stored`, `request_detail_viewed`, `plan_issued`/`plan_used`/`plan_miss`/`plan_closed`/`plan_revoked` (see Plans), `grant_created`/`grant_used`/`grant_revoked`/`grant_expired` (see Standing approvals), `standing_change_failed`, `config_warning`, `policy_changed`, `policy_change_refused`, `policy_change_failed`, `guidance_changed`
 (secret, user, peer, length, sha256 prefixes of the old and new text, never the
 text), `guidance_change_refused`, `guidance_change_failed`, and
@@ -3995,7 +4187,9 @@ only to the user, never rotated) out of the page and then POST `/decide` for any
   `X-Original-*`, `X-Rewrite-*`, `X-Forwarded-*`, `Proxy-*` and `X-Secret-Broker-*`. Plain http also refuses `Content-Length`
   and `Cookie`, and two spellings of one header. Sessions and plans additionally keep their allowlists. Error text echoed to the agent and
   to the `rejected` audit event is printable ASCII, at most 200 characters.
-* **One masker** (`secret_broker/masking.py`) for http, sessions and plans: each credential, cookie and capture
+* **One masker** (`secret_broker/masking.py`) for http, sessions, plans and WebSocket frames, with and without `-o`
+  (what counts as secret, binary bodies and downloads are in
+  [Responses](#responses-one-masking-rule-binary-bodies-and-downloads)): each secret credential, cookie and capture
   value is masked in its raw, JSON-escaped (also with `\/`, `\uXXXX` in either case), URL-encoded (once and twice),
   HTML-entity, base32, hex, lower- and upper-case forms, base64 (standard and URL-safe, padded or not, of the value
   and of `Bearer `/`Token `/`Basic ` + value, at all three byte alignments) and per line of a multi-line value. Values

@@ -62,8 +62,11 @@ class Fingerprint(unittest.TestCase):
         return srv.getsockname()[1], hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
 
     def asb(self, *argv):
-        return subprocess.run([sys.executable, "-I", CLI, "fingerprint", *argv], capture_output=True, text=True,
-                              timeout=60, env={"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp()})
+        p = subprocess.run([sys.executable, "-I", CLI, "fingerprint", *argv], capture_output=True, text=True,
+                           timeout=60, env={"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp()})
+        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
+        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
+        return p
 
     def test_prints_the_sha256_of_a_self_signed_certificate(self):
         port, want = self.serve()

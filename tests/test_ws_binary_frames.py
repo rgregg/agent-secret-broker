@@ -61,6 +61,7 @@ class BinaryFrames(tw.WsBase):
         ev = self.audit_events("ws_frame_withheld")
         self.assertEqual(len(ev), 2)
         self.assertEqual({e["session"] for e in ev}, {self.sess().pid})
+        self.assertTrue(all(e.get("client_id") for e in ev))      # client-scoped, so the agent's audit view shows it
         self.assertEqual(sorted(e["bytes"] for e in ev), sorted([len(TOKEN) + 3, len(TOKEN.encode().hex()) + 2]))
         self.assertNotIn(TOKEN, json.dumps(ev))
         self.assertFalse(self.sess().dead)
