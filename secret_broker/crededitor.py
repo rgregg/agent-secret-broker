@@ -12,7 +12,7 @@ import html
 import json
 import re
 
-from . import credlinks, peek
+from . import credlinks, masking, peek
 from .wssessions import PRESET_DENY
 
 MAX_JSON = 100_000          # the advanced box, in characters
@@ -271,8 +271,7 @@ def _agent_rank(meta):
 
 
 def _secret_vars(meta):
-    return {v for v, ref in (meta.get("vars") or {}).items()
-            if isinstance(ref, dict) and ref.get("field") != "username" and ref.get("secret", True) is not False}
+    return {v for v, ref in (meta.get("vars") or {}).items() if masking.var_is_secret(ref)}
 
 
 def widened(old, new):

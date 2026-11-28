@@ -57,6 +57,16 @@ class Rule(ce.Base):
         self.assertNotIn("secret_cleared", crededitor.widened(old, old))
         self.assertIn("secret_cleared", crededitor.WIDEN_TEXT)
 
+    def test_one_predicate_for_the_broker_and_the_editor(self):
+        from secret_broker import masking
+        cases = {"token": ({"field": "token"}, True), "username": ({"field": "username"}, False),
+                 "secret false": ({"field": "token", "secret": False}, False),
+                 "secret true": ({"field": "token", "secret": True}, True), "malformed": ("token", True)}
+        for name, (ref, want) in cases.items():
+            self.assertIs(masking.var_is_secret(ref), want, name)
+        meta = {"vars": {k.replace(" ", "_"): ref for k, (ref, _) in cases.items()}}
+        self.assertEqual(crededitor._secret_vars(meta), {"token", "secret_true", "malformed"})
+
 
 class Echo(t.Harness):
     def tweak(self, cfg):
