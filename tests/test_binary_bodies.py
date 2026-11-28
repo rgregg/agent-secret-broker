@@ -272,6 +272,113 @@ class Unit(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
+class TextBinaryParity(unittest.TestCase):
+    """The text path masks exactly when the binary path would refuse (plus the raw 4+ character partials), on
+    partials planted at the head and at the cut, raw and percent-encoded, and no 8+ byte partial survives."""
+    VALUES = ["SuperSecSuperSec99", "AAAAAxxxxxxxxAAAAA", "InnerSecret42", "OuterInnerSecret42Wrap",
+              "Tok3n/Value_9999"]
+
+    @staticmethod
+    def enc(s, which):
+        return "".join("%%%02X" % ord(ch) if which(i) else ch for i, ch in enumerate(s))
+
+    def spellings(self, piece, head):
+        n = len(piece)
+        out = {piece, self.enc(piece, lambda i: True), self.enc(piece, lambda i: True).lower(),
+               self.enc(piece, lambda i: i % 2 == 0), self.enc(piece, lambda i: i % 2 == 1)}
+        for j in {1, 2, 3, n // 2, n - 1}:               # the first or last j characters encoded, the rest raw
+            out |= {self.enc(piece, lambda i: i < j), self.enc(piece, lambda i: i >= n - j)}
+        edge = (lambda i: i == 0) if head else (lambda i: i == n - 1)
+        e = self.enc(piece, edge)
+        out.add(e)
+        if head:
+            out |= {e[1:], e[2:]}                        # the body starts inside the first escape
+        else:
+            out |= {e[:-1], e[:-2]}                      # the cut lands inside the last escape
+        return out
+
+    def check(self, m, raw, cut):
+        refuse = masking.binary_hit(m, raw, cut)
+        out = m.body(raw, cut)
+        plain = raw[:cut].decode()
+        more = len(raw) > cut
+        raw_rule = (m.mask(plain) != plain or m.mask_head(plain) != plain
+                    or (more and m.mask_tail(plain) != plain))
+        # what the binary path refuses for in the part that is shown (a form wholly past the cut is never shown)
+        shown = (m.hit_in_bytes(raw[:cut]) or masking.starts_in_form_dec(m._bforms, raw.lower())
+                 or (more and masking.ends_in_form_dec(m._bforms, raw[:cut].lower())))
+        if shown:
+            self.assertNotEqual(out, plain, raw)
+        if refuse:
+            for seg in out.replace(masking.MARK, "\0").encode().split(b"\0"):
+                low = seg.lower()
+                self.assertFalse(m.hit_in_bytes(seg), (raw, cut, out))
+                self.assertFalse(masking.starts_in_form_dec(m._bforms, low), (raw, cut, out))
+                self.assertFalse(masking.ends_in_form_dec(m._bforms, low), (raw, cut, out))
+        elif not raw_rule:
+            self.assertEqual(out, plain, (raw, cut))
+        self.assertLessEqual(len(out.encode()), cut)
+        return refuse
+
+    def test_planted_partials_brute_force(self):
+        m = masking.Masker(self.VALUES)
+        hits = total = 0
+        for v in self.VALUES:
+            for k in range(1, len(v)):
+                for sp in self.spellings(v[-k:], head=True):
+                    for rest in (" filler words here", " filler" + " more" * 30):
+                        raw = (sp + rest).encode()
+                        hits += self.check(m, raw, 1000)
+                        total += 1
+                for sp in self.spellings(v[:k], head=False):
+                    lead = "lead words " + sp
+                    for margin in (" tail tail tail", v[k:] + " tail", self.enc(v[k:], lambda i: True) + " tail"):
+                        raw = (lead + margin).encode()
+                        hits += self.check(m, raw, len(lead))
+                        total += 1
+        self.assertGreater(hits, total // 3)             # the planted partials do reach the rules
+
+    def test_the_review_reproductions(self):
+        m = masking.Masker(["SuperSecSuperSec99"])
+        self.assertEqual(m.body(b"x %53uperSecSupe tail tail tail", 16), "***")
+        m = masking.Masker(["AAAAAxxxxxxxxAAAAA"])
+        self.assertEqual(m.body(b"AAAA%78xxxxxxxAAAAA rest", 1000), "***")
+        # a full form of one value inside the edge partial of another does not hide the partial
+        m = masking.Masker(["InnerSecret42", "OuterInnerSecret42Wrap"])
+        self.assertEqual(m.body(b"lead %4Futer" + b"InnerSecret42" + b"W tail tail", 26), "***")
+
+    def test_ordinary_text_is_unchanged(self):
+        m = masking.Masker(self.VALUES)
+        for t in (b"53 cats", b"3 things about tokens", b"deadbeefcafe", b"%20 and %41 escapes"):
+            self.assertEqual(m.body(t, 1000), t.decode())
+            self.assertEqual(m.body(t + b" and then more text", len(t)), t.decode())
+
+    def test_window_placed_on_the_original_characters(self):
+        m = masking.Masker(["SuperSecretToken12345"])
+        # the head partial is masked, a later full form is masked, the text between is kept
+        pad = b" " * m._partial_window()
+        out = m.body(b"%65cretToken12345" + pad + b"keep this SuperSecretToken12345 end", 1000)
+        self.assertTrue(out.startswith("***"), out)
+        self.assertIn("keep this *** end", out)
+        # escapes outside a masked span keep their spelling
+        self.assertEqual(m.body(b"a%20b %53uperSecretToken12345 c%41", 1000), "a%20b *** c%41")
+
+    def test_decode_map_matches_unquote(self):
+        import random
+        import urllib.parse
+        rnd = random.Random(3)
+        parts = ["%", "%4", "%41", "%c3", "%C3%A9", "%e2%82", "%ac", "a", "\u00e9", "%ff", "%zz", "%%41", "\u20ac"]
+        for _ in range(5000):
+            t = "".join(rnd.choice(parts) for _ in range(rnd.randint(0, 10)))
+            d, origin = masking._unquote_map(t)
+            self.assertEqual(d, urllib.parse.unquote(t))
+            pos = 0
+            for i in range(len(d)):
+                a, b = origin(i)
+                self.assertTrue(pos <= a < b <= len(t), (t, i))
+                pos = a
+
+
 class RustCli(ts.SBase):
     binary = None
 

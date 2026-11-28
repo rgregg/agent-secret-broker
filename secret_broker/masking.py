@@ -16,11 +16,15 @@ alignments an embedded occurrence can have), base32, hex, another case, or one l
   them; the leading characters that depend on those bytes and the trailing character of a partial group are
   dropped, in standard and URL-safe alphabets, so the remainder appears wherever the secret does. (Base32 is
   masked at alignment zero only.)
-* A body is cut AFTER masking (the caller reads `margin` extra bytes first). A trailing proper PREFIX (4+
-  characters) of any form at the end of a cut body is masked, and so is a leading proper SUFFIX (4+) of any
-  form at the very start of a body (an upstream that honours a Range request can begin mid-secret).
+* A body (`Masker.body`) is masked over the whole read (the caller reads `margin` extra bytes past the cut) and
+  cut at the same byte the agent's limit falls on; every rule is decided on the text as received. A trailing
+  proper PREFIX (4+ characters) of any form at the end of a cut body is masked, and so is a leading proper
+  SUFFIX (4+) of any form at the very start of a body (an upstream that honours a Range request can begin
+  mid-secret); a partial of MIN_LEN+ bytes in any percent-encoding (the binary path's rule) masks the whole
+  window at that end.
 """
 import base64
+import bisect
 import codecs
 import html
 import json
@@ -324,62 +328,164 @@ class Masker:
                     return k
         return 0
 
-    def mask_tail(self, text):
-        """Mask a trailing proper prefix (4+ chars) of any form at the end of `text` (the longest one)."""
+    def _tail_len(self, text):
+        """Length of the longest trailing proper prefix (4+ chars) of any form at the end of `text` (0 if none)."""
         for k in range(min(len(text), self.max_len - 1), TAIL_MIN - 1, -1):
             tail = text[-k:]
             for f in self._first.get(tail[:TAIL_MIN], ()):
                 if len(f) > k and f.startswith(tail):
-                    return text[:-k] + MARK
-        return text
+                    return k
+        return 0
 
-    def mask_head(self, text):
-        """Mask a leading proper suffix (4+ chars) of any form at the very start of `text` (the longest one)."""
+    def _head_len(self, text):
+        """Length of the longest leading proper suffix (4+ chars) of any form at the start of `text` (0 if none)."""
         for k in range(min(len(text), self.max_len - 1), TAIL_MIN - 1, -1):
             head = text[:k]
             for f in self._last.get(head[-TAIL_MIN:], ()):
                 if len(f) > k and f.endswith(head):
-                    return MARK + text[k:]
-        return text
+                    return k
+        return 0
+
+    def mask_tail(self, text):
+        """Mask a trailing proper prefix (4+ chars) of any form at the end of `text` (the longest one)."""
+        k = self._tail_len(text)
+        return text[:-k] + MARK if k else text
+
+    def mask_head(self, text):
+        """Mask a leading proper suffix (4+ chars) of any form at the very start of `text` (the longest one)."""
+        k = self._head_len(text)
+        return MARK + text[k:] if k else text
 
     def body(self, raw, cut):
-        """Decode `raw` bytes (read up to cut + margin), mask, mask a leading partial, cut to `cut` bytes, then
-        mask a straddling tail. Returns text; WITHHELD when over budget."""
+        """The agent-facing text of `raw` bytes (read up to cut + margin), cut at `cut` bytes. Returns WITHHELD
+        when over budget.
+
+        Every decision is made on the text as received, before anything is rewritten, and recorded as a range of
+        its characters; the ranges are merged and each becomes one MARK, so no rule can hide evidence from
+        another:
+        * every form, in any case, as is and percent-decoded (decoded spans mapped back to the escapes they came
+          from), over the whole read, margin included, so a secret straddling the cut is masked whole;
+        * at the start, the longest raw leading suffix (TAIL_MIN+) of a form, and, when the binary rule
+          (`starts_in_form_dec` on the raw bytes) is a hit, the whole partial window at the start;
+        * when bytes were read past `cut`, the same at the end of the text cut at `cut` bytes (`_tail_len`, and
+          `ends_in_form_dec` on the raw bytes cut at `cut`), the window ending at the cut."""
         if self.over_budget:
             return WITHHELD
-        text = self.mask(raw.decode("utf-8", "replace"))
-        text = self.mask_head(text)
-        text = self._mask_partial_head(text)
-        enc = text.encode("utf-8")
-        if len(enc) > cut:
-            text = enc[:cut].decode("utf-8", "ignore")
-        if len(raw) > cut:
-            # the read went past the cut, so the end of what we hold may be the middle of a secret - whether we
-            # cut it just now or earlier replacements shrank the text below the cut: mask the longest partial
-            text = self.mask_tail(text)
-            text = self._mask_partial_tail(text)
-        return text
+        text = raw.decode("utf-8", "replace")
+        more = len(raw) > cut
+        # characters wholly inside raw[:cut] (an incomplete trailing sequence is held back, not replaced)
+        c = len(codecs.getincrementaldecoder("utf-8")("replace").decode(raw[:cut])) if more else len(text)
+        marks = self._spans(text, ci=True)
+        if marks is None:
+            return WITHHELD
+        if "%" in text:
+            mapped = _unquote_map(text)
+            if mapped is None:
+                return WITHHELD                      # the decoded text could not be mapped back: fail closed
+            dec, origin = mapped
+            if dec != text:
+                ds = self._spans(dec, ci=True)
+                if ds is None:
+                    return WITHHELD
+                marks = marks + [(origin(st)[0], origin(en - 1)[1]) for st, en in ds]
+        w = self._partial_window()                  # bytes; as characters it covers at least that many bytes
+        k = self._head_len(text)
+        if k:
+            marks.append((0, k))
+        if starts_in_form_dec(self._bforms, raw[:w].lower()):
+            marks.append((0, min(len(text), w)))
+        if more:
+            k = self._tail_len(text[:c])
+            if k:
+                marks.append((c - k, c))
+            if ends_in_form_dec(self._bforms, raw[:cut][-w:].lower()):
+                marks.append((max(0, c - w), c))
+        return _render(text, c, marks)
 
     def _partial_window(self):
-        """Characters that can hold a form's partial, however it is percent-encoded (3 bytes per byte, plus an
-        escape cut in two)."""
-        return 3 * max((len(f.encode("utf-8", "replace")) for f in self.forms), default=1) + 2
+        """Bytes that can hold a form's partial, however it is percent-encoded (3 bytes per byte, plus an escape
+        cut in two)."""
+        return 3 * max((len(f) for f in self._bforms), default=1) + 2
 
-    def _mask_partial_head(self, text):
-        """The same rule as the binary path (`starts_in_form_dec`: 8+ bytes, decoded, or starting inside an
-        escape). On a hit the whole window at the start is replaced: a conservative region, never an exact one."""
-        w = self._partial_window()
-        if starts_in_form_dec(self._bforms, text[:w].encode("utf-8", "replace").lower()):
-            return MARK + text[w:]
-        return text
 
-    def _mask_partial_tail(self, text):
-        """The same rule as the binary path (`ends_in_form_dec`) for the end of a cut body; the window at the end
-        is replaced on a hit."""
-        w = self._partial_window()
-        if ends_in_form_dec(self._bforms, text[-w:].encode("utf-8", "replace").lower()):
-            return text[:-w] + MARK if len(text) > w else MARK
-        return text
+def _render(text, c, marks):
+    """`text[:c]` with each merged (overlapping or adjacent) range of `marks` replaced by one MARK. A range clipped
+    at `c` to fewer bytes than MARK is widened to the left, so the result never exceeds the bytes of `text[:c]`."""
+    runs = []
+    for st, en in sorted(marks):
+        st, en = max(0, st), min(c, en)
+        if st >= en:
+            continue
+        if runs and st <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], en)
+        else:
+            runs.append([st, en])
+    if runs and runs[-1][1] == c:
+        st = runs[-1][0]
+        while st > 0 and len(text[st:c].encode("utf-8", "replace")) < len(MARK):
+            st -= 1
+        runs[-1][0] = st
+        if len(runs) > 1 and runs[-2][1] >= st:
+            runs[-2:] = [[runs[-2][0], c]]
+    out, pos = [], 0
+    for st, en in runs:
+        out.append(text[pos:st])
+        out.append(MARK)
+        pos = en
+    out.append(text[pos:c])
+    return "".join(out)
+
+
+_ESC_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+
+
+def _unquote_map(text):
+    """(urllib.parse.unquote(text), origin) where origin(i) is the (start, end) range of `text` that decoded
+    character i came from. None when the mapping does not reproduce `unquote` exactly (the caller fails closed)."""
+    segs = []            # (decoded start, original start, per-char ranges or None for a 1:1 run, length)
+    out, d, pos = [], 0, 0
+
+    def literal(a, b):
+        nonlocal d
+        if b > a:
+            segs.append((d, a, None, b - a))
+            out.append(text[a:b])
+            d += b - a
+
+    for m in _ESC_RUN.finditer(text):
+        literal(pos, m.start())
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        chars, ranges, start = [], [], None
+        for i in range(m.start(), m.end(), 3):
+            if start is None:
+                start = i
+            got = dec.decode(bytes((int(text[i + 1:i + 3], 16),)))
+            for ch in got:
+                chars.append(ch)
+                ranges.append((start, i + 3))
+            if got:
+                start = None
+        for ch in dec.decode(b"", final=True):
+            chars.append(ch)
+            ranges.append((start if start is not None else m.end() - 3, m.end()))
+        segs.append((d, m.start(), ranges, len(chars)))
+        out.append("".join(chars))
+        d += len(chars)
+        pos = m.end()
+    literal(pos, len(text))
+    dec_text = "".join(out)
+    if dec_text != urllib.parse.unquote(text):
+        return None
+    starts = [s[0] for s in segs]
+
+    def origin(i):
+        j = bisect.bisect_right(starts, i) - 1
+        d0, o0, ranges, _ = segs[j]
+        if ranges is None:
+            return (o0 + i - d0, o0 + i - d0 + 1)
+        return ranges[i - d0]
+
+    return dec_text, origin
 
 
 _CACHE = OrderedDict()
@@ -472,6 +578,13 @@ def check_encoding(headers):
             raise EncodedBody()
 
 
+def binary_hit(masker, raw, cut):
+    """True when `raw` (read past `cut` when len(raw) > cut) cannot be shown as bytes: a form anywhere in it, a
+    body that starts inside a form, or a cut that ends inside one (MIN_LEN+ overlap, percent-decoded too)."""
+    return (masker.hit_in_bytes(raw) or starts_in_form_dec(masker._bforms, raw.lower())
+            or (len(raw) > cut and ends_in_form_dec(masker._bforms, raw[:cut].lower())))
+
+
 def response_body(masker, raw, cut, limit):
     """The agent-facing shape of one in-memory response body (`raw` was read with a read limit of `limit` bytes,
     cut + margin).
@@ -493,8 +606,7 @@ def response_body(masker, raw, cut, limit):
         body = masker.body(raw, cut)
         return {"body": body, "truncated": more, "body_bytes": len(body.encode("utf-8"))}
     kept = raw[:cut]
-    if (masker.hit_in_bytes(raw) or starts_in_form_dec(masker._bforms, raw.lower())
-            or (more and ends_in_form_dec(masker._bforms, kept.lower()))):
+    if binary_hit(masker, raw, cut):
         raise CredentialInBody()
     return {"body_b64": base64.b64encode(kept).decode("ascii"), "truncated": more, "body_bytes": len(kept)}
 
