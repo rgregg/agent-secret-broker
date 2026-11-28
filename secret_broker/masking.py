@@ -5,10 +5,10 @@ An upstream can echo a filled header in a different spelling: JSON-escaped (a sl
 alignments an embedded occurrence can have), base32, hex, another case, or one line of a multi-line value
 (a PEM key). For each secret value this module masks its raw form and those transformed forms.
 
-* The raw value is masked from MIN_LEN (4) characters. DERIVED forms are masked from MIN_DERIVED (8) characters:
-  the unambiguous encodings (hex, base64, base32, double URL-encoding) for every value of 4+ characters, and the
-  spellings that collide with ordinary text (case folding, JSON, URL and HTML escapes) only for values of 6+, so a
-  4-character secret such as `true` or `name` does not corrupt ordinary JSON. Values under 4 characters are never masked.
+* A value is masked only from MIN_LEN (8) bytes, in every form, so a short word such as `true` or `name` never
+  corrupts ordinary text. Derived forms are likewise kept from MIN_DERIVED (8) characters.
+* Text is matched case-insensitively (lowercased text against lowercased forms, spans mapped back only when
+  lowercasing keeps the length), and a text with `%` escapes is also checked percent-decoded.
 * Every form is used, found with plain `str.find`; overlapping and adjacent spans are merged and replaced in one
   pass. Beyond MAX_VALUES / MAX_FORMS / MAX_TOTAL_CHARS / MAX_SPANS the response is withheld whole (WITHHELD),
   never masked partly.
@@ -27,7 +27,8 @@ import threading
 from collections import OrderedDict
 import urllib.parse
 
-MIN_LEN = 4
+MIN_LEN = 8                 # a secret value (or one line of it) shorter than this many bytes is never masked
+TAIL_MIN = 4                # shortest partial form masked at a cut/start (and the width of the prefix/suffix index)
 MIN_DERIVED = 8
 MIN_DERIVED_SOURCE = 6      # (and the value itself must have at least this many characters)
 MAX_VALUES = 200          # secret values in one response's masker
@@ -58,20 +59,23 @@ def _uesc(v, upper):
     return s
 
 
+def _blen(v):
+    return len(v.encode("utf-8", "replace"))
+
+
 def split_forms(value):
-    """(raw_forms, derived_forms) of one secret value. Encodings that cannot be mistaken for ordinary text
-    (hex, base64, base32, double URL-encoding) exist for every value of 4+ characters; spellings that
-    collide with ordinary text (case folding, single-pass JSON/URL/HTML escapes) only for 6+."""
-    if not isinstance(value, str) or len(value) < MIN_LEN:
+    """(raw_forms, derived_forms) of one secret value of MIN_LEN+ bytes (and of each MIN_LEN+ line of it);
+    nothing shorter is masked in any spelling."""
+    if not isinstance(value, str) or _blen(value) < MIN_LEN:
         return set(), set()
     parts = {value, value.rstrip("\r\n")}
     for line in value.splitlines():
         line = line.strip()
-        if len(line) >= MIN_LEN:
+        if _blen(line) >= MIN_LEN:
             parts.add(line)
     raw, der = set(), set()
     for v in parts:
-        if len(v) < MIN_LEN:
+        if _blen(v) < MIN_LEN:
             continue
         raw.add(v)
         q = urllib.parse.quote(v, safe="")
@@ -107,11 +111,13 @@ class Masker:
     (`over_budget`); forms are never dropped. Construction never raises: an empty list is a masker that
     matches nothing, and a failure while building the forms is an over-budget masker."""
 
+    _is_lc = False
+
     def __init__(self, values):
         self.forms, self.over_budget, self.max_len = [], False, 0
         self._first, self._last = {}, {}
         try:
-            vals = [v for v in values if isinstance(v, str) and len(v) >= MIN_LEN]
+            vals = [v for v in values if isinstance(v, str) and _blen(v) >= MIN_LEN]
             vals = list(dict.fromkeys(vals))
             if len(vals) > MAX_VALUES:
                 self.over_budget = True
@@ -136,14 +142,22 @@ class Masker:
         self._first, self._last = {}, {}
         self._short = {f[:k] for f in self.forms for k in (1, 2, 3)}     # every 1 to 3 character start of a form
         for f in self.forms:
-            self._first.setdefault(f[:MIN_LEN], []).append(f)
-            self._last.setdefault(f[-MIN_LEN:], []).append(f)
+            self._first.setdefault(f[:TAIL_MIN], []).append(f)
+            self._last.setdefault(f[-TAIL_MIN:], []).append(f)
+        lows = {f.lower() for f in self.forms}
+        self._lower = sorted(lows, key=len, reverse=True)                # forms matched against lowercased text
+        self.forms_lower = [f.encode("utf-8", "replace") for f in self._lower]
+        self._lc = None
+        if not self._is_lc:
+            self._lc = Masker.__new__(Masker)
+            self._lc.__dict__.update(forms=self._lower, over_budget=self.over_budget, _is_lc=True)
+            self._lc._index()
 
     @classmethod
     def from_forms(cls, forms):
-        """A masker over exactly these forms (4+ characters each); the seam the property tests use."""
+        """A masker over exactly these forms (TAIL_MIN+ characters each); the seam the property tests use."""
         m = cls([])
-        m.forms = sorted({f for f in forms if isinstance(f, str) and len(f) >= MIN_LEN}, key=len, reverse=True)
+        m.forms = sorted({f for f in forms if isinstance(f, str) and len(f) >= TAIL_MIN}, key=len, reverse=True)
         m._index()
         return m
 
@@ -152,17 +166,25 @@ class Masker:
         """Extra bytes to read past a cut so a secret straddling it is seen whole."""
         return 4 * self.max_len + 16
 
-    def _spans(self, text):
-        """Merged (start, end) spans of every occurrence of every form in `text`; None when over the span budget."""
-        spans = []
-        for f in self.forms:
-            i = text.find(f)
-            while i >= 0:
-                spans.append((i, i + len(f)))
-                if len(spans) > MAX_SPANS:
-                    return None
-                i = text.find(f, i + 1)
-        spans.sort()
+    def _spans(self, text, ci=False):
+        """Merged (start, end) spans of every occurrence of every form in `text`; None when over the span budget.
+        With `ci`, also the occurrences of the lowercased forms in the lowercased text (when lowercasing keeps
+        the length, so spans map back)."""
+        spans = set()       # a set: the same occurrence found by both passes counts once
+        passes = [(text, self.forms)]
+        if ci and not self._is_lc:
+            low = text.lower()
+            if len(low) == len(text):
+                passes.append((low, self._lower))
+        for t, forms in passes:
+            for f in forms:
+                i = t.find(f)
+                while i >= 0:
+                    spans.add((i, i + len(f)))
+                    if len(spans) > MAX_SPANS:
+                        return None
+                    i = t.find(f, i + 1)
+        spans = sorted(spans)
         merged = []
         for st, en in spans:
             if merged and st <= merged[-1][1]:          # overlapping or adjacent
@@ -173,13 +195,24 @@ class Masker:
         return merged
 
     def mask(self, text):
+        """Mask every form, in any case, then (when the text has `%` escapes) once more percent-decoded."""
+        t = self._mask_plain(text)
+        if t and t != MARK and "%" in t:                      # a partly percent-encoded spelling
+            d = urllib.parse.unquote(t)
+            if d != t:
+                d2 = self._mask_plain(d)
+                if d2 != d:
+                    return d2
+        return t
+
+    def _mask_plain(self, text):
         if not text:
             return text
         if self.over_budget:
             return MARK
         if not self.forms:
             return text
-        spans = self._spans(text)
+        spans = self._spans(text, ci=True)
         if spans is None:
             return MARK
         if not spans:
@@ -192,35 +225,43 @@ class Masker:
         out.append(text[pos:])
         return "".join(out)
 
-    def tail_prefix_len(self, text, min_len=MIN_LEN):
-        """Length of the longest suffix (`min_len` or more chars, at most 3 below MIN_LEN) of `text` that is a proper
+    def tail_prefix_len_ci(self, text, min_len=TAIL_MIN):
+        """`tail_prefix_len`, also counting a differently-cased spelling (the longer of the two)."""
+        k = self.tail_prefix_len(text, min_len)
+        low = text.lower()
+        if self._lc is not None and len(low) == len(text):
+            k = max(k, self._lc.tail_prefix_len(low, min_len))
+        return k
+
+    def tail_prefix_len(self, text, min_len=TAIL_MIN):
+        """Length of the longest suffix (`min_len` or more chars, at most 3 below TAIL_MIN) of `text` that is a proper
         prefix of some form: the part of a stream that could still turn into a secret when more text arrives (0 when
         there is none)."""
         for k in range(min(len(text), self.max_len - 1), max(1, min_len) - 1, -1):
             tail = text[-k:]
-            if k < MIN_LEN:
+            if k < TAIL_MIN:
                 if tail in self._short:
                     return k
                 continue
-            for f in self._first.get(tail[:MIN_LEN], ()):
+            for f in self._first.get(tail[:TAIL_MIN], ()):
                 if len(f) > k and f.startswith(tail):
                     return k
         return 0
 
     def mask_tail(self, text):
         """Mask a trailing proper prefix (4+ chars) of any form at the end of `text` (the longest one)."""
-        for k in range(min(len(text), self.max_len - 1), MIN_LEN - 1, -1):
+        for k in range(min(len(text), self.max_len - 1), TAIL_MIN - 1, -1):
             tail = text[-k:]
-            for f in self._first.get(tail[:MIN_LEN], ()):
+            for f in self._first.get(tail[:TAIL_MIN], ()):
                 if len(f) > k and f.startswith(tail):
                     return text[:-k] + MARK
         return text
 
     def mask_head(self, text):
         """Mask a leading proper suffix (4+ chars) of any form at the very start of `text` (the longest one)."""
-        for k in range(min(len(text), self.max_len - 1), MIN_LEN - 1, -1):
+        for k in range(min(len(text), self.max_len - 1), TAIL_MIN - 1, -1):
             head = text[:k]
-            for f in self._last.get(head[-MIN_LEN:], ()):
+            for f in self._last.get(head[-TAIL_MIN:], ()):
                 if len(f) > k and f.endswith(head):
                     return MARK + text[k:]
         return text
@@ -250,7 +291,7 @@ _CACHE_SIZE = 8
 def get_masker(values):
     """A Masker for these values, from a small LRU keyed by the set of values (building forms is the costly
     part; the key holds secrets in memory exactly as long as the broker already does)."""
-    key = tuple(sorted({v for v in values if isinstance(v, str) and len(v) >= MIN_LEN}))
+    key = tuple(sorted({v for v in values if isinstance(v, str) and _blen(v) >= MIN_LEN}))
     with _CACHE_LOCK:
         m = _CACHE.get(key)
         if m is not None:

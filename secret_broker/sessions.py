@@ -957,7 +957,7 @@ def describe_html(req):
             f"Hosts and ports: {e('; '.join(host_label(h) for h in sp['hosts']))}<br>Methods: {meth}<br>"
             f"Time limit: {e(_fmt_ttl(sp['ttl_s']))} from the moment you approve (fixed, never extended)<br>"
             f"Call cap: {sp['max_calls']} calls<br>"
-            "Redirects are never followed. Credential, cookie and captured values of 4 or more characters are "
+            "Redirects are never followed. Credential, cookie and captured values of 8 or more characters are "
             "masked if the upstream echoes them; shorter ones are not.")
     return what, WARNING
 

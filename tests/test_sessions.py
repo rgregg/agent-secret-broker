@@ -114,7 +114,7 @@ class Unifi(BaseHTTPRequestHandler):
             return None
         if path == "/json":
             return self._send(200, {"a": {"b": [{"c": "deep-value-1234"}], "n": 7, "t": True, "o": {"x": 1},
-                                          "crlf": "x\r\ny", "uni": "caf\u00e9", "s3": "abc", "s4": "wxyz", "poison": "x_method=1"}})
+                                          "crlf": "x\r\ny", "uni": "caf\u00e9", "s3": "abc", "s4": "wxyz1234", "poison": "x_method=1"}})
         return self._send(404, {"error": "no"})
 
     do_HEAD = do_GET
@@ -1875,14 +1875,14 @@ class Masking(SBase):
         self.assertEqual((r["session"]["captured"], r["session"]["missing"]), (["A"], ["U"]))
         self.assertNotIn("U", self.sess(sid).captures)
 
-    def test_masking_threshold_is_four_characters(self):
+    def test_masking_threshold_is_eight_characters(self):
         sid = self.open()
         self.call(sid, "GET", "/json", capture=["S3=json:$.a.s3", "S4=json:$.a.s4"])
         code, r = self.call(sid, "POST", "/echo", body="{{session.S3}} {{session.S4}}")
         echoed = json.loads(r["http"]["body"])["body"]
-        self.assertEqual(echoed, "abc ***")                         # 3 characters: left alone; 4: masked
-        self.assertEqual(S.mask_values("a wxyz abc", ["wxyz", "abc", ""]), "a *** abc")
-        self.assertIn("4 or more characters", self.get("/")[1] if self.ask() else "")
+        self.assertEqual(echoed, "abc ***")                         # 3 characters: left alone; 8+: masked
+        self.assertEqual(S.mask_values("a wxyz1234 abcdefg", ["wxyz1234", "abcdefg", ""]), "a *** abcdefg")
+        self.assertIn("8 or more characters", self.get("/")[1] if self.ask() else "")
 
     def test_session_refused_logs_a_capped_host(self):
         sid = self.open()

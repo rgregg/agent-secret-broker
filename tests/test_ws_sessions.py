@@ -1485,9 +1485,9 @@ class Cli(ts.CliBase, WsBase):
 
     def test_newlines_in_a_frame_become_spaces_so_the_pipe_stays_line_oriented(self):
         sid, _ = self.wcli_open()
-        self.run_cli("ws", "send", sid, "ECHO:a\nb\r\nc")
+        self.run_cli("ws", "send", sid, "ECHO:a\nb\r\nz")     # (a last character that starts no spelling of the secret is not held back)
         rc, out, err = self.run_cli("ws", "recv", sid, "--wait", "5")
-        self.assertEqual(out, "a b  c\n")
+        self.assertEqual(out, "a b  z\n")
 
     def test_denied_open_is_exit_4_and_an_unconfigured_credential_exit_3(self):
         rc, out, err = self.run_cli("ws", "ha", self.wurl(), human=lambda rid: self.post("/decide", {"id": rid, "decision": "deny"}))

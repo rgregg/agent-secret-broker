@@ -516,7 +516,6 @@ class WsSession(S.Session):
         super().__init__(sid, pid, client, cred, [hp], [], ttl_s, caps["max_frames"], opened, "", approver, clock)
         self.clock, self.caps, self.conn = clock, caps, conn
         self.masker = masking.get_masker(values)
-        self.masker_lc = masking.get_masker([v.lower() for v in values if isinstance(v, str)])
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
         self.deny_send = frozenset(deny_send)
         self.recv_inflight = 0
@@ -574,32 +573,8 @@ class WsSession(S.Session):
         return False
 
     # -- masking what the server sent --------------------------------------------------------
-    def _mask_plain(self, text):
-        t = self.masker.mask(text)
-        low = t.lower()
-        if self.masker_lc.over_budget:
-            return masking.MARK
-        if len(low) == len(t) and self.masker_lc.forms:     # a differently-cased spelling of the secret
-            spans = self.masker_lc._spans(low)
-            if spans is None:
-                return masking.MARK
-            if spans:
-                out, pos = [], 0
-                for st, en in spans:
-                    out += [t[pos:st], masking.MARK]
-                    pos = en
-                t = "".join(out) + t[pos:]
-        return t
-
     def _mask_one(self, text):
-        t = self._mask_plain(text)
-        if "%" in t:                                          # a partly percent-encoded spelling
-            d = urllib.parse.unquote(t)
-            if d != t:
-                d2 = self._mask_plain(d)
-                if d2 != d:
-                    return d2
-        return t
+        return self.masker.mask(text)
 
     def _mask_message(self, text):
         """Mask one text message. A JSON object or array is parsed and every decoded string and key masked (this sees
@@ -648,13 +623,9 @@ class WsSession(S.Session):
                 self.hold = ""
                 return self._mask_message(raw)
         # only what follows the last complete secret can be the start of another
-        spans = self.masker._spans(raw) or []
+        spans = self.masker._spans(raw, ci=True) or []
         start = max((en for _, en in spans), default=0)
-        low = raw[start:].lower()
-        part = raw[start:]
-        k = self.masker.tail_prefix_len(part, 1)
-        if self.masker_lc.forms and len(low) == len(part):
-            k = max(k, self.masker_lc.tail_prefix_len(low, 1))
+        k = self.masker.tail_prefix_len_ci(raw[start:], 1)
         self.hold = raw[len(raw) - k:] if k else ""
         emit = raw[:len(raw) - k] if k else raw
         if k and not emit:

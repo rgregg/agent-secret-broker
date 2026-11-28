@@ -64,22 +64,24 @@ class MaskerSpellings(unittest.TestCase):
         import html
         self.assertEqual(masking.Masker([v]).mask("[" + html.escape(v) + "]"), "[***]")
 
-    def test_short_secrets_keep_json_intact_but_encodings_are_masked(self):
+    def test_short_secrets_are_not_masked_in_any_spelling_and_eight_byte_ones_keep_json_intact(self):
         import binascii
-        for v in ("true", "name", "null", "abc1234"):
+        for v in ("true", "name", "null", "abc1234"):              # under 8 bytes: never masked, in any spelling
+            m = masking.Masker([v])
+            self.assertEqual(m.forms, [], v)
+            for text in (v, v.upper(), binascii.hexlify(v.encode()).decode(), base64.b64encode(v.encode()).decode()):
+                self.assertEqual(m.mask(text), text, (v, text))
+        for v in ("trueNAME1", "nullNULL1", "abc12345"):          # 8+ bytes: masked, and ordinary JSON is left alone
             m = masking.Masker([v])
             body = '{"NAME": "TRUE", "NULL": 1}'
-            self.assertEqual(m.mask(body), body, v)               # case folding of a short value is not masked
-            self.assertEqual(m.mask(v), "***")                    # the raw value is (4 characters)
+            self.assertEqual(m.mask(body), body, v)
+            self.assertEqual(m.mask(v), "***")
+            self.assertEqual(m.mask(v.upper()), "***")            # another case
             for name, enc in (("hex", binascii.hexlify(v.encode()).decode()),
                               ("b64", base64.b64encode(v.encode()).decode()),
                               ("b64 bearer", base64.b64encode(("Bearer " + v).encode()).decode()),
-                              ("b32", base64.b32encode(v.encode()).decode()),
-                              ("double url", urllib.parse.quote(urllib.parse.quote(v + " ", safe=""), safe=""))):
-                if len(enc) >= masking.MIN_DERIVED:
-                    self.assertNotIn(enc, m.mask("x" + enc + "y") if name != "double url" else "", (v, name))
-                    if name != "double url":
-                        self.assertEqual(m.mask("x" + enc + "y"), "x***y", (v, name))
+                              ("b32", base64.b32encode(v.encode()).decode())):
+                self.assertEqual(m.mask("x" + enc + "y"), "x***y", (v, name))
 
     def test_every_form_is_used_and_it_is_fast(self):
         values = [f"secret-value-number-{i:03d}-" + "xyz" * 5 for i in range(40)]

@@ -3170,7 +3170,7 @@ ends its sessions at once.
   URL, headers and body (substituted in one pass), never returned. A capture that finds nothing is reported by name
   (`NOT captured`), and a `{{session.NAME}}` that was never captured refuses the call. A value must be printable ASCII (anything else is not stored and is reported as not captured).
 - Credential, cookie and captured values are masked in the response body and headers if the upstream echoes them
-  (exact-match masking like http mode, but for values of 4 or more characters; shorter values are not masked because that would corrupt ordinary words and numbers in a response, and the card says so). A response header the agent did not
+  (exact-match masking like http mode, but for values of 8 or more bytes; shorter values are not masked because that would corrupt ordinary words and numbers in a response, and the card says so). A response header the agent did not
   capture (for example a CSRF header) is an ordinary header and is visible.
 
 **Errors and exit codes.** Messages are fixed text; no exception text reaches an agent, a log, the audit log, history or a
@@ -3998,9 +3998,8 @@ only to the user, never rotated) out of the page and then POST `/decide` for any
   value is masked in its raw, JSON-escaped (also with `\/`, `\uXXXX` in either case), URL-encoded (once and twice),
   HTML-entity, base32, hex, lower- and upper-case forms, base64 (standard and URL-safe, padded or not, of the value
   and of `Bearer `/`Token `/`Basic ` + value, at all three byte alignments) and per line of a multi-line value. Values
-  under 4 characters are never masked. The unambiguous encodings (hex, base64, base32, double URL-encoding) exist for every
-  value of 4+ characters; spellings that collide with ordinary text (case folding, JSON/URL/HTML escapes) only for 6+, and
-  derived forms are masked from 8 characters (so a `true` or `name` secret does not corrupt JSON). Every form is used and
+  under 8 bytes are never masked, in any spelling (so a `true` or `name` secret does not corrupt JSON). Text is matched
+  case-insensitively and, when it holds `%` escapes, once more percent-decoded, on every connection method. Every form is used and
   found with plain `str.find` (overlapping spans are merged, then replaced in one pass). Beyond 200 values, 2000 forms,
   400000 summed form characters or 200000 occurrences in one response, the body is withheld whole (status and headers kept;
   the operator audit's `http_executed` says `masked_over_budget`), never partly masked. A leading partial secret (4+ characters, as after an honoured `Range`) is masked at

@@ -98,8 +98,8 @@ class MaskerUnit(unittest.TestCase):
             self.assertNotIn(line, m.mask("x " + line + " y"))
 
     def test_short_values_are_not_masked(self):
-        self.assertEqual(masking.Masker(["abc", "", None]).mask("abc abc"), "abc abc")
-        self.assertIn("***", masking.Masker(["abcd"]).mask("xx abcd"))
+        self.assertEqual(masking.Masker(["abc", "", None, "abcdefg"]).mask("abc abc abcdefg"), "abc abc abcdefg")
+        self.assertIn("***", masking.Masker(["abcdefgh"]).mask("xx abcdefgh"))
 
     def test_tail_prefix(self):
         m = masking.Masker([SECRET])
