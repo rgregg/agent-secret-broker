@@ -210,7 +210,22 @@ pub fn run(argv: &[String]) -> R {
     let status = response["status"].as_i64().unwrap_or(0);
     eprintln!("HTTP {status}");
     let mut out = std::io::stdout();
-    let _ = out.write_all(py_str(&response["body"]).as_bytes());
+    // A binary body arrives as body_b64 (its exact bytes); text as body.
+    match response.get("body_b64").and_then(Value::as_str) {
+        Some(b64) => {
+            let raw = crate::util::base64_decode(b64)
+                .ok_or_else(|| die("the broker sent a body that is not valid base64", 1))?;
+            let _ = out.write_all(&raw);
+        }
+        None => {
+            let _ = out.write_all(py_str(&response["body"]).as_bytes());
+        }
+    }
     let _ = out.flush();
+    if response.get("truncated").is_some_and(crate::pyfmt::truthy) {
+        eprintln!(
+            "asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body"
+        );
+    }
     Ok(if status < 400 { 0 } else { HTTP_ERROR })
 }

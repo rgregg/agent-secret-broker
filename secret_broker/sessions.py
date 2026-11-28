@@ -780,7 +780,12 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state, secret
         if k.lower() in ("set-cookie", "set-cookie2"):
             continue
         out_headers[k] = masker.mask(v)
-    out = {"status": status, "headers": out_headers, "body": masker.body(body, READ_LIMIT)}
+    try:
+        shaped = masking.response_body(masker, body, READ_LIMIT)
+    except masking.CredentialInBody as e:
+        e.status = status           # for the operator audit; the caller refuses the call
+        raise
+    out = {"status": status, "headers": out_headers, **shaped}
     return out, {"captured": sorted(caps), "missing": sorted(set(missing)), "_over_budget": masker.over_budget}
 
 
@@ -1485,6 +1490,12 @@ class SessionsMixin:
         except Exception as e:  # noqa: BLE001 -- class only, never the exception's text
             with s.lock:                            # revoked, closed or past the deadline: say so (exit 7), not a timeout
                 _alive(s, self.sessions_clock)
+            if isinstance(e, masking.CredentialInBody):
+                self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
+                           refused="credential_in_binary", duration_ms=int((clock_mod.now() - t0) * 1000), session=s.pid)
+                err = OSError("upstream call failed (credential_in_response)")
+                err.public = "upstream call failed (credential_in_response)"
+                raise err from None
             real = coarse_class(e)
             cls = "connection" if real == "destination not allowed" else real    # the agent never learns a guard refusal
             self.audit("http_failed", req, error=cls, reason_class=real, session=s.pid)
@@ -1492,7 +1503,7 @@ class SessionsMixin:
             err.public = "upstream call failed (" + cls + ")"
             raise err from None
         over = info.pop("_over_budget", False)
-        self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"], response_bytes=len(out["body"]),
+        self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"], response_bytes=out["body_bytes"],
                    duration_ms=int((clock_mod.now() - t0) * 1000), session=s.pid)
         left = max(0, int(s.expires - self.sessions_clock()))
         return {"http": out, "session": {**info, "calls_left": max(0, s.max_calls - s.calls), "expires_in": left}}

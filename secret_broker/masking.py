@@ -21,6 +21,7 @@ alignments an embedded occurrence can have), base32, hex, another case, or one l
   form at the very start of a body (an upstream that honours a Range request can begin mid-secret).
 """
 import base64
+import codecs
 import html
 import json
 import threading
@@ -363,6 +364,33 @@ class StreamScanner:
             return self._fail()
         out, self._tail = self._tail, b""
         return out
+
+
+class CredentialInBody(Exception):
+    """A binary (non-UTF-8) body that holds a credential form. Carries no text: the body is never shown."""
+
+
+def response_body(masker, raw, cut):
+    """The agent-facing shape of one in-memory response body (`raw` was read up to cut + margin bytes).
+
+    A body that decodes as UTF-8 is text: `{"body": str}`, masked and cut by `Masker.body`. Anything else is
+    binary: `{"body_b64": str}` with the exact bytes cut at `cut`, refused (CredentialInBody) when any
+    credential form occurs in it (a binary cannot be masked without corrupting it). Always `truncated`
+    (more bytes were sent than `cut`) and `body_bytes` (what the agent receives). A read that ended inside a
+    multi-byte character because it hit the limit is still text."""
+    more = len(raw) > cut
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(raw, final=not more)
+        text = True
+    except UnicodeDecodeError:
+        text = False
+    if text:
+        body = masker.body(raw, cut)
+        return {"body": body, "truncated": more, "body_bytes": len(body.encode("utf-8"))}
+    if masker.hit_in_bytes(raw):
+        raise CredentialInBody()
+    kept = raw[:cut]
+    return {"body_b64": base64.b64encode(kept).decode("ascii"), "truncated": more, "body_bytes": len(kept)}
 
 
 def get_masker(values):

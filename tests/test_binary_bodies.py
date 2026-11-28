@@ -1,0 +1,197 @@
+"""Binary-safe, in-memory response bodies for plain http, session and plan calls.
+
+A body that is not valid UTF-8 arrives as `body_b64` (exact bytes); one that holds a credential form is
+refused (`credential_in_response`); text keeps today's masking and gains `truncated` / `body_bytes`. The
+CLI cases run the real Rust binary (the Python client gets no new features).
+"""
+import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import plan_base  # noqa: E402
+import test_sessions as ts  # noqa: E402
+from secret_broker import masking  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+JPEG = b"\xff\xd8\xff\xe0" + bytes((i * 7 + 3) % 256 for i in range(1996))     # 2,000 bytes, not UTF-8
+assert len(JPEG) == 2000
+try:
+    JPEG.decode("utf-8")
+    raise AssertionError("the fixture must not be UTF-8")
+except UnicodeDecodeError:
+    pass
+LEAKY = b"\xff\xd8\xff\xe0" + b"junk" + ts.PASSWORD.encode() + b"\x80\x81" * 50
+PLAN_LEAKY = b"\xff\xd8\xff\xe0" + plan_base.SVC_VALUE.encode() + b"\x80\x81" * 50
+TEXT = b"a" * 1_500_000
+
+
+def routes(handler, path, secret):
+    if path == "/jpeg":
+        return handler._send(200, None, [("Content-Type", "image/jpeg")], raw=JPEG)
+    if path == "/leaky":
+        return handler._send(200, None, raw=PLAN_LEAKY if secret == "plan" else LEAKY)
+    if path == "/text":
+        return handler._send(200, None, raw=TEXT)
+    return None
+
+
+class BinUnifi(ts.Unifi):
+    def do_GET(self):
+        if routes(self, self.path.split("?")[0], "unifi") is None:
+            super().do_GET()
+
+
+class BinStub(plan_base.Stub):
+    def _handle(self):
+        path = self.path.split("?")[0]
+        if self.command == "GET" and path in ("/v1/accounts/jpeg", "/v1/accounts/leaky", "/v1/accounts/text"):
+            n = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(n) if n else b""
+            raw = {"jpeg": JPEG, "leaky": PLAN_LEAKY, "text": TEXT}[path.rsplit("/", 1)[1]]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        super()._handle()
+
+    do_GET = _handle
+
+
+def unwrap(res):
+    return res["http"]
+
+
+class Sessions(ts.SBase):
+    def setUp(self):
+        p = mock.patch.object(ts, "Unifi", BinUnifi)
+        p.start()
+        self.addCleanup(p.stop)
+        super().setUp()
+
+    def plain(self, path):
+        code, text = self.as_client(ts.KEY, "POST", "/v1/requests", {
+            "mode": "http", "names": ["unifi"], "method": "GET", "url": self.url(path), "headers": {}, "source": "t@box"})
+        self.assertEqual(code, 202, text)
+        j = json.loads(text)
+        return j if j["status"] == "failed" else self.result(j["id"])
+
+    def test_jpeg_bytes_arrive_exact(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        res = self.plain("/jpeg")
+        h = unwrap(res)
+        self.assertEqual(base64.b64decode(h["body_b64"]), JPEG)
+        self.assertNotIn("body", h)
+        self.assertEqual((h["truncated"], h["body_bytes"]), (False, 2000))
+        sid = self.open()
+        h = unwrap(self.call(sid, "GET", "/jpeg")[1])
+        self.assertEqual(base64.b64decode(h["body_b64"]), JPEG)
+        self.assertEqual((h["truncated"], h["body_bytes"]), (False, 2000))
+
+    def test_binary_with_secret_refused(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        res = self.plain("/leaky")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("credential_in_response", res["error"])
+        self.assertNotIn(ts.PASSWORD, json.dumps(res))
+        ev = self.events("http_executed")[-1]
+        self.assertEqual(ev["refused"], "credential_in_binary")
+        sid = self.open()
+        code, res = self.call(sid, "GET", "/leaky")
+        self.assertIn("credential_in_response", json.dumps(res))
+        self.assertNotIn("http", res)
+        self.assertEqual(self.events("http_executed")[-1]["refused"], "credential_in_binary")
+        self.assertNotIn(ts.PASSWORD, self.audit_text())
+
+    def test_text_unchanged_and_truncated_flag(self):
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+        h = unwrap(self.plain("/text"))
+        self.assertEqual((h["truncated"], h["body_bytes"], len(h["body"])), (True, 1_000_000, 1_000_000))
+        sid = self.open()
+        h = unwrap(self.call(sid, "GET", "/text")[1])
+        self.assertEqual((h["truncated"], h["body_bytes"]), (True, 1_000_000))
+        h = unwrap(self.call(sid, "GET", "/echo")[1])
+        self.assertEqual(h["truncated"], False)
+        self.assertEqual(h["body_bytes"], len(h["body"].encode()))
+
+
+class Plans(plan_base.PBase):
+    def setUp(self):
+        p = mock.patch.object(plan_base, "Stub", BinStub)
+        p.start()
+        self.addCleanup(p.stop)
+        super().setUp()
+
+    def test_jpeg_and_refusal_and_truncation(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(path_prefix="/v1/accounts", max_uses=9)]))
+        hdr = {"Authorization": "Bearer {{SVC_TOKEN}}"}
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/jpeg", headers=hdr)
+        self.assertEqual(base64.b64decode(r["http"]["body_b64"]), JPEG)
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/text", headers=hdr)
+        self.assertEqual((r["http"]["truncated"], r["http"]["body_bytes"]), (True, 1_000_000))
+        code, r = self.call(pid, "svc", "GET", "/v1/accounts/leaky", headers=hdr)
+        self.assertEqual(r["status"], "failed", r)
+        self.assertIn("credential_in_response", r["error"])
+        self.assertNotIn(plan_base.SVC_VALUE, json.dumps(r))
+        self.assertEqual(self.events("http_executed")[-1]["refused"], "credential_in_binary")
+
+
+class Unit(unittest.TestCase):
+    def test_response_body_shapes(self):
+        m = masking.get_masker(["SECRETSECRET1"])
+        self.assertEqual(masking.response_body(m, b"hi", 10), {"body": "hi", "truncated": False, "body_bytes": 2})
+        b = masking.response_body(m, JPEG, 100)
+        self.assertEqual((base64.b64decode(b["body_b64"]), b["truncated"], b["body_bytes"]), (JPEG[:100], True, 100))
+        with self.assertRaises(masking.CredentialInBody):
+            masking.response_body(m, b"\xff\xfeSECRETSECRET1", 100)
+        # a text body cut mid-character by the read limit is still text
+        t = masking.response_body(m, ("é" * 10).encode()[:-1], 5)
+        self.assertIn("body", t)
+
+
+@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
+class RustCli(ts.SBase):
+    binary = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        r = subprocess.run(["cargo", "build", "-q", "-p", "asb-cli"], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode:
+            raise unittest.SkipTest("cargo build failed: " + r.stderr[-300:])
+        cls.binary = os.path.join(ROOT, "target", "debug", "asb")
+
+    def setUp(self):
+        p = mock.patch.object(ts, "Unifi", BinUnifi)
+        p.start()
+        self.addCleanup(p.stop)
+        super().setUp()
+        self.broker.cfg["secrets"]["unifi"]["approval"] = "allow"
+
+    def asb(self, path):
+        env = {"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(), "SECRET_BROKER_URL": self.base,
+               "SECRET_BROKER_KEY": ts.KEY}
+        return subprocess.run([self.binary, "http", "unifi", "GET", self.url(path)], env=env, capture_output=True,
+                              timeout=60)
+
+    def test_cli_writes_raw_bytes_and_warns(self):
+        p = self.asb("/jpeg")
+        self.assertEqual((p.returncode, p.stdout), (0, JPEG), p.stderr)
+        self.assertNotIn(b"truncated", p.stderr)
+        p = self.asb("/text")
+        self.assertEqual(p.stdout, TEXT[:1_000_000])
+        self.assertIn(b"asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body",
+                      p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

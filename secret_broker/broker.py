@@ -4933,6 +4933,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         try:
             out = _do_http(req.spec, env, self._tls_policy(req.names), self.dest_guard,
                            self._dest_entries(req.names), secret_vals=self.secret_values(req.names, env))
+        except masking.CredentialInBody as e:
+            self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
+                       refused="credential_in_binary", duration_ms=int((time.time() - t0) * 1000))
+            raise errclass.ReleaseFailed(errclass.CREDENTIAL_IN_RESPONSE) from None
         except Exception as e:  # noqa: BLE001 -- the text of an exception here can hold a filled value
             cat = errclass.classify(e)
         if cat is not None:     # raised outside the handler: nothing is chained to the original exception
@@ -4940,7 +4944,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             raise errclass.ReleaseFailed(cat)
         over = out.pop("_over_budget", False)
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
-                   response_bytes=len(out["body"]), duration_ms=int((time.time() - t0) * 1000))
+                   response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))
         return {"http": out}
 
     def allowed_entries(self, name):
@@ -5155,10 +5159,15 @@ def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, ent
     except urllib.error.HTTPError as e:
         status, headers, body = e.code, dict(e.headers), e.read(want)
     headers = {k: v for k, v in headers.items() if k.lower() not in ("set-cookie", "set-cookie2")}
+    try:
+        shaped = masking.response_body(masker, body, MAX_RESPONSE_BYTES)
+    except masking.CredentialInBody as e:
+        e.status = status           # for the operator audit; the caller refuses the call
+        raise
     return {
         "status": status,
         "headers": {k: masker.mask(v) for k, v in headers.items()},
-        "body": masker.body(body, MAX_RESPONSE_BYTES),
+        **shaped,
         "_over_budget": masker.over_budget,       # popped by the caller: operator audit only, never the agent
     }
 
