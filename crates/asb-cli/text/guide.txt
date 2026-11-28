@@ -18,6 +18,8 @@ Workflow
          -H 'Authorization: Bearer {{VAR}}'
      {{VAR}} is replaced by the broker in the URL, headers and body. Use -d BODY,
      -d @file or -d @- (stdin) for a request body.
+     A large or binary response (a backup, an image)? Add -o FILE: the body streams to FILE, which is replaced
+     only when the whole body arrived (see `asb help http`).
      Only {{UPPER_SNAKE}} credential names and {{session.NAME}} are placeholders; any other {{ ... }}
      (a Jinja/Handlebars template) is sent as written. To send a pair that looks like a
      placeholder, write {{{{ for a literal {{ (so {{{{TOKEN}} is sent as {{TOKEN}}).

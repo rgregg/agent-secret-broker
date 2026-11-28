@@ -5013,6 +5013,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         finally:
             with self._lock:
                 self.downloads.record(rid, res["outcome"], res["bytes"], time.time())
+                self.downloads.settle(rid)          # the relay's finally (plan slot, session) has run
             self.audit("http_download_finished", req, outcome=res["outcome"], bytes=res["bytes"],
                        duration_ms=int((time.time() - t0) * 1000))
 
@@ -5132,7 +5133,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             res["answered"] = True
             res["outcome"], res["bytes"] = downloads_mod.relay(
                 h, resp, masking.StreamScanner(masker), self.downloads_cfg["max_bytes"], out_headers, status,
-                alive=lambda: not stopped())
+                alive=lambda: not stopped(), on_complete=lambda n: self._record_complete(req.id, n))
         finally:
             if resp is not None:
                 try:
@@ -5153,6 +5154,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if not sent:
                     m.refund()
                 m.release()
+
+    def _record_complete(self, rid, n):
+        """Every data byte of `rid`'s download has been written: record `complete` with that count before the
+        terminating chunk goes out (Ruling V). serve_download's own record then finds nothing running; it settles
+        the outcome once the relay's bookkeeping is done, and only then does a waiting result poll answer."""
+        with self._lock:
+            self.downloads.record(rid, "complete", n, time.time(), settled=False)
 
     def issue_download(self, req, stored):
         """Store `stored` (see downloads.Tickets.issue) under a new ticket for `req`; the release result."""
@@ -5231,7 +5239,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         req = self._by_id.get(rid)
         if req is None:
             return None
+        end = time.monotonic() + timeout
         req.done.wait(timeout)
+        if req.mode == "http" and req.spec.get("download") and req.status == "released":
+            # a delivered download ticket: the poll long-polls for the outcome while the transfer runs
+            self.downloads.wait_outcome(req.id, end - time.monotonic())
         with self._lock:
             self._expire_locked()
         return req
@@ -5278,7 +5290,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             o = self.downloads.outcome(req.id)      # null until the relay has recorded how the transfer ended
             if o is not None:
                 self.downloads.mark_read(req.id)
-            return {"status": "released", "download_outcome": None if o is None else o["outcome"]}
+            return {"status": "released", "download_outcome": o}     # {"outcome", "bytes"} or null
         if req.status == "released":
             return {"status": "released"}
         return {"status": req.status, "error": req.error}

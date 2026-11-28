@@ -24,6 +24,7 @@ mod cmd_store;
 mod cmd_sudo;
 mod cmd_ws;
 mod difflib;
+mod download;
 mod exit;
 mod pyfmt;
 mod ssh_claim;

@@ -69,6 +69,28 @@ class TicketUnit(unittest.TestCase):
         self.assertEqual(self.t.redeem("rid1", "c-1", tk, 1001.0), self.spec)
         self.assertIsNone(self.t.redeem("rid1", "c-1", tk, 1001.0))
 
+    def test_wait_outcome_waits_for_the_record_and_then_the_settle(self):
+        import threading
+        tk = self.t.issue("rid1", "c-1", self.spec, time.time())
+        t0 = time.monotonic()
+        self.t.wait_outcome("rid1", 0.2)                    # a live ticket: waits the whole time
+        self.assertGreaterEqual(time.monotonic() - t0, 0.19)
+        self.t.redeem("rid1", "c-1", tk, time.time())
+        done = threading.Event()
+        th = threading.Thread(target=lambda: (self.t.wait_outcome("rid1", 10), done.set()))
+        th.start()
+        self.assertFalse(done.wait(0.2))                    # running: still waiting
+        self.t.record("rid1", "complete", 7, time.time(), settled=False)
+        self.assertEqual(self.t.outcome("rid1"), {"outcome": "complete", "bytes": 7})     # visible at once
+        self.assertFalse(done.wait(0.2))                    # but the poll waits for the relay to settle
+        self.t.settle("rid1")
+        self.assertTrue(done.wait(5))
+        th.join(5)
+        t0 = time.monotonic()
+        self.t.wait_outcome("rid1", 5)                      # settled: at once
+        self.t.wait_outcome("nope", 5)                      # unknown: at once
+        self.assertLess(time.monotonic() - t0, 1)
+
     def test_late(self):
         tk = self.t.issue("rid1", "c-1", self.spec, 1000.0)
         self.assertIsNone(self.t.redeem("rid1", "c-1", tk, 1060.0))
@@ -156,7 +178,8 @@ class Requests(ts.SBase):
         self.assertEqual(self.events("delivered")[-1]["kind"], "download_ticket")
         self.assertTrue(self.events("requested")[-1]["download"])
         # afterwards: released, with the (not yet recorded) outcome
-        self.assertEqual(self.result(rid), {"status": "released", "download_outcome": None})
+        code, text = self.as_client(ts.KEY, "GET", f"/v1/requests/{rid}?wait=0")
+        self.assertEqual(json.loads(text), {"status": "released", "download_outcome": None})
         cid = self.broker._by_id[rid].client["id"]
         spec = self.broker.downloads.redeem(rid, cid, tk, time.time())
         self.assertEqual(spec["kind"], "http")
@@ -164,7 +187,8 @@ class Requests(ts.SBase):
         self.assertEqual(spec["spec"]["url"], self.url("/api/self"))
         self.assertIsNone(self.broker.downloads.redeem(rid, cid, tk, time.time()))
         self.broker.downloads.record(rid, "credential_in_response", 0, time.time())
-        self.assertEqual(self.result(rid), {"status": "released", "download_outcome": "credential_in_response"})
+        self.assertEqual(self.result(rid), {"status": "released",
+                                            "download_outcome": {"outcome": "credential_in_response", "bytes": 0}})
         self.assertEqual(self.st["seen"], [])
 
     def test_human_approval_issues_a_ticket(self):
@@ -251,7 +275,7 @@ class Requests(ts.SBase):
         with self.broker._lock:
             self.broker._expire_locked()
         self.assertIn(rid, self.broker._by_id)                      # outcome not read yet: kept
-        self.assertEqual(self.result(rid)["download_outcome"], "complete")
+        self.assertEqual(self.result(rid)["download_outcome"], {"outcome": "complete", "bytes": 10})
         with self.broker._lock:
             self.broker._expire_locked()
         self.assertNotIn(rid, self.broker._by_id)                   # read: dropped, and its state with it

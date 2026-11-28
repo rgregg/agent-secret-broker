@@ -77,6 +77,7 @@ class Tickets:
         self.ttl_s = ttl_s
         self._on_abandon = on_abandon
         self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)    # an outcome recorded, or a ticket or download dropped
         self._issued = {}           # rid -> {"client", "digest", "spec", "expires"}
         self._running = {}          # rid -> time redeemed (not yet recorded)
         self._outcomes = {}         # rid -> {"outcome", "bytes", "at", "read"}
@@ -145,15 +146,47 @@ class Tickets:
         finally:
             self._abandon(late)
 
-    def record(self, rid, outcome, bytes_, now):
+    def record(self, rid, outcome, bytes_, now, settled=True):
         """Record how the running download of `rid` ended (a label from OUTCOMES) and how many body bytes were
-        sent. Does nothing unless `rid` is running (redeemed and not yet recorded)."""
+        sent. Does nothing unless `rid` is running (redeemed and not yet recorded).
+
+        `settled=False` (the relay's `complete`, recorded before the terminating chunk) means the relay has not
+        finished its own bookkeeping yet (a plan's in-flight slot, a session's registration); `settle` marks
+        that. The outcome is visible at once, but `wait_outcome` waits for it to be settled, so a client that
+        moves on after its answer never finds the slot still held."""
         if outcome not in OUTCOMES:
             raise ValueError("unknown download outcome")
         with self._lock:
             if self._running.pop(rid, None) is None:
                 return
-            self._outcomes[rid] = {"outcome": outcome, "bytes": int(bytes_), "at": now, "read": False}
+            self._outcomes[rid] = {"outcome": outcome, "bytes": int(bytes_), "at": now, "read": False,
+                                   "settled": bool(settled)}
+            self._changed.notify_all()
+
+    def settle(self, rid):
+        """The relay of `rid` has finished everything after its record (see `record`)."""
+        with self._lock:
+            o = self._outcomes.get(rid)
+            if o is not None and not o["settled"]:
+                o["settled"] = True
+                self._changed.notify_all()
+
+    def _pending(self, rid):
+        o = self._outcomes.get(rid)
+        if o is not None:
+            return not o["settled"]
+        return rid in self._issued or rid in self._running
+
+    def wait_outcome(self, rid, timeout):
+        """Wait up to `timeout` seconds while `rid` has a live ticket, a running download or an outcome not yet
+        settled (the result poll's long-poll for `download_outcome`). Returns at once otherwise."""
+        end = time.monotonic() + max(0.0, timeout)
+        with self._changed:
+            while self._pending(rid):
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                self._changed.wait(left)
 
     def outcome(self, rid):
         """{"outcome", "bytes"} once the download of `rid` has been recorded, else None."""
@@ -186,6 +219,8 @@ class Tickets:
         with self._lock:
             late = [rid for rid, ent in self._issued.items() if now >= ent["expires"]]
             specs = [self._issued.pop(rid)["spec"] for rid in late]
+            if late:
+                self._changed.notify_all()
         self._abandon(specs)
 
     def forget(self, rid):
@@ -194,6 +229,7 @@ class Tickets:
             old = self._issued.pop(rid, None)
             self._running.pop(rid, None)
             self._outcomes.pop(rid, None)
+            self._changed.notify_all()
         self._abandon([old["spec"]] if old else [])
 
 
@@ -235,7 +271,7 @@ def _json_error(handler, code, obj):
     handler.wfile.write(raw)
 
 
-def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status, alive=None):
+def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status, alive=None, on_complete=None):
     """Send the upstream body to the client of `handler` (a BaseHTTPRequestHandler on an HTTP/1.0 server) as one
     HTTP/1.1 chunked response, through `scanner` (a masking.StreamScanner). Returns (outcome, bytes sent).
 
@@ -247,7 +283,12 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
     raises for a socket failure on either side; holds no lock.
 
     `alive()`, when given, is asked between chunks at most every LIVENESS_S seconds; False (the plan, session or
-    client was revoked or closed) stops the relay with outcome `revoked`. A deadline passing does not stop it."""
+    client was revoked or closed) stops the relay with outcome `revoked`. A deadline passing does not stop it.
+
+    `on_complete(bytes_sent)`, when given, is called once every data byte has been written and the scanner has
+    finished, BEFORE the terminating chunk: the client trusts a clean end only when the broker already says
+    `complete` with that exact count. From then on the outcome is `complete` even if the terminator cannot be
+    written (every data byte has gone out; the terminator only signals the end)."""
     msg = upstream_response.headers
     handler.close_connection = True
     cl = content_length(msg)
@@ -332,7 +373,15 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
         if tail:
             chunk(tail)
             sent += len(tail)
-        wfile.write(b"0\r\n\r\n")
+        wfile.flush()
     except OSError:
         return "client_gone", sent
+    if on_complete is not None:
+        on_complete(sent)
+    try:
+        wfile.write(b"0\r\n\r\n")
+        wfile.flush()
+    except OSError:
+        if on_complete is None:
+            return "client_gone", sent
     return "complete", sent

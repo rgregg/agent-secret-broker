@@ -1,6 +1,7 @@
 //! `asb http`: the broker makes the call itself (optionally inside a session or under a plan).
 
-use crate::approval::{obtain, plan_id, run_plan_http};
+use crate::approval::{obtain, obtain_request, plan_id, run_plan_http, run_plan_request};
+use crate::download::Target;
 use crate::exit::{die, HTTP_ERROR, R, USAGE};
 use crate::pyfmt::{py_str, repr};
 use crate::util::{check_name, die_help, read_body};
@@ -96,6 +97,7 @@ pub fn run(argv: &[String]) -> R {
     let (mut headers, mut body): (Map<String, Value>, Vec<(&str, Value)>) = (Map::new(), vec![]);
     let (mut session, mut caps, mut plan): (Option<String>, Vec<String>, Option<String>) =
         (None, vec![], None);
+    let mut out_file: Option<String> = None;
     while let Some(flag) = rest.first() {
         let arg = rest.get(1);
         match (flag.as_str(), arg) {
@@ -115,9 +117,21 @@ pub fn run(argv: &[String]) -> R {
             }
             ("-d", Some(v)) => body = read_body(v)?,
             ("--plan", Some(v)) => plan = Some(v.clone()),
+            ("-o", Some(v)) => out_file = Some(v.clone()),
             _ => return Err(die(format!("unexpected argument {}", repr(flag)), USAGE)),
         }
         rest = &rest[2..];
+    }
+    if out_file.is_some()
+        && caps.iter().any(|c| {
+            c.split_once('=')
+                .is_some_and(|(_, e)| e.starts_with("json:"))
+        })
+    {
+        return Err(die(
+            "-o streams the body and never parses it, so it cannot take a json: capture; capture in a separate call",
+            USAGE,
+        ));
     }
     if plan.is_none() && session.is_none() {
         plan = env_nonempty("ASB_PLAN")
@@ -140,6 +154,14 @@ pub fn run(argv: &[String]) -> R {
     let mut payload = Map::new();
     payload.insert("mode".into(), json!("http"));
     payload.insert("names".into(), Value::Array(names.clone()));
+    // -o: the temporary file is made now, so a directory that cannot be written fails before a human is asked
+    let target = match &out_file {
+        Some(dest) => {
+            payload.insert("download".into(), Value::Bool(true));
+            Some(Target::prepare(dest)?)
+        }
+        None => None,
+    };
 
     let response = if let Some(plan) = plan {
         // a plan call: the method goes as typed in ASCII uppercase (the broker matches it exactly)
@@ -155,6 +177,11 @@ pub fn run(argv: &[String]) -> R {
             payload.insert(k.into(), v);
         }
         plan_id(&plan)?;
+        if let Some(target) = target {
+            let client = crate::broker::client()?;
+            let (id, answer) = run_plan_request(&client, payload, &plan)?;
+            return crate::download::fetch(&client, &id, &answer, target);
+        }
         run_plan_http(payload, &plan)?
     } else {
         if session.is_none() {
@@ -184,6 +211,11 @@ pub fn run(argv: &[String]) -> R {
             }
             payload.insert("session".into(), Value::String(s.clone()));
             payload.insert("capture".into(), json!(caps));
+        }
+        if let Some(target) = target {
+            let client = crate::broker::client()?;
+            let (id, answer) = obtain_request(&client, payload, "calling inside the session...")?;
+            return crate::download::fetch(&client, &id, &answer, target);
         }
         let full = obtain(payload, "calling inside the session...")?;
         if let Some(si) = full.get("session").filter(|s| crate::pyfmt::truthy(s)) {

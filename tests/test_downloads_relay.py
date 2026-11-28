@@ -200,8 +200,9 @@ class BigMixin:
         out["sha"], out["data"] = h.hexdigest(), bytes(data) if keep else None
         return out
 
-    def outcome(self, rid, key):
-        """The recorded download outcome (waits for the relay's record)."""
+    def outcome(self, rid, key, full=False):
+        """The recorded download outcome's label (waits for the relay's record); `full`: the whole
+        {"outcome", "bytes"} object the result poll carries."""
         box = []
 
         def got():
@@ -209,7 +210,10 @@ class BigMixin:
             box.append(json.loads(text))
             return box[-1].get("download_outcome") is not None
         _fast.wait_until(got, 10, "a recorded download outcome")
-        return box[-1]["download_outcome"]
+        o = box[-1]["download_outcome"]
+        self.assertEqual(set(o), {"outcome", "bytes"}, o)
+        self.assertIs(type(o["bytes"]), int)
+        return o if full else o["outcome"]
 
     def finished(self, rid):
         ev = [e for e in self.events("http_download_finished") if e["id"] == rid]
@@ -289,6 +293,81 @@ class DBase(BigMixin, ts.SBase):
         return rid, self.fetch(rid, tk, ts.KEY, **kw)
 
 
+class OutcomeContract(DBase):
+    """Ruling V: the client renames only when the broker says `complete` with the exact byte count, so the
+    outcome is recorded before the terminating chunk, and the result poll long-polls for it."""
+
+    def test_complete_is_recorded_before_the_terminating_chunk(self):
+        n = 300000
+        rid, tk = self.ticket(f"/b/{n}/21")
+        orig, seen = downloads.relay, {}
+        broker = self.broker
+
+        class Spy:
+            def __init__(self, real):
+                self.real = real
+
+            def write(self, b):
+                if bytes(b) == b"0\r\n\r\n":
+                    seen["at_terminator"] = broker.downloads.outcome(rid)
+                return self.real.write(b)
+
+            def __getattr__(self, k):
+                return getattr(self.real, k)
+
+        def spying(handler, *a, **kw):
+            handler.wfile = Spy(handler.wfile)
+            return orig(handler, *a, **kw)
+        with mock.patch.object(downloads, "relay", spying):
+            out = self.fetch(rid, tk, ts.KEY)
+        self.assertTrue(out["complete"])
+        self.assertEqual(seen["at_terminator"], {"outcome": "complete", "bytes": n})
+        self.assertEqual(self.outcome(rid, ts.KEY, full=True), {"outcome": "complete", "bytes": n})
+        self.assertEqual((self.finished(rid)["outcome"], self.finished(rid)["bytes"]), ("complete", n))
+
+    def test_result_poll_waits_for_the_outcome(self):
+        n = 1000000
+        rid, tk = self.ticket(f"/b/{n}/22/stall=200000")
+        box, polled = {}, {}
+        th = threading.Thread(target=lambda: box.update(self.fetch(rid, tk, ts.KEY)))
+        th.start()
+        _fast.wait_until(lambda: self.big.st["sent"] >= 200000, 10, "the upstream stalls")
+        code, text = self.as_client(ts.KEY, "GET", f"/v1/requests/{rid}?wait=0")     # running: null at once
+        self.assertEqual(json.loads(text), {"status": "released", "download_outcome": None})
+
+        def poll():
+            t0 = time.monotonic()
+            polled["r"] = json.loads(self.as_client(ts.KEY, "GET", f"/v1/requests/{rid}?wait=10")[1])
+            polled["s"] = time.monotonic() - t0
+        pt = threading.Thread(target=poll)
+        pt.start()
+        pt.join(0.6)
+        self.assertTrue(pt.is_alive(), polled)             # still waiting for the running download
+        self.big.st["release"].set()
+        pt.join(15)
+        th.join(15)
+        self.assertTrue(box["complete"])
+        self.assertEqual(polled["r"], {"status": "released",
+                                       "download_outcome": {"outcome": "complete", "bytes": n}})
+        self.assertGreaterEqual(polled["s"], 0.5)
+        self.assertLess(polled["s"], 9)
+
+    def test_result_poll_for_a_cut_carries_the_bytes_sent(self):
+        n = 2 * MB
+        rid, out = self.get(f"/b/{n}/23/plant={MB}")
+        self.assertFalse(out["complete"])
+        self.assertGreater(out["n"], 0)
+        o = json.loads(self.as_client(ts.KEY, "GET", f"/v1/requests/{rid}?wait=10")[1])["download_outcome"]
+        self.assertEqual(o, {"outcome": "credential_in_response", "bytes": out["n"]})
+
+    def test_result_poll_for_an_unredeemed_ticket_returns_after_the_wait(self):
+        rid, tk = self.ticket("/b/1000/24")
+        t0 = time.monotonic()
+        r = json.loads(self.as_client(ts.KEY, "GET", f"/v1/requests/{rid}?wait=0.5")[1])
+        self.assertEqual(r, {"status": "released", "download_outcome": None})
+        self.assertLess(time.monotonic() - t0, 5)
+
+
 class Relay(DBase):
     def test_32mb_random_arrives_identical_with_flat_memory(self):
         n = 32 * MB
@@ -312,7 +391,7 @@ class Relay(DBase):
         self.assertEqual(out["n"], n)
         self.assertEqual(out["sha"], want.hexdigest())
         self.assertLess(peak, 8 * MB, peak)
-        self.assertEqual(self.outcome(rid, ts.KEY), "complete")
+        self.assertEqual(self.outcome(rid, ts.KEY, full=True), {"outcome": "complete", "bytes": n})
         fin = self.finished(rid)
         self.assertEqual((fin["outcome"], fin["bytes"]), ("complete", n))
         self.assertIsInstance(fin["duration_ms"], int)
@@ -328,7 +407,8 @@ class Relay(DBase):
                 self.assertLessEqual(out["n"], off)             # no byte of the form
                 self.assertEqual(out["data"], body_bytes(off, 11)[:out["n"]])
                 self.assertNotIn(self.secret, out["data"])
-                self.assertEqual(self.outcome(rid, ts.KEY), "credential_in_response")
+                self.assertEqual(self.outcome(rid, ts.KEY, full=True),
+                                 {"outcome": "credential_in_response", "bytes": out["n"]})
                 self.assertEqual(self.finished(rid)["outcome"], "credential_in_response")
                 self.assertNotIn(ts.PASSWORD, self.audit_text())
 
@@ -658,7 +738,9 @@ class Plans(MidTransfer, BigMixin, plan_base.PBase):
         self.assertEqual(out["data"], body_bytes(300000, 9))
         seen = self.big_seen()
         self.assertEqual([(s["path"], s["auth"]) for s in seen], [("/b/300000/9", "Bearer " + plan_base.SVC_VALUE)])
-        self.assertEqual(self.outcome(rid, self.cs), "complete")
+        r = json.loads(self.as_client(self.cs, "GET", f"/v1/requests/{rid}?wait=10")[1])
+        self.assertEqual(p.inflight, 0)             # the poll answers only once the relay released its slot
+        self.assertEqual(r["download_outcome"], {"outcome": "complete", "bytes": 300000})
         self.assertEqual((p.inflight, p.uses_total, p.state), (0, 1, "exhausted"))
 
     def test_plan_download_with_secret_cut(self):

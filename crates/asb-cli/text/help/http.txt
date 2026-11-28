@@ -1,5 +1,6 @@
 usage: asb http NAME[,NAME] METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
                 [--session ID | $ASB_SESSION | --plan ID | $ASB_PLAN] [--capture NAME=header:X|cookie:N|json:$.a.b]...
+                [-o FILE | -o -]
 
 The broker makes the HTTP call itself and replaces {{VAR}} in the URL, headers and
 body with the credential. Waits for the human's approval (up to ~5 min).
@@ -11,5 +12,10 @@ Unset ASB_SESSION when the flow is over: while it is set every `asb http` is a s
 --plan ID (or ASB_PLAN=ID) makes the call under an approved plan instead (see `asb help plan`): no prompt if it
 matches a rule, refused (exit 8) if not, exit 7 if the plan is not usable, exit 9 to slow down. A call uses a
 session or a plan, never both.
+Without -o the body is cut at 1000000 bytes (asb says so on stderr). -o FILE streams the whole body (binary-safe,
+up to the broker's download limit) to a temporary file beside FILE and renames it over FILE only once the broker
+confirms every byte arrived; prints "asb: wrote N bytes to FILE". If the download is aborted (the credential was in
+the response, it is too large, the server failed, access was revoked) FILE is left as it was and asb exits 3.
+-o - streams to stdout instead (an abort can leave partial output there; still exit 3). -o takes no json: capture.
 example: asb http grafana GET https://grafana.example.com/api/health \
              -H 'Authorization: Bearer {{GRAFANA_TOKEN}}'
