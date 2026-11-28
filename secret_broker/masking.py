@@ -148,6 +148,10 @@ class Masker:
         lows = {f.lower() for f in self.forms}
         self._lower = sorted(lows, key=len, reverse=True)                # forms matched against lowercased text
         self.forms_lower = [f.encode("utf-8", "replace") for f in self._lower]
+        # What byte scanning compares against `bytes.lower()` (ASCII-only): the case-folded forms, plus each form
+        # as written with only its ASCII letters lowered, so non-ASCII letters match in the case they were stored.
+        self._bforms = sorted(set(self.forms_lower) | {f.encode("utf-8", "replace").lower() for f in self.forms},
+                              key=len, reverse=True)
         self._lc = None
         if not self._is_lc:
             self._lc = Masker.__new__(Masker)
@@ -226,6 +230,13 @@ class Masker:
         out.append(text[pos:])
         return "".join(out)
 
+    def hit_in_bytes(self, buf):
+        """True when any form occurs in `buf` (ASCII case-insensitive). An over-budget masker is always a hit."""
+        if self.over_budget:
+            return True
+        low = buf.lower()
+        return any(low.find(f) >= 0 for f in self._bforms)
+
     def tail_prefix_len_ci(self, text, min_len=TAIL_MIN):
         """`tail_prefix_len`, also counting a differently-cased spelling (the longer of the two)."""
         k = self.tail_prefix_len(text, min_len)
@@ -287,6 +298,71 @@ class Masker:
 _CACHE = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _CACHE_SIZE = 8
+
+
+class StreamScanner:
+    """Scans a byte stream fed in chunks and stops at the first form. Every byte `feed` returns is safe to send:
+    the last `longest form - 1` bytes are held back until more data shows they cannot start a form. A stream that
+    starts inside a form (a range request) or, with `finish(cut=True)`, is cut inside one is a hit once the
+    overlap is MIN_LEN or more bytes. An over-budget masker is a hit at once."""
+
+    def __init__(self, masker):
+        self._m = masker
+        self._forms = masker._bforms
+        self._hold = max((len(f) for f in self._forms), default=1) - 1
+        self._tail = b""
+        self._head = b""            # the first `hold` bytes, for the leading-suffix check
+        self._head_done = False
+        self._hit = masker.over_budget
+
+    def _starts_in_form(self, head):
+        for f in self._forms:
+            for k in range(MIN_LEN, min(len(f) - 1, len(head)) + 1):
+                if head.startswith(f[-k:]):
+                    return True
+        return False
+
+    def _ends_in_form(self, tail):
+        for f in self._forms:
+            for k in range(MIN_LEN, min(len(f) - 1, len(tail)) + 1):
+                if tail.endswith(f[:k]):
+                    return True
+        return False
+
+    def _fail(self):
+        self._hit, self._tail, self._head = True, b"", b""
+        return None
+
+    def feed(self, chunk):
+        if self._hit:
+            return None
+        window = self._tail + chunk
+        low = window.lower()
+        if any(low.find(f) >= 0 for f in self._forms):
+            return self._fail()
+        if not self._head_done:
+            self._head = (self._head + chunk)[:self._hold]
+            if len(self._head) >= self._hold:
+                self._head_done = True
+                if self._starts_in_form(self._head.lower()):
+                    return self._fail()
+        n = len(window) - self._hold
+        if n <= 0:
+            self._tail = window
+            return b""
+        self._tail = window[n:]
+        return window[:n]
+
+    def finish(self, cut):
+        """The held tail when the stream is clean, else None."""
+        if self._hit:
+            return None
+        if not self._head_done and self._starts_in_form(self._head.lower()):
+            return self._fail()
+        if cut and self._ends_in_form(self._tail.lower()):
+            return self._fail()
+        out, self._tail = self._tail, b""
+        return out
 
 
 def get_masker(values):
