@@ -592,10 +592,167 @@ def binary_hit(masker, raw, cut):
             or (len(raw) > cut and ends_in_form_dec(masker._bforms, raw[:cut].lower())))
 
 
-def frame_hit(masker, frame):
-    """True when a WebSocket binary frame cannot be handed over: it is checked as if it were cut at both ends,
-    because a secret may straddle two frames (a form anywhere, a start inside one, or an end inside one)."""
-    return binary_hit(masker, frame, len(frame)) or ends_in_form_dec(masker._bforms, frame.lower())
+def _dec_map(buf):
+    """(urllib.parse.unquote_to_bytes(buf), starts, ends): starts[j]/ends[j] bound the bytes of `buf` that decoded
+    byte j came from (one byte, or a three-byte escape). None when the walk does not reproduce unquote_to_bytes
+    (the caller fails closed)."""
+    out, starts, ends, i, n = bytearray(), [], [], 0, len(buf)
+    while i < n:
+        if buf[i] == 0x25 and i + 2 < n and buf[i + 1] in _HEX and buf[i + 2] in _HEX:
+            out.append(int(buf[i + 1:i + 3], 16))
+            starts.append(i)
+            ends.append(i + 3)
+            i += 3
+        else:
+            out.append(buf[i])
+            starts.append(i)
+            ends.append(i + 1)
+            i += 1
+    out = bytes(out)
+    if out != urllib.parse.unquote_to_bytes(buf):
+        return None
+    return out, starts, ends
+
+
+def _views(seg, off):
+    """`seg` (lowercase bytes found at index `off` of a buffer) as is and, when it holds a `%`, percent-decoded:
+    (sequence, start of decoded index i in the buffer, end of decoded index j - 1 in the buffer); None when the
+    decoded view cannot be mapped back."""
+    out = [(seg, lambda i: off + i, lambda j: off + j)]
+    if b"%" in seg:
+        m = _dec_map(seg)
+        if m is None:
+            return None
+        dec, st, en = m
+        out.append((dec.lower(), lambda i: off + st[i], lambda j: off + en[j - 1]))
+    return out
+
+
+def stream_spans(forms, buf, tail=True, lead=False):
+    """What a stream of frames must not hand over around a frame boundary, as (spans, lead_end) in indices of
+    `buf` (the bytes as received, any case; `forms` lowercase bytes): spans are every whole form and, with `tail`
+    (the buffer ends where the stream does so far), a trailing MIN_LEN+ proper prefix of one; with `lead` (the
+    buffer begins where the stream does) lead_end is the end of the longest leading MIN_LEN+ proper suffix of one
+    (0 when there is none). Each is found ASCII case-insensitively, as is and percent-decoded (decoded spans mapped
+    back to the escapes they came from), a prefix also without a trailing `%`/`%X` and a suffix also without one or
+    two leading hex digits, as `ends_in_form_dec` / `starts_in_form_dec` do. A buffer whose decoding cannot be
+    mapped back is one span over all of it."""
+    low = buf.lower()
+    whole = [(0, len(buf))]
+    views = _views(low, 0)
+    if views is None:
+        return whole, len(buf)
+    spans = []
+    for seq, s, e in views:
+        for f in forms:
+            i = seq.find(f)
+            while i >= 0:
+                spans.append((s(i), e(i + len(f))))
+                if len(spans) > MAX_SPANS:
+                    return whole, len(buf)
+                i = seq.find(f, i + 1)
+    if tail:
+        cands = [low]
+        m = _OPEN_ESCAPE.search(low)
+        if m:
+            cands.append(low[:m.start()])
+        for c in cands:
+            vs = _views(c, 0)
+            if vs is None:
+                return whole, len(buf)
+            for seq, s, _ in vs:
+                k = _prefix_len(forms, seq)
+                if k:
+                    spans.append((s(len(seq) - k), len(buf)))
+    lead_end = 0
+    if lead:
+        cands = [(low, 0)]
+        if low[:1] and low[0] in _HEX:
+            cands.append((low[1:], 1))
+            if low[1:2] and low[1] in _HEX:
+                cands.append((low[2:], 2))
+        for c, off in cands:
+            vs = _views(c, off)
+            if vs is None:
+                return whole, len(buf)
+            for seq, _, e in vs:
+                k = _suffix_len(forms, seq)
+                if k:
+                    lead_end = max(lead_end, e(k))
+    return spans, lead_end
+
+
+def _prefix_len(forms, seq):
+    """Length of the longest MIN_LEN+ proper prefix of any form that `seq` ends in (0 when none)."""
+    best = 0
+    for f in forms:
+        for k in range(min(len(f) - 1, len(seq)), max(MIN_LEN, best + 1) - 1, -1):
+            if seq.endswith(f[:k]):
+                best = k
+                break
+    return best
+
+
+def _suffix_len(forms, seq):
+    """Length of the longest MIN_LEN+ proper suffix of any form that `seq` begins with (0 when none)."""
+    best = 0
+    for f in forms:
+        for k in range(min(len(f) - 1, len(seq)), max(MIN_LEN, best + 1) - 1, -1):
+            if seq.startswith(f[-k:]):
+                best = k
+                break
+    return best
+
+
+class FrameGuard:
+    """The cross-frame rule for one WebSocket session (text and binary frames share it): ONE rolling buffer of the
+    last `window` raw bytes the upstream sent (a text frame as its UTF-8 bytes), so a secret split over any number
+    of frames, of either type, is seen whole. A frame is judged on buffer + frame; only a hit that reaches into the
+    new frame counts (one lying wholly in earlier bytes was dealt with when they arrived):
+    * `binary_withheld`: a whole form, a trailing MIN_LEN+ prefix of one, or (at the start of the stream) a leading
+      MIN_LEN+ suffix of one, as is or percent-decoded, reaching into the frame. So at most MIN_LEN - 1 bytes of a
+      secret reach the agent before the frames carrying the rest are withheld.
+    * `text_head_hit`: the same, for a span that began before this frame (and before the text still held back,
+      which the text masker handles itself) and runs into it; the caller masks the head window.
+    `push` records every frame's bytes, withheld ones included (they are still upstream bytes for matching). The
+    buffer is never shown, logged or audited."""
+
+    def __init__(self, masker):
+        self.m = masker
+        self.forms = masker._bforms
+        self.window = masker._partial_window()
+        self.buf = b""
+        self.seen = 0
+
+    def _spans(self, raw):
+        lead = self.seen == len(self.buf)           # the buffer still holds the whole stream
+        return stream_spans(self.forms, self.buf + raw[:self.window], tail=len(raw) <= self.window, lead=lead)
+
+    def binary_withheld(self, raw):
+        if self.m.over_budget:
+            return True
+        if not raw or not self.forms:
+            return False
+        if self.m.hit_in_bytes(raw):
+            return True
+        b = len(self.buf)
+        spans, lead_end = self._spans(raw)
+        if lead_end > b or any(en > b for _, en in spans):
+            return True
+        return len(raw) > self.window and ends_in_form_dec(self.forms, raw[-self.window:].lower())
+
+    def text_head_hit(self, data, held=0):
+        """True when a span that began before this text frame (and before the last `held` bytes of the buffer, the
+        text the caller still holds back) runs into it."""
+        if not data or not self.forms or self.m.over_budget:
+            return False
+        b = len(self.buf)
+        spans, lead_end = self._spans(data)
+        return lead_end > b or any(st < b - held and en > b for st, en in spans)
+
+    def push(self, raw):
+        self.seen += len(raw)
+        self.buf = (self.buf + raw[-self.window:])[-self.window:]
 
 
 def response_body(masker, raw, cut, limit):

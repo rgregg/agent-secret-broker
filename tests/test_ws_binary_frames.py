@@ -1,10 +1,12 @@
 """WebSocket binary frames: delivered as base64 when clean, withheld (and audited) when they carry the
-credential, checked as if cut at both ends because a secret may straddle two frames. The CLI cases run the
+credential, judged against one rolling byte buffer per session shared with text frames, so a secret split over
+any number of frames of either type gives away at most MIN_LEN - 1 bytes. The CLI cases run the
 real Rust binary (the Python client gets no new features)."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -14,6 +16,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_ws_sessions as tw  # noqa: E402
 from test_sessions import KEY  # noqa: E402
+from secret_broker import masking, wssessions as W  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TOKEN = tw.TOKEN
@@ -66,7 +69,7 @@ class BinaryFrames(tw.WsBase):
         sid = self.wopen()
         t = TOKEN.encode()
         self.send_bin(sid, b"\xff\xfe" + t[:12])            # ends inside the secret
-        self.send_bin(sid, t[9:] + b"\x80\x81")             # starts inside it
+        self.send_bin(sid, t[12:] + b"\x80\x81")            # and goes on with it
         fs = self.frames_until(sid, 2)
         self.assertEqual([f.get("withheld") for f in fs], ["credential", "credential"])
         self.assertTrue(all("b64" not in f for f in fs))
@@ -78,10 +81,216 @@ class BinaryFrames(tw.WsBase):
         f = self.frames_until(sid, 1)[0]
         self.assertEqual(f["b64"], b64(b"\xff" + TOKEN.encode()[:4]))
 
+    def test_a_secret_in_four_byte_binary_frames_gives_away_at_most_seven_bytes(self):
+        sid = self.wopen()
+        t = TOKEN.encode()
+        for i in range(0, len(t), 4):
+            self.send_bin(sid, t[i:i + 4])
+        self.send_bin(sid, b"\x00\x01")
+        fs = self.frames_until(sid, 7)
+        self.assertEqual([f.get("withheld") for f in fs], [None] + ["credential"] * 5 + [None])
+        got = b"".join(base64.b64decode(f["b64"]) for f in fs if "b64" in f)
+        self.assertEqual(got, t[:4] + b"\x00\x01")
+        self.assertEqual(len(self.audit_events("ws_frame_withheld")), 5)
+
+    def test_a_held_text_then_a_binary_frame_completing_the_secret(self):
+        sid = self.wopen()
+        self.wsend(sid, "ECHO:hello " + TOKEN[:10])
+        self.send_bin(sid, TOKEN[10:].encode() + b"\xff")
+        fs = self.frames_until(sid, 3)
+        self.assertEqual([f.get("data") for f in fs[:2]], ["hello ", masking.MARK])
+        self.assertEqual(fs[2]["withheld"], "credential")
+
     def test_text_frames_are_still_masked(self):
         sid = self.wopen()
         self.wsend(sid, "TOKEN")
         self.assertEqual(self.frames_until(sid, 1)[0]["data"], "your token is ***")
+
+
+SEC = "Zq7-Lm2pVx9-Rt4kWc8-Hy3J"       # 24 bytes
+assert len(SEC) == 24
+
+
+def longest_piece(blob, secret=SEC):
+    """The longest run of `secret` (as bytes) that occurs in `blob`."""
+    sb = secret.encode()
+    best = 0
+    for i in range(len(sb)):
+        for j in range(i + best + 1, len(sb) + 1):
+            if sb[i:j] in blob:
+                best = j - i
+            else:
+                break
+    return best
+
+
+class Session:
+    """A WsSession's receive side without a connection: feed it messages, read what the agent would get."""
+
+    def __init__(self, values=(SEC,)):
+        s = W.WsSession.__new__(W.WsSession)
+        s.masker = masking.get_masker(list(values))
+        s.hold = ""
+        s.guard = masking.FrameGuard(s.masker)
+        s.withheld = []
+        s.on_withheld = s.withheld.append
+        self.s, self.entries = s, []
+
+    def text(self, t):
+        got = [e for e, _ in self.s._receive(("text", t))]
+        self.entries += got
+        return got
+
+    def binary(self, raw):
+        got = [e for e, _ in self.s._receive(("binary", len(raw), raw))]
+        self.entries += got
+        return got
+
+    def delivered(self):
+        """Every byte handed to the agent, in order (text as UTF-8, binary decoded)."""
+        out = b""
+        for e in self.entries:
+            if e["type"] == "text":
+                out += e["data"].encode()
+            elif "b64" in e:
+                out += base64.b64decode(e["b64"])
+        return out
+
+
+class CrossFrame(unittest.TestCase):
+    """One rolling byte buffer per session, shared by text and binary frames (ruling L): at most MIN_LEN - 1 bytes
+    of a secret reach the agent, however the upstream splits it."""
+
+    def test_a_secret_in_six_binary_frames_of_four_bytes(self):
+        x = Session()
+        x.binary(b"\x00\x01\x02 ordinary")
+        sb = SEC.encode()
+        got = [x.binary(sb[i:i + 4])[0] for i in range(0, 24, 4)]
+        # the first piece (4 bytes) goes; the one that brings the overlap to 8 bytes, and every later one, do not
+        self.assertEqual([g.get("withheld") for g in got], [None] + ["credential"] * 5)
+        self.assertEqual(x.s.withheld, [4] * 5)
+        after = x.binary(b"\x00\x00 after")[0]
+        self.assertNotIn("withheld", after)        # the secret lies wholly in earlier bytes
+        self.assertLessEqual(longest_piece(x.delivered()), 7)
+        self.assertEqual(x.delivered(), b"\x00\x01\x02 ordinary" + sb[:4] + b"\x00\x00 after")
+
+    def test_every_split_of_binary_frames_delivers_at_most_seven_bytes(self):
+        sb = SEC.encode()
+        for n in range(1, 9):
+            x = Session()
+            x.binary(b"\xff\xfe")
+            for i in range(0, 24, n):
+                x.binary(sb[i:i + n])
+            x.binary(b"\xff")
+            self.assertLessEqual(longest_piece(x.delivered()), 7, n)
+
+    def test_alternating_text_and_binary_frames(self):
+        sb = SEC.encode()
+        for first in ("text", "binary"):
+            x = Session()
+            x.text("hello")
+            for k, i in enumerate(range(0, 24, 4)):
+                kind = first if k % 2 == 0 else ("binary" if first == "text" else "text")
+                getattr(x, kind)(SEC[i:i + 4] if kind == "text" else sb[i:i + 4])
+            x.text("after it")
+            x.binary(b"\x00 after it")
+            blob = x.delivered()
+            self.assertLessEqual(longest_piece(blob), 7, first)
+            bins = [e for e in x.entries if e["type"] == "binary"]
+            held = bins[:-1] if first == "text" else bins[1:-1]     # a 4-byte first piece may go
+            self.assertTrue(all(e.get("withheld") for e in held), (first, bins))
+            self.assertNotIn("withheld", bins[-1])
+            self.assertTrue(blob.endswith(b"after it\x00 after it"), (first, blob))
+
+    def test_a_held_text_then_a_binary_frame_that_completes_the_secret(self):
+        x = Session()
+        self.assertEqual([e["data"] for e in x.text("hello " + SEC[:10])], ["hello "])     # the rest is held
+        got = x.binary(SEC[10:].encode() + b"\xff")
+        self.assertEqual(got[0], {"type": "text", "data": masking.MARK})                    # flushed as MARK
+        self.assertEqual((got[1]["type"], got[1]["withheld"]), ("binary", "credential"))
+        self.assertEqual(x.s.hold, "")
+        self.assertLessEqual(longest_piece(x.delivered()), 7)
+
+    def test_a_held_text_then_an_ordinary_binary_frame(self):
+        x = Session()
+        x.text("hello " + SEC[:3])
+        got = x.binary(b"\x00\x01\x02\x03")
+        self.assertEqual(got[0]["data"], masking.MARK)        # never the held text
+        self.assertNotIn("withheld", got[1])
+
+    def test_a_binary_prefix_then_a_text_frame_with_the_rest(self):
+        x = Session()
+        b = x.binary(b"\xff" + SEC[:10].encode())[0]
+        self.assertEqual(b["withheld"], "credential")
+        self.assertEqual([e["data"] for e in x.text(SEC[10:] + " tail")], [masking.MARK])
+        long = SEC[10:] + " " + "z" * 2000
+        y = Session()
+        y.binary(b"\xff" + SEC[:10].encode())
+        data = y.text(long)[0]["data"]
+        self.assertTrue(data.startswith(masking.MARK) and data.endswith("z" * 100), data)
+        self.assertLessEqual(longest_piece(x.delivered()), 7)
+        self.assertLessEqual(longest_piece(y.delivered()), 7)
+
+    def test_a_short_binary_start_then_a_text_frame_with_the_rest(self):
+        x = Session()
+        x.binary(b"\xff" + SEC[:7].encode())                 # 7 bytes: under the rule, delivered
+        self.assertEqual([e["data"] for e in x.text(SEC[7:] + " tail")], [masking.MARK])
+        self.assertLessEqual(longest_piece(x.delivered()), 7)
+
+    def test_a_text_after_an_earlier_masked_secret_is_left_alone(self):
+        x = Session()
+        self.assertEqual(x.text("token " + SEC)[0]["data"], "token ***")
+        self.assertEqual(x.text(" and more")[0]["data"], " and more")
+        self.assertNotIn("withheld", x.binary(b"\x00\x01")[0])
+
+    def test_text_to_text_hold_back_is_unchanged(self):
+        x = Session()
+        self.assertEqual([e["data"] for e in x.text("a " + SEC[:6])], ["a "])
+        self.assertEqual([e["data"] for e in x.text(SEC[6:] + " b")], ["*** b"])
+
+    def test_the_stream_starting_inside_a_secret(self):
+        x = Session()
+        self.assertEqual(x.binary(SEC[5:].encode())[0]["withheld"], "credential")   # a leading suffix, 19 bytes
+        self.assertNotIn("withheld", x.binary(b"\x00 next")[0])
+        y = Session()
+        self.assertEqual(y.text(SEC[5:] + " tail")[0]["data"], masking.MARK)
+
+    def test_ordinary_binary_traffic_is_never_withheld(self):
+        rnd = random.Random(7)
+        x = Session()
+        sent = b""
+        for _ in range(3000):
+            raw = bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 120)))
+            sent += raw
+            self.assertNotIn("withheld", x.binary(raw)[0])
+        self.assertEqual(x.delivered(), sent)
+        self.assertEqual(x.s.withheld, [])
+
+    def test_a_percent_encoded_secret_split_across_frames(self):
+        for case in ("%%%02X", "%%%02x"):
+            enc = "".join(case % c for c in SEC.encode()).encode()     # 72 bytes, every byte escaped
+            for n in (2, 4, 5, 9, 13):
+                x = Session()
+                x.binary(b"\xff")
+                for i in range(0, len(enc), n):
+                    x.binary(enc[i:i + n])
+                x.binary(b"\xfe")
+                dec = __import__("urllib.parse").parse.unquote_to_bytes(x.delivered())
+                self.assertLessEqual(longest_piece(dec), 7, (case, n))
+                self.assertTrue(x.s.withheld, (case, n))
+                self.assertNotIn("withheld", x.entries[-1])
+        x = Session()                                   # and across text and binary
+        enc = "".join("%%%02X" % c for c in SEC.encode())
+        x.binary(enc[:30].encode())
+        self.assertEqual(x.entries[-1]["withheld"], "credential")
+        self.assertEqual(x.text(enc[30:] + " tail")[0]["data"], masking.MARK)
+
+    def test_a_case_changed_secret_split_across_frames(self):
+        x = Session()
+        sb = SEC.upper().encode()
+        for i in range(0, 24, 4):
+            x.binary(sb[i:i + 4])
+        self.assertLessEqual(longest_piece(x.delivered().lower(), SEC.lower()), 7)
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")

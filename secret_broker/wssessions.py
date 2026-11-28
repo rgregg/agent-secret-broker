@@ -518,6 +518,7 @@ class WsSession(S.Session):
         self.clock, self.caps, self.conn = clock, caps, conn
         self.masker = masking.get_masker(values)
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
+        self.guard = masking.FrameGuard(self.masker)    # the cross-frame rule: one rolling byte buffer, text and binary
         self.deny_send = frozenset(deny_send)
         self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
@@ -634,6 +635,41 @@ class WsSession(S.Session):
             return None
         return self._mask_message(emit)
 
+    def _receive(self, msg):
+        """The queue entries, as (entry, size), for one text or binary message; [] when all of it is held back.
+        Every message's bytes go into the cross-frame buffer (`self.guard`), a withheld one's too.
+        * text: a secret that began in an earlier frame (other than in the text still held, which `stream_mask`
+          joins itself) and runs into this one masks this message's head window, and the hold with it; then
+          `stream_mask` as before.
+        * binary: a pending text hold is flushed as MARK (never as the text), then the frame is withheld when a
+          secret reaches into it (`FrameGuard.binary_withheld`)."""
+        g = self.guard
+        if msg[0] == "text":
+            text = msg[1]
+            data = text.encode("utf-8", "surrogatepass")
+            if g.text_head_hit(data, len(self.hold.encode("utf-8", "surrogatepass"))):
+                self.hold = ""                    # part of the same secret: masked with the head
+                text = masking.MARK + text[g.window:]
+            g.push(data)
+            text = self.stream_mask(text)
+            if text is None:
+                return []
+            return [({"type": "text", "data": text}, len(text.encode("utf-8", "replace")))]
+        raw, out = msg[2], []
+        if self.hold:                             # it could be the start of a secret this frame goes on with
+            self.hold = ""
+            out.append(({"type": "text", "data": masking.MARK}, len(masking.MARK)))
+        withheld = g.binary_withheld(raw)
+        g.push(raw)
+        if withheld:                              # never shown, and the agent is told why
+            out.append(({"type": "binary", "bytes": msg[1], "withheld": "credential"}, 0))
+            if self.on_withheld:
+                self.on_withheld(msg[1])
+        else:
+            b64 = base64.b64encode(raw).decode("ascii")
+            out.append(({"type": "binary", "bytes": msg[1], "b64": b64}, len(b64)))
+        return out
+
     def _loop(self):
         conn = self.conn
         try:
@@ -656,28 +692,17 @@ class WsSession(S.Session):
                         pass
                     self._finish(wsproto.CLOSED)
                     return
-                if msg[0] == "text":
-                    text = self.stream_mask(msg[1])
-                    if text is None:
-                        continue                          # held back until the next message shows what it is
-                    size = len(text.encode("utf-8", "replace"))
-                    entry = {"type": "text", "data": text}
-                else:
-                    raw = msg[2]
-                    if masking.frame_hit(self.masker, raw):     # never shown, and the agent is told why
-                        size, entry = 0, {"type": "binary", "bytes": msg[1], "withheld": "credential"}
-                        if self.on_withheld:
-                            self.on_withheld(msg[1])
-                    else:
-                        b64 = base64.b64encode(raw).decode("ascii")
-                        size, entry = len(b64), {"type": "binary", "bytes": msg[1], "b64": b64}
+                entries = self._receive(msg)
+                if not entries:
+                    continue                              # held back until the next message shows what it is
                 with self.cond:
                     if self.dead:
                         return
-                    self.seq += 1
-                    entry["seq"] = self.seq
-                    self.queue.append((entry, size))
-                    self.qbytes += size
+                    for entry, size in entries:
+                        self.seq += 1
+                        entry["seq"] = self.seq
+                        self.queue.append((entry, size))
+                        self.qbytes += size
                     self.msgs_in += 1
                     self.last_activity = self.clock()
                     self.cond.notify_all()
