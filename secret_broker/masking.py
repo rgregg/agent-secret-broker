@@ -135,7 +135,8 @@ class Masker:
             self.forms = sorted(seen, key=len, reverse=True)
         except Exception:       # noqa: BLE001 -- fail closed, never raise from construction
             self.forms, self.over_budget = [], True
-        self._index()
+        finally:
+            self._index()       # every return above (over budget included) still leaves a fully indexed masker
 
     def _index(self):
         self.max_len = max((len(f) for f in self.forms), default=0)

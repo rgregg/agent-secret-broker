@@ -34,6 +34,23 @@ class MaskerRules(unittest.TestCase):
         self.assertEqual(m.mask("abc"), "abc")
         self.assertEqual(m.mask("longenoughline1"), "***")
 
+    def test_over_budget_masker_still_has_the_whole_interface(self):
+        m = Masker(["value-number-%03d-xxxx" % i for i in range(201)])       # more than MAX_VALUES
+        self.assertTrue(m.over_budget)
+        self.assertEqual(m.forms_lower, [])
+        self.assertEqual(m._spans("abc", ci=True), [])
+        self.assertEqual(m.tail_prefix_len_ci("abc", 1), 0)
+        self.assertEqual(m.mask("abc"), "***")
+        big = Masker(["x" * 100000])                                          # one huge value is over budget too
+        self.assertTrue(big.over_budget)
+        self.assertEqual(big.tail_prefix_len_ci("abc", 1), 0)
+
+    def test_stream_mask_on_an_over_budget_masker_masks_and_does_not_raise(self):
+        from secret_broker.wssessions import WsSession
+        ws = WsSession.__new__(WsSession)
+        ws.masker, ws.hold = Masker(["value-number-%03d-xxxx" % i for i in range(201)]), ""
+        self.assertEqual(ws.stream_mask("not json at all"), "***")
+
 
 if __name__ == "__main__":
     unittest.main()
