@@ -137,6 +137,7 @@ def ends_in_form(forms, tail):
     return False
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _HEX = b"0123456789abcdefABCDEF"
 
 
@@ -221,6 +222,9 @@ class Masker:
         # as written with only its ASCII letters lowered, so non-ASCII letters match in the case they were stored.
         self._bforms = sorted(set(self.forms_lower) | {f.encode("utf-8", "replace").lower() for f in self.forms},
                               key=len, reverse=True)
+        # What the ASCII-lowered text is compared against: the same set as `_bforms`, as text (ASCII lowering never
+        # changes the length, so these spans always map back, whatever else the text holds)
+        self._alower = sorted({f.translate(_ASCII_LOWER) for f in self.forms} | lows, key=len, reverse=True)
         self._lc = None
         if not self._is_lc:
             self._lc = Masker.__new__(Masker)
@@ -243,13 +247,15 @@ class Masker:
     def _spans(self, text, ci=False):
         """Merged (start, end) spans of every occurrence of every form in `text`; None when over the span budget.
         With `ci`, also the occurrences of the lowercased forms in the lowercased text (when lowercasing keeps
-        the length, so spans map back)."""
-        spans = set()       # a set: the same occurrence found by both passes counts once
+        the length, so spans map back), and always those in the ASCII-lowered text (what the binary path compares:
+        a character such as U+0130 that changes length under `lower()` cannot switch that pass off)."""
+        spans = set()       # a set: the same occurrence found by several passes counts once
         passes = [(text, self.forms)]
         if ci and not self._is_lc:
             low = text.lower()
             if len(low) == len(text):
                 passes.append((low, self._lower))
+            passes.append((text.translate(_ASCII_LOWER), self._alower))
         for t, forms in passes:
             for f in forms:
                 i = t.find(f)
@@ -410,7 +416,8 @@ class Masker:
 
 def _render(text, c, marks):
     """`text[:c]` with each merged (overlapping or adjacent) range of `marks` replaced by one MARK. A range clipped
-    at `c` to fewer bytes than MARK is widened to the left, so the result never exceeds the bytes of `text[:c]`."""
+    at `c` to fewer bytes than MARK is widened to the left, so the result never exceeds the bytes of `text[:c]`
+    unless `text[:c]` itself is shorter than MARK (a cut under 3 bytes that ends in a masked range gives MARK)."""
     runs = []
     for st, en in sorted(marks):
         st, en = max(0, st), min(c, en)

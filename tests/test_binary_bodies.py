@@ -363,6 +363,15 @@ class TextBinaryParity(unittest.TestCase):
         # escapes outside a masked span keep their spelling
         self.assertEqual(m.body(b"a%20b %53uperSecretToken12345 c%41", 1000), "a%20b *** c%41")
 
+    def test_a_length_changing_lowercase_does_not_switch_off_case_matching(self):
+        m = masking.Masker(["SuperSecretToken12345"])
+        for raw in ("\u0130 sUpErSeCrEtToKeN12345 end", "\u0130 %73UpErSeCrEtToKeN12345 end"):
+            b = raw.encode()
+            self.assertTrue(masking.binary_hit(m, b, 1000))
+            self.assertEqual(m.body(b, 1000), "\u0130 *** end", raw)
+        self.assertEqual(m.mask("\u0130 sUpErSeCrEtToKeN12345 end"), "\u0130 *** end")
+        self.assertEqual(m.mask("\u0130 %73UpErSeCrEtToKeN12345 end"), "\u0130 *** end")
+
     def test_decode_map_matches_unquote(self):
         import random
         import urllib.parse
