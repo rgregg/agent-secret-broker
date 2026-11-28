@@ -5052,18 +5052,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
         cid = req.client["id"]
         sess = live = None
+        # A refusal at pickup (access ended, or the request no longer matches) is `refused`, not a server failure;
+        # a vault read that fails stays `upstream_error`.
         try:
             if not self.clients.is_active(cid):
-                return fail(403, {"error": ended_text()})
+                return fail(403, {"error": ended_text()}, "refused")
             if kind == "session":
                 try:
                     sess = self.download_session(stored["session"], req.client["id"])
                 except sessions_mod.SessionError as e:
-                    return fail(e.http, {"error": str(e), "code": e.code})
+                    return fail(e.http, {"error": str(e), "code": e.code}, "refused")
                 self.download_started(sess)
             if m is not None:
                 if self.plans.time_left(m.plan_id) is None:
-                    return fail(403, {"error": planflow._RELEASE_TEXT["ended"]})
+                    return fail(403, {"error": planflow._RELEASE_TEXT["ended"]}, "refused")
                 live = self._plan_live(names[0])
                 if live is None:
                     return fail(502, {"error": "release failed: " + errclass.VAULT})
@@ -5087,16 +5089,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 else:
                     r = _http_request(spec, env)
             except sessions_mod.SessionError as e:
-                return fail(e.http, {"error": str(e), "code": e.code})
+                return fail(e.http, {"error": str(e), "code": e.code}, "refused")
             except plans_mod.NoMatch:
-                return fail(403, {"error": planflow._RELEASE_TEXT["nomatch"]})
+                return fail(403, {"error": planflow._RELEASE_TEXT["nomatch"]}, "refused")
             except Exception as e:  # noqa: BLE001 -- a filled value broke the request: class only
                 return failed(e)
             opener = _opener_for(self._tls_policy(names), self.dest_guard, self._dest_entries(names))
             # Liveness immediately before sending (the vault read above can take seconds), as the in-memory paths:
             # a revoked client, or a plan revoked, closed or out of time in that window stops the call unsent.
             if not self.clients.is_active(cid) or (m is not None and self.plans.time_left(m.plan_id) is None):
-                return fail(403, {"error": ended_text()})
+                return fail(403, {"error": ended_text()}, "refused")
             sent = True
             try:
                 try:
@@ -5115,13 +5117,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if not self.clients.is_active(cid) or (m is not None and self.plans.stopped(m.plan_id)):
                 return fail(403, {"error": ended_text()}, "revoked")
             if m is not None and self.plans.time_left(m.plan_id) is None:
-                return fail(403, {"error": ended_text()})
+                return fail(403, {"error": ended_text()}, "refused")
             if finish is not None:          # the jar and the captures, from the headers, before any body byte
                 try:            # a session that ended while the upstream answered gets no response (in-memory rule)
                     masker, out_headers, _ = finish(msg, None, recheck=True)
                 except sessions_mod.SessionError as e:
                     return fail(e.http, {"error": str(e), "code": e.code},
-                                "revoked" if sess.end_reason in ("revoked", "closed") else "upstream_error")
+                                "revoked" if sess.end_reason in ("revoked", "closed") else "refused")
             else:
                 masker = masking.get_masker(list(dict.fromkeys(secret_vals + list(self.dest_guard.mask_values))))
                 out_headers = {k: masker.mask(v) for k, v in msg.items()
@@ -5195,7 +5197,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         secret_vars = set()
         for n in names:
             for var, ref in (self.cfg["secrets"].get(n) or {}).get("vars", {}).items():
-                if ref.get("field") != "username" and ref.get("secret", True) is not False:
+                if masking.var_is_secret(ref):
                     secret_vars.add(var)
         return [v for k, v in env.items() if k in secret_vars] + list(self.dest_guard.mask_values)
 

@@ -212,6 +212,43 @@ class CliPlanDownload(tdr.BigMixin, tdr.plan_base.PBase):
         self.assertEqual(leftovers(self.tmp), [])
         self.assertNotIn(self.secret, p.stderr + p.stdout)
 
+    def _dl(self, pid, out):
+        return run(self.base, self.cs, ["http", "svc", "GET", self.burl("/b/1000/9"), "-H",
+                                        "Authorization: Bearer {{SVC_TOKEN}}", "-o", out], {"ASB_PLAN": pid})
+
+    def test_plan_ended_at_pickup_exits_7_and_writes_nothing(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(port=self.bport, path_prefix="/b", max_uses=2)]))
+        out = os.path.join(self.tmp, "p.bin")
+        real = self.broker._read_env
+
+        def read_then_revoke(req):              # the plan is revoked while the relay reads the vault
+            env = real(req)
+            self.broker.plans.revoke(pid, "alice")
+            return env
+        with tdr.mock.patch.object(self.broker, "_read_env", read_then_revoke):
+            p = self._dl(pid, out)
+        self.assertEqual(p.returncode, 7, p.stderr)
+        self.assertIn(b"the plan or this client ended", p.stderr)
+        self.assertNotIn(b"connection failed", p.stderr)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(leftovers(self.tmp), [])
+        rid = self.events("http_download_ticket")[-1]["id"]
+        self.assertEqual([e["outcome"] for e in self.events("http_download_finished") if e["id"] == rid],
+                         ["refused"])
+
+    def test_plan_request_no_longer_matching_at_pickup_exits_8(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(port=self.bport, path_prefix="/b", max_uses=2)]))
+        out = os.path.join(self.tmp, "p.bin")
+
+        def no_match(done, r):
+            raise tdr.plans_mod.NoMatch("path")
+        with tdr.mock.patch.object(tdr.plans_mod, "assert_sent_is_matched", no_match):
+            p = self._dl(pid, out)
+        self.assertEqual(p.returncode, 8, p.stderr)
+        self.assertIn(b"no longer matches the plan", p.stderr)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(leftovers(self.tmp), [])
+
 
 # -- a fake broker whose relay cuts inside a chunk -------------------------------------------------------------
 

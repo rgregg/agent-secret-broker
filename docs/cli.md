@@ -242,6 +242,7 @@ for an aborted download, with a fixed message and nothing written:
 | `the response is larger than the broker's download limit` | `downloads.max_bytes` |
 | `the server's connection failed` / `the server stopped sending` | upstream error / 30 s without a byte |
 | `access was revoked while it ran` | the plan, session or client was revoked or closed |
+| `the broker refused the download (access ended or the request no longer matches)` | refused before any body byte in a way no other exit code covers (for example, this client was disabled); an ended plan or session exits 7 and a plan request that no longer matches exits 8 instead |
 | `the server sent a compressed or encoded response the broker cannot check` | `Content-Encoding` other than identity |
 | `the transfer was interrupted` | anything else, including a missing or inconsistent record from the broker |
 

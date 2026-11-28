@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import plan_base  # noqa: E402
 import test_sessions as ts  # noqa: E402
-from secret_broker import downloads  # noqa: E402
+from secret_broker import downloads, plans as plans_mod  # noqa: E402
 
 BLOCK = 65536
 MB = 1024 * 1024
@@ -632,7 +632,7 @@ class Session(MidTransfer, DBase):
         self.assertEqual(out["status"], 410)
         self.assertEqual(out["json"]["code"], "session_expired")
         self.assertEqual(self.big_seen(), [])
-        self.assertEqual(self.outcome(rid, ts.KEY), "upstream_error")
+        self.assertEqual(self.outcome(rid, ts.KEY), "refused")            # a pickup refusal, not a server failure
 
     def test_session_closed_mid_transfer_cuts(self):
         sid = self.open(hosts=[f"127.0.0.1:{self.bport}"])
@@ -809,7 +809,7 @@ class Plans(MidTransfer, BigMixin, plan_base.PBase):
             self.big.st["seen"].clear()
         out = self.held(rid, tk, self.cs, lambda: self.tick(4000))     # only out of time: not a revoke
         self.assertEqual(out["status"], 403)
-        self.assertEqual(self.recorded(rid), "upstream_error")
+        self.assertEqual(self.recorded(rid), "refused")
         self.assertEqual(self.plan(pid).inflight, 0)
 
     def test_plan_ended_just_before_sending_refunds(self):
@@ -824,7 +824,7 @@ class Plans(MidTransfer, BigMixin, plan_base.PBase):
         with mock.patch.object(self.broker, "_read_env", read_then_revoke):
             out = self.fetch(rid, tk, self.cs)
         self.assertEqual((out["status"], out["json"]), (403, {"error": "release failed: plan or client ended"}))
-        self.assertEqual(self.recorded(rid), "upstream_error")      # recorded after the refund and release
+        self.assertEqual(self.recorded(rid), "refused")             # recorded after the refund and release
         self.assertEqual(self.big_seen(), [])
         p = self.plan(pid)
         self.assertEqual((p.inflight, p.uses_total), (0, 0))       # refunded, then released
@@ -836,9 +836,24 @@ class Plans(MidTransfer, BigMixin, plan_base.PBase):
         out = self.fetch(rid, tk, self.cs)
         self.assertEqual(out["status"], 403)
         self.assertEqual(out["json"], {"error": "release failed: plan or client ended"})
-        self.assertEqual(self.outcome(rid, self.cs), "upstream_error")    # recorded after the release
+        self.assertEqual(self.outcome(rid, self.cs), "refused")           # recorded after the release
         self.assertEqual(self.big_seen(), [])
         self.assertEqual(self.plan(pid).inflight, 0)
+
+    def test_a_request_that_no_longer_matches_at_pickup_is_refused(self):
+        pid = self.approve(self.manifest(rules=[self.read_rule(port=self.bport, path_prefix="/b", max_uses=3)]))
+        rid, tk = self.dl(pid, "/b/1000/9")
+
+        def no_match(done, r):
+            raise plans_mod.NoMatch("path")
+        with mock.patch.object(plans_mod, "assert_sent_is_matched", no_match):
+            out = self.fetch(rid, tk, self.cs)
+        self.assertEqual((out["status"], out["json"]),
+                         (403, {"error": "release failed: the request no longer matches the plan"}))
+        self.assertEqual(self.outcome(rid, self.cs), "refused")
+        self.assertEqual(self.big_seen(), [])
+        p = self.plan(pid)
+        self.assertEqual((p.inflight, p.uses_total), (0, 0))
 
 
 if __name__ == "__main__":

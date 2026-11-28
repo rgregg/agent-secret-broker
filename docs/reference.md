@@ -589,11 +589,12 @@ The closed set of outcomes:
 | `complete` | every byte was relayed, with `bytes` exact |
 | `credential_in_response` | the scanner found a credential spelling (or a partial of 8+ bytes at a cut) |
 | `too_large` | over `downloads.max_bytes` (declared, or reached while reading) |
-| `upstream_error` | the upstream read failed, ended early, or the call was refused at pickup |
+| `upstream_error` | the upstream read failed or ended early, or the vault read at pickup failed |
 | `upstream_timeout` | an upstream read took over 30 s |
 | `client_gone` | writing to the client failed or stalled for 30 s |
 | `encoded_response` | `Content-Encoding` other than identity (or an unsupported `Transfer-Encoding`) |
 | `revoked` | the plan, session or client was revoked or closed while it ran (a session ended for refusals counts) |
+| `refused` | refused at pickup or when the upstream answered, before any body byte: the plan, session or client had ended, or the request no longer matched the plan (the 403 and 404/410 answers above) |
 
 **Config.** `"downloads": {"max_bytes": 268435456, "ticket_ttl_s": 60}`, validated at startup naming the field.
 `max_bytes` is 1,048,576 to 4,294,967,296 (default 256 MB); `ticket_ttl_s` is 10 to 600 (default 60). There is no
@@ -601,7 +602,8 @@ The closed set of outcomes:
 
 **Plans and sessions.** The charge happens when the ticket is issued, as for an in-memory call: a plan reserves the
 matched rule's use and its in-flight slot, and a session spends one call. The slot stays held until the relay
-ends (it is released after the outcome is settled, so a client that moves on at once never finds it still taken). A ticket that is never
+ends: the relay releases it first and only then settles the outcome, so a client that moves on at once never finds it
+still taken. A ticket that is never
 redeemed is abandoned at its expiry and gives the plan use and slot, or the session call, back. A download that
 is refused at pickup before anything was sent upstream refunds in the same way. A session download applies the response's
 header and cookie captures and updates the jar before the body is relayed; a `json:` capture would need the body and is

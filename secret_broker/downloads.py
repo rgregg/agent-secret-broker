@@ -24,7 +24,7 @@ RUNNING_CEILING_S = 6 * 3600    # a running download holds its request at most t
 
 # the closed set of outcome labels a finished (or aborted) download is recorded with
 OUTCOMES = frozenset({"complete", "credential_in_response", "too_large", "upstream_error", "upstream_timeout",
-                      "client_gone", "encoded_response", "revoked"})
+                      "client_gone", "encoded_response", "revoked", "refused"})
 
 CHUNK = 65536               # bytes read from the upstream (and at most written to the client) at a time
 READ_TIMEOUT_S = 30         # per read from the upstream, and per write to the client; never the whole transfer

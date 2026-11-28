@@ -8,7 +8,7 @@
 
 use crate::approval::session_die;
 use crate::broker;
-use crate::exit::{die, Die, BROKER, HTTP_ERROR, R, USAGE};
+use crate::exit::{die, Die, BROKER, ENDED, HTTP_ERROR, R, REFUSED, USAGE};
 use asb_client::Client;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
@@ -32,10 +32,31 @@ pub fn outcome_text(label: Option<&str>) -> &'static str {
         Some("upstream_error") => "the server's connection failed",
         Some("upstream_timeout") => "the server stopped sending",
         Some("revoked") => "access was revoked while it ran",
+        Some("refused") => {
+            "the broker refused the download (access ended or the request no longer matches)"
+        }
         Some("encoded_response") => {
             "the server sent a compressed or encoded response the broker cannot check"
         }
         _ => "the transfer was interrupted",
+    }
+}
+
+/// The exit for a JSON error the relay answered before any body byte, in the codes any call uses: a session that
+/// ended or refused (`session_die`), a plan or client that ended at pickup (7), a plan request that no longer
+/// matches (8). Anything else is Ok: the caller says what the broker recorded.
+pub fn pickup_die(r: &Value) -> Result<(), Die> {
+    session_die(r)?;
+    match r.get("error").and_then(Value::as_str) {
+        Some("release failed: plan or client ended") => Err(die(
+            "the plan or this client ended before the download began",
+            ENDED,
+        )),
+        Some("release failed: the request no longer matches the plan") => Err(die(
+            "refused: the request no longer matches the plan",
+            REFUSED,
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -241,7 +262,7 @@ pub fn fetch(client: &Client, id: &str, answer: &Value, mut target: Target) -> R
             let mut raw = Vec::new();
             let _ = reader.take(BUF as u64).read_to_end(&mut raw);
             let r: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-            session_die(&r)?; // a session that ended or refused keeps its own exit code
+            pickup_die(&r)?; // an ended or refused session or plan keeps its own exit code
             eprintln!(
                 "asb: {}",
                 broker::error_text(&r, &format!("broker returned {code}"))
@@ -356,9 +377,37 @@ mod tests {
             outcome_text(Some("encoded_response")),
             "the server sent a compressed or encoded response the broker cannot check"
         );
+        assert_eq!(
+            outcome_text(Some("refused")),
+            "the broker refused the download (access ended or the request no longer matches)"
+        );
         for other in [Some("client_gone"), Some("\x1b[31mnew"), None] {
             assert_eq!(outcome_text(other), "the transfer was interrupted");
         }
+    }
+
+    #[test]
+    fn a_pickup_refusal_keeps_the_exit_code_of_any_call() {
+        let code = |v: Value| pickup_die(&v).err().map(|d| d.0);
+        assert_eq!(
+            code(json!({"error": "release failed: plan or client ended"})),
+            Some(ENDED)
+        );
+        assert_eq!(
+            code(json!({"error": "release failed: the request no longer matches the plan"})),
+            Some(REFUSED)
+        );
+        assert_eq!(
+            code(json!({"error": "session ended", "code": "session_expired"})),
+            Some(ENDED)
+        );
+        assert_eq!(
+            code(json!({"error": "x", "code": "session_refused"})),
+            Some(REFUSED)
+        );
+        assert_eq!(code(json!({"error": "release failed: vault"})), None);
+        assert_eq!(code(json!({"error": "this client was revoked"})), None);
+        assert_eq!(code(Value::Null), None);
     }
 
     #[test]
