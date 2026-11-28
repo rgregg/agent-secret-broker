@@ -27,9 +27,11 @@ import base64
 import bisect
 import codecs
 import html
+import io
 import json
 import re
 import threading
+from array import array
 from collections import OrderedDict
 import urllib.parse
 
@@ -177,8 +179,11 @@ class Masker:
     Nothing is leftmost-first, so overlapping or nested forms can never leave a fragment behind.
 
     Bounded work: at most MAX_VALUES values, MAX_FORMS forms and MAX_TOTAL_CHARS summed form length per
-    response, and at most MAX_SPANS spans per text. Beyond any of them the response is WITHHELD whole
-    (`over_budget`); forms are never dropped. Construction never raises: an empty list is a masker that
+    response, and at most MAX_SPANS spans per pass over a text. The limits apply per pass, not per response: a
+    text is swept as received and, when it holds `%` escapes, again percent-decoded, and a WebSocket text frame is
+    swept once to decide what to hold back and once more to mask it, so one text can take up to four sweeps, each
+    within these limits. Beyond any of them the response is WITHHELD whole (`over_budget`); forms are never
+    dropped. Construction never raises: an empty list is a masker that
     matches nothing, and a failure while building the forms is an over-budget masker."""
 
     _is_lc = False
@@ -278,7 +283,7 @@ class Masker:
         """Mask every form, in any case, then (when the text has `%` escapes) once more percent-decoded."""
         t = self._mask_plain(text)
         if t and t != MARK and "%" in t:                      # a partly percent-encoded spelling
-            d = urllib.parse.unquote(t)
+            d = unquote(t)
             if d != t:
                 d2 = self._mask_plain(d)
                 if d2 != d:
@@ -432,11 +437,17 @@ class Masker:
         # A secret that starts inside the window and is still unfinished at the end of the text: the MARK would
         # hide its start from the hold logic, so mask it through to the end (the guard masks its continuation).
         st = n - self.tail_prefix_len_ci(text, 1)
-        if "%" in text:
-            tb = text.encode("utf-8", "surrogatepass")
-            b = tail_prefix_start(self._bforms, tb)
+        # A trailing MIN_LEN+ prefix, however percent-encoded and cut inside an escape, lies within the last
+        # `_partial_window()` bytes, so only that many characters (at least as many bytes) are walked.
+        seg = text[-self._partial_window():]
+        if "%" in seg:
+            sb = seg.encode("utf-8", "surrogatepass")
+            b = tail_prefix_start(self._bforms, sb)
             if b is not None:
-                st = min(st, len(tb[:b].decode("utf-8", "ignore")))
+                before = text[:n - len(seg)]      # counted as the whole-text walk counts it (lone surrogates dropped)
+                if not before.isascii():
+                    before = before.encode("utf-8", "surrogatepass").decode("utf-8", "ignore")
+                st = min(st, len(before) + len(sb[:b].decode("utf-8", "ignore")))
         if st < min(n, w):
             marks = marks + [(st, n)]
         return _render(text, n, marks + [(0, min(n, w))])
@@ -476,54 +487,126 @@ def _render(text, c, marks):
     return "".join(out)
 
 
-_ESC_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_ESC_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})++")     # possessive: a plain `+` keeps a backtrack entry per escape
+# Stretches of well-formed UTF-8 of one sequence length (exactly what the decoder accepts), by that length: from a
+# clean decoder each of their characters comes from its own bytes, so a stretch maps back at a fixed stride.
+_UTF8_RUNS = (
+    (1, re.compile(rb"[\x00-\x7f]++")),
+    (2, re.compile(rb"(?:[\xc2-\xdf][\x80-\xbf])++")),
+    (3, re.compile(rb"(?:\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf])++")),
+    (4, re.compile(rb"(?:\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})++")),
+    (1, re.compile(rb"[\x80-\xc1\xf5-\xff]++")),     # bytes that never start a sequence: one U+FFFD each, at once
+)
+
+
+def _decode_run(m):
+    return bytes.fromhex(m.group().replace("%", "")).decode("utf-8", "replace")
+
+
+def unquote(text):
+    """`urllib.parse.unquote(text)`, in memory a small multiple of the text (the stdlib splits the text into one
+    object per escape): each maximal run of `%XX` escapes is decoded as UTF-8 with replacement and everything else
+    is kept, written to one buffer. A literal character never continues a UTF-8 sequence, so this equals decoding
+    each ASCII chunk whole, as the stdlib does (a test pins the equality)."""
+    if "%" not in text:
+        return text
+    out, pos = io.StringIO(), 0
+    for m in _ESC_RUN.finditer(text):
+        out.write(text[pos:m.start()])
+        out.write(_decode_run(m))
+        pos = m.end()
+    out.write(text[pos:])
+    return out.getvalue()
 
 
 def _unquote_map(text):
-    """(urllib.parse.unquote(text), origin) where origin(i) is the (start, end) range of `text` that decoded
-    character i came from. None when the mapping does not reproduce `unquote` exactly (the caller fails closed)."""
-    segs = []            # (decoded start, original start, per-char ranges or None for a 1:1 run, length)
-    out, d, pos = [], 0, 0
+    """(unquote(text), origin) where origin(i) is the (start, end) range of `text` that decoded character i came
+    from, exactly as a byte-by-byte UTF-8 decoder walk assigns them (the characters one decoder step emits share
+    the range from the first byte it had not yet accounted for to the escape that completed them). None when the
+    walk does not account for every decoded character (the caller fails closed).
 
-    def literal(a, b):
-        nonlocal d
-        if b > a:
-            segs.append((d, a, None, b - a))
-            out.append(text[a:b])
-            d += b - a
+    The map is compact: segments at a fixed stride (a literal run at 1; escapes decoding to well-formed UTF-8 at
+    3 per byte of the sequence length, which also absorbs a run of single replacement characters) and, for a
+    decoder step that emitted several characters, one shared range; three int arrays, with `origin`
+    bisecting them, so only the indices asked for (span endpoints) are ever computed; the decoded text is written
+    to one buffer, never held as a list of pieces."""
+    tc = "i" if len(text) < 2 ** 31 else "q"
+    seg_d, seg_a, seg_s = array(tc), array(tc), array(tc)
+    # a segment from decoded index D: S > 0 maps D + k to (A + S*k, A + S*k + S); S < 0 maps each of its
+    # characters to (A, A - S)
+    out, d, pos = io.StringIO(), 0, 0
+
+    def add(dd, a, stride):
+        if seg_d and stride > 0 and seg_s[-1] == stride and a == seg_a[-1] + stride * (dd - seg_d[-1]):
+            return              # the previous segment already maps it
+        seg_d.append(dd)
+        seg_a.append(a)
+        seg_s.append(stride)
 
     for m in _ESC_RUN.finditer(text):
-        literal(pos, m.start())
-        dec = codecs.getincrementaldecoder("utf-8")("replace")
-        chars, ranges, start = [], [], None
-        for i in range(m.start(), m.end(), 3):
+        if m.start() > pos:
+            add(d, pos, 1)
+            out.write(text[pos:m.start()])
+            d += m.start() - pos
+        run_bytes = bytes.fromhex(m.group().replace("%", ""))     # unquote_to_bytes of an all-escape run
+        if run_bytes.isascii():     # the common case: one character per escape
+            add(d, m.start(), 3)
+            out.write(run_bytes.decode("ascii"))
+            d += len(run_bytes)
+            pos = m.end()
+            continue
+        chars = run_bytes.decode("utf-8", "replace")
+        dec = None                  # made only when a byte needs the decoder walked step by step
+        o0, n, j, start, got_n = m.start(), len(run_bytes), 0, None, 0
+        while j < n:
+            if start is None and (dec is None or not dec.buffer):
+                k = 0
+                for width, rx in _UTF8_RUNS:
+                    r = rx.match(run_bytes, j)
+                    if r:
+                        k = r.end()
+                        add(d + got_n, o0 + 3 * j, 3 * width)
+                        got_n += (k - j) // width
+                        j = k
+                        break
+                if k:
+                    continue
+            i = o0 + 3 * j
             if start is None:
                 start = i
-            got = dec.decode(bytes((int(text[i + 1:i + 3], 16),)))
-            for ch in got:
-                chars.append(ch)
-                ranges.append((start, i + 3))
+            if dec is None:
+                dec = codecs.getincrementaldecoder("utf-8")("replace")
+            got = len(dec.decode(run_bytes[j:j + 1]))
+            if got == 1:
+                add(d + got_n, start, i + 3 - start)
+            elif got:
+                add(d + got_n, start, start - i - 3)
             if got:
+                got_n += got
                 start = None
-        for ch in dec.decode(b"", final=True):
-            chars.append(ch)
-            ranges.append((start if start is not None else m.end() - 3, m.end()))
-        segs.append((d, m.start(), ranges, len(chars)))
-        out.append("".join(chars))
-        d += len(chars)
+            j += 1
+        got = len(dec.decode(b"", final=True)) if dec is not None else 0
+        if got:
+            a = start if start is not None else m.end() - 3
+            add(d + got_n, a, (m.end() - a) * (1 if got == 1 else -1))
+            got_n += got
+        if got_n != len(chars):
+            return None
+        out.write(chars)
+        d += got_n
         pos = m.end()
-    literal(pos, len(text))
-    dec_text = "".join(out)
-    if dec_text != urllib.parse.unquote(text):
-        return None
-    starts = [s[0] for s in segs]
+    if len(text) > pos:
+        add(d, pos, 1)
+        out.write(text[pos:])
+    dec_text = out.getvalue()
 
     def origin(i):
-        j = bisect.bisect_right(starts, i) - 1
-        d0, o0, ranges, _ = segs[j]
-        if ranges is None:
-            return (o0 + i - d0, o0 + i - d0 + 1)
-        return ranges[i - d0]
+        j = bisect.bisect_right(seg_d, i) - 1
+        stride = seg_s[j]
+        if stride < 0:
+            return (seg_a[j], seg_a[j] - stride)
+        a = seg_a[j] + stride * (i - seg_d[j])
+        return (a, a + stride)
 
     return dec_text, origin
 
@@ -629,7 +712,7 @@ def _dec_map(buf):
     """(urllib.parse.unquote_to_bytes(buf), starts, ends): starts[j]/ends[j] bound the bytes of `buf` that decoded
     byte j came from (one byte, or a three-byte escape). None when the walk does not reproduce unquote_to_bytes
     (the caller fails closed)."""
-    out, starts, ends, i, n = bytearray(), [], [], 0, len(buf)
+    out, starts, ends, i, n = bytearray(), array("q"), array("q"), 0, len(buf)
     while i < n:
         if buf[i] == 0x25 and i + 2 < n and buf[i + 1] in _HEX and buf[i + 2] in _HEX:
             out.append(int(buf[i + 1:i + 3], 16))
@@ -828,6 +911,15 @@ def response_body(masker, raw, cut, limit):
     if binary_hit(masker, raw, cut):
         raise CredentialInBody()
     return {"body_b64": base64.b64encode(kept).decode("ascii"), "truncated": more, "body_bytes": len(kept)}
+
+
+def var_is_secret(ref):
+    """Whether a credential variable's value is masked in responses: every variable except a username field and
+    one marked `"secret": false`. One rule for the broker's masking and the credential editor's widening check.
+    A malformed reference (not an object) counts as secret: fail closed."""
+    if not isinstance(ref, dict):
+        return True
+    return ref.get("field") != "username" and ref.get("secret", True) is not False
 
 
 def get_masker(values):
