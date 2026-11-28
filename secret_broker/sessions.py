@@ -394,6 +394,7 @@ class Session:
         self.dead = False
         self.end_reason = None
         self.free_refusals = 0          # refusals after the vault read that cost the caller nothing
+        self.stop_requested = False     # a human revoke or owner close after it ended (a running download stops)
 
     def in_scope(self, scheme, host, port):
         """Host and port allowed by the manifest. `port` is the effective port of the call."""
@@ -1060,6 +1061,7 @@ class SessionsMixin:
         self._sess = {}                                # sha256(id) -> Session
         self._sess_tomb = OrderedDict()                # sha256(id) -> {"cid", "reason", "t"}
         self._sess_lock = threading.Lock()
+        self._sess_downloads = {}                      # id(Session) -> (Session, count): sessions a relay is using
         self._refusal_log = OrderedDict()              # session pid (or "c:<client>") -> {"t", "n", "suppressed"}
         self._refusal_lock = threading.Lock()
         self._sweep_err_at = None
@@ -1561,6 +1563,32 @@ class SessionsMixin:
             _alive(s, self.sessions_clock)
         return s
 
+    def download_started(self, s):
+        """A relay is using session `s`: a revoke or close finds it even after it ended (its deadline passed)."""
+        with self._sess_lock:
+            _, n = self._sess_downloads.get(id(s), (s, 0))
+            self._sess_downloads[id(s)] = (s, n + 1)
+
+    def download_done(self, s):
+        with self._sess_lock:
+            _, n = self._sess_downloads.get(id(s), (s, 1))
+            if n <= 1:
+                self._sess_downloads.pop(id(s), None)
+            else:
+                self._sess_downloads[id(s)] = (s, n - 1)
+
+    def _stop_downloads_locked(self, match):
+        """Mark every session a relay is using that `match`es as stopped (call with _sess_lock held)."""
+        for s, _ in self._sess_downloads.values():
+            if match(s):
+                s.stop_requested = True
+
+    @staticmethod
+    def download_stopped(s):
+        """True when a running download of session `s` must stop: revoked or closed (even after its deadline
+        passed) or ended by the broker for too many refusals. A deadline alone never stops it."""
+        return s.stop_requested or (s.dead and s.end_reason in ("revoked", "closed", "ended"))
+
     def refund_download_call(self, sid):
         """Give back the call a session download ticket was charged when nothing was sent for it (the ticket was
         never redeemed, or the relay stopped before sending). Nothing for an ended session or an unknown id."""
@@ -1578,7 +1606,9 @@ class SessionsMixin:
         cid, now = client["id"], self.sessions_clock()
         with self._sess_lock:
             s, state = self._sess_lookup(sid, cid, now)
-            if s is None:
+            if s is None:       # ended already: a download it started still stops
+                if isinstance(sid, str):
+                    self._stop_downloads_locked(lambda x: x.cid == cid and hmac.compare_digest(x.id.encode(), sid.encode()))
                 return state
             self._sess_end_locked(s, "closed", now)
         return "done"
@@ -1605,7 +1635,8 @@ class SessionsMixin:
         now = self.sessions_clock()
         with self._sess_lock:
             s = next((x for x in self._sess.values() if x.pid == pid), None)
-            if s is None:
+            if s is None:       # ended already (its deadline passed): a download it started still stops
+                self._stop_downloads_locked(lambda x: x.pid == pid)
                 return False
             self._sess_end_locked(s, "revoked", now, actor=actor, peer=peer, client_ip=client_ip)
         return True

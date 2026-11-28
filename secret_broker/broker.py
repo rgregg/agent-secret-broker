@@ -5042,7 +5042,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return True
             if m is not None and self.plans.stopped(m.plan_id):
                 return True
-            return sess is not None and sess.dead and sess.end_reason in ("revoked", "closed")
+            return sess is not None and self.download_stopped(sess)
 
         def failed(e):
             cat = errclass.classify(e)
@@ -5059,6 +5059,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     sess = self.download_session(stored["session"], req.client["id"])
                 except sessions_mod.SessionError as e:
                     return fail(e.http, {"error": str(e), "code": e.code})
+                self.download_started(sess)
             if m is not None:
                 if self.plans.time_left(m.plan_id) is None:
                     return fail(403, {"error": planflow._RELEASE_TEXT["ended"]})
@@ -5108,6 +5109,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             status, msg = (resp.code if isinstance(resp, urllib.error.HTTPError) else resp.status), resp.headers
             self.audit("http_download_started", req, upstream_status=status,
                        content_length=downloads_mod.content_length(msg))
+            # Re-check after the upstream answered (planflow's rule): a revoked client, or a plan revoked, closed or
+            # out of time meanwhile, gets no response. Once a body byte is sent only a revoke or close stops it.
+            if not self.clients.is_active(cid) or (m is not None and self.plans.stopped(m.plan_id)):
+                return fail(403, {"error": ended_text()}, "revoked")
+            if m is not None and self.plans.time_left(m.plan_id) is None:
+                return fail(403, {"error": ended_text()})
             if finish is not None:          # the jar and the captures, from the headers, before any body byte
                 try:            # a session that ended while the upstream answered gets no response (in-memory rule)
                     masker, out_headers, _ = finish(msg, None, recheck=True)
@@ -5132,6 +5139,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     resp.close()            # the upstream connection ends with the relay, whatever the outcome
                 except Exception:  # noqa: BLE001
                     pass
+            if sess is not None:
+                self.download_done(sess)
             if not sent and kind == "session" and not state["sent"]:
                 # it never left the broker: not charged, but metered and audited (as the in-memory session call)
                 self.refund_download_call(stored["session"])

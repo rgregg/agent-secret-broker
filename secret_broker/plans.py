@@ -1082,6 +1082,7 @@ class Plan:
         self.uses_by_rule = [0] * len(self.rules)
         self.recent = deque()
         self.inflight = 0
+        self.stop_requested = False     # revoked or closed after it ended: a running download stops
         self.tickets = set()
         self.item_sigs = {}
         self.names = sorted({r["secret"] for r in self.rules})
@@ -1312,11 +1313,11 @@ class PlanStore:
         return ok
 
     def stopped(self, pid):
-        """True when the plan was revoked (by a human, or with its client) or closed by its owner. A plan that ran
-        out of time is not stopped: a download it started may finish."""
+        """True when the plan was revoked (by a human, or with its client) or closed by its owner, also after it
+        ended or was exhausted. A plan that only ran out of time is not stopped: a download it started may finish."""
         with self._lock:
             p = self._plans.get(pid)
-            return p is not None and p.state in ("revoked", "closed")
+            return p is not None and (p.state in ("revoked", "closed") or p.stop_requested)
 
     def time_left(self, pid):
         """Seconds the plan may still send, or None when it may not (not active/exhausted, or past its deadline
@@ -1520,6 +1521,7 @@ class PlanStore:
                 return None
             self._tick_locked(p, ev)
             if p.state != "active":
+                p.stop_requested = True     # ended already: a download it started still stops
                 done = None
             else:
                 p.state, p.ended_at = "closed", self.now()
@@ -1537,6 +1539,7 @@ class PlanStore:
                 return False
             self._tick_locked(p, ev)
             ok = p.state == "active"
+            p.stop_requested = True         # also when it ended already: a download it started still stops
             if ok:
                 left = self._left_locked(p)
                 p.state, p.ended_at = "revoked", self.now()

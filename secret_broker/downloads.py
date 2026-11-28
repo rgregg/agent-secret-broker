@@ -284,11 +284,21 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
     declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else None
     total = 0
     checked = time.monotonic()
+
+    def stopped(t_read):
+        """Ask `alive` when LIVENESS_S passed since the last ask, or always when the read that just returned
+        blocked longer than that (a revoke during the read must not let its bytes out)."""
+        nonlocal checked
+        now = time.monotonic()
+        if alive is None or (now - checked < LIVENESS_S and now - t_read <= LIVENESS_S):
+            return False
+        checked = now
+        return not alive()
+
     while True:
-        if alive is not None and time.monotonic() - checked >= LIVENESS_S:
-            checked = time.monotonic()
-            if not alive():
-                return "revoked", sent
+        if stopped(time.monotonic()):
+            return "revoked", sent
+        t_read = time.monotonic()
         try:
             data = read(min(CHUNK, max_bytes + 1 - total))
         except (socket.timeout, TimeoutError):
@@ -296,6 +306,8 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
         except (OSError, http.client.HTTPException, ValueError):
             return "upstream_error", sent
         if not data:
+            if stopped(t_read):
+                return "revoked", sent
             break
         total += len(data)
         if total > max_bytes:
@@ -303,6 +315,8 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
         out = scanner.feed(data)
         if out is None:
             return "credential_in_response", sent
+        if stopped(t_read):                 # after the read and before any of its bytes are written
+            return "revoked", sent
         if out:
             try:
                 chunk(out)
