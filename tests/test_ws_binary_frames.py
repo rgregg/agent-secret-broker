@@ -255,6 +255,58 @@ class CrossFrame(unittest.TestCase):
         y = Session()
         self.assertEqual(y.text(SEC[5:] + " tail")[0]["data"], masking.MARK)
 
+    def test_a_head_hit_never_cuts_a_later_whole_secret_at_the_window(self):
+        w = Session().s.guard.window
+        for first in (10, 7):
+            for start in range(w - len(SEC) - 2, w + 3):          # the second occurrence straddles the window end
+                x = Session()
+                x.binary(b"\xff" + SEC[:first].encode())
+                rest = SEC[first:]
+                x.text(rest + "." * (start - len(rest)) + SEC + " tail")
+                self.assertLessEqual(longest_piece(x.delivered()), 7, (first, start))
+
+    def test_after_a_head_hit_the_hold_matches_the_buffer(self):
+        x = Session()
+        x.binary(b"\xff" + SEC[:10].encode())
+        got = [e["data"] for e in x.text(SEC[10:] + "." * 500 + " then " + SEC[:6])]
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith(masking.MARK) and got[0].endswith(". then "), got)
+        self.assertEqual(x.s.hold, SEC[:6])
+        self.assertTrue(x.s.guard.buf.endswith(SEC[:6].encode()))
+        self.assertEqual([e["data"] for e in x.text(SEC[6:] + " end")], ["*** end"])
+
+    def test_a_percent_escaped_prefix_at_a_text_end_is_held(self):
+        pct = "".join("%%%02X" % c for c in SEC.encode())
+        for cut in (27, 28, 29, 30, 31, 50):                       # 9+ decoded bytes, some ending inside an escape
+            x = Session()
+            self.assertEqual([e["data"] for e in x.text("a " + pct[:cut])], ["a "], cut)
+            self.assertEqual([e["data"] for e in x.text(pct[cut:] + " b")], ["*** b"], cut)
+            y = Session()                                           # then a binary frame: flushed as MARK
+            y.text("a " + pct[:cut])
+            got = y.binary(SEC.encode()[10:] + b"\xff")
+            self.assertEqual(got[0]["data"], masking.MARK, cut)
+            z = Session()                                           # and at the end of the connection
+            z.text("a " + pct[:cut])
+            self.assertEqual(z.s.hold, pct[:cut])
+        x = Session()                                               # 7 decoded bytes: under the rule
+        self.assertEqual([e["data"] for e in x.text("a " + pct[:21])], ["a " + pct[:21]])
+
+    def test_a_held_percent_secret_completed_one_escape_digit_later_is_masked_whole(self):
+        pct = "".join("%%%02x" % c for c in SEC.encode())
+        x = Session()
+        for piece in (pct[:20], pct[20:40], pct[40:-3], pct[-3:-2], pct[-2:], " end"):
+            x.text(piece)
+        dec = __import__("urllib.parse").parse.unquote_to_bytes(x.delivered())
+        self.assertLessEqual(longest_piece(dec), 7)
+        self.assertTrue(dec.endswith(b" end"))
+        sec = "rl9tGMp6kHXVMFM2YsFMyatW"                # found by fuzzing: the hold kept only a literal "7"
+        x = Session([sec])
+        for piece in ("]{|!.]{<{][%72%6c%39%74%47%4d%70%36", "%6b%4", "8", "%58%5", "6%4d", "%46%4d%32%59%",
+                      "73", "%46%4", "d%", "79%61%74", "%", "57", "]", "!>::"):
+            x.text(piece)
+        dec = __import__("urllib.parse").parse.unquote_to_bytes(x.delivered())
+        self.assertLessEqual(longest_piece(dec, sec), 7)
+
     def test_ordinary_binary_traffic_is_never_withheld(self):
         rnd = random.Random(7)
         x = Session()

@@ -607,6 +607,18 @@ class WsSession(S.Session):
                 pass
         return self._mask_one(text)
 
+    def _pct_tail_len(self, text):
+        """Characters at the end of `text` that are a percent-escaped (decoded) MIN_LEN+ prefix of a form, possibly
+        ending inside an escape (`%`, `%X`): held back like a literal prefix (0 when there is none)."""
+        seg = text[-self.masker._partial_window():]
+        if "%" not in seg:
+            return 0
+        sb = seg.encode("utf-8", "surrogatepass")
+        st = masking.tail_prefix_start(self.masker._bforms, sb)
+        if st is None:
+            return 0
+        return len(seg) - len(sb[:st].decode("utf-8", "ignore"))      # rounded out to a whole character
+
     def stream_mask(self, text):
         """Mask a message in the context of the ones before it, or None when all of it is held back. A server can
         split a secret across messages, so the end of the text that could still become the start of a secret (a
@@ -626,9 +638,10 @@ class WsSession(S.Session):
                 self.hold = ""
                 return self._mask_message(raw)
         # only what follows the last complete secret can be the start of another
-        spans = self.masker._spans(raw, ci=True) or []
+        spans = self.masker._text_marks(raw) or []        # percent-decoded ones too: never cut through one
         start = max((en for _, en in spans), default=0)
         k = self.masker.tail_prefix_len_ci(raw[start:], 1)
+        k = max(k, self._pct_tail_len(raw[start:]))
         self.hold = raw[len(raw) - k:] if k else ""
         emit = raw[:len(raw) - k] if k else raw
         if k and not emit:
@@ -647,9 +660,11 @@ class WsSession(S.Session):
         if msg[0] == "text":
             text = msg[1]
             data = text.encode("utf-8", "surrogatepass")
-            if g.text_head_hit(data, len(self.hold.encode("utf-8", "surrogatepass"))):
+            hb = self.hold.encode("utf-8", "surrogatepass")
+            held = len(hb) if hb and g.buf.endswith(hb) else 0  # the hold as the buffer's tail (else none: fail closed)
+            if g.text_head_hit(data, held):
                 self.hold = ""                    # part of the same secret: masked with the head
-                text = masking.MARK + text[g.window:]
+                text = self.masker.mask_head_window(text, g.window)
             g.push(data)
             text = self.stream_mask(text)
             if text is None:

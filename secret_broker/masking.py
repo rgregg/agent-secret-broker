@@ -381,19 +381,9 @@ class Masker:
         more = len(raw) > cut
         # characters wholly inside raw[:cut] (an incomplete trailing sequence is held back, not replaced)
         c = len(codecs.getincrementaldecoder("utf-8")("replace").decode(raw[:cut])) if more else len(text)
-        marks = self._spans(text, ci=True)
+        marks = self._text_marks(text)
         if marks is None:
             return WITHHELD
-        if "%" in text:
-            mapped = _unquote_map(text)
-            if mapped is None:
-                return WITHHELD                      # the decoded text could not be mapped back: fail closed
-            dec, origin = mapped
-            if dec != text:
-                ds = self._spans(dec, ci=True)
-                if ds is None:
-                    return WITHHELD
-                marks = marks + [(origin(st)[0], origin(en - 1)[1]) for st, en in ds]
         w = self._partial_window()                  # bytes; as characters it covers at least that many bytes
         k = self._head_len(text)
         if k:
@@ -407,6 +397,36 @@ class Masker:
             if ends_in_form_dec(self._bforms, raw[:cut][-w:].lower()):
                 marks.append((max(0, c - w), c))
         return _render(text, c, marks)
+
+    def _text_marks(self, text):
+        """(start, end) character ranges of every form in `text`, in any case, as is and percent-decoded (decoded
+        spans mapped back to the escapes they came from); None when over the span budget or when the decoded text
+        cannot be mapped back (the caller fails closed)."""
+        marks = self._spans(text, ci=True)
+        if marks is None:
+            return None
+        if "%" in text:
+            mapped = _unquote_map(text)
+            if mapped is None:
+                return None
+            dec, origin = mapped
+            if dec != text:
+                ds = self._spans(dec, ci=True)
+                if ds is None:
+                    return None
+                marks = marks + [(origin(st)[0], origin(en - 1)[1]) for st, en in ds]
+        return marks
+
+    def mask_head_window(self, text, w):
+        """`text` with its first `w` characters masked, decided as `body` decides: the forms are found on the text
+        as received and merged with the window, so a form that overlaps the window is masked whole (never cut so
+        that only its end is left). MARK when over budget or the text cannot be mapped."""
+        if self.over_budget:
+            return MARK
+        marks = self._text_marks(text)
+        if marks is None:
+            return MARK
+        return _render(text, len(text), marks + [(0, min(len(text), w))])
 
     def _partial_window(self):
         """Bytes that can hold a form's partial, however it is percent-encoded (3 bytes per byte, plus an escape
@@ -652,18 +672,9 @@ def stream_spans(forms, buf, tail=True, lead=False):
                     return whole, len(buf)
                 i = seq.find(f, i + 1)
     if tail:
-        cands = [low]
-        m = _OPEN_ESCAPE.search(low)
-        if m:
-            cands.append(low[:m.start()])
-        for c in cands:
-            vs = _views(c, 0)
-            if vs is None:
-                return whole, len(buf)
-            for seq, s, _ in vs:
-                k = _prefix_len(forms, seq)
-                if k:
-                    spans.append((s(len(seq) - k), len(buf)))
+        st = tail_prefix_start(forms, low)
+        if st is not None:
+            spans.append((st, len(buf)))
     lead_end = 0
     if lead:
         cands = [(low, 0)]
@@ -680,6 +691,29 @@ def stream_spans(forms, buf, tail=True, lead=False):
                 if k:
                     lead_end = max(lead_end, e(k))
     return spans, lead_end
+
+
+def tail_prefix_start(forms, buf):
+    """Index into `buf` (bytes) where the earliest trailing MIN_LEN+ proper prefix of any (lowercase) form begins,
+    ASCII case-insensitively, as is or percent-decoded (mapped back to the escapes it came from), also with a
+    trailing `%`/`%X` (an escape cut in two) left out, as `ends_in_form_dec` reads it; None when there is none,
+    0 when the decoding cannot be mapped back (all of it)."""
+    low = buf.lower()
+    cands = [low]
+    m = _OPEN_ESCAPE.search(low)
+    if m:
+        cands.append(low[:m.start()])
+    best = None
+    for c in cands:
+        vs = _views(c, 0)
+        if vs is None:
+            return 0
+        for seq, s, _ in vs:
+            k = _prefix_len(forms, seq)
+            if k:
+                st = s(len(seq) - k)
+                best = st if best is None else min(best, st)
+    return best
 
 
 def _prefix_len(forms, seq):
@@ -710,8 +744,10 @@ class FrameGuard:
     of frames, of either type, is seen whole. A frame is judged on buffer + frame; only a hit that reaches into the
     new frame counts (one lying wholly in earlier bytes was dealt with when they arrived):
     * `binary_withheld`: a whole form, a trailing MIN_LEN+ prefix of one, or (at the start of the stream) a leading
-      MIN_LEN+ suffix of one, as is or percent-decoded, reaching into the frame. So at most MIN_LEN - 1 bytes of a
-      secret reach the agent before the frames carrying the rest are withheld.
+      MIN_LEN+ suffix of one, as is or percent-decoded, reaching into the frame. So of one occurrence of a form sent
+      without other bytes inside it, however it is split over frames of either type, at most its first MIN_LEN - 1
+      bytes (decoded, for a percent-encoded one) reach the agent; the frames carrying the rest are withheld or
+      masked. Pieces of a secret separated by other bytes are not an occurrence and are not matched.
     * `text_head_hit`: the same, for a span that began before this frame (and before the text still held back,
       which the text masker handles itself) and runs into it; the caller masks the head window.
     `push` records every frame's bytes, withheld ones included (they are still upstream bytes for matching). The
