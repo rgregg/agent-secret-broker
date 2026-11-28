@@ -369,7 +369,7 @@ class PlansMixin:
                  uses_left_rule=m.uses_left_rule, uses_left_plan=m.uses_left_plan, left_s=m.left_s,
                  **self._client_fields(req.client))           # audited only once the call is cleared to go out
         t0 = time.time()
-        out = _exchange_frozen(done, list(env.values()), self._tls_policy(req.names),
+        out = _exchange_frozen(done, self.secret_values(req.names, env), self._tls_policy(req.names),
                                timeout=max(1, min(30, math.ceil(left))), guard=self.dest_guard,
                                entries=self._dest_entries(req.names))
         over = out.pop("_over_budget", False)

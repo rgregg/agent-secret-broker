@@ -953,7 +953,7 @@ class WsMixin:
                 sid = secrets.token_urlsafe(24)
             s = WsSession(sid, sid[:8], req.client, name, hostport(host, port), ttl, caps, now, who.get("approver"),
                           lambda: self.sessions_clock(), conn,
-                          list(env.values()) + list(self.dest_guard.mask_values), wsc["deny_send"])
+                          self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
             self._sess[self._skey(sid)] = s
         s.start()

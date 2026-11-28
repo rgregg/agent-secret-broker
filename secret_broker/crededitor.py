@@ -270,6 +270,11 @@ def _agent_rank(meta):
     return SSH_AGENT_ORDER.index(v) if v in SSH_AGENT_ORDER else len(SSH_AGENT_ORDER) - 1     # unknown counts as open
 
 
+def _secret_vars(meta):
+    return {v for v, ref in (meta.get("vars") or {}).items()
+            if isinstance(ref, dict) and ref.get("field") != "username" and ref.get("secret", True) is not False}
+
+
 def widened(old, new):
     """Closed labels for each way `new` lets the credential do more, or be checked less, than `old`.
     Narrowing (removing a host, adding verification) returns nothing. The save needs a tick for any label."""
@@ -290,6 +295,8 @@ def widened(old, new):
         out.append("ssh_agent_widened")
     if [r for r in new.get("auto_rules") or [] if r not in (old.get("auto_rules") or [])]:
         out.append("auto_rules_added")      # a rule that is new or changed: it releases requests with no approval
+    if (_secret_vars(old) - _secret_vars(new)) & set(new.get("vars") or {}):
+        out.append("secret_cleared")        # a value that was masked in every response now may appear in one
     if new.get("ws") is not None:           # any change to how a session signs in or what it may send
         if old.get("ws") is None:
             out.append("ws_enabled")
@@ -307,6 +314,7 @@ WIDEN_TEXT = {
     "plans_enabled": "allows plans for this credential",
     "ssh_agent_widened": "opens the agent-signing path (asb ssh-agent) further for this key",
     "auto_rules_added": "adds or changes an auto-approve rule (matching requests are released with no approval)",
+    "secret_cleared": "stops masking a variable's value in responses (it is no longer treated as secret)",
     "ws_enabled": "allows WebSocket sessions (the broker signs in; the agent may then send any message not blocked)",
     "ws_changed": "changes how WebSocket sessions sign in or which messages they may send",
 }
@@ -748,7 +756,10 @@ def _where(ref):
     e = html.escape
     f = ref.get("field") or "auto"
     out = "the item's own value" if f == "auto" else f"field <code>{e(f)}</code>"
-    return out + (f", key <code>{e(ref['key'])}</code>" if ref.get("key") else "")
+    out += f", key <code>{e(ref['key'])}</code>" if ref.get("key") else ""
+    if f == "username" or ref.get("secret") is False:
+        out += " &middot; not secret (shown in clear in responses)"
+    return out
 
 
 def value_box(v, shown=None, *, form):

@@ -653,7 +653,7 @@ def _read_bounded(resp, sess, clock, t0, limit=READ_LIMIT):
     return b"".join(chunks)
 
 
-def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state):
+def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state, secret_env_values=None):
     """Perform one session call. `spec` is the full call (the broker keeps no copy of the body after this),
     `env` the credential values, spec["capture_expr"] the parsed capture expressions, `clock` the session
     clock. Returns (out, info): out is {"status", "headers", "body"} with Set-Cookie removed and every
@@ -663,6 +663,8 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state):
     charged whatever happens, so no outcome that depends on a secret's content is free. The session is
     re-checked after the upstream answers: a response that arrives after a revoke, close or the deadline
     is discarded and the fixed error raised."""
+    if secret_env_values is None:
+        secret_env_values = list(env.values())
     with sess.lock:
         _alive(sess, clock)
         values = {**env, **{"session." + k: v for k, v in sess.captures.items()}}
@@ -721,7 +723,7 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state):
         timeout = min(CALL_TIMEOUT_S, max(0.1, sess.expires - clock()))
     r = urllib.request.Request(url, data=data, method=method, headers=headers)
     t0 = time.monotonic()
-    margin = masking.get_masker(list(env.values()) + before).margin + 4096    # read past the cut: mask, then cut
+    margin = masking.get_masker(secret_env_values + before).margin + 4096    # read past the cut: mask, then cut
     try:
         with opener_for(tls).open(r, timeout=timeout) as resp:
             status, msg, body = resp.status, resp.headers, _read_bounded(resp, sess, clock, t0, READ_LIMIT + margin)
@@ -770,7 +772,7 @@ def run_http(sess, spec, env, tls, allowed_now, opener_for, clock, state):
                 missing.append(name)
         # mask what was held BEFORE this response (a cookie it deletes or a token it rotates may be echoed), what it
         # set or offered (even if a cap or rule rejected it), and what is held now
-        secret_values = (list(env.values()) + before + seen_values + sess.jar.values()
+        secret_values = (secret_env_values + before + seen_values + sess.jar.values()
                          + list(sess.captures.values()))
     masker = masking.get_masker(secret_values)
     out_headers = {}
@@ -1472,9 +1474,10 @@ class SessionsMixin:
         s, t0 = req.session, clock_mod.now()
         sc = self.cfg["secrets"].get(req.names[0]) or {}
         try:
-            out, info = run_http(s, req.call_spec, {**env, **{f"\x00m{i}": v for i, v in enumerate(self.dest_guard.mask_values)}}, self._tls_policy(req.names), set(sc.get("allowed_hosts") or []),
+            out, info = run_http(s, req.call_spec, env, self._tls_policy(req.names), set(sc.get("allowed_hosts") or []),
                                  lambda tls: broker_mod._opener_for(tls, self.dest_guard, self._dest_entries(req.names)),
-                                 lambda: self.sessions_clock(), req.sess_state)
+                                 lambda: self.sessions_clock(), req.sess_state,
+                                 secret_env_values=self.secret_values(req.names, env))
             with s.lock:                            # last look: nothing survives a revoke, close or the deadline
                 _alive(s, self.sessions_clock)
         except SessionError:

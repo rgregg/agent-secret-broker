@@ -509,6 +509,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if field in backend_base.RESERVED_FIELDS:
                 raise ValueError(f"{var}: field {field!r} is reserved")
             vars_[var] = {"item": item, "field": field}
+            if "secret" in ref:
+                if not isinstance(ref["secret"], bool):
+                    raise ValueError(f"{var}: secret must be true or false")
+                if ref["secret"] is False:
+                    vars_[var]["secret"] = False
             if ref.get("key"):
                 vars_[var]["key"] = str(ref["key"])
         aliases = aliases_mod.parse(meta.get("aliases"), name, _NAME_RE, Broker.RESERVED_NAMES)
@@ -4927,7 +4932,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         cat = None
         try:
             out = _do_http(req.spec, env, self._tls_policy(req.names), self.dest_guard,
-                           self._dest_entries(req.names))
+                           self._dest_entries(req.names), secret_vals=self.secret_values(req.names, env))
         except Exception as e:  # noqa: BLE001 -- the text of an exception here can hold a filled value
             cat = errclass.classify(e)
         if cat is not None:     # raised outside the handler: nothing is chained to the original exception
@@ -4958,6 +4963,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         holds an IP-literal destination's port against."""
         sets = [set(self.allowed_entries(n)) for n in names]
         return sorted(set.intersection(*sets)) if sets else []
+
+    def secret_values(self, names, env):
+        """The values of `env` that response masking treats as secret: every variable of `names` except a
+        username field and one marked "secret": false, plus the proxy secret. One rule for every path."""
+        secret_vars = set()
+        for n in names:
+            for var, ref in (self.cfg["secrets"].get(n) or {}).get("vars", {}).items():
+                if ref.get("field") != "username" and ref.get("secret", True) is not False:
+                    secret_vars.add(var)
+        return [v for k, v in env.items() if k in secret_vars] + list(self.dest_guard.mask_values)
 
     def _read_env(self, req):
         """{VAR: value} for the request's secrets, read from the vault (audited as secret_read)."""
@@ -5103,7 +5118,7 @@ def _fill(text, env):
     return "".join(p[1] if p[0] == placeholders_mod.LIT else env.get(p[1], p[2]) for p in placeholders_mod.scan(text))
 
 
-def _do_http(spec, env, tls=None, guard=None, entries=None):
+def _do_http(spec, env, tls=None, guard=None, entries=None, secret_vals=None):
     if spec.get("body_b64") is not None:
         data = base64.b64decode(spec["body_b64"])
     elif spec.get("body"):
@@ -5123,7 +5138,7 @@ def _do_http(spec, env, tls=None, guard=None, entries=None):
         pass
     if req is None:
         raise errclass.InvalidRequest()
-    return _exchange(req, list(env.values()), tls, guard=guard, entries=entries)
+    return _exchange(req, list(env.values()) if secret_vals is None else secret_vals, tls, guard=guard, entries=entries)
 
 
 def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, entries=None):
@@ -5132,7 +5147,7 @@ def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, ent
     masked BEFORE it is cut to MAX_RESPONSE_BYTES, and a straddling prefix of a secret is masked too."""
     if guard is None:
         guard = destguard.DestGuard.from_config({})
-    masker = masking.get_masker(list(values) + list(guard.mask_values))
+    masker = masking.get_masker(list(dict.fromkeys(list(values) + list(guard.mask_values))))   # the proxy secret once
     want = MAX_RESPONSE_BYTES + masker.margin
     try:
         with _opener_for(tls, guard, entries).open(req, timeout=timeout) as r:
