@@ -30,6 +30,8 @@ import html
 import io
 import json
 import re
+import struct
+import sys
 import threading
 from array import array
 from collections import OrderedDict
@@ -109,16 +111,125 @@ def forms_of(value):
     return raw | der
 
 
-def _forms_in(forms, buf):
-    """True when any (lowercase) form occurs in `buf`, ASCII case-insensitively, as is or, when `buf` holds a
-    percent sign, percent-decoded (the text masker's second pass)."""
-    low = buf.lower()
-    if any(low.find(f) >= 0 for f in forms):
+INDEX_MAX_GRAMS = 100_000    # byte-group index entries per masker; past this, byte search falls back to one find per form
+
+
+class _GramLevel:
+    """Every k-byte group of these forms, at every offset, keyed by its native integer value. A match of a form
+    `L >= 2k - 1` bytes long contains a whole k-byte group that starts at a multiple of k in the searched buffer,
+    so a buffer none of whose aligned k-byte groups is a key cannot contain any of these forms."""
+
+    def __init__(self, forms, k, code):
+        self.k, self.code = k, code
+        at = self.at = {}
+        order = sys.byteorder
+        for f in forms:
+            for o in range(len(f) - k + 1):
+                g = int.from_bytes(f[o:o + k], order)
+                have = at.get(g)
+                if have is None:
+                    at[g] = (f,)
+                elif f not in have:
+                    at[g] = have + (f,)
+        self.keys = frozenset(at)
+
+    def candidates(self, low):
+        """The forms that may occur in `low`: those holding one of its aligned k-byte groups."""
+        if not self.keys:
+            return ()
+        pad = -len(low) % self.k                # padding can add a group but never hide one inside a match
+        groups = memoryview(low + b"\0" * pad if pad else low).cast(self.code)
+        if self.keys.isdisjoint(groups):
+            return ()
+        return {f for g in self.keys.intersection(groups) for f in self.at[g]}
+
+
+class _ByteIndex:
+    """Finds whether any of `forms` (lowercase bytes) occurs in a lowercased buffer: one `find` per form, until
+    this masker has searched BUILD_AFTER bytes with more than DIRECT_MAX forms; from then on aligned byte groups
+    rule out almost every buffer in one pass whatever the number of forms (8-byte groups for forms of 15+ bytes,
+    4-byte ones for 7 to 14), and only the forms a buffer shares a group with are searched for. Small responses
+    and frames never pay for building the groups; a long download pays once."""
+
+    DIRECT_MAX = 30             # up to this many forms, the plain finds are as fast
+    BUILD_AFTER = 256 * 1024    # bytes searched before the groups are built
+
+    def __init__(self, forms):
+        self.forms = forms
+        self.max_len = max((len(f) for f in forms), default=0)
+        self.searched = 0
+        self.short = None       # set once the groups are built
+        grams = sum(max(len(f) - 3, 0) for f in forms)
+        self.can_build = len(forms) > self.DIRECT_MAX and grams <= INDEX_MAX_GRAMS and _GRAM_CODES is not None
+
+    def _build(self):
+        mid = _GramLevel([f for f in self.forms if 7 <= len(f) < 15], 4, _GRAM_CODES[0])
+        long = _GramLevel([f for f in self.forms if len(f) >= 15], 8, _GRAM_CODES[1])
+        self.mid, self.long = mid, long
+        self.short = [f for f in self.forms if len(f) < 7]      # last: other threads read the levels after this
+
+    def any_in(self, low):
+        if self.short is None:
+            if self.can_build:
+                self.searched += len(low)
+                if self.searched > self.BUILD_AFTER:
+                    self._build()
+            if self.short is None:
+                return any(low.find(f) >= 0 for f in self.forms)
+        if any(low.find(f) >= 0 for f in self.short):
+            return True
+        return any(low.find(f) >= 0 for lv in (self.mid, self.long) for f in lv.candidates(low))
+
+
+def _gram_codes():
+    """The memoryview formats that read native 4- and 8-byte unsigned integers, or None (then no index)."""
+    try:
+        if struct.calcsize("I") == 4 and struct.calcsize("Q") == 8:
+            return ("I", "Q")
+    except struct.error:
+        pass
+    return None
+
+
+_GRAM_CODES = _gram_codes()
+
+
+def _forms_in(index, buf):
+    """True when any (lowercase) form of `index` occurs in `buf`, ASCII case-insensitively, as is or, when `buf`
+    holds a percent sign, percent-decoded (the text masker's second pass)."""
+    if index.any_in(buf.lower()):
         return True
-    if b"%" in buf:
-        dec = urllib.parse.unquote_to_bytes(buf).lower()
-        return any(dec.find(f) >= 0 for f in forms)
-    return False
+    if b"%" not in buf:
+        return False
+    return any(index.any_in(urllib.parse.unquote_to_bytes(buf[st:en]).lower())
+               for st, en in _escape_windows(buf, 3 * index.max_len))
+
+
+_ESCAPE = re.compile(rb"%[0-9A-Fa-f]{2}")
+
+
+def _escape_windows(buf, reach):
+    """The merged stretches of `buf` within `reach` bytes of a `%XX` escape. A form that appears only once `buf` is
+    percent-decoded holds at least one escape and spans at most `reach` (3 x its length) raw bytes, so it lies
+    in one stretch; whether a `%` starts an escape depends only on the two bytes after it, so decoding a stretch
+    gives exactly the bytes the whole buffer decodes to there, once no edge falls inside an escape (escapes never
+    overlap: a hex digit is not `%`). Without an escape decoding changes nothing: no stretch."""
+    out = []
+    for m in _ESCAPE.finditer(buf):
+        st, en = max(m.start() - reach, 0), min(m.end() + reach, len(buf))
+        for back in (1, 2):                                     # an edge inside an escape moves to its start
+            if st >= back and _ESCAPE.match(buf, st - back):
+                st -= back
+                break
+        for back in (1, 2):                                     # ... or to its end
+            if en >= back and _ESCAPE.match(buf, en - back):
+                en += 3 - back
+                break
+        if out and st <= out[-1][1]:
+            out[-1] = (out[-1][0], en)
+        else:
+            out.append((st, en))
+    return out
 
 
 def starts_in_form(forms, head):
@@ -316,11 +427,19 @@ class Masker:
         out.append(text[pos:])
         return "".join(out)
 
+    @property
+    def byte_index(self):
+        """The byte search over `_bforms`, built on first use (a race only builds it twice)."""
+        idx = self.__dict__.get("_byte_index")
+        if idx is None or idx.forms is not self._bforms:
+            idx = self.__dict__["_byte_index"] = _ByteIndex(self._bforms)
+        return idx
+
     def hit_in_bytes(self, buf):
         """True when any form occurs in `buf` (ASCII case-insensitive). An over-budget masker is always a hit."""
         if self.over_budget:
             return True
-        return _forms_in(self._bforms, buf)
+        return _forms_in(self.byte_index, buf)
 
     def tail_prefix_len_ci(self, text, min_len=TAIL_MIN):
         """`tail_prefix_len`, also counting a differently-cased spelling (the longer of the two)."""
@@ -631,6 +750,7 @@ class StreamScanner:
     def __init__(self, masker):
         self._m = masker
         self._forms = masker._bforms
+        self._bindex = masker.byte_index
         # a form may arrive fully percent-encoded (3 bytes per byte): hold enough to see all of it
         self._hold = 3 * max((len(f) for f in self._forms), default=1) - 1
         self._tail = b""
@@ -652,7 +772,7 @@ class StreamScanner:
         if self._hit:
             return None
         window = self._tail + chunk
-        if _forms_in(self._forms, window):
+        if _forms_in(self._bindex, window):
             return self._fail()
         if not self._head_done:
             self._head = (self._head + chunk)[:self._hold]
