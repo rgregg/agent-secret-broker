@@ -230,6 +230,7 @@ class Masker:
         # What the ASCII-lowered text is compared against: the same set as `_bforms`, as text (ASCII lowering never
         # changes the length, so these spans always map back, whatever else the text holds)
         self._alower = sorted({f.translate(_ASCII_LOWER) for f in self.forms} | lows, key=len, reverse=True)
+        self._ascii_text_forms = [f for f in self._alower if f.isascii()]   # all ASCII text can contain
         self._lc = None
         if not self._is_lc:
             self._lc = Masker.__new__(Masker)
@@ -256,7 +257,12 @@ class Masker:
         a character such as U+0130 that changes length under `lower()` cannot switch that pass off)."""
         spans = set()       # a set: the same occurrence found by several passes counts once
         passes = [(text, self.forms)]
-        if ci and not self._is_lc:
+        if ci and not self._is_lc and text.isascii():
+            # ASCII text: lower() and the ASCII lowering give the same string, and any form found in the text
+            # is found lowercased in it at the same place, so one pass over the lowered text finds every span
+            # the three passes below would (the common case, at a third of the cost).
+            passes = [(text.lower(), self._ascii_text_forms)]
+        elif ci and not self._is_lc:
             low = text.lower()
             if len(low) == len(text):
                 passes.append((low, self._lower))
