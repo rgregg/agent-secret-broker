@@ -9,7 +9,8 @@ operator-configured handshake template, and from then on only relays text frames
 
 Invariants (tests/test_ws_sessions.py):
   * a session is always opened by a human: HIGH by code, no model call, never auto-approved (policy, Always,
-    timed grants, SSH rules, `auto_approve_max`), no notification button, decided only on the approval site;
+    timed grants, SSH rules, `auto_approve_max`), decided by a human on the approval site, a notification button or
+    the approver app (only the approval site can shorten the limits);
   * what the agent sends once approved is NOT filtered (no message allowlist): the session is the unit of
     approval. It is bounded instead: a fixed TTL (never extended), frame and byte caps in each direction,
     a frame size cap, an idle timeout, one connection, a per-client cap, a rate limit, a bounded receive
@@ -806,7 +807,7 @@ def actions_html(broker, req):
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
         "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session, and no notification button can approve it. Revoke it any time on the "
+        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
         "Clients tab.</small></p>")
 
 
