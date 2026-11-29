@@ -1078,7 +1078,7 @@ class Scope(SBase):
 
 # ------------------------------------------------------------------------- approval rules
 class Approval(SBase):
-    def test_always_high_no_model_and_names_only_notification_without_buttons(self):
+    def test_always_high_no_model_and_names_only_notification(self):
         r = self.ask()
         self.assertEqual(self.model.calls, [])
         req = self.broker._by_id[r["id"]]
@@ -1097,21 +1097,27 @@ class Approval(SBase):
         self.assertEqual(r["status"], "pending")
         self.assertEqual(self.broker._auto_allowed("session", ["unifi"], {}), False)
 
-    def test_notification_channels_cannot_decide_it(self):
-        r = self.ask()
+    def test_notification_buttons_can_approve_it(self):
+        self.notifier.supports_actions = ("deny", "approve")
+        r = self.ask(ttl_s=1200, max_calls=40)
         rid = r["id"]
+        n = self.notifier.notifications[-1]
+        self.assertEqual([a.id for a in n.actions], ["deny", "approve"])   # high, and the default policy allows it
+        self.assertIsNotNone(n.action_token)
+        self.assertIn("open the approval page to shorten them", n.text)
+        self.assertNotIn(PURPOSE, n.text + n.title)
         for ch in ("push", "ha"):
-            for token in ("", "x", "y" * 30):
+            for token in ("", "x", "y" * 30):           # a wrong token still decides nothing
                 code, req = self.broker.decide_via(ch, rid, "approve", "phone", token=token)
                 self.assertNotEqual(code, 200)
                 self.assertIsNone(req)
         self.assertEqual(self.broker._by_id[rid].status, "pending")
-        # even a valid token, if one existed, is refused for this mode
-        self.broker._by_id[rid].action_hash = __import__("hashlib").sha256(b"tok").digest()
-        self.broker._by_id[rid].offered = frozenset({"approve", "deny"})
-        code, req = self.broker.decide_via("push", rid, "approve", "phone", token="tok")
-        self.assertEqual((code, req), (403, None))
-        self.assertEqual(self.broker._by_id[rid].status, "pending")
+        code, req = self.broker.decide_via("push", rid, "approve", "phone", token=n.action_token)
+        self.assertEqual(code, 200)
+        self.assertEqual(req.spec["final"], (1200, 40))     # the limits the agent asked for
+        (opened,) = self.broker.active_sessions()
+        self.assertEqual(opened["max_calls"], 40)
+        self.assertEqual(self.broker.active_grants(), [])
 
     def test_no_always_no_grant_no_ssh_rule(self):
         for kw in ({"always": True}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):

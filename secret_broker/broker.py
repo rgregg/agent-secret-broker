@@ -3430,7 +3430,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             msg = f"{what}\n{head}From {req.source}. Open the approval page to read it and approve or deny."
             title = "Root command requested [HIGH]"
         elif req.mode == "session":     # no purpose (untrusted agent text); the card has everything
-            msg = f"{what}\nFrom {req.source}. Open the approval page to review and approve or deny."
+            msg = (f"{what}\nFrom {req.source}. Approve opens it with these limits; "
+                   "open the approval page to shorten them.")
             title = ("WebSocket session requested [HIGH]" if req.spec.get("kind") == "ws"
                      else "HTTP session requested [HIGH]")
         n = notify_mod.make_notification(
@@ -3439,7 +3440,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
             default_policy=self.action_policy)
-        if req.mode in ("guidance", "credential", "plan", "session", "sudo") or (
+        if req.mode in ("guidance", "credential", "plan", "sudo") or (
                 req.mode == "exec" and req.spec.get("host_state")):
             # no buttons on any transport: only the dashboard or the link page can decide
             n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
@@ -4256,7 +4257,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     if match is None:
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (decision not in match.offered
-                                                or match.mode in ("guidance", "credential", "plan", "session", "sudo")
+                                                or match.mode in ("guidance", "credential", "plan", "sudo")
                                                 or (match.mode == "exec" and match.spec.get("host_state"))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.

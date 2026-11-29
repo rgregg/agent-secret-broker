@@ -19,7 +19,7 @@ from secret_broker.broker import CHANNELS  # noqa: E402
 from secret_broker.notify import FakeNotifier  # noqa: E402
 
 ISSUER = "https://idp.example/application/o/asb-app/"
-BROWSER_ONLY = ("guidance", "credential", "plan", "session", "sudo")
+BROWSER_ONLY = ("guidance", "credential", "plan", "sudo")
 
 
 def fake_fetch(url):
@@ -236,6 +236,20 @@ class Views(Base):
                 self.assertTrue(v["notified"])
                 self.assertTrue(v["browser_url"].startswith("https://secrets.example/a/"))
                 self.assertIsNone(v["details"])
+
+    def test_session_can_be_approved_in_the_app(self):
+        for kind in ("http", "ws"):
+            with self.subTest(kind=kind):
+                req = self.pushed()
+                self.browser_only(req, "session")
+                if kind == "ws":
+                    req.spec.update(kind="ws", scheme="wss")
+                self.broker._push(req)
+                self.broker.flush_notifications(10)
+                v = self.view(req)
+                self.assertEqual(v["actions"], ["deny", "approve"])     # never a grant or Always
+                self.assertEqual(v["banner_actions"], ["deny", "approve"])
+                self.assertTrue(v["notified"])
 
     def test_offered_actions_grants_and_always(self):
         req = self.pushed()

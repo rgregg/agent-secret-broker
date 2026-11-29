@@ -1325,7 +1325,9 @@ Anything running as you on the Mac where the approver app is signed in can act a
   `approver_api` and restart. Access tokens already issued work until they expire, normally minutes.
 - The app's banner shows only the same title and text line as a Web Push notification, never the
   request details. Request text in the app is shown as plain text.
-- Requests in the modes `guidance`, `credential`, `plan`, `session` and `sudo`, and `exec`
+- `session` requests (HTTP and WebSocket sessions) get Deny and Approve; Approve opens the session
+  with the limits the agent asked for (shorten them on the approval site).
+- Requests in the modes `guidance`, `credential`, `plan` and `sudo`, and `exec`
   requests that need host-state input, can only be denied in the app (`actions: ["deny"]`); the
   row carries a `browser_url` for the approval site. An `exec` request whose host check has not
   finished (or failed) is also deny-only in the app until the check is ready.
@@ -3283,8 +3285,10 @@ lengthen them.
 
 **Opening needs a human, unless a session rule covers it.** The open request is high by code (no model sees it), never
 auto-approved by `approval: allow`, Always, timed grants or SSH rules, has no Always or timed
-chips, and no notification button, token or Home Assistant hook can decide it: only the authenticated approval
-site can. The one exception is an explicit `http_session` rule that bounds the whole manifest
+chips. A human decides it on the approval site, with a notification button (push, Home Assistant,
+Telegram; the usual `notify_actions` policy applies, and the request is always high) or in the approver app.
+A button or app Approve opens the session with the limits the agent asked for; only the approval site can shorten
+them. The one exception is an explicit `http_session` rule that bounds the whole manifest
 ([Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)). It follows the other approval requests' rules for pending caps (3 requests, 2 session requests per
 client), the deny cooldown per credential and the request TTL (`ttl_seconds`).
 
@@ -3427,8 +3431,9 @@ config, handshake steps), `secret_broker/wsproto.py` (a minimal RFC 6455 client 
 **Approval.** `asb ws NAME URL [--ttl N] [--max-frames N]` asks for a session. The card is **always HIGH**, decided
 by code with no model call, never auto-approved by policy `allow`, Always, timed grants, SSH rules or `auto_approve_max`
 (only an explicit `ws_session` rule bounding the whole manifest can, see
-[Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)), and the notification has no buttons: only
-the approval site decides. The card names the credential,
+[Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)). A human decides it on the approval
+site, with a notification button or in the approver app; a button or app Approve opens it with the requested limits, and
+only the approval site can shorten them. The card names the credential,
 `scheme://host:port`, how the credential signs in, the time limit (fixed from approval, never extended) and the caps; the
 approver may shorten the time and frame cap, never lengthen them. The agent supplies no purpose text (it is refused); the
 path and query it chose are shown escaped and labelled unverified, and are not in the notification. Session-level approval

@@ -38,8 +38,9 @@ models, the broker API) so the iPhone app is a second front end, not a second pr
 ## Non-goals (this version)
 
 - In-app handling of: entering a credential value (`credential` mode), guidance proposals (`guidance`),
-  plans (`plan`), session approvals with limits (`session`), sudo mode (`sudo`), client enrollment, and SSH
-  rule creation. These open in the browser.
+  plans (`plan`), sudo mode (`sudo`), client enrollment, SSH rule creation, and shortening a session's
+  limits. These open in the browser. (Sessions themselves, `session`, can be approved in the app with the
+  limits the agent asked for.)
 - Apple Push Notification service (APNs). Designed for (see "Later: push and iPhone"), not built.
 - The iPhone app.
 - Managing policies, credentials, clients or settings from the app.

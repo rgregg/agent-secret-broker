@@ -10,8 +10,9 @@ memory; neither ever reaches the agent.
 
 Invariants (enforced in broker.py and here, tested in tests/test_sessions.py):
   * a session is opened by a human: the open request is HIGH by code (no model call),
-    never auto-approved by policy allow, Always, timed grants or SSH rules, and no notification
-    button, token or hook can decide it; only the authenticated approval site can. The one other
+    never auto-approved by policy allow, Always, timed grants or SSH rules; a human decides it on
+    the approval site, a notification button (push, Home Assistant, Telegram) or the approver app,
+    and only the approval site can shorten its limits. The one other
     way in is an explicit `http_session` / `ws_session` rule (sessionrules.py) that bounds the
     whole manifest and caps the limits;
   * absolute expiry: the deadline is fixed at approval time (default 15 minutes, hard maximum
@@ -962,7 +963,7 @@ def describe_html(req):
 
 def actions_html(broker, req):
     """The decision controls: shorten the limits if you want, then Approve or Deny. No Always, no
-    timed grant, no notification button."""
+    timed grant. A notification or app Approve opens the session with the requested limits."""
     sp = req.spec
     return (
         "<div class=sesbox><small class=muted>You may shorten these; you cannot lengthen them.</small><br>"
@@ -973,7 +974,7 @@ def actions_html(broker, req):
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
         "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session, and no notification button can approve it. Revoke it any time on the "
+        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
         "Clients tab.</small></p>")
 
 
