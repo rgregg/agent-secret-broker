@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         StatusBarController.shared.install(model: AppModel.shared)
         AppModel.shared.launch()
+        Updater.shared.start()
     }
 }
 
@@ -87,7 +88,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
-    /// The right-click menu: Start at login (checked when on) and Quit.
+    /// The right-click menu: Start at login (checked when on), Check for Updates… and Quit.
     private func showMenu() {
         guard let button = statusItem?.button, let model else { return }
         close()
@@ -104,6 +105,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             menu.addItem(allow)
         }
         menu.addItem(.separator())
+        let updates = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        updates.target = self
+        updates.isEnabled = Updater.shared.isEnabled
+        updates.toolTip = Updater.shared.disabledReason
+        menu.autoenablesItems = false
+        menu.addItem(updates)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit ASB Approver", action: #selector(quit(_:)), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -117,6 +125,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     @objc private func openLoginItemSettings(_ sender: Any?) {
         model?.loginItem.openSystemSettings()
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        Updater.shared.checkForUpdates()
     }
 
     @objc private func quit(_ sender: Any?) {

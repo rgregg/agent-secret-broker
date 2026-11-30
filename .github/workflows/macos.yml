@@ -50,18 +50,20 @@ jobs:
       - name: generate the Xcode project
         run: xcodegen --spec macos/ASBApprover/project.yml
       # CFBundleVersion is the workflow run number, so every build is a new version: macOS caches an
-      # app's Finder and notification icons by bundle id and version, and keeps the old ones otherwise.
+      # app's Finder and notification icons by bundle id and version, and keeps the old ones otherwise,
+      # and Sparkle compares it to decide whether an update is newer. The version is the v* tag's, else
+      # 0.0.0-dev (which never checks for updates).
       - name: build
-        run: >
-          xcodebuild -project macos/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover
-          -configuration Release -derivedDataPath macos/ASBApprover/build
-          CURRENT_PROJECT_VERSION=${{ github.run_number }}
-          CODE_SIGNING_ALLOWED=NO build
+        run: |
+          VERSION=0.0.0-dev
+          case "$GITHUB_REF" in refs/tags/v*) VERSION="${GITHUB_REF_NAME#v}" ;; esac
+          xcodebuild -project macos/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
+            -configuration Release -derivedDataPath macos/ASBApprover/build \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO build
       - name: ad-hoc sign (no signing secret)
         if: env.HAS_SIGNING != 'true'
-        run: |
-          codesign --force --options runtime --sign - "$APP"
-          codesign --verify --strict --verbose=2 "$APP"
+        run: macos/ASBApprover/sign-app.sh "$APP" -
       - name: import the Developer ID certificate into a temporary keychain
         if: env.HAS_SIGNING == 'true'
         env:
@@ -85,8 +87,7 @@ jobs:
         run: |
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
           test -n "$IDENTITY" || { echo "no Developer ID Application identity in MACOS_SIGNING_CERT"; exit 1; }
-          codesign --force --timestamp --options runtime --keychain "$KEYCHAIN" --sign "$IDENTITY" "$APP"
-          codesign --verify --strict --verbose=2 "$APP"
+          macos/ASBApprover/sign-app.sh "$APP" "$IDENTITY" "$KEYCHAIN"
       - name: notarize and staple
         if: env.HAS_NOTARY == 'true'
         env:
@@ -119,6 +120,23 @@ jobs:
           ditto -c -k --keepParent "$APP" dist/ASBApprover-macos.zip
           (cd dist && shasum -a 256 ASBApprover-macos.zip > ASBApprover-macos.zip.sha256)
           echo "signed with Developer ID: $HAS_SIGNING; notarized: $HAS_NOTARY"
+      # A release is what installed apps update to, so it must be complete: Developer ID signed, notarized,
+      # carrying the update public key, and its zip signed with the matching Sparkle private key.
+      - name: sign the update and write the appcast (v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          test "$HAS_NOTARY" = true || { echo "a release needs the Developer ID signing and notary secrets"; exit 1; }
+          test -n "$SPARKLE_ED_PRIVATE_KEY" || { echo "a release needs the SPARKLE_ED_PRIVATE_KEY secret"; exit 1; }
+          KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+          test -n "$KEY" || { echo "the app has no SUPublicEDKey (ASB_SPARKLE_PUBLIC_KEY in project.yml)"; exit 1; }
+          SIGN_UPDATE="$(find macos/ASBApprover/build/SourcePackages/artifacts -path '*/bin/sign_update' -type f | head -n 1)"
+          test -x "$SIGN_UPDATE" || { echo "sign_update not found in the Sparkle package"; exit 1; }
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$SIGN_UPDATE" --ed-key-file - dist/ASBApprover-macos.zip > "$RUNNER_TEMP/signed.txt"
+          python3 tools/make_appcast.py --tag "$GITHUB_REF_NAME" --build "${{ github.run_number }}" \
+            --repo "$GITHUB_REPOSITORY" < "$RUNNER_TEMP/signed.txt" > dist/appcast.xml
+          cat dist/appcast.xml
       - uses: actions/upload-artifact@v7
         with:
           name: ASBApprover-macos
@@ -152,4 +170,4 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 \
             || gh release create "$TAG" --title "$TAG" --generate-notes \
             || gh release view "$TAG" >/dev/null      # the ci workflow created it meanwhile
-          gh release upload "$TAG" dist/ASBApprover-macos.zip dist/ASBApprover-macos.zip.sha256 --clobber
+          gh release upload "$TAG" dist/ASBApprover-macos.zip dist/ASBApprover-macos.zip.sha256 dist/appcast.xml --clobber

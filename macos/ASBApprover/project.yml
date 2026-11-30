@@ -16,12 +16,18 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
-    MARKETING_VERSION: "0.1.0"
+    # CI sets MARKETING_VERSION from a v* tag and CURRENT_PROJECT_VERSION to its run number; a "-dev"
+    # build never checks for updates.
+    MARKETING_VERSION: "0.0.0-dev"
     CURRENT_PROJECT_VERSION: "1"
 
 packages:
   ASBApproverKit:
     path: ../ASBApproverKit
+  # Automatic updates from tagged releases (Updater.swift). Its sign_update tool signs the release zip in CI.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    majorVersion: 2.6.0
 
 targets:
   ASBApprover:
@@ -34,9 +40,16 @@ targets:
     dependencies:
       - package: ASBApproverKit
         product: ASBApproverKit
+      - package: Sparkle
+        product: Sparkle
     settings:
       base:
         ASB_BUNDLE_ID: io.github.rgregg.asb-approver
+        # Updates: the appcast of the newest release, and the Sparkle EdDSA public key its updates must be
+        # signed with (the private key is the SPARKLE_ED_PRIVATE_KEY CI secret). An empty key turns
+        # updates off. A fork publishing its own builds overrides both.
+        ASB_UPDATE_FEED_URL: https://github.com/rgregg/agent-secret-broker/releases/latest/download/appcast.xml
+        ASB_SPARKLE_PUBLIC_KEY: "eyIZOrN9Qf4F3KS9bb8YOcDMLtLrDFDPx8CPuMQjtbI="
         PRODUCT_BUNDLE_IDENTIFIER: $(ASB_BUNDLE_ID)
         PRODUCT_NAME: ASBApprover
         GENERATE_INFOPLIST_FILE: NO
@@ -64,6 +77,15 @@ targets:
         # loopback broker (AppModel.parseBrokerURL), so anything else needs https.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # Sparkle: check daily, download and install without asking (Updater.swift installs at once rather
+        # than waiting for a quit), and verify the zip's signature before extracting it.
+        SUFeedURL: $(ASB_UPDATE_FEED_URL)
+        SUPublicEDKey: $(ASB_SPARKLE_PUBLIC_KEY)
+        SUEnableAutomaticChecks: true
+        SUAutomaticallyUpdate: true
+        SUAllowsAutomaticUpdates: true
+        SUScheduledCheckInterval: 86400
+        SUVerifyUpdateBeforeExtraction: true
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleTypeRole: Viewer

@@ -55,7 +55,8 @@ signing secrets is ad-hoc signed only: after downloading it, remove the quaranti
    agents use, e.g. `https://broker.example:8800`) and choose **Sign in**. Sign in at your provider
    in the window that opens.
 2. Allow notifications when macOS asks.
-3. Optional: tick **Start at login** (in the popover, or right-click the menu bar icon; that menu also has **Quit**).
+3. Optional: tick **Start at login** (in the popover, or right-click the menu bar icon; that menu also has
+   **Check for Updates…** and **Quit**).
 
 The broker URL and the provider settings are kept in the app's preferences; the tokens only in the
 Keychain. The app counts as "presence" (so the phone push can wait) only while its notifications
@@ -67,6 +68,40 @@ silenced by a Focus, you still count as present, so the phone push waits for the
 
 The broker URL must be `https://`, except for a broker on this Mac (`http://127.0.0.1`,
 `http://[::1]` or `http://localhost`).
+
+## Updates
+
+A release build (one downloaded from a `v*` GitHub release) updates itself with
+[Sparkle](https://sparkle-project.org). Once a day it reads
+`releases/latest/download/appcast.xml`, downloads a newer release in the background, installs it and
+relaunches (your sign-in is kept). **Check for Updates…** in the right-click menu checks now. The
+popover shows the running version. Local builds, CI builds of branches and anything versioned
+`0.0.0-dev` never check.
+
+Sparkle installs an update only if its zip is signed with the EdDSA key matching the app's
+`SUPublicEDKey` and the new app has the same Developer ID team. **Anyone holding both the Sparkle private
+key and the Developer ID certificate can ship you a different approver, which could approve anything.
+Guard the `SPARKLE_ED_PRIVATE_KEY` secret like the signing certificate.**
+
+### Setting up the update key (once)
+
+1. Download the latest `Sparkle-2.x.tar.xz` from
+   [Sparkle's releases](https://github.com/sparkle-project/Sparkle/releases) and unpack it.
+2. Create the key pair. The private key is stored in your login Keychain, and the public key is printed:
+
+       ./bin/generate_keys
+
+3. Put the private key into the repository secret without it touching the screen or a file that stays:
+
+       ./bin/generate_keys -x sparkle-private.key
+       gh secret set SPARKLE_ED_PRIVATE_KEY --repo rgregg/agent-secret-broker < sparkle-private.key
+       rm -P sparkle-private.key
+
+4. Put the public key (safe to publish) in `project.yml` as `ASB_SPARKLE_PUBLIC_KEY`.
+
+A `v*` tag's build fails unless the app is Developer ID signed and notarized, carries a public key, and
+the zip was signed with `SPARKLE_ED_PRIVATE_KEY`; the release then gets `appcast.xml` next to the zip.
+A fork that publishes its own builds sets its own `ASB_SPARKLE_PUBLIC_KEY` and `ASB_UPDATE_FEED_URL`.
 
 ## Manual verification
 

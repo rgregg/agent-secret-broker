@@ -1513,6 +1513,10 @@ Anything running as you on the Mac where the approver app is signed in can act a
   the app's PKCE sign-in itself; that is the same power as clicking Approve on the dashboard in that
   browser. Require explicit consent for the approver client at the provider, and keep access-token
   lifetimes short.
+- Release builds of the app update themselves (Sparkle, from tagged GitHub releases; see
+  `macos/ASBApprover/README.md`). An update is installed only when its zip is signed with the
+  `SPARKLE_ED_PRIVATE_KEY` key and the app carries the same Developer ID team, so whoever holds both
+  that key and the signing certificate can replace your approver. Guard them together.
 - To cut the app off: revoke its sessions (refresh tokens) at the identity provider, or remove
   `approver_api` and restart. Access tokens already issued work until they expire, normally minutes.
 - The app's banner shows only the same title and text line as a Web Push notification, never the
