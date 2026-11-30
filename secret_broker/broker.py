@@ -50,6 +50,7 @@ from . import errclass
 from . import httpcheck
 from . import masking
 from . import notify as notify_mod
+from . import approver_api as approver_mod
 from . import presence as presence_mod
 from .notify import NotifyError  # noqa: F401 -- re-exported
 from . import grants as grants_mod
@@ -140,6 +141,8 @@ CHANNELS = {
     "push": Channel(token_required=True, may_create_always=False),        # POST /push/decide
     "ha": Channel(token_required=True, may_create_always=False),          # POST /v1/hooks/ha/decide
     "telegram": Channel(token_required=True, may_create_always=False),    # Telegram callback button
+    # the macOS approver app (POST /v1/approver/decide): the OIDC bearer check is its authentication
+    "app": Channel(token_required=False, may_create_always=True, may_create_grant=True),
 }
 
 
@@ -201,6 +204,10 @@ _CLAIM_RE = re.compile(r"[A-Za-z0-9@._:\[\]%,()+ -]{1,200}")
 
 class Request:
     auto = False        # True once policy approved it and its release runs on its own thread (_release_by_policy)
+    # True while the broker is still deciding whether a human is needed (host check, risk rating, rules,
+    # policy, grants): the request is pending but has no card yet, so one that a rule or policy releases
+    # never flashes up on the requests page. Cleared when it is handed to the human (_push).
+    routing = False
 
     def __init__(self, mode, names, spec, source, ttl, peer=None, client=None):
         self.id = secrets.token_urlsafe(16)
@@ -301,8 +308,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._ha_rate = {}              # source ip -> {"t", "n", "drop"}; <= RATE_MAP_CAP
         self._ha_unauth = {"t": 0.0, "n": 0, "drop": 0}   # shared bad-key bucket
         self._ha_rate_lock = threading.Lock()
+        self._app_rate = {}             # approver API, valid tokens: source ip -> {"t", "n", "drop"}
+        self._app_unauth = {"t": 0.0, "n": 0, "drop": 0}  # approver API: shared bucket for refused tokens
         self._tg_refusals = {"t": None, "n": 0, "drop": 0}   # coalescing window for telegram_decide_refused
         self._tg_lock = threading.Lock()
+        # the macOS approver app (approver_api.py): None, or {cfg, verifier, feed} plus an `app` notify leaf
+        self.approver = approver_mod.setup(config.get("approver_api"), config.get("allowed_user"), self.log)
+        self.notifier = self._notifier              # adds the app leaf when configured
         if self.ha_hook is not None and not self.ha_hook["allowed_devices"]:
             self.log("ha_hook_any_device", warning="ha_hook.allowed_devices is empty: "
                      "any device id is accepted (it is recorded, not verified)")
@@ -401,7 +413,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     @notifier.setter
     def notifier(self, value):
-        self._notifier = notify_mod.adapt(value)    # signature detection happens once, here
+        value = notify_mod.adapt(value)             # signature detection happens once, here
+        ap = getattr(self, "approver", None)
+        self._notifier = value if ap is None else approver_mod.with_app_leaf(value, ap.notifier, ap.on_undelivered)
 
     def _initial_load(self, locked=True):
         try:
@@ -2190,6 +2204,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if err is None:
                 req = Request(mode, names, spec, source, ttl, peer, client)
                 req.aliases_used = aliased
+                # these go straight to a human; every other mode is rated (and may be released) first
+                req.routing = mode not in ("sudo", "guidance", "credential", "session")
                 self._by_id[req.id] = req
                 self._by_nonce[req.nonce] = req
         if err:
@@ -3004,6 +3020,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return
             sp.update(probe="failed", host_state="probe_failed", probe_label=label)
             req.risk = {"level": "high", "model": None, "reasons": [exec_mod.probe_text(label)]}
+            req.routing = False         # a Deny-only card, with no notification (so no _push)
         self.audit("exec_host_checked", req, host_state="probe_failed", probe_label=label)
 
     def _exec_probe_run(self, req):
@@ -3347,50 +3364,58 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if var not in known:
                     raise ValueError(f"placeholder {httpcheck.clip(var, 60)} not provided by requested secrets")
 
-    def _push(self, req):
-        url = f"{self.cfg['approve_base_url'].rstrip('/')}/a/{req.nonce}"
+    def _approve_url(self, req):
+        """The request's page on the approval site (the link every notification carries)."""
+        return f"{self.cfg['approve_base_url'].rstrip('/')}/a/{req.nonce}"
+
+    def _what(self, req):
+        """The one-line (ssh_sign: multi-line) target text of a request, as notifications show it."""
         if req.mode == "http":
             what = f"{req.spec['method']} {req.spec['url']}"
-            if req.spec.get("download"):
-                what += f" ({downloads_mod.MARK})"
+            return what + f" ({downloads_mod.MARK})" if req.spec.get("download") else what
         elif req.mode == "store":
             sp = req.spec
             if sp.get("hosts_after") is not None:
-                what = f"change allowed hosts of {req.names[0]}{_host_change_text(sp)}"
+                return f"change allowed hosts of {req.names[0]}{_host_change_text(sp)}"
             else:
-                what = (f"{sp['op']} credential: item {sp['item']!r} field {sp['field']}"
+                return (f"{sp['op']} credential: item {sp['item']!r} field {sp['field']}"
                         f"{' key ' + sp['key'] if sp.get('key') else ''}"
                         f"{', variables ' + ', '.join(sorted(sp['vars'])) if sp.get('vars') else ''} "
                         f"({sp['value_bytes']} bytes, value not shown)")
         elif req.mode == "guidance":
             k = len(req.names)
-            what = f"Guidance change proposed for {k} credential{'' if k == 1 else 's'}"
+            return f"Guidance change proposed for {k} credential{'' if k == 1 else 's'}"
         elif req.mode == "credential":
-            what = (f"Credential replacement requested: {req.names[0]}" if req.spec.get("replace")
+            return (f"Credential replacement requested: {req.names[0]}" if req.spec.get("replace")
                     else f"WebSocket setup change requested: {req.names[0]}" if req.spec.get("ws_change")
                     else f"Credential requested: {req.names[0]}")
         elif req.mode == "plan":
             k = len(req.spec["rules"])
-            what = (f"Plan requested: {req.client['name']}, {k} rule{'' if k == 1 else 's'}: "
+            return (f"Plan requested: {req.client['name']}, {k} rule{'' if k == 1 else 's'}: "
                     f"{', '.join(req.names)}")
         elif req.mode == "session":
             sp = req.spec
             if sp.get("kind") == "ws":
-                what = (f"WebSocket session requested: {req.names[0]} on {', '.join(sp['hosts'])} "
+                return (f"WebSocket session requested: {req.names[0]} on {', '.join(sp['hosts'])} "
                         f"({sp['scheme']}), {sessions_mod._fmt_ttl(sp['ttl_s'])}, up to {sp['max_calls']} frames")
             else:
-                what = (f"HTTP session requested: {req.names[0]} on {', '.join(sp['hosts'])} "
+                return (f"HTTP session requested: {req.names[0]} on {', '.join(sp['hosts'])} "
                         f"({', '.join(sp['methods'])}), {sessions_mod._fmt_ttl(sp['ttl_s'])}, up to {sp['max_calls']} calls")
         elif req.mode == "sudo":
-            what = sudo_mod.push_text(req.spec)
+            return sudo_mod.push_text(req.spec)
         elif req.mode == "exec":
-            what = exec_mod.push_text(req.spec)
+            return exec_mod.push_text(req.spec)
         elif req.mode == "ssh_sign":
-            what = "\n".join([req.spec["ssh"].get("headline") or req.spec["ssh"]["text"],
+            return "\n".join([req.spec["ssh"].get("headline") or req.spec["ssh"]["text"],
                               f"SSH key {req.spec['fingerprint']}: {req.spec['ssh']['text']}"]
                              + sshkey.host_lines(req.spec.get("host")))
         else:
-            what = "run: " + " ".join(req.spec.get("argv") or [])[:200]
+            return "run: " + " ".join(req.spec.get("argv") or [])[:200]
+
+    def _push(self, req):
+        req.routing = False             # it goes to the human now: its card may show
+        url = self._approve_url(req)
+        what = self._what(req)
         head = f"{req.summary} (unverified)\n" if req.summary and req.mode != "ssh_sign" else ""
         if req.mode == "ssh_sign":      # the summary IS the headline (built by code, not a model): lead with it once
             msg_lead, what = what.split("\n", 1)[0] + "\n", what.split("\n", 1)[1]
@@ -3418,7 +3443,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             msg = f"{what}\n{head}From {req.source}. Open the approval page to read it and approve or deny."
             title = "Root command requested [HIGH]"
         elif req.mode == "session":     # no purpose (untrusted agent text); the card has everything
-            msg = f"{what}\nFrom {req.source}. Open the approval page to review and approve or deny."
+            msg = (f"{what}\nFrom {req.source}. Approve opens it with these limits; "
+                   "open the approval page to shorten them.")
             title = ("WebSocket session requested [HIGH]" if req.spec.get("kind") == "ws"
                      else "HTTP session requested [HIGH]")
         n = notify_mod.make_notification(
@@ -3427,7 +3453,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
             default_policy=self.action_policy)
-        if req.mode in ("guidance", "credential", "plan", "session", "sudo") or (
+        if req.mode in ("guidance", "credential", "plan", "sudo") or (
                 req.mode == "exec" and req.spec.get("host_state")):
             # no buttons on any transport: only the dashboard or the link page can decide
             n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
@@ -3499,7 +3525,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if rest is None:
                     self.notifier.send(n)
                 else:
-                    notify_mod.send_to(rest, n)
+                    notify_mod.send_to(rest, n, getattr(self.notifier, "on_undelivered", None))
             except Exception as e:      # noqa: BLE001
                 ok, err = False, e
             if ok:
@@ -3611,9 +3637,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             {notify_mod.transport_type(t) or "?" for t in leaves}))
         try:
             notify_mod.send_to(leaves, h["n"])
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            if not req._sent_to[:-len(leaves)]:         # nothing was ever delivered
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            before = req._sent_to[:-len(leaves)]
+            if not before:                              # nothing was ever delivered
                 self._finish(req, "failed", error="could not notify")
+            elif self.approver is not None and not any(
+                    getattr(t, "counts_as_delivery", True) for t in before):
+                self.approver.on_undelivered(h["n"], getattr(e, "failures", None) or [])   # only the app has it
         else:
             self.audit("notified", req)
         if req.status not in ("pending", "deciding"):   # settled while sending
@@ -3727,6 +3757,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if extra.get("via") not in ("policy", "session") and status != "approved":
             self._resolved(req, status)     # approvals were announced at decision time
         req.done.set()
+        if self.approver is not None:
+            self.approver.feed.bump()       # wakes the approver app's long poll
         return True
 
     def _load_proxy_secret(self, config):
@@ -4038,6 +4070,48 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                      unauthenticated=True)
         return False
 
+    APP_LIMIT_PER_MIN = 60          # approver API, per source IP, valid OIDC tokens
+    APP_UNAUTH_LIMIT_PER_MIN = 120  # approver API: ONE shared bucket for missing/refused tokens
+
+    def app_rate_ok(self, ip):
+        """Fixed-window limit on the approver API per source IP, for requests whose OIDC token
+        verified (the HA hook shape). The first drop in a window is audited."""
+        now = time.time()
+        ip = clients_mod.src_key(ip)
+        with self._ha_rate_lock:
+            st = self._app_rate.get(ip)
+            if st is None:
+                self.rate_map_make_room(self._app_rate, now)
+                st = self._app_rate[ip] = {"t": now, "n": 0, "drop": 0}
+            if now - st["t"] >= 60:
+                st.update(t=now, n=0, drop=0)
+            st["n"] += 1
+            if st["n"] <= self.APP_LIMIT_PER_MIN:
+                return True
+            st["drop"] += 1
+            first = st["drop"] == 1
+        if first:
+            self.log("approver_rate_limited", peer=ip, limit_per_min=self.APP_LIMIT_PER_MIN)
+        return False
+
+    def app_unauth_ok(self, ip):
+        """Shared fixed-window limit for approver API requests whose token was missing or refused.
+        No per-source state, so a flood cannot fill the per-IP map or lock out the real app."""
+        now = time.time()
+        with self._ha_rate_lock:
+            st = self._app_unauth
+            if now - st["t"] >= 60:
+                st.update(t=now, n=0, drop=0)
+            st["n"] += 1
+            if st["n"] <= self.APP_UNAUTH_LIMIT_PER_MIN:
+                return True
+            st["drop"] += 1
+            first = st["drop"] == 1
+        if first:
+            self.log("approver_rate_limited", peer=ip, limit_per_min=self.APP_UNAUTH_LIMIT_PER_MIN,
+                     unauthenticated=True)
+        return False
+
     CSRF_COOKIE = "sb_csrf"
     TEST_NONCE = "test-harness-nonce"
 
@@ -4089,7 +4163,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """Open requests, oldest first."""
         with self._lock:
             self._expire_locked()
-            rows = [r for r in self._by_id.values() if r.status == "pending" and r.session is None]
+            rows = [r for r in self._by_id.values()
+                    if r.status == "pending" and r.session is None and not r.routing]
         return sorted(rows, key=lambda r: r.created)
 
     TG_REFUSALS_PER_WINDOW, TG_WINDOW_S = 10, 60
@@ -4198,7 +4273,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     if match is None:
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (decision not in match.offered
-                                                or match.mode in ("guidance", "credential", "plan", "session", "sudo")
+                                                or match.mode in ("guidance", "credential", "plan", "sudo")
                                                 or (match.mode == "exec" and match.spec.get("host_state"))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
@@ -4255,9 +4330,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         always or grant_minutes is not None or ssh_rule is not None):
                     req, code = None, 400   # this key asks every time: nothing standing can be created from it
                 if req is not None and req.mode == "exec" and (
-                        always or grant_minutes is not None or ssh_rule is not None or credential is not None
-                        or plan is not None or session_limits is not None):
-                    req, code = None, 400   # a remote command is approved once, as shown; standing permission is a rule
+                        always or ssh_rule is not None or credential is not None
+                        or plan is not None or session_limits is not None
+                        or (grant_minutes is not None and self._exec_grant_problem(req))):
+                    # a remote command is approved once, as shown, or with a timed grant pinned to its host and
+                    # capped at its risk; never an Always (standing permission for a kind of command is a rule)
+                    req, code = None, 400
                 elif req is not None and req.mode == "exec" and approve and req.spec.get("probe") != "ready":
                     req, code = None, 400   # the host check is unfinished or failed: nothing can be approved, nothing is claimed
                 elif req is not None and req.mode == "exec" and req.spec.get("host_state"):
@@ -4374,7 +4452,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return False, "storing a credential always needs a fresh approval"
         if self._script_not_visible(req.mode, req.spec):
             return False, "the script text is not visible, so env requests like this always prompt"
+        why = self._exec_grant_problem(req) if req.mode == "exec" else None
+        if why:
+            return False, why
         return True, ""
+
+    @staticmethod
+    def _exec_grant_problem(req):
+        """Why a timed grant cannot be made from this remote command (None when it can). Takes no lock, so
+        decide_via may call it while it holds the request lock."""
+        if req.spec.get("probe") != "ready" or req.spec.get("host_state"):
+            return "the host key is not pinned for this host, so every command on it asks"
+        if not (req.risk and req.risk.get("level") in risk_mod.LEVELS):
+            return "the command has no risk rating yet"
+        return None
 
     def active_grants(self):
         """Active timed grants (with seconds left)."""
@@ -4420,7 +4511,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             rows.append({"kind": "timed", "id": g["id"], "secrets": g["secrets"], "names": list(g["secrets"]),
                          "mode": g["mode"],
                          "client": g["client"], "scope": g["scope"],
-                         "covers": standing_mod.covers_label(g["mode"], g["scope"]),
+                         "covers": standing_mod.covers_label(g["mode"], g["scope"], target=g.get("target"),
+                                                             max_risk=g.get("max_risk")),
                          "expires_at": g["expires_at"], "left_s": g["left_s"],
                          "created_by": g["created_by"], "created_at": _utc(g["created_at"]),
                          "minutes": g["minutes"]})
@@ -4554,12 +4646,25 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if not ok:
             self.audit("grant_refused", req, kind="timed", reason=why, **who)
             return
+        extra = {}
+        if req.mode == "exec":      # pinned to this host, port and account; covers up to this command's risk
+            extra = {"target": grants_mod.exec_target(req.spec), "max_risk": self._exec_grant_ceiling(req.risk["level"])}
         g = self.grants.add(req.names, minutes, grants_mod.scope_for(req.mode, req.spec), actor,
-                            channel, req.id, mode=req.mode, client=self._rule_client(req, rule_scope))
+                            channel, req.id, mode=req.mode, client=self._rule_client(req, rule_scope), **extra)
+        if req.mode == "exec":
+            extra = {"grant_target": g["target"], "grant_max_risk": g["max_risk"]}
         self.audit("grant_created", req, kind="timed", grant_id=g["id"], scope=g["scope"],
-                   rule_client=g["client"],
+                   rule_client=g["client"], **extra,
                    grant_minutes=minutes, expires_at=g["expires_at"], created_by=actor, channel=channel,
                    approver_peer=who.get("approver_peer"), approver_ip=who.get("approver_ip"))
+
+    def _exec_grant_ceiling(self, level):
+        """The risk ceiling of an exec grant made from a command rated `level`: that level, or
+        timed_grants.max_risk when the operator set that lower."""
+        mx = self.grants_cfg["max_risk"]
+        if mx in risk_mod.LEVELS and risk_mod.rank(mx) < risk_mod.rank(level):
+            return mx
+        return level
 
     def _standing_claim(self, req):
         """Approve `req` from a standing approval, in this order: an Always approval
@@ -4579,6 +4684,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             g = self._standing_find(req, kind)
             if g is None:
                 continue
+            if g.get("mode") == "exec" and ceiling != "none" and risk_mod.rank(g["max_risk"]) < risk_mod.rank(ceiling):
+                ceiling = g["max_risk"]     # an exec grant never covers a command rated above the one approved
             skip = None
             with self._lock:
                 if hidden:
@@ -4614,7 +4721,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return None
             # this client's grant and the any-client grant may differ in method scope: prefer
             # one that covers this request
-            found = self.grants.find_all(req.names, req.mode, req.client["id"])
+            target = grants_mod.exec_target(req.spec) if req.mode == "exec" else None
+            found = self.grants.find_all(req.names, req.mode, req.client["id"], target)
             return next((g for g in found if grants_mod.covers(g, req.mode, req.spec)),
                         found[0] if found else None)
         if len(req.names) != 1 or req.mode not in standing_mod.ALWAYS_MODES:
@@ -6454,10 +6562,16 @@ def _agent_label(ua):
     return browser
 
 
-_ICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
-         "%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='23' "
-         "font-family='system-ui,Arial,sans-serif' font-size='20' font-weight='700' fill='white' "
-         "text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E")
+# The favicon: assets/logo/logo-square.svg (the padlock with a check) with rounded corners, inlined.
+# Keep it in step with assets/logo/ by hand; tools/make_icon.py renders the PNG copies.
+_ICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='100 100 824 824'%3E"
+         "%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%233B6FE0'/%3E"
+         "%3Cstop offset='1' stop-color='%231E9E9A'/%3E%3C/linearGradient%3E"
+         "%3Crect x='100' y='100' width='824' height='824' rx='185' fill='url(%23g)'/%3E"
+         "%3Cpath d='M372 470V385a140 140 0 0 1 280 0V470' fill='none' stroke='white' stroke-width='64' "
+         "stroke-linecap='round'/%3E%3Crect x='300' y='452' width='424' height='330' rx='64' fill='white'/%3E"
+         "%3Cpath d='M410 617L483 690L620 553' fill='none' stroke='%232A86BE' stroke-width='58' "
+         "stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
 
 # Manual reload for the home-screen app (it has no browser chrome); shown by the page script in
 # standalone mode only, so a normal tab's header is unchanged.
@@ -6699,12 +6813,34 @@ def _approve_actions(broker, req):
         return exec_mod.host_actions_html(
             req.spec, broker._exec_remember_why(req),
             restricts=bool(((broker.cfg["secrets"].get(req.names[0]) or {}).get("ssh_hosts") or {}).get("allowed")))
-    if req.mode == "exec":          # Approve or Deny only: standing permission for remote commands is a rule
-        return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
-                "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
-                "<p class=scope><small class=muted>Approves this one command, as shown. There is no Always or "
-                "timed approval for remote commands: to allow a kind of command without asking, add an "
-                f"auto-approve rule on {revoke_hint[len('Revoke any time on '):]}</small></p>")
+    if req.mode == "exec":          # Approve, Deny and timed grants pinned to this host and capped at this risk
+        row = ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
+               "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>")
+        rule_hint = ("To allow a kind of command without asking for longer, add an auto-approve rule on "
+                     f"{revoke_hint[len('Revoke any time on '):]}")
+        ok_g, _ = broker.grant_eligibility(req)
+        mins = broker.grant_durations() if ok_g else []
+        if not mins:
+            return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
+                          f"Always for remote commands. {rule_hint}</small></p>")
+        host, port, acct = grants_mod.exec_target(req.spec)
+        where = f"{acct}@{host}" + (f":{port}" if port != 22 else "")
+        level = broker._exec_grant_ceiling(req.risk["level"])
+        chips = "".join(
+            f"<button class=chip name=decision value='approve_grant_{m}' "
+            f"aria-label='Approve this command, and approve further remote commands with {names} on "
+            f"{e(where)} rated {level} or lower for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"
+            for m in mins)
+        cname = req.client["name"]
+        return (row + "<div class=auto><span class=lbl>Automatically approve...</span>"
+                "<label class=rscope>Applies to <select name=rule_scope aria-label='Whom a standing approval applies to'>"
+                f"<option value=client selected>only this client ({e(cname)})</option>"
+                "<option value=any>any client (every machine)</option></select></label>"
+                f"<div class=chips>{chips}</div>"
+                f"<p class=scope><small class=muted>Applies to exactly: remote commands with {names_html} on "
+                f"<b>{e(where)}</b> (its pinned host key) that are rated <b>{e(level.upper())}</b> or lower. "
+                "A command rated higher, another host, port or account, or a host whose key changed asks again. "
+                f"{revoke_hint} {rule_hint}</small></p></div>")
     if req.mode == "sudo":          # Approve or Deny only: no Always, no timed grant
         return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
                 "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
@@ -7249,6 +7385,8 @@ def client_handler(broker, client_key):
             return _json(self, code, {"ok": False})
 
         def do_POST(self):
+            if approver_mod.handle(self, broker, "POST", self.path):
+                return
             if self.path.split("?")[0] == "/v1/hooks/ha/decide":
                 return self._ha_decide()
             if self.path.split("?")[0] == "/v1/enroll":
@@ -7392,12 +7530,16 @@ def client_handler(broker, client_key):
             _json(self, 200, out)
 
         def _no_write(self):
+            if approver_mod.handle(self, broker, self.command, self.path):
+                return
             if self._authed():
                 _json(self, 405, {"error": "method not allowed"})
 
         do_PUT = do_PATCH = do_DELETE = _no_write
 
         def do_GET(self):
+            if approver_mod.handle(self, broker, "GET", self.path):
+                return
             u = urllib.parse.urlsplit(self.path)
             if u.path == "/healthz" and broker._is_self_peer(self.client_address[0]):
                 ok = broker.healthy()   # a lock every request needs has been stuck: say so to the healthcheck
