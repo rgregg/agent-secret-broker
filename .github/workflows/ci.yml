@@ -109,7 +109,10 @@ jobs:
   # Unix sockets, termios and file modes, so it does not build there yet.
   cli-binaries:
     name: asb (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
+    # macos-arm64 builds on the self-hosted Mac mini (label rgregg-mac) for pushes and manual runs, because
+    # GitHub's Apple Silicon runners are often unavailable and a cancelled build skips the release. Pull
+    # requests stay on GitHub's runner so code from a fork never runs on the home network.
+    runs-on: ${{ matrix.self_hosted && github.event_name != 'pull_request' && fromJSON('["self-hosted","macOS","ARM64","rgregg-mac"]') || matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -117,7 +120,7 @@ jobs:
         include:
           - { name: linux-amd64, runner: ubuntu-latest }
           - { name: linux-arm64, runner: ubuntu-24.04-arm }
-          - { name: macos-arm64, runner: macos-latest }
+          - { name: macos-arm64, runner: macos-latest, self_hosted: true }
           - { name: macos-amd64, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@v7
