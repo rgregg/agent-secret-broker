@@ -49,7 +49,7 @@ targets:
         # signed with (the private key is the SPARKLE_ED_PRIVATE_KEY CI secret). An empty key turns
         # updates off. A fork publishing its own builds overrides both.
         ASB_UPDATE_FEED_URL: https://github.com/rgregg/agent-secret-broker/releases/latest/download/appcast.xml
-        ASB_SPARKLE_PUBLIC_KEY: ""
+        ASB_SPARKLE_PUBLIC_KEY: "eyIZOrN9Qf4F3KS9bb8YOcDMLtLrDFDPx8CPuMQjtbI="
         PRODUCT_BUNDLE_IDENTIFIER: $(ASB_BUNDLE_ID)
         PRODUCT_NAME: ASBApprover
         GENERATE_INFOPLIST_FILE: NO
