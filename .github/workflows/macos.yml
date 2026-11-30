@@ -18,8 +18,10 @@ permissions:
 
 jobs:
   # Pushes, tags and manual runs build on the self-hosted Mac mini (label rgregg-mac, Xcode 26.5), because
-  # GitHub's Apple Silicon runners are often unavailable. Pull requests stay on GitHub's macos-15 runner so
-  # code from a fork never runs on the home network (or near the signing secrets).
+  # GitHub's Apple Silicon runners are often unavailable. Pull requests use GitHub's macos-15 runner. This
+  # check is not the security boundary: a fork's PR runs its own copy of this file. The boundary is the repo
+  # setting that holds every outside contributor's run for approval; never approve one whose PR touches
+  # .github/workflows/.
   # ASBApproverKit: models, API client, OIDC/PKCE, token store, long-poll feed (Foundation only).
   kit:
     name: ASBApproverKit
