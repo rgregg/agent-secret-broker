@@ -119,6 +119,17 @@ class CliDownload(tdr.DBase):
         self.assertNotIn(ts.PASSWORD.encode(), p.stdout)
         self.assertEqual(p.stdout, tdr.body_bytes(MB, 11)[:len(p.stdout)])     # a clean prefix at most
 
+    def test_dash_o_stdout_into_a_reader_that_stops_early_is_an_abort_not_a_signal(self):
+        env = {"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(), "SECRET_BROKER_URL": self.base,
+               "SECRET_BROKER_KEY": ts.KEY}
+        p = subprocess.Popen([build(), "http", "unifi", "GET", self.burl(f"/b/{8 * MB}/12"), "-o", "-"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(len(p.stdout.read(100)), 100)
+        p.stdout.close()                                    # like `| head -c 100`
+        err = p.stderr.read()
+        self.assertEqual(p.wait(60), 3, err)                # not killed by SIGPIPE (-13)
+        self.assertIn(b"asb: download aborted: cannot write stdout", err)
+
     def test_upstream_404_is_written_and_exits_22(self):
         p = self.asb("/b/5000/5/code=404", "-o", self.file)
         self.assertEqual(p.returncode, 22, p.stderr)
@@ -156,8 +167,12 @@ class CliDownload(tdr.DBase):
         sid = self.open(hosts=[f"127.0.0.1:{self.bport}"])
         s = self.sess(sid)
         n = 300000
-        p = self.asb(f"/b/{n}/8/setcookie", "-o", self.file, env={"ASB_SESSION": sid})
+        p = self.asb(f"/b/{n}/8/setcookie", "-o", self.file, "--capture", "TOK=header:X-Token",
+                     "--capture", "GONE=header:X-Absent", env={"ASB_SESSION": sid})
         self.assertEqual(p.returncode, 0, p.stderr)
+        # the same note as an in-memory session call: calls left, what was captured and what was not
+        self.assertRegex(p.stderr, rb"asb: session: \d+ calls left, \d+s left; captured TOK; NOT captured \(not found\) GONE")
+        self.assertNotIn(tdr.TOKEN_VAL.encode(), p.stderr + p.stdout)
         with open(self.file, "rb") as f:
             self.assertEqual(f.read(), tdr.body_bytes(n, 8))
         self.assertEqual(s.calls, 1)
@@ -296,6 +311,9 @@ class FakeBroker(BaseHTTPRequestHandler):
             if not st["delivered"]:
                 st["delivered"] = True
                 return self._json(200, {"status": "approved", "download": {"ticket": "TICKET-for-the-cut-test"}})
+            st["polls"] += 1
+            if st["polls"] <= st["nulls"]:          # recorded but not settled yet: the broker answers null
+                return self._json(200, {"status": "released", "download_outcome": None})
             return self._json(200, {"status": "released", "download_outcome": st["outcome"]})
         return self._json(404, {"error": "not found"})
 
@@ -306,10 +324,10 @@ class MidChunkCut(unittest.TestCase):
     def setUpClass(cls):
         build()
 
-    def start(self, outcome):
+    def start(self, outcome, nulls=0):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeBroker)
         srv.daemon_threads = True
-        srv.st = {"posted": [], "gets": [], "delivered": False, "outcome": outcome}
+        srv.st = {"posted": [], "gets": [], "delivered": False, "outcome": outcome, "nulls": nulls, "polls": 0}
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -343,6 +361,18 @@ class MidChunkCut(unittest.TestCase):
         p = run(base, FAKE_KEY, ["http", "fake", "GET", "https://example.test/x", "-o", "-"])
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertIn(b"asb: download aborted: the transfer was interrupted", p.stderr)
+
+    def test_a_null_outcome_is_asked_again_up_to_three_polls(self):
+        for nulls, kept in ((2, True), (3, False)):
+            with self.subTest(nulls=nulls):
+                srv, base = self.start({"outcome": "complete", "bytes": PARTIAL}, nulls=nulls)
+                tmp = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, tmp, True)
+                path = os.path.join(tmp, "data.bin")
+                p = run(base, FAKE_KEY, ["http", "fake", "GET", "https://example.test/x", "-o", path])
+                self.assertEqual(p.returncode, 0 if kept else 3, p.stderr)
+                self.assertEqual(os.path.exists(path), kept)
+                self.assertEqual(srv.st["polls"], 3)
 
     def test_broker_vouching_for_the_received_count_is_accepted(self):
         """The rule is the broker's word plus the count, not EOF: a `complete` record of exactly the bytes that

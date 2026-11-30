@@ -309,7 +309,8 @@ class OutcomeContract(DBase):
 
             def write(self, b):
                 if bytes(b) == b"0\r\n\r\n":
-                    seen["at_terminator"] = broker.downloads.outcome(rid)
+                    o = broker.downloads._outcomes.get(rid)        # recorded (reported once settled)
+                    seen["at_terminator"] = o and {"outcome": o["outcome"], "bytes": o["bytes"]}
                 return self.real.write(b)
 
             def __getattr__(self, k):
@@ -605,10 +606,17 @@ class Session(MidTransfer, DBase):
     def test_session_download_updates_jar_and_counts_call(self):
         sid = self.open(hosts=[f"127.0.0.1:{self.bport}"])
         s = self.sess(sid)
-        rid, tk = self.sdl(sid, "/b/300000/8/setcookie", capture=["TOK=header:X-Token", "DLC=cookie:DL"])
+        rid, tk = self.sdl(sid, "/b/300000/8/setcookie",
+                           capture=["TOK=header:X-Token", "DLC=cookie:DL", "GONE=header:X-Absent"])
         self.assertEqual(s.calls, 1)
         out = self.fetch(rid, tk, ts.KEY, keep=True)
         self.assertTrue(out["complete"])
+        # what was captured, as an in-memory session call reports it: names and counts, never a value
+        info = json.loads(out["headers"]["X-Asb-Session"])
+        self.assertEqual((info["captured"], info["missing"]), (["DLC", "TOK"], ["GONE"]))
+        self.assertEqual(info["calls_left"], s.max_calls - 1)
+        self.assertGreater(info["expires_in"], 0)
+        self.assertNotIn(TOKEN_VAL, out["headers"]["X-Asb-Session"])
         self.assertEqual(out["data"], body_bytes(300000, 8))
         self.assertEqual(s.calls, 1)                                # charged once, at the ticket
         self.assertEqual(s.captures.get("TOK"), TOKEN_VAL)
@@ -742,6 +750,7 @@ class Plans(MidTransfer, BigMixin, plan_base.PBase):
         p = self.plan(pid)
         self.assertEqual(p.inflight, 1)
         out = self.fetch(rid, tk, self.cs, keep=True)
+        self.assertIsNone(out["headers"].get("X-Asb-Session"))      # only a session download carries it
         self.assertTrue(out["complete"])
         self.assertEqual(out["data"], body_bytes(300000, 9))
         seen = self.big_seen()

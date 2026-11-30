@@ -49,6 +49,27 @@ fn is_json_path(arg: &str) -> bool {
     (1..=12).contains(&segments)
 }
 
+/// The note after a session call (in memory or a download): calls and seconds left, what was captured.
+pub fn session_note(si: &Value) -> String {
+    let join = |v: &Value| {
+        v.as_array()
+            .map(|a| a.iter().map(py_str).collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    };
+    let mut note = format!(
+        "asb: session: {} calls left, {}s left",
+        py_str(&si["calls_left"]),
+        py_str(&si["expires_in"])
+    );
+    if si.get("captured").is_some_and(crate::pyfmt::truthy) {
+        note += &format!("; captured {}", join(&si["captured"]));
+    }
+    if si.get("missing").is_some_and(crate::pyfmt::truthy) {
+        note += &format!("; NOT captured (not found) {}", join(&si["missing"]));
+    }
+    note
+}
+
 /// Validate a `--capture` expression locally (the broker checks again).
 pub fn check_capture(text: &str) -> Result<String, crate::exit::Die> {
     let (name, expr) = text.split_once('=').unwrap_or((text, ""));
@@ -154,7 +175,7 @@ pub fn run(argv: &[String]) -> R {
     let mut payload = Map::new();
     payload.insert("mode".into(), json!("http"));
     payload.insert("names".into(), Value::Array(names.clone()));
-    // -o: the temporary file is made now, so a directory that cannot be written fails before a human is asked
+    // -o: the file name is checked now, so a directory that cannot be written fails before a human is asked
     let target = match &out_file {
         Some(dest) => {
             payload.insert("download".into(), Value::Bool(true));
@@ -219,23 +240,7 @@ pub fn run(argv: &[String]) -> R {
         }
         let full = obtain(payload, "calling inside the session...")?;
         if let Some(si) = full.get("session").filter(|s| crate::pyfmt::truthy(s)) {
-            let join = |v: &Value| {
-                v.as_array()
-                    .map(|a| a.iter().map(py_str).collect::<Vec<_>>().join(","))
-                    .unwrap_or_default()
-            };
-            let mut note = format!(
-                "asb: session: {} calls left, {}s left",
-                py_str(&si["calls_left"]),
-                py_str(&si["expires_in"])
-            );
-            if si.get("captured").is_some_and(crate::pyfmt::truthy) {
-                note += &format!("; captured {}", join(&si["captured"]));
-            }
-            if si.get("missing").is_some_and(crate::pyfmt::truthy) {
-                note += &format!("; NOT captured (not found) {}", join(&si["missing"]));
-            }
-            eprintln!("{note}");
+            eprintln!("{}", session_note(si));
         }
         full["http"].clone()
     };

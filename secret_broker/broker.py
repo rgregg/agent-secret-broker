@@ -5073,7 +5073,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 env = self._read_env(req)
             except Exception as e:  # noqa: BLE001 -- class only
                 return failed(e)
-            finish = None
+            finish = session_info = None
             secret_vals = self.secret_values(names, env)
             try:
                 if kind == "session":
@@ -5120,7 +5120,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return fail(403, {"error": ended_text()}, "refused")
             if finish is not None:          # the jar and the captures, from the headers, before any body byte
                 try:            # a session that ended while the upstream answered gets no response (in-memory rule)
-                    masker, out_headers, _ = finish(msg, None, recheck=True)
+                    masker, out_headers, info = finish(msg, None, recheck=True)
+                    session_info = {"captured": info["captured"], "missing": info["missing"],
+                                    "calls_left": max(0, sess.max_calls - sess.calls),
+                                    "expires_in": max(0, int(sess.expires - self.sessions_clock()))}
                 except sessions_mod.SessionError as e:
                     return fail(e.http, {"error": str(e), "code": e.code},
                                 "revoked" if sess.end_reason in ("revoked", "closed") else "refused")
@@ -5135,7 +5138,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             res["answered"] = True
             res["outcome"], res["bytes"] = downloads_mod.relay(
                 h, resp, masking.StreamScanner(masker), self.downloads_cfg["max_bytes"], out_headers, status,
-                alive=lambda: not stopped(), on_complete=lambda n: self._record_complete(req.id, n))
+                alive=lambda: not stopped(), on_complete=lambda n: self._record_complete(req.id, n),
+                session_info=session_info)
         finally:
             if resp is not None:
                 try:
@@ -5246,8 +5250,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return None
         end = time.monotonic() + timeout
         req.done.wait(timeout)
-        if req.mode == "http" and req.spec.get("download") and req.status == "released":
-            # a delivered download ticket: the poll long-polls for the outcome while the transfer runs
+        with self._lock:
+            delivered = req.mode == "http" and req.spec.get("download") and req.status == "released"
+        if delivered:
+            # a delivered download ticket: the poll long-polls for the outcome while the transfer runs (a poll
+            # that races the ticket's own delivery may get a null outcome; the client then asks again)
             self.downloads.wait_outcome(req.id, end - time.monotonic())
         with self._lock:
             self._expire_locked()
@@ -5292,7 +5299,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if req.mode == "exec" and req.status == "deciding":
             return {"status": "running"}        # approved, and being run
         if req.status == "released" and req.mode == "http" and req.spec.get("download"):
-            o = self.downloads.outcome(req.id)      # null until the relay has recorded how the transfer ended
+            o = self.downloads.outcome(req.id)      # null until the relay has recorded and settled how it ended
             if o is not None:
                 self.downloads.mark_read(req.id)
             return {"status": "released", "download_outcome": o}     # {"outcome", "bytes"} or null

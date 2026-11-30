@@ -218,8 +218,8 @@ stderr (the exit code is still decided by the status).
 `-o FILE` asks for the same approval as any call, then streams the body from the broker to FILE, byte for byte, up to the broker's
 `downloads.max_bytes` (256 MB by default), with no partial file ever at FILE:
 
-- The body goes to a temporary file in FILE's directory (`.FILE.asb-XXXXXX`, mode 0600, created before the request so an
-  unwritable directory fails before you are asked). It is renamed over FILE only when the broker records the transfer as
+- The body goes to a temporary file in FILE's directory (`.FILE.asb-XXXXXX`, mode 0600, created once the call is
+  approved; the directory is checked before the request, so an unwritable one fails before you are asked). It is renamed over FILE only when the broker records the transfer as
   `complete` with exactly the byte count `asb` received (never on the connection ending alone). Any other end deletes
   the temporary file and leaves FILE as it was (absent, or the old file untouched).
 - If FILE is a symlink, the symlink is replaced by the new file, not written through. The result has mode 0600, whatever
@@ -229,7 +229,8 @@ stderr (the exit code is still decided by the status).
 - `-o -` writes to stdout. The bytes are the same, but an abort can leave partial output already on stdout; `asb` says how
   many bytes (`N bytes already on stdout are incomplete`) and exits 3.
 - `-o` works with `--session` (it costs one call; header and cookie captures work, `json:` captures do not) and `--plan`
-  (the frozen request, under the plan's rule). With a session, `asb` does not print the `calls left` note the in-memory path prints.
+  (the frozen request, under the plan's rule). With a session, `asb` prints the same `asb: session: N calls left, Ss left;
+  captured ...` note as the in-memory path.
 
 A download is never masked: the first credential spelling aborts it. Refused up front with exit 2 and no request: a `json:`
 capture together with `-o`, and a FILE that is an existing directory. Exit codes: 0 done (status below 400), 22 done with a
@@ -246,7 +247,8 @@ for an aborted download, with a fixed message and nothing written:
 | `the server sent a compressed or encoded response the broker cannot check` | `Content-Encoding` other than identity |
 | `the transfer was interrupted` | anything else, including a missing or inconsistent record from the broker |
 
-A killed `asb` (Ctrl-C) can leave a `.FILE.asb-*` file behind; FILE itself is never touched. How it works, the wire format and the
+An `asb` killed during the transfer (Ctrl-C) can leave a `.FILE.asb-*` file behind (nothing is on disk while it waits
+for approval); FILE itself is never touched. How it works, the wire format and the
 masking rule: [reference.md](reference.md#responses-one-masking-rule-binary-bodies-and-downloads).
 
 ### Proposing risk guidance

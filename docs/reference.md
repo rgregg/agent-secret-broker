@@ -555,7 +555,11 @@ rules, policies and risk check.
    `X-Asb-Upstream-Headers` is compact ASCII JSON of the upstream headers, masked as text, with `Set-Cookie` removed
    (a session's cookies go to its jar). It is capped at 32 KiB so that a stock HTTP client's header line limit is
    never hit; when the headers do not fit, entries are dropped and the object carries `"_truncated": true` (compare
-   with `is True`; an upstream header may be called `_truncated` too). An upstream 3xx, 4xx or 5xx is relayed as a
+   with `is True`; an upstream header may be called `_truncated` too). A session download also carries
+   `X-Asb-Session: {"captured": [...], "missing": [...], "calls_left": N, "expires_in": S}`: the capture names
+   (never values) and what is left of the session, as an in-memory session call reports them under `session`.
+   A response that cannot have a body (`HEAD`, `204`, `304`) is relayed empty whatever its `Content-Length`
+   says. An upstream 3xx, 4xx or 5xx is relayed as a
    body, its code in `X-Asb-Upstream-Status`. Chunks are at most 64 KiB and never empty. Memory stays flat: the
    body is never held whole and never written to the broker's disk.
 4. **Scanning.** Every chunk goes through the stream scanner, which holds back enough bytes to see a spelling that
@@ -578,9 +582,10 @@ rules, policies and risk check.
 **The outcome.** The client cannot read a reason from a cut connection, and some HTTP clients report a connection
 cut inside a chunk as a clean end, so the broker's record is authoritative. `GET /v1/requests/{id}?wait=N` on a
 released download returns `{"status": "released", "download_outcome": {"outcome": "<label>", "bytes": N}}`, or
-`"download_outcome": null` while nothing is recorded. It long-polls (up to `wait`) while a ticket is live, the
-download is running, or an outcome has been recorded but the relay is still releasing its plan slot or session
-call. A client keeps the file only when `outcome` is `complete` and `bytes` equals the bytes it received.
+`"download_outcome": null` until the outcome is recorded and settled (the relay has released its plan slot or
+session call, so a client that moves on never finds them still held). It long-polls (up to `wait`) while a ticket is
+live, the download is running, or an outcome is not yet settled; a client given null asks again (`asb` polls up
+to 3 times). A client keeps the file only when `outcome` is `complete` and `bytes` equals the bytes it received.
 
 The closed set of outcomes:
 

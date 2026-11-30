@@ -22,6 +22,8 @@ use std::time::Duration;
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// The result poll's long-poll for the recorded outcome.
 const OUTCOME_WAIT_S: u64 = 10;
+/// Result polls while the outcome is not yet recorded.
+const OUTCOME_TRIES: usize = 3;
 const BUF: usize = 65536;
 
 /// The fixed text for a recorded outcome other than `complete` (labels are never printed as sent).
@@ -79,14 +81,19 @@ enum Sink {
     Stdout,
     File {
         dest: PathBuf,
-        temp: PathBuf,
+        dir: PathBuf,
+        base: String,
+        /// Made by `open`, once the call is approved and the body is about to arrive.
+        temp: Option<PathBuf>,
         file: Option<File>,
         kept: bool,
     },
 }
 
-/// Where the body goes. A file target owns its temporary file and deletes it when dropped unless it was
-/// renamed over FILE, so every early return (a refusal, a denial, an abort) leaves nothing behind.
+/// Where the body goes. A file target creates its temporary file only when the body is about to arrive (so
+/// nothing is on disk while a human is asked, when Ctrl+C would skip every cleanup), and deletes it when
+/// dropped unless it was renamed over FILE, so every early return (a refusal, a denial, an abort) leaves
+/// nothing behind.
 pub struct Target {
     sink: Sink,
     shown: String,
@@ -99,11 +106,32 @@ impl Drop for Target {
         } = &mut self.sink
         {
             file.take();
-            if !*kept {
-                let _ = std::fs::remove_file(temp);
+            if let (Some(t), false) = (temp.as_ref(), *kept) {
+                let _ = std::fs::remove_file(t);
             }
         }
     }
+}
+
+/// `.BASE.asb-XXXXXX` beside FILE, created exclusively with mode 0600.
+fn create_temp(dir: &Path, base: &str, shown: &str) -> Result<(PathBuf, File), Die> {
+    for _ in 0..16 {
+        let temp = dir.join(format!(".{base}.asb-{}", suffix()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(die(format!("cannot write {shown}: {e}"), BROKER)),
+        }
+    }
+    Err(die(
+        format!("cannot write {shown}: no free temporary name"),
+        BROKER,
+    ))
 }
 
 /// Six characters for the temporary name, from the kernel's random source (the time and pid if it is missing).
@@ -129,8 +157,8 @@ fn suffix() -> String {
 }
 
 impl Target {
-    /// `-o -` is stdout; anything else is a file whose temporary sibling is created now, before the request is
-    /// made, so a directory that cannot be written fails before a human is asked.
+    /// `-o -` is stdout; anything else is a file name, checked now (not a directory, a directory that can be
+    /// written) so a bad one fails before a human is asked. The temporary file itself is made by `open`.
     pub fn prepare(dest: &str) -> Result<Target, Die> {
         if dest == "-" {
             return Ok(Target {
@@ -154,33 +182,41 @@ impl Target {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        for _ in 0..16 {
-            let temp = dir.join(format!(".{base}.asb-{}", suffix()));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-            {
-                Ok(file) => {
-                    return Ok(Target {
-                        sink: Sink::File {
-                            dest: path.to_path_buf(),
-                            temp,
-                            file: Some(file),
-                            kept: false,
-                        },
-                        shown: dest.to_string(),
-                    })
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(die(format!("cannot write {dest}: {e}"), BROKER)),
+        // a probe made and removed at once: a directory that cannot be written fails before a human is asked
+        let (probe, file) = create_temp(&dir, &base, dest)?;
+        drop(file);
+        let _ = std::fs::remove_file(&probe);
+        Ok(Target {
+            sink: Sink::File {
+                dest: path.to_path_buf(),
+                dir,
+                base,
+                temp: None,
+                file: None,
+                kept: false,
+            },
+            shown: dest.to_string(),
+        })
+    }
+
+    /// Create the temporary file (mode 0600, a fresh name) the body is written to. Nothing for stdout.
+    pub fn open(&mut self) -> Result<(), Die> {
+        let shown = self.shown.clone();
+        if let Sink::File {
+            dir,
+            base,
+            temp,
+            file,
+            ..
+        } = &mut self.sink
+        {
+            if temp.is_none() {
+                let (t, f) = create_temp(dir, base, &shown)?;
+                *temp = Some(t);
+                *file = Some(f);
             }
         }
-        Err(die(
-            format!("cannot write {dest}: no free temporary name"),
-            BROKER,
-        ))
+        Ok(())
     }
 
     fn is_stdout(&self) -> bool {
@@ -208,11 +244,15 @@ impl Target {
                 temp,
                 file,
                 kept,
+                ..
             } => {
                 if let Some(f) = file.take() {
                     f.sync_all().map_err(fail)?;
                 }
-                std::fs::rename(&*temp, &*dest).map_err(fail)?;
+                let t = temp
+                    .as_ref()
+                    .ok_or_else(|| die(format!("cannot write {shown}: not opened"), BROKER))?;
+                std::fs::rename(t, &*dest).map_err(fail)?;
                 *kept = true;
                 // the rename itself survives a crash once the directory is synced (best effort)
                 if let Some(dir) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -227,14 +267,25 @@ impl Target {
     }
 }
 
-/// How the broker recorded the download of `id` (the result poll long-polls while it runs). None when it cannot
-/// say: unreachable, not recorded yet, or an answer of the wrong shape.
+/// How the broker recorded the download of `id` (the result poll long-polls while it runs). An answer whose
+/// `download_outcome` is still null (the relay is finishing its bookkeeping) is asked again, up to
+/// OUTCOME_TRIES polls. None when it cannot say: unreachable, never recorded, or an answer of the wrong shape.
 fn ask_outcome(client: &Client, id: &str) -> Option<(String, u64)> {
     let path = format!("/v1/requests/{id}?wait={OUTCOME_WAIT_S}");
-    match broker::call(client, &path, None, OUTCOME_WAIT_S + 30) {
-        Ok((200, r)) => parse_outcome(&r),
-        _ => None,
+    for _ in 0..OUTCOME_TRIES {
+        match broker::call(client, &path, None, OUTCOME_WAIT_S + 30) {
+            Ok((200, r)) => {
+                if let Some(o) = parse_outcome(&r) {
+                    return Some(o);
+                }
+                if !r.get("download_outcome").is_some_and(Value::is_null) {
+                    return None; // absent or malformed: asking again will not help
+                }
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 /// Fetch the body of approved request `id` (whose answer carries the ticket) into `target`.
@@ -249,6 +300,9 @@ pub fn fetch(client: &Client, id: &str, answer: &Value, mut target: Target) -> R
                 BROKER,
             )
         })?;
+    // a reader that closes early (`-o - | head`) must make a write fail (the abort path below), not kill asb
+    broker::ignore_sigpipe();
+    target.open()?;
     let mut received: u64 = 0;
     let mut status: Option<u16> = None;
     match client.stream_get(
@@ -276,6 +330,14 @@ pub fn fetch(client: &Client, id: &str, answer: &Value, mut target: Target) -> R
                 None => eprintln!("asb: the broker's answer carries no upstream status"),
                 Some(s) => {
                     eprintln!("HTTP {s}");
+                    // a session download: calls left and what was captured, as an in-memory session call says
+                    if let Some(si) = headers
+                        .get("x-asb-session")
+                        .and_then(|h| serde_json::from_str::<Value>(h).ok())
+                        .filter(Value::is_object)
+                    {
+                        eprintln!("{}", crate::cmd_http::session_note(&si));
+                    }
                     status = Some(s);
                     let mut buf = vec![0u8; BUF];
                     loop {
@@ -427,12 +489,16 @@ mod tests {
         let dest = dir.join("out.bin");
         {
             let mut t = Target::prepare(dest.to_str().unwrap()).unwrap();
+            // nothing on disk until the body is about to arrive (the approval wait leaves nothing to clean)
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            t.open().unwrap();
             t.write(b"partial").unwrap();
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         {
             let mut t = Target::prepare(dest.to_str().unwrap()).unwrap();
+            t.open().unwrap();
             t.write(b"whole").unwrap();
             t.commit(5).unwrap();
         }

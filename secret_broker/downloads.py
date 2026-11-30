@@ -152,8 +152,8 @@ class Tickets:
 
         `settled=False` (the relay's `complete`, recorded before the terminating chunk) means the relay has not
         finished its own bookkeeping yet (a plan's in-flight slot, a session's registration); `settle` marks
-        that. The outcome is visible at once, but `wait_outcome` waits for it to be settled, so a client that
-        moves on after its answer never finds the slot still held."""
+        that. `outcome` reports it only once settled and `wait_outcome` waits for that, so a client that moves on
+        after its answer never finds the slot still held."""
         if outcome not in OUTCOMES:
             raise ValueError("unknown download outcome")
         with self._lock:
@@ -189,10 +189,11 @@ class Tickets:
                 self._changed.wait(left)
 
     def outcome(self, rid):
-        """{"outcome", "bytes"} once the download of `rid` has been recorded, else None."""
+        """{"outcome", "bytes"} once the download of `rid` has been recorded and settled, else None (the client
+        asks again): a `complete` is never handed out while the relay still holds a plan slot or registration."""
         with self._lock:
             o = self._outcomes.get(rid)
-            return None if o is None else {"outcome": o["outcome"], "bytes": o["bytes"]}
+            return None if o is None or not o["settled"] else {"outcome": o["outcome"], "bytes": o["bytes"]}
 
     def mark_read(self, rid):
         """The client has read the recorded outcome: its request no longer needs to be held for it."""
@@ -271,7 +272,8 @@ def _json_error(handler, code, obj):
     handler.wfile.write(raw)
 
 
-def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status, alive=None, on_complete=None):
+def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status, alive=None, on_complete=None,
+          session_info=None):
     """Send the upstream body to the client of `handler` (a BaseHTTPRequestHandler on an HTTP/1.0 server) as one
     HTTP/1.1 chunked response, through `scanner` (a masking.StreamScanner). Returns (outcome, bytes sent).
 
@@ -284,6 +286,9 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
 
     `alive()`, when given, is asked between chunks at most every LIVENESS_S seconds; False (the plan, session or
     client was revoked or closed) stops the relay with outcome `revoked`. A deadline passing does not stop it.
+
+    `session_info`, for a session download, is sent as `X-Asb-Session` (compact ASCII JSON): the capture names
+    captured and missing, calls left and seconds left, as an in-memory session call reports them (never a value).
 
     `on_complete(bytes_sent)`, when given, is called once every data byte has been written and the scanner has
     finished, BEFORE the terminating chunk: the client trusts a clean end only when the broker already says
@@ -311,7 +316,10 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n"
             f"X-Asb-Upstream-Status: {int(status)}\r\n"
-            "X-Asb-Upstream-Headers: " + headers_json(masked_headers) + "\r\n\r\n")
+            "X-Asb-Upstream-Headers: " + headers_json(masked_headers) + "\r\n"
+            + ("X-Asb-Session: " + json.dumps(session_info, ensure_ascii=True, separators=(",", ":")) + "\r\n"
+               if session_info is not None else "")
+            + "\r\n")
     wfile = handler.wfile
     sent = 0
 

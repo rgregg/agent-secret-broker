@@ -82,9 +82,10 @@ class TicketUnit(unittest.TestCase):
         th.start()
         self.assertFalse(done.wait(0.2))                    # running: still waiting
         self.t.record("rid1", "complete", 7, time.time(), settled=False)
-        self.assertEqual(self.t.outcome("rid1"), {"outcome": "complete", "bytes": 7})     # visible at once
-        self.assertFalse(done.wait(0.2))                    # but the poll waits for the relay to settle
+        self.assertIsNone(self.t.outcome("rid1"))           # recorded, not reported while unsettled
+        self.assertFalse(done.wait(0.2))                    # and the poll waits for the relay to settle
         self.t.settle("rid1")
+        self.assertEqual(self.t.outcome("rid1"), {"outcome": "complete", "bytes": 7})
         self.assertTrue(done.wait(5))
         th.join(5)
         t0 = time.monotonic()

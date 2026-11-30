@@ -708,8 +708,10 @@ def prepare_http(sess, spec, env, allowed_now, clock, state, secret_env_values=N
     http.client.HTTPMessage): it reads the header and cookie captures, stores the response's cookies in the
     jar, and returns (masker, headers with Set-Cookie removed and every value masked, info) where info is
     {"captured", "missing", "_over_budget"}. A `json:` capture reads `body` (a download has none and refuses
-    such a capture before this). With `recheck` (the in-memory call) the session must still be alive when the
-    response arrives; a download re-checks only when it is redeemed and passes recheck=False."""
+    such a capture before this). With `recheck` the session must still be alive (not revoked, closed, ended or
+    past its deadline) when the response headers arrive, for an in-memory call and a download alike (as a plan
+    download re-checks its plan then); once a download's first body byte is sent only `download_stopped` ends it,
+    and a deadline alone no longer does."""
     if secret_env_values is None:
         secret_env_values = list(env.values())
     with sess.lock:
