@@ -1082,6 +1082,7 @@ class Plan:
         self.uses_by_rule = [0] * len(self.rules)
         self.recent = deque()
         self.inflight = 0
+        self.stop_requested = False     # revoked or closed after it ended: a running download stops
         self.tickets = set()
         self.item_sigs = {}
         self.names = sorted({r["secret"] for r in self.rules})
@@ -1095,9 +1096,17 @@ class Match:
         self.client_id = plan.client_id
         self.uses_left_rule, self.uses_left_plan, self.left_s = left_rule, left_plan, left_s
         self.ticket = ticket
+        self.handed_off = False         # a download ticket owns the reservation (hand_off)
 
     def release(self):
         self.store._release_ticket(self.plan_id, self.ticket)
+
+    def hand_off(self):
+        """A download ticket takes over this reservation: it stays in flight after the request thread ends (the
+        sweep no longer reconciles it against that thread) until the relay, or the ticket's abandonment,
+        calls `release()`."""
+        self.store._hand_off_ticket(self.ticket)
+        self.handed_off = True
 
     def refund(self):
         """Give the reserved use back: the call was stopped before anything was sent."""
@@ -1303,6 +1312,13 @@ class PlanStore:
         self._emit(ev)
         return ok
 
+    def stopped(self, pid):
+        """True when the plan was revoked (by a human, or with its client) or closed by its owner, also after it
+        ended or was exhausted. A plan that only ran out of time is not stopped: a download it started may finish."""
+        with self._lock:
+            p = self._plans.get(pid)
+            return p is not None and (p.state in ("revoked", "closed") or p.stop_requested)
+
     def time_left(self, pid):
         """Seconds the plan may still send, or None when it may not (not active/exhausted, or past its deadline
         on either clock)."""
@@ -1415,6 +1431,10 @@ class PlanStore:
             # (the plan turns "exhausted" only once nothing is in flight: see _maybe_exhaust_locked)
             return Match(self, p, idx, p.rules[idx], t, left_rule, left_plan, self._left_locked(p))
 
+    def _hand_off_ticket(self, ticket):
+        with self._lock:
+            ticket.thread = None            # owned by a download ticket, not by a thread
+
     def _release_ticket(self, pid, ticket):
         ev = []
         with self._lock:
@@ -1501,6 +1521,7 @@ class PlanStore:
                 return None
             self._tick_locked(p, ev)
             if p.state != "active":
+                p.stop_requested = True     # ended already: a download it started still stops
                 done = None
             else:
                 p.state, p.ended_at = "closed", self.now()
@@ -1518,6 +1539,7 @@ class PlanStore:
                 return False
             self._tick_locked(p, ev)
             ok = p.state == "active"
+            p.stop_requested = True         # also when it ended already: a download it started still stops
             if ok:
                 left = self._left_locked(p)
                 p.state, p.ended_at = "revoked", self.now()
@@ -1554,7 +1576,7 @@ class PlanStore:
                 self._tick_locked(p, ev)
                 n += p.state != before
                 for t in list(p.tickets):
-                    if not t.thread.is_alive() and not t.done:
+                    if t.thread is not None and not t.thread.is_alive() and not t.done:
                         t.done = True
                         p.tickets.discard(t)
                         p.inflight = max(0, p.inflight - 1)

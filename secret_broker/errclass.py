@@ -16,7 +16,9 @@ from .destguard import DestinationRefused
 
 TIMEOUT, TLS, DNS, CONNECTION = "timeout", "tls", "dns", "connection"
 INVALID, VAULT, DENIED, OTHER = "invalid request", "vault", "destination not allowed", "other"
-LABELS = (TIMEOUT, TLS, DNS, CONNECTION, INVALID, VAULT, DENIED, OTHER)
+CREDENTIAL_IN_RESPONSE = "credential_in_response"      # a binary body held a credential form and was withheld
+ENCODED_RESPONSE = "encoded_response"                  # a Content-Encoding other than identity: unmatchable bytes
+LABELS = (TIMEOUT, TLS, DNS, CONNECTION, INVALID, VAULT, DENIED, OTHER, CREDENTIAL_IN_RESPONSE, ENCODED_RESPONSE)
 
 
 class InvalidRequest(ValueError):

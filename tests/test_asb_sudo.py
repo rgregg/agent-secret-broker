@@ -34,7 +34,10 @@ class AsbSudo(unittest.TestCase):
     def asb(self, *argv, path=None, extra_env=None):
         env = {"PATH": path if path is not None else self.bin + os.pathsep + os.environ["PATH"], "HOME": self.home,
                **(extra_env or {})}
-        return subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
+        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
+        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
+        return p
 
     def test_it_calls_the_root_helper_through_sudo_n(self):
         p = self.asb("sudo", "--", "/usr/bin/systemctl", "restart", "nginx")

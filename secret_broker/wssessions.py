@@ -28,6 +28,7 @@ Invariants (tests/test_ws_sessions.py):
     fixed labels of wsproto.py and errclass.py. The audit log records open, close, refusal, counts and byte
     totals, never frame contents.
 """
+import base64
 import html
 import json
 import re
@@ -517,9 +518,10 @@ class WsSession(S.Session):
         super().__init__(sid, pid, client, cred, [hp], [], ttl_s, caps["max_frames"], opened, "", approver, clock)
         self.clock, self.caps, self.conn = clock, caps, conn
         self.masker = masking.get_masker(values)
-        self.masker_lc = masking.get_masker([v.lower() for v in values if isinstance(v, str)])
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
+        self.guard = masking.FrameGuard(self.masker)    # the cross-frame rule: one rolling byte buffer, text and binary
         self.deny_send = frozenset(deny_send)
+        self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
         self.cond = threading.Condition(self.lock)
         self.queue, self.qbytes = deque(), 0
@@ -575,32 +577,8 @@ class WsSession(S.Session):
         return False
 
     # -- masking what the server sent --------------------------------------------------------
-    def _mask_plain(self, text):
-        t = self.masker.mask(text)
-        low = t.lower()
-        if self.masker_lc.over_budget:
-            return masking.MARK
-        if len(low) == len(t) and self.masker_lc.forms:     # a differently-cased spelling of the secret
-            spans = self.masker_lc._spans(low)
-            if spans is None:
-                return masking.MARK
-            if spans:
-                out, pos = [], 0
-                for st, en in spans:
-                    out += [t[pos:st], masking.MARK]
-                    pos = en
-                t = "".join(out) + t[pos:]
-        return t
-
     def _mask_one(self, text):
-        t = self._mask_plain(text)
-        if "%" in t:                                          # a partly percent-encoded spelling
-            d = urllib.parse.unquote(t)
-            if d != t:
-                d2 = self._mask_plain(d)
-                if d2 != d:
-                    return d2
-        return t
+        return self.masker.mask(text)
 
     def _mask_message(self, text):
         """Mask one text message. A JSON object or array is parsed and every decoded string and key masked (this sees
@@ -630,6 +608,18 @@ class WsSession(S.Session):
                 pass
         return self._mask_one(text)
 
+    def _pct_tail_len(self, text):
+        """Characters at the end of `text` that are a percent-escaped (decoded) MIN_LEN+ prefix of a form, possibly
+        ending inside an escape (`%`, `%X`): held back like a literal prefix (0 when there is none)."""
+        seg = text[-self.masker._partial_window():]
+        if "%" not in seg:
+            return 0
+        sb = seg.encode("utf-8", "surrogatepass")
+        st = masking.tail_prefix_start(self.masker._bforms, sb)
+        if st is None:
+            return 0
+        return len(seg) - len(sb[:st].decode("utf-8", "ignore"))      # rounded out to a whole character
+
     def stream_mask(self, text):
         """Mask a message in the context of the ones before it, or None when all of it is held back. A server can
         split a secret across messages, so the end of the text that could still become the start of a secret (a
@@ -649,18 +639,52 @@ class WsSession(S.Session):
                 self.hold = ""
                 return self._mask_message(raw)
         # only what follows the last complete secret can be the start of another
-        spans = self.masker._spans(raw) or []
+        spans = self.masker._text_marks(raw) or []        # percent-decoded ones too: never cut through one
         start = max((en for _, en in spans), default=0)
-        low = raw[start:].lower()
-        part = raw[start:]
-        k = self.masker.tail_prefix_len(part, 1)
-        if self.masker_lc.forms and len(low) == len(part):
-            k = max(k, self.masker_lc.tail_prefix_len(low, 1))
+        k = self.masker.tail_prefix_len_ci(raw[start:], 1)
+        k = max(k, self._pct_tail_len(raw[start:]))
         self.hold = raw[len(raw) - k:] if k else ""
         emit = raw[:len(raw) - k] if k else raw
         if k and not emit:
             return None
         return self._mask_message(emit)
+
+    def _receive(self, msg):
+        """The queue entries, as (entry, size), for one text or binary message; [] when all of it is held back.
+        Every message's bytes go into the cross-frame buffer (`self.guard`), a withheld one's too.
+        * text: a secret that began in an earlier frame (other than in the text still held, which `stream_mask`
+          joins itself) and runs into this one masks this message's head window, and the hold with it; then
+          `stream_mask` as before.
+        * binary: a pending text hold is flushed as MARK (never as the text), then the frame is withheld when a
+          secret reaches into it (`FrameGuard.binary_withheld`)."""
+        g = self.guard
+        if msg[0] == "text":
+            text = msg[1]
+            data = text.encode("utf-8", "surrogatepass")
+            hb = self.hold.encode("utf-8", "surrogatepass")
+            held = len(hb) if hb and g.buf.endswith(hb) else 0  # the hold as the buffer's tail (else none: fail closed)
+            if g.text_head_hit(data, held):
+                self.hold = ""                    # part of the same secret: masked with the head
+                text = self.masker.mask_head_window(text, g.window)
+            g.push(data)
+            text = self.stream_mask(text)
+            if text is None:
+                return []
+            return [({"type": "text", "data": text}, len(text.encode("utf-8", "replace")))]
+        raw, out = msg[2], []
+        if self.hold:                             # it could be the start of a secret this frame goes on with
+            self.hold = ""
+            out.append(({"type": "text", "data": masking.MARK}, len(masking.MARK)))
+        withheld = g.binary_withheld(raw)
+        g.push(raw)
+        if withheld:                              # never shown, and the agent is told why
+            out.append(({"type": "binary", "bytes": msg[1], "withheld": "credential"}, 0))
+            if self.on_withheld:
+                self.on_withheld(msg[1])
+        else:
+            b64 = base64.b64encode(raw).decode("ascii")
+            out.append(({"type": "binary", "bytes": msg[1], "b64": b64}, len(b64)))
+        return out
 
     def _loop(self):
         conn = self.conn
@@ -684,21 +708,17 @@ class WsSession(S.Session):
                         pass
                     self._finish(wsproto.CLOSED)
                     return
-                if msg[0] == "text":
-                    text = self.stream_mask(msg[1])
-                    if text is None:
-                        continue                          # held back until the next message shows what it is
-                    size = len(text.encode("utf-8", "replace"))
-                    entry = {"type": "text", "data": text}
-                else:
-                    size, entry = 0, {"type": "binary", "bytes": msg[1]}
+                entries = self._receive(msg)
+                if not entries:
+                    continue                              # held back until the next message shows what it is
                 with self.cond:
                     if self.dead:
                         return
-                    self.seq += 1
-                    entry["seq"] = self.seq
-                    self.queue.append((entry, size))
-                    self.qbytes += size
+                    for entry, size in entries:
+                        self.seq += 1
+                        entry["seq"] = self.seq
+                        self.queue.append((entry, size))
+                        self.qbytes += size
                     self.msgs_in += 1
                     self.last_activity = self.clock()
                     self.cond.notify_all()
@@ -954,8 +974,10 @@ class WsMixin:
                 sid = secrets.token_urlsafe(24)
             s = WsSession(sid, sid[:8], req.client, name, hostport(host, port), ttl, caps, now, who.get("approver"),
                           lambda: self.sessions_clock(), conn,
-                          list(env.values()) + list(self.dest_guard.mask_values), wsc["deny_send"])
+                          self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
+            s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
+                                                    bytes=n)       # a count, never the frame
             self._sess[self._skey(sid)] = s
         s.start()
         self.audit("ws_session_opened", req, session=s.pid, host=hostport(host, port), ttl_s=ttl, max_frames=frames,

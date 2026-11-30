@@ -45,6 +45,7 @@ from .backends import base as backend_base
 from . import audit_api
 from . import clientver
 from . import destguard
+from . import downloads as downloads_mod
 from . import errclass
 from . import httpcheck
 from . import masking
@@ -251,6 +252,7 @@ class Request:
         self.call_spec = None     # session call: the full call (bodies included) until it has been sent; then None
         self.sess_state = None    # session call: {"sent": bool}, whether the request left the broker
         self.session = None       # http session this call runs in (sessions.py); None for a normal request
+        self.download_sid = None  # session download: the agent's session id, for the ticket (downloads.Tickets.issue)
         self.gclasses = {}        # guidance proposal: failed entry name -> error class (approver only)
         self.done = threading.Event()
 
@@ -354,6 +356,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.credreq_cfg = credreq_mod.parse_config(config.get("credential_requests"))
         self.sudo_cfg = sudo_mod.parse_config(config.get("sudo"))
         self.exec_cfg = exec_mod.parse_config(config.get("exec"))        # (a property: sizes the run slots)
+        self.downloads_cfg = downloads_mod.parse_config(config.get("downloads"))
+        self.downloads = downloads_mod.Tickets(self.downloads_cfg["ticket_ttl_s"],    # its own lock
+                                               on_abandon=self._download_abandoned)
         self._exec_prober = execprobe_mod.Prober(self.dest_guard, lambda: self.exec_cfg)
         self.exec_probe = self._exec_prober.probe       # (host, port, client_id) -> keys or {"label"}; tests replace it
         if self.exec_cfg["enabled"] and self._exec_state_dir():
@@ -523,6 +528,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if field in backend_base.RESERVED_FIELDS:
                 raise ValueError(f"{var}: field {field!r} is reserved")
             vars_[var] = {"item": item, "field": field}
+            if "secret" in ref:
+                if not isinstance(ref["secret"], bool):
+                    raise ValueError(f"{var}: secret must be true or false")
+                if ref["secret"] is False:
+                    vars_[var]["secret"] = False
             if ref.get("key"):
                 vars_[var]["key"] = str(ref["key"])
         aliases = aliases_mod.parse(meta.get("aliases"), name, _NAME_RE, Broker.RESERVED_NAMES)
@@ -1043,6 +1053,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             rec["risk"] = req.risk["level"]
         if req.mode == "http":
             rec["method"], rec["url"] = req.spec["method"], req.spec["url"]
+            if req.spec.get("download"):
+                rec["download"] = True
             if req.session is not None:
                 rec["session"] = req.session.pid
         elif req.mode == "store":
@@ -3359,7 +3371,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def _what(self, req):
         """The one-line (ssh_sign: multi-line) target text of a request, as notifications show it."""
         if req.mode == "http":
-            return f"{req.spec['method']} {req.spec['url']}"
+            what = f"{req.spec['method']} {req.spec['url']}"
+            return what + f" ({downloads_mod.MARK})" if req.spec.get("download") else what
         elif req.mode == "store":
             sp = req.spec
             if sp.get("hosts_after") is not None:
@@ -3713,9 +3726,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self._resolved(r, "expired")
                 r.done.set()
         for rid in [k for k, r in self._by_id.items()
-                    if r.status != "running" and now > r.expires + (30 if r.session is not None else 300)]:
+                    if r.status != "running" and now > r.expires + (30 if r.session is not None else 300)
+                    and not self.downloads.holds(k, now)]:      # a live ticket, a running download, an unread outcome
             r = self._by_id.pop(rid)
             self._by_nonce.pop(r.nonce, None)
+            self.downloads.forget(rid)
+        self.downloads.sweep(now)           # expired unredeemed tickets: a plan use is given back
         self._gretry_sweep()
 
     def _finish(self, req, status, error=None, result=None, **extra):
@@ -5027,6 +5043,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return self._store(req)
         if req.mode == "ssh_sign":
             return self._ssh_sign(req)
+        if req.mode == "http" and req.spec.get("download"):
+            return self._download_ticket(req)       # no upstream call, no vault read: the relay does both
         env = self._read_env(req)
         if req.mode == "env":
             return {"env": env}
@@ -5036,7 +5054,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         cat = None
         try:
             out = _do_http(req.spec, env, self._tls_policy(req.names), self.dest_guard,
-                           self._dest_entries(req.names))
+                           self._dest_entries(req.names), secret_vals=self.secret_values(req.names, env))
+        except masking.RefusedBody as e:
+            self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
+                       refused=e.refused, duration_ms=int((time.time() - t0) * 1000))
+            raise errclass.ReleaseFailed(e.label) from None
         except Exception as e:  # noqa: BLE001 -- the text of an exception here can hold a filled value
             cat = errclass.classify(e)
         if cat is not None:     # raised outside the handler: nothing is chained to the original exception
@@ -5044,8 +5066,221 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             raise errclass.ReleaseFailed(cat)
         over = out.pop("_over_budget", False)
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
-                   response_bytes=len(out["body"]), duration_ms=int((time.time() - t0) * 1000))
+                   response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))
         return {"http": out}
+
+    def _download_ticket(self, req):
+        """Release a plain http or session download: a single-use ticket instead of the upstream call. A session
+        call was charged against max_calls when it was made (`_session_call`); it is not charged again."""
+        if req.session is not None:
+            with req.session.lock:                  # revoked, closed or past its deadline: the fixed ended error
+                sessions_mod._alive(req.session, self.sessions_clock)
+            stored = {"kind": "session", "names": list(req.names), "spec": dict(req.call_spec),
+                      "session": req.download_sid}
+        else:
+            stored = {"kind": "http", "names": list(req.names), "spec": dict(req.spec)}
+        return self.issue_download(req, stored)
+
+    def _download_abandoned(self, stored):
+        """An issued ticket dropped unredeemed: nothing was sent, so a plan's reserved use is given back and its
+        in-flight slot freed (both idempotent), and a session's call is given back."""
+        m = stored.get("match") if stored.get("kind") == "plan" else None
+        if m is not None:
+            m.refund()
+            m.release()
+        if stored.get("kind") == "session":
+            self.refund_download_call(stored.get("session"))
+
+    # -- the relay: GET /v1/requests/{id}/body ------------------------------------------------
+    def serve_download(self, h, rid, client, ticket):
+        """Redeem the download ticket of request `rid` for `client` and relay the upstream body on handler `h`
+        (downloads.relay). Any ticket mismatch answers 404 `unknown request`. Once redeemed, the outcome is
+        recorded on every path. Holds `_lock` only to redeem and to record: never while the upstream is
+        contacted or the body moves, so the watchdog never sees a long download as a hang."""
+        with self._lock:
+            req = self._by_id.get(rid) if isinstance(rid, str) else None
+            stored = None
+            if (req is not None and req.client["id"] == client["id"] and req.mode == "http"
+                    and req.spec.get("download")):
+                stored = self.downloads.redeem(rid, client["id"], ticket, time.time())
+        if stored is None:
+            h.close_connection = True
+            return _json(h, 404, {"error": "unknown request"})
+        t0 = time.time()
+        res = {"outcome": "upstream_error", "bytes": 0, "answered": False}
+        try:
+            self._relay_download(h, req, stored, res)
+        except Exception:  # noqa: BLE001 -- never the exception's text; a fixed answer if nothing was sent yet
+            if not res["answered"]:
+                res["outcome"], res["answered"] = "upstream_error", True
+                h.close_connection = True
+                try:
+                    _json(h, 502, {"error": "release failed: " + errclass.OTHER})
+                except OSError:
+                    pass
+        finally:
+            with self._lock:
+                self.downloads.record(rid, res["outcome"], res["bytes"], time.time())
+                self.downloads.settle(rid)          # the relay's finally (plan slot, session) has run
+            self.audit("http_download_finished", req, outcome=res["outcome"], bytes=res["bytes"],
+                       duration_ms=int((time.time() - t0) * 1000))
+
+    def _relay_download(self, h, req, stored, res):
+        """Make the stored call (kind http, session or plan; see downloads.Tickets.issue) and relay its body.
+        Sets res["outcome"], res["bytes"] and res["answered"] (a response was started on `h`)."""
+        kind, names, spec = stored["kind"], stored["names"], stored["spec"]
+        m = stored.get("match") if kind == "plan" else None
+        state = {"sent": False}         # a session call that never left the broker is not charged
+        sent = False                    # the request may have left the broker: a plan's use is spent
+        resp = None
+
+        def fail(code, obj, outcome="upstream_error"):
+            res["outcome"], res["answered"] = outcome, True
+            h.close_connection = True
+            try:
+                _json(h, code, obj)
+            except OSError:
+                res["outcome"] = "client_gone"
+
+        def ended_text():
+            return planflow._RELEASE_TEXT["ended"] if m is not None else "this client was revoked"
+
+        def stopped():
+            """A plan, session or client a human (or the client's revocation, or its owner) ended. Not a deadline."""
+            if not self.clients.is_active(cid):
+                return True
+            if m is not None and self.plans.stopped(m.plan_id):
+                return True
+            return sess is not None and self.download_stopped(sess)
+
+        def failed(e):
+            cat = errclass.classify(e)
+            return fail(502, {"error": "release failed: " + errclass.public(cat)},
+                        "upstream_timeout" if cat == errclass.TIMEOUT else "upstream_error")
+
+        cid = req.client["id"]
+        sess = live = None
+        # A refusal at pickup (access ended, or the request no longer matches) is `refused`, not a server failure;
+        # a vault read that fails stays `upstream_error`.
+        try:
+            if not self.clients.is_active(cid):
+                return fail(403, {"error": ended_text()}, "refused")
+            if kind == "session":
+                try:
+                    sess = self.download_session(stored["session"], req.client["id"])
+                except sessions_mod.SessionError as e:
+                    return fail(e.http, {"error": str(e), "code": e.code}, "refused")
+                self.download_started(sess)
+            if m is not None:
+                if self.plans.time_left(m.plan_id) is None:
+                    return fail(403, {"error": planflow._RELEASE_TEXT["ended"]}, "refused")
+                live = self._plan_live(names[0])
+                if live is None:
+                    return fail(502, {"error": "release failed: " + errclass.VAULT})
+            try:
+                env = self._read_env(req)
+            except Exception as e:  # noqa: BLE001 -- class only
+                return failed(e)
+            finish = session_info = None
+            secret_vals = self.secret_values(names, env)
+            try:
+                if kind == "session":
+                    sc = self.cfg["secrets"].get(names[0]) or {}
+                    r, finish = sessions_mod.prepare_http(
+                        sess, spec, env, set(sc.get("allowed_hosts") or []), lambda: self.sessions_clock(), state,
+                        secret_env_values=secret_vals)
+                elif m is not None:
+                    done = plans_mod.substitute(stored["frozen"], env, m.rule, self.plans_cfg, live["vars"])
+                    r = urllib.request.Request(done.url, data=done.body or None, method=done.method,
+                                               headers=dict(done.headers))
+                    plans_mod.assert_sent_is_matched(done, r)
+                else:
+                    r = _http_request(spec, env)
+            except sessions_mod.SessionError as e:
+                return fail(e.http, {"error": str(e), "code": e.code}, "refused")
+            except plans_mod.NoMatch:
+                return fail(403, {"error": planflow._RELEASE_TEXT["nomatch"]}, "refused")
+            except Exception as e:  # noqa: BLE001 -- a filled value broke the request: class only
+                return failed(e)
+            opener = _opener_for(self._tls_policy(names), self.dest_guard, self._dest_entries(names))
+            # Liveness immediately before sending (the vault read above can take seconds), as the in-memory paths:
+            # a revoked client, or a plan revoked, closed or out of time in that window stops the call unsent.
+            if not self.clients.is_active(cid) or (m is not None and self.plans.time_left(m.plan_id) is None):
+                return fail(403, {"error": ended_text()}, "refused")
+            sent = True
+            try:
+                try:
+                    resp = opener.open(r, timeout=downloads_mod.READ_TIMEOUT_S)
+                except urllib.error.HTTPError as e:
+                    resp = e                # an error status (or an unfollowed redirect) is relayed as a body
+            except Exception as e:  # noqa: BLE001 -- the text can hold a filled value: class only
+                cat = errclass.classify(e)
+                self.audit("http_failed", req, error=errclass.public(cat), reason_class=cat)
+                return failed(e)
+            status, msg = (resp.code if isinstance(resp, urllib.error.HTTPError) else resp.status), resp.headers
+            self.audit("http_download_started", req, upstream_status=status,
+                       content_length=downloads_mod.content_length(msg))
+            # Re-check after the upstream answered (planflow's rule): a revoked client, or a plan revoked, closed or
+            # out of time meanwhile, gets no response. Once a body byte is sent only a revoke or close stops it.
+            if not self.clients.is_active(cid) or (m is not None and self.plans.stopped(m.plan_id)):
+                return fail(403, {"error": ended_text()}, "revoked")
+            if m is not None and self.plans.time_left(m.plan_id) is None:
+                return fail(403, {"error": ended_text()}, "refused")
+            if finish is not None:          # the jar and the captures, from the headers, before any body byte
+                try:            # a session that ended while the upstream answered gets no response (in-memory rule)
+                    masker, out_headers, info = finish(msg, None, recheck=True)
+                    session_info = {"captured": info["captured"], "missing": info["missing"],
+                                    "calls_left": max(0, sess.max_calls - sess.calls),
+                                    "expires_in": max(0, int(sess.expires - self.sessions_clock()))}
+                except sessions_mod.SessionError as e:
+                    return fail(e.http, {"error": str(e), "code": e.code},
+                                "revoked" if sess.end_reason in ("revoked", "closed") else "refused")
+            else:
+                masker = masking.get_masker(list(dict.fromkeys(secret_vals + list(self.dest_guard.mask_values))))
+                out_headers = {k: masker.mask(v) for k, v in msg.items()
+                               if k.lower() not in ("set-cookie", "set-cookie2")}
+            try:
+                masking.check_encoding(msg.items())     # every item, repeats included
+            except masking.RefusedBody as e:
+                return fail(502, {"error": "release failed: " + e.label}, "encoded_response")
+            res["answered"] = True
+            res["outcome"], res["bytes"] = downloads_mod.relay(
+                h, resp, masking.StreamScanner(masker), self.downloads_cfg["max_bytes"], out_headers, status,
+                alive=lambda: not stopped(), on_complete=lambda n: self._record_complete(req.id, n),
+                session_info=session_info)
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()            # the upstream connection ends with the relay, whatever the outcome
+                except Exception:  # noqa: BLE001
+                    pass
+            if sess is not None:
+                self.download_done(sess)
+            if not sent and kind == "session" and not state["sent"]:
+                # it never left the broker: not charged, but metered and audited (as the in-memory session call)
+                self.refund_download_call(stored["session"])
+                if sess is not None:
+                    host = sessions_mod._origin(spec["url"])[1][:sessions_mod.MAX_HOST_LOG] or None
+                    self._log_refusal(sess.pid, session=sess.pid, reason_class="presend", client_id=cid,
+                                      client_name=req.client["name"], method=str(spec["method"])[:16], host=host)
+                    self._meter_refusal(sess)
+            if m is not None:
+                if not sent:
+                    m.refund()
+                m.release()
+
+    def _record_complete(self, rid, n):
+        """Every data byte of `rid`'s download has been written: record `complete` with that count before the
+        terminating chunk goes out (Ruling V). serve_download's own record then finds nothing running; it settles
+        the outcome once the relay's bookkeeping is done, and only then does a waiting result poll answer."""
+        with self._lock:
+            self.downloads.record(rid, "complete", n, time.time(), settled=False)
+
+    def issue_download(self, req, stored):
+        """Store `stored` (see downloads.Tickets.issue) under a new ticket for `req`; the release result."""
+        ticket = self.downloads.issue(req.id, req.client["id"], stored, time.time())
+        self.audit("http_download_ticket", req, ticket_ttl_s=self.downloads.ttl_s)    # never the ticket
+        return {"download": {"ticket": ticket}}
 
     def allowed_entries(self, name):
         """The allowed_hosts entries of one credential as the port rule reads them. With `ip_literal_any_port`
@@ -5067,6 +5302,19 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         holds an IP-literal destination's port against."""
         sets = [set(self.allowed_entries(n)) for n in names]
         return sorted(set.intersection(*sets)) if sets else []
+
+    def secret_values(self, names, env):
+        """The values of `env` that response masking treats as secret: every variable of `names` except a
+        username field and one marked "secret": false, plus the proxy secret. One rule for every path.
+        Fails closed: a variable is left unmasked only when the catalog, read now, still holds it under one of
+        `names` as not secret, so a credential renamed, deleted or edited since `env` was read is masked whole."""
+        public, secret = set(), set()
+        cat = self.cfg["secrets"]
+        for n in names:
+            for var, ref in (cat.get(n) or {}).get("vars", {}).items():
+                (secret if masking.var_is_secret(ref) else public).add(var)
+        public -= secret                    # a name secret under any of the credentials stays masked
+        return [v for k, v in env.items() if k not in public] + list(self.dest_guard.mask_values)
 
     def _read_env(self, req):
         """{VAR: value} for the request's secrets, read from the vault (audited as secret_read)."""
@@ -5108,7 +5356,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         req = self._by_id.get(rid)
         if req is None:
             return None
+        end = time.monotonic() + timeout
         req.done.wait(timeout)
+        with self._lock:
+            delivered = req.mode == "http" and req.spec.get("download") and req.status == "released"
+        if delivered:
+            # a delivered download ticket: the poll long-polls for the outcome while the transfer runs (a poll
+            # that races the ticket's own delivery may get a null outcome; the client then asks again)
+            self.downloads.wait_outcome(req.id, end - time.monotonic())
         with self._lock:
             self._expire_locked()
         return req
@@ -5139,6 +5394,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 delivered = True
             else:
                 delivered = False
+        if delivered and req.mode == "http" and isinstance(out, dict) and "download" in out:
+            self.audit("delivered", req, to_peer=peer, kind="download_ticket")
+            return {"status": "approved", "download": dict(out["download"])}
         if delivered:
             self.audit("delivered", req, to_peer=peer, kind={"env": "env", "ssh_sign": "ssh_signature",
                                                              "credential": "stored", "session": "session",
@@ -5148,6 +5406,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return {"status": "released" if req.mode == "exec" else "approved", **(out or {})}
         if req.mode == "exec" and req.status == "deciding":
             return {"status": "running"}        # approved, and being run
+        if req.status == "released" and req.mode == "http" and req.spec.get("download"):
+            o = self.downloads.outcome(req.id)      # null until the relay has recorded and settled how it ended
+            if o is not None:
+                self.downloads.mark_read(req.id)
+            return {"status": "released", "download_outcome": o}     # {"outcome", "bytes"} or null
         if req.status == "released":
             return {"status": "released"}
         return {"status": req.status, "error": req.error}
@@ -5212,7 +5475,13 @@ def _fill(text, env):
     return "".join(p[1] if p[0] == placeholders_mod.LIT else env.get(p[1], p[2]) for p in placeholders_mod.scan(text))
 
 
-def _do_http(spec, env, tls=None, guard=None, entries=None):
+def _do_http(spec, env, tls=None, guard=None, entries=None, secret_vals=None):
+    req = _http_request(spec, env)
+    return _exchange(req, list(env.values()) if secret_vals is None else secret_vals, tls, guard=guard, entries=entries)
+
+
+def _http_request(spec, env):
+    """The urllib request a plain http call sends: `spec` filled from `env` (InvalidRequest when a value breaks it)."""
     if spec.get("body_b64") is not None:
         data = base64.b64decode(spec["body_b64"])
     elif spec.get("body"):
@@ -5232,7 +5501,7 @@ def _do_http(spec, env, tls=None, guard=None, entries=None):
         pass
     if req is None:
         raise errclass.InvalidRequest()
-    return _exchange(req, list(env.values()), tls, guard=guard, entries=entries)
+    return req
 
 
 def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, entries=None):
@@ -5241,18 +5510,26 @@ def _exchange(req, values, tls, strip_cookies=False, timeout=30, guard=None, ent
     masked BEFORE it is cut to MAX_RESPONSE_BYTES, and a straddling prefix of a secret is masked too."""
     if guard is None:
         guard = destguard.DestGuard.from_config({})
-    masker = masking.get_masker(list(values) + list(guard.mask_values))
+    masker = masking.get_masker(list(dict.fromkeys(list(values) + list(guard.mask_values))))   # the proxy secret once
     want = MAX_RESPONSE_BYTES + masker.margin
     try:
         with _opener_for(tls, guard, entries).open(req, timeout=timeout) as r:
             status, headers, body = r.status, dict(r.headers), r.read(want)
+            every = list(r.headers.items())         # repeats included: the dict above keeps one of each
     except urllib.error.HTTPError as e:
         status, headers, body = e.code, dict(e.headers), e.read(want)
+        every = list(e.headers.items())
     headers = {k: v for k, v in headers.items() if k.lower() not in ("set-cookie", "set-cookie2")}
+    try:
+        masking.check_encoding(every)
+        shaped = masking.response_body(masker, body, MAX_RESPONSE_BYTES, want)
+    except masking.RefusedBody as e:
+        e.status = status           # for the operator audit; the caller refuses the call
+        raise
     return {
         "status": status,
         "headers": {k: masker.mask(v) for k, v in headers.items()},
-        "body": masker.body(body, MAX_RESPONSE_BYTES),
+        **shaped,
         "_over_budget": masker.over_budget,       # popped by the caller: operator audit only, never the agent
     }
 
@@ -6379,7 +6656,8 @@ def _host_change_text(sp):
 def _describe(req):
     """(what_html, note_html) for a request, escaped."""
     if req.mode == "http":
-        return (f"{html.escape(details_mod._clean(req.spec['method']))} {html.escape(details_mod._clean(req.spec['url']))}",
+        dl = f"<br><b>{html.escape(downloads_mod.MARK)}</b>" if req.spec.get("download") else ""
+        return (f"{html.escape(details_mod._clean(req.spec['method']))} {html.escape(details_mod._clean(req.spec['url']))}{dl}",
                 "The broker will make this call itself; the secret never leaves it.")
     if req.mode == "store":
         sp = req.spec
@@ -6747,7 +7025,8 @@ def _detail_html(r, evs, retained=""):
         add("Requested as", ", ".join(f"{a} (a former name of {c})" for a, c in sorted(used.items())))
     add("Mode", r["mode"])
     if r["mode"] == "http":
-        add("Request", f"{r['method'] or ''} {r['url'] or ''}".strip())
+        add("Request", f"{r['method'] or ''} {r['url'] or ''}".strip()
+            + (f" ({downloads_mod.MARK})" if r.get("download") else ""))
         if first("session_used"):
             add("Released by", f"http session {first('session_used').get('session')} (no prompt; "
                 f"call {first('session_used').get('calls')} of {first('session_used').get('max_calls')})")
@@ -7194,6 +7473,10 @@ def client_handler(broker, client_key):
                             "bind_overflow": body.get("bind_overflow") is True}
                 else:
                     raise ValueError("bad mode")
+                if "download" in body:     # `asb http -o FILE`: exactly true, and only on an http request
+                    if mode != "http" or body["download"] is not True:
+                        raise ValueError("download must be true, and only on an http request")
+                    spec["download"] = True
                 if mode != "env" and body.get("scripts") is not None:
                     raise ValueError("scripts are only allowed for env requests")
                 req = broker.create(mode, names, spec, str(body.get("source", self._ip))[:80],
@@ -7296,6 +7579,9 @@ def client_handler(broker, client_key):
                 return _json(self, 200, broker.with_client_version({"host": host, "secrets": found}))
             if not u.path.startswith("/v1/requests/"):
                 return _json(self, 404, {"error": "not found"})
+            parts = u.path[len("/v1/requests/"):].split("/")
+            if len(parts) == 2 and parts[1] == "body":      # a download: redeem the ticket, relay the body
+                return broker.serve_download(self, parts[0], self.client, self.headers.get("X-Asb-Ticket"))
             q = urllib.parse.parse_qs(u.query)
             timeout = min(float(q.get("wait", ["25"])[0]), 30)
             req = broker.wait(u.path.rsplit("/", 1)[1], timeout)
@@ -7529,6 +7815,8 @@ def approval_handler(broker):
             for r in rows:
                 if r["mode"] == "http":
                     what = f"{r['method'] or ''} {r['url'] or ''}".strip()
+                    if r.get("download"):
+                        what += f" ({downloads_mod.MARK})"
                 elif r["mode"] == "store":
                     what = ("change allowed hosts" if r.get("hosts_added") or r.get("hosts_removed")
                             else f"{r['op'] or 'store'} credential")

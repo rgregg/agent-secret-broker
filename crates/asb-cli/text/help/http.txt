@@ -1,5 +1,6 @@
 usage: asb http NAME[,NAME] METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
                 [--session ID | $ASB_SESSION | --plan ID | $ASB_PLAN] [--capture NAME=header:X|cookie:N|json:$.a.b]...
+                [-o FILE | -o -]   (-o: Rust asb only)
 
 The broker makes the HTTP call itself and replaces {{VAR}} in the URL, headers and
 body with the credential. Waits for the human's approval (up to ~5 min).
@@ -11,5 +12,15 @@ Unset ASB_SESSION when the flow is over: while it is set every `asb http` is a s
 --plan ID (or ASB_PLAN=ID) makes the call under an approved plan instead (see `asb help plan`): no prompt if it
 matches a rule, refused (exit 8) if not, exit 7 if the plan is not usable, exit 9 to slow down. A call uses a
 session or a plan, never both.
+Without -o the body is cut at 1000000 bytes. The Rust asb says so on stderr (truncated), and it delivers a
+binary body exactly; this Python asb does neither.
+-o FILE (Rust asb only) streams the whole body, binary-safe, up to the broker's download limit (256 MB by
+default), to a temporary file beside FILE (mode 0600). FILE is replaced (a symlink is replaced, not written
+through) only when the broker confirms the transfer completed with exactly the bytes received; asb prints
+"asb: wrote N bytes to FILE". If the download is aborted (the credential was in the response, too large, the
+server failed or timed out, access was revoked, the transfer was cut) FILE is left as it was, nothing partial
+remains, and asb prints "asb: download aborted: <reason>" and exits 3. Exit 22 for an HTTP status of 400 or
+more (the body is still written), 2 for a usage error (FILE is a directory, or a json: capture is given).
+-o - writes to stdout instead (an abort can leave partial output there; still exit 3).
 example: asb http grafana GET https://grafana.example.com/api/health \
              -H 'Authorization: Bearer {{GRAFANA_TOKEN}}'

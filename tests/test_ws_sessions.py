@@ -179,7 +179,7 @@ class Proto(unittest.TestCase):
         p.feed(frame(1, b"hello") + frame(2, b"\x00\x01") + frame(1, b"ab", fin=False) + frame(9, b"x")
                + frame(0, b"c", fin=False) + frame(0, b"d"))
         self.assertEqual(p.msg(), ("text", "hello"))
-        self.assertEqual(p.msg(), ("binary", 2))
+        self.assertEqual(p.msg(), ("binary", 2, b"\x00\x01"))
         self.assertEqual(p.msg(), ("text", "abcd"))
         pong = p.peer.recv(100)                     # the ping in the middle was answered, masked
         self.assertEqual(pong[0], 0x8A)
@@ -484,13 +484,13 @@ class Relay(WsBase):
         self.wsend(sid, "ECHO:" + "x" * 5000 + TOKEN + "y")
         self.assertEqual(self.frames_until(sid, 1)[0]["data"], "x" * 5000 + "***y")
 
-    def test_binary_frames_are_a_marker_with_the_length_only(self):
+    def test_binary_frames_carry_their_length_and_base64(self):
         sid = self.wopen()
         self.wsend(sid, "BIN")
         f = self.frames_until(sid, 1)[0]
         self.assertEqual((f["type"], f["bytes"]), ("binary", 11))
+        self.assertEqual(base64.b64decode(f["b64"]), b"\x00\x01\x02\x03secret?")
         self.assertNotIn("data", f)
-        self.assertNotIn("secret?", json.dumps(f))
 
     def test_fragments_are_reassembled_and_pings_answered(self):
         sid = self.wopen()
@@ -1451,7 +1451,7 @@ class Cli(ts.CliBase, WsBase):
             self.assertTrue(s.cond.wait_for(lambda: len(s.queue) == 1, 10))
         rc, out, err = self.env_run({"ASB_WS_SESSION": sid}, "ws", "recv", "--wait", "1")
         self.assertEqual((rc, out), (0, ""))                                    # nothing binary on stdout
-        self.assertIn("binary frame (11 bytes) not shown", err)
+        self.assertIn("binary frame (11 bytes)", err)
         self.env_run({"ASB_WS_SESSION": sid}, "ws", "send", "-", stdin='{"a": 1}\n')
         rc, out, err = self.env_run({"ASB_WS_SESSION": sid}, "ws", "recv", "--wait", "5", "--json")
         j = json.loads(out)
@@ -1485,9 +1485,9 @@ class Cli(ts.CliBase, WsBase):
 
     def test_newlines_in_a_frame_become_spaces_so_the_pipe_stays_line_oriented(self):
         sid, _ = self.wcli_open()
-        self.run_cli("ws", "send", sid, "ECHO:a\nb\r\nc")
+        self.run_cli("ws", "send", sid, "ECHO:a\nb\r\nz")     # (a last character that starts no spelling of the secret is not held back)
         rc, out, err = self.run_cli("ws", "recv", sid, "--wait", "5")
-        self.assertEqual(out, "a b  c\n")
+        self.assertEqual(out, "a b  z\n")
 
     def test_denied_open_is_exit_4_and_an_unconfigured_credential_exit_3(self):
         rc, out, err = self.run_cli("ws", "ha", self.wurl(), human=lambda rid: self.post("/decide", {"id": rid, "decision": "deny"}))

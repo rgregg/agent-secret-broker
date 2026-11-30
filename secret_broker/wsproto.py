@@ -299,7 +299,7 @@ class Conn:
             self.frame_started = None
 
     def read_message(self, stop):
-        """The next complete message: ("text", str) | ("binary", length) | ("close", code) | None (stopped while idle).
+        """The next complete message: ("text", str) | ("binary", length, bytes) | ("close", code) | None (stopped while idle).
         Pings are answered here; pongs are dropped. Raises WsError (fixed label, `.code` = close code to send)."""
         try:
             return self._read_message(stop)
@@ -344,11 +344,10 @@ class Conn:
                 raise WsError(LIMIT, 1008)
             if size > self.max_frame:
                 raise WsError(TOO_LARGE, 1009)
-            if kind == OP_TEXT:
-                parts.append(payload)
+            parts.append(payload)
             if fin:
                 if kind == OP_BIN:
-                    return ("binary", size)
+                    return ("binary", size, b"".join(parts))
                 try:
                     return ("text", b"".join(parts).decode("utf-8"))
                 except UnicodeDecodeError:

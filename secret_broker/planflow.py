@@ -16,6 +16,7 @@ import time
 from . import clients as clients_mod
 from . import destguard
 from . import errclass
+from . import masking
 from . import plans as plans_mod
 
 BODY_LIMIT = 64 * 1024              # bytes of a manifest submission
@@ -42,6 +43,8 @@ _RELEASE_TEXT = {"timeout": "release failed: timeout", "tls": "release failed: t
                  "vault": "release failed: vault", "other": "release failed: other",
                  "invalid request": "release failed: invalid request",
                  "destination not allowed": "release failed: destination not allowed",
+                 "credential_in_response": "release failed: credential_in_response",
+                 "encoded_response": "release failed: encoded_response",
                  "ended": "release failed: plan or client ended",
                  "nomatch": "release failed: the request no longer matches the plan"}
 
@@ -345,7 +348,8 @@ class PlansMixin:
                 self._finish(req, "approved", result=result, **extra)
             return req
         finally:
-            m.release()
+            if not m.handed_off:        # a download ticket keeps the in-flight slot until its relay ends
+                m.release()
 
     def _plan_release(self, req, m):
         """Substitute the validated placeholder headers, match the filled request once more, send
@@ -357,6 +361,8 @@ class PlansMixin:
         live = self._plan_live(req.names[0])
         if live is None:
             raise BackendError("credential is gone")
+        if req.spec.get("download"):
+            return self._plan_download(req, m)
         env = self._read_env(req)
         done = plans_mod.substitute(req.frozen, env, m.rule, self.plans_cfg, live["vars"])
         # Liveness immediately before sending (the vault read above can take seconds): a revoke, close,
@@ -369,19 +375,37 @@ class PlansMixin:
                  uses_left_rule=m.uses_left_rule, uses_left_plan=m.uses_left_plan, left_s=m.left_s,
                  **self._client_fields(req.client))           # audited only once the call is cleared to go out
         t0 = time.time()
-        out = _exchange_frozen(done, list(env.values()), self._tls_policy(req.names),
-                               timeout=max(1, min(30, math.ceil(left))), guard=self.dest_guard,
-                               entries=self._dest_entries(req.names))
+        try:
+            out = _exchange_frozen(done, self.secret_values(req.names, env), self._tls_policy(req.names),
+                                   timeout=max(1, min(30, math.ceil(left))), guard=self.dest_guard,
+                                   entries=self._dest_entries(req.names))
+        except masking.RefusedBody as e:
+            self.audit("http_executed", req, upstream_status=e.status, response_bytes=0,
+                       refused=e.refused, duration_ms=int((time.time() - t0) * 1000))
+            raise errclass.ReleaseFailed(e.label) from None
         over = out.pop("_over_budget", False)
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
-                   response_bytes=len(out["body"]),
-                   duration_ms=int((time.time() - t0) * 1000))
+                   response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))
         # Re-check after the upstream answered (the sessions rule): a revoked client, or a plan that was
         # revoked, closed or ran out of time mid-flight, never gets the response.
         if not self.clients.is_active(req.client["id"]) or not self.plans.alive(m.plan_id):
             out = None
             raise PlanEnded()
         return {"http": out}
+
+    def _plan_download(self, req, m):
+        """A plan download: the use is consumed now (try_use reserved it), and a ticket is issued instead of the
+        upstream call. The relay reads the values, substitutes, re-matches and sends the frozen request."""
+        if self.plans.time_left(m.plan_id) is None or not self.clients.is_active(req.client["id"]):
+            m.refund()
+            raise PlanEnded()
+        self.log("plan_used", id=req.id, plan_id=m.plan_id, rule=m.rule_index,
+                 uses_left_rule=m.uses_left_rule, uses_left_plan=m.uses_left_plan, left_s=m.left_s,
+                 **self._client_fields(req.client))
+        out = self.issue_download(req, {"kind": "plan", "names": list(req.names), "spec": dict(req.spec),
+                                        "frozen": req.frozen, "match": m})
+        m.hand_off()                    # the ticket owns the reservation (in-flight slot) from here on
+        return out
 
     # -- the owner's own views ------------------------------------------------------------
     @staticmethod

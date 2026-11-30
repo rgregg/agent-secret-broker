@@ -5,6 +5,8 @@
 //! unexpected status or a malformed answer are all errors.
 
 use asb_proto::{exit, Created, Polled, Status, SudoRequest};
+use std::collections::HashMap;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "mock")]
@@ -98,9 +100,13 @@ pub fn clean(text: &str, max: usize) -> String {
         .collect()
 }
 
+/// What `Client::stream_get` returns: the HTTP status, the response headers by lowercased name, the body reader.
+pub type Streamed = (u16, HashMap<String, String>, Box<dyn Read + Send>);
+
 pub struct Client {
     cfg: Config,
     agent: ureq::Agent,
+    user_agent: String,
 }
 
 impl Client {
@@ -122,7 +128,53 @@ impl Client {
             .redirects(0)
             .user_agent(user_agent)
             .build();
-        Client { cfg, agent }
+        Client {
+            cfg,
+            agent,
+            user_agent: user_agent.to_string(),
+        }
+    }
+
+    /// A streaming GET: `(HTTP status, response headers by lowercased name, body reader)`, whatever the status.
+    /// `timeout` bounds the connect and EACH read or write, not the whole transfer, so a long body can take as
+    /// long as it keeps moving. Only a transport failure before the status line is an `Err`.
+    ///
+    /// The reader ends with `Ok(0)` both at a clean chunked end and when the connection closes in the middle of
+    /// a chunk's data (ureq 2 cannot tell them apart; a cut at a chunk boundary is an I/O error). A caller that
+    /// must know the body is whole has to confirm it some other way (`asb http -o` asks the broker).
+    pub fn stream_get(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Streamed, Error> {
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .user_agent(&self.user_agent)
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .build();
+        let url = format!("{}{}", self.cfg.url, path);
+        let mut req = agent.get(&url).set("X-Client-Key", &self.cfg.key);
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = match req.call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => resp,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(Error::Unreachable(clean(&t.to_string(), 160)))
+            }
+        };
+        let code = resp.status();
+        let mut out = HashMap::new();
+        for name in resp.headers_names() {
+            if let Some(v) = resp.header(&name) {
+                out.insert(name.to_ascii_lowercase(), v.to_string());
+            }
+        }
+        Ok((code, out, Box::new(resp.into_reader())))
     }
 
     fn call(
@@ -367,6 +419,98 @@ mod tests {
             let e = Config::parse(bad).unwrap_err();
             assert!(!e.contains("asbc1_SECRET"), "{e}");
         }
+    }
+
+    /// One canned HTTP/1.1 answer on a local socket; the URL to fetch it.
+    fn serve_once(head: &'static [u8], body: &'static [u8]) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(head).unwrap();
+            s.write_all(body).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn fetch(
+        head: &'static [u8],
+        body: &'static [u8],
+    ) -> (u16, HashMap<String, String>, std::io::Result<Vec<u8>>) {
+        let base = serve_once(head, body);
+        let c = Client::new(Config {
+            url: base,
+            key: "asbc1_TEST-KEY-123456".into(),
+        });
+        let (code, hdrs, mut r) = c
+            .stream_get(
+                "/body",
+                &[("X-Asb-Ticket", "TICKET-123456")],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        let res = r.read_to_end(&mut out).map(|_| out);
+        (code, hdrs, res)
+    }
+
+    const CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Asb-Upstream-Status: 201\r\n\r\n";
+
+    #[test]
+    fn stream_get_reads_a_clean_chunked_body_and_its_headers() {
+        let (code, hdrs, body) = fetch(CHUNKED, b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("x-asb-upstream-status").map(String::as_str),
+            Some("201")
+        );
+        assert_eq!(body.unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn stream_get_cut_at_a_chunk_boundary_is_an_io_error() {
+        // the relay's own aborts: whole chunks, then the connection closes without the terminator
+        let (_, _, body) = fetch(CHUNKED, b"5\r\nhello\r\n");
+        assert!(body.is_err());
+    }
+
+    #[test]
+    fn stream_get_cut_inside_a_chunk_reads_as_a_clean_end() {
+        // Pinned on purpose: ureq 2 reports this cut as EOF. `asb http -o` therefore never trusts EOF alone and
+        // renames only when the broker says `complete` with the exact byte count. If ureq starts reporting it,
+        // this test fails and the doc comment on stream_get can be tightened.
+        let (_, _, body) = fetch(CHUNKED, b"a\r\nhello");
+        assert_eq!(body.unwrap(), b"hello");
+    }
+
+    #[test]
+    fn stream_get_returns_an_error_status_with_its_body() {
+        let (code, _, body) = fetch(
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n",
+            b"{\"error\": \"too_large\"}",
+        );
+        assert_eq!(code, 413);
+        assert_eq!(body.unwrap(), b"{\"error\": \"too_large\"}");
+    }
+
+    #[test]
+    fn stream_get_accepts_a_32k_header_line() {
+        // X-Asb-Upstream-Headers is capped at 32 KiB; ureq's own limit is 100 KiB per header field
+        let head: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Asb-Upstream-Headers: {}\r\n\r\n",
+                "a".repeat(32768)
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let (code, hdrs, body) = fetch(head, b"0\r\n\r\n");
+        assert_eq!(code, 200);
+        assert_eq!(hdrs["x-asb-upstream-headers"].len(), 32768);
+        assert_eq!(body.unwrap(), b"");
     }
 
     #[test]

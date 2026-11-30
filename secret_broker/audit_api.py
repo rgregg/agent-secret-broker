@@ -49,7 +49,7 @@ _ERR = "errclass"   # free text reduced to a coarse class
 WHITELIST = {
     "requested": {"names": ("names", _L), "mode": ("mode", _S), "source": ("source", _S),
                   "peer": ("peer", _S), "method": ("method", _S), "url": ("url", _S),
-                  "argv": ("argv", _L), "op": ("op", _S), "field": ("field", _S),
+                  "download": ("download", _B), "argv": ("argv", _L), "op": ("op", _S), "field": ("field", _S),
                   "ssh_kind": ("ssh_kind", _S), "fingerprint": ("ssh_fingerprint", _S),
                   "cred_kind": ("cred_kind", _S),
                   # env mode scripts the client reported: paths, hashes, sizes and marker
@@ -75,8 +75,14 @@ WHITELIST = {
     "secret_read": {"secret": ("secret", _S), "vars": ("vars", _L)},
     "delivered": {"kind": ("kind", _S)},
     "http_executed": {"upstream_status": ("upstream_status", _I),
-                      "response_bytes": ("response_bytes", _I), "duration_ms": ("duration_ms", _I)},
+                      "response_bytes": ("response_bytes", _I), "duration_ms": ("duration_ms", _I),
+                      "refused": ("refused", _S)},
     "http_failed": {"error_class": ("error", _ERR)},
+    # a download's release: a ticket was issued (never the ticket itself), no upstream call was made
+    "http_download_ticket": {"ticket_ttl_s": ("ticket_ttl_s", _I)},
+    # the relay: the upstream answered (its status and declared length), and how the transfer ended
+    "http_download_started": {"upstream_status": ("upstream_status", _I), "content_length": ("content_length", _I)},
+    "http_download_finished": {"outcome": ("outcome", _S), "bytes": ("bytes", _I), "duration_ms": ("duration_ms", _I)},
     "stored": {"names": ("names", _L), "op": ("op", _S), "field": ("field", _S),
                "duration_ms": ("duration_ms", _I)},
     "ssh_signed": {"fingerprint": ("ssh_fingerprint", _S), "host_fp": ("host_fp", _S),
@@ -106,6 +112,8 @@ WHITELIST = {
     "ws_session_closed": {"session": ("session", _S), "reason": ("reason", _S), "frames_in": ("frames_in", _I),
                           "frames_out": ("frames_out", _I), "bytes_in": ("bytes_in", _I),
                           "bytes_out": ("bytes_out", _I)},
+    # a binary frame held back because it carried (part of) a credential: the session and its length, never the frame
+    "ws_frame_withheld": {"session": ("session", _S), "bytes": ("bytes", _I)},
     "backend_ready": {"duration_ms": ("duration_ms", _I)},
     # plans (the agent's own, scoped by client id like every event). The agent sees that its plan
     # was issued, ended, revoked, used or missed: the plan id, the rule index, the uses left and a

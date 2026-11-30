@@ -70,7 +70,11 @@ fn ws_print(frames: &Value) {
                 .get("bytes")
                 .and_then(|b| b.as_i64().or_else(|| b.as_f64().map(|x| x as i64)))
                 .unwrap_or(0);
-            eprintln!("asb: binary frame ({n} bytes) not shown");
+            if f.get("withheld").is_some() {
+                eprintln!("asb: binary frame ({n} bytes) withheld: it contained the credential");
+            } else {
+                eprintln!("asb: binary frame ({n} bytes); use --json to receive it");
+            }
         }
     }
     let _ = out.flush();

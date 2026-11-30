@@ -3,6 +3,11 @@
 `asb` is a single Python 3 file with no dependencies. An agent (or you) runs it
 to find a credential and use it; each use waits for your approval.
 
+**The Python client is deprecated.** It prints `asb: this Python client is deprecated; install the Rust asb (see
+docs/cli.md)` on stderr once per run and gets no new features. The Rust `asb` (`crates/asb-cli`, from the release page)
+takes the same commands and adds `-o FILE` downloads, exact binary bodies, a `truncated` warning and binary WebSocket
+frames. Where this page marks something *Rust asb only*, the Python client does not have it.
+
 ## Install
 
 On each machine where an agent runs:
@@ -43,6 +48,7 @@ Check it:
     asb http NAME METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
         e.g.  asb http grafana GET https://grafana.example.com/api/health \
                   -H 'Authorization: Bearer {{GRAFANA_TOKEN}}'
+    asb http NAME METHOD URL ... -o FILE  # Rust asb only: stream a large or binary body to FILE (-o - for stdout)
 
     asb NAME[,NAME] -- command args...    # run a command with the value in its environment
     asb sudo -- command args...           # run a command as root through the root helper (you approve it)
@@ -198,6 +204,53 @@ Check it:
 - `asb help COMMAND` gives usage and an example for one command, and `asb guide`
   prints the manual written for agents.
 
+### Large and binary responses: `asb http ... -o FILE` (Rust asb only)
+
+Without `-o` the broker returns at most 1,000,000 bytes. A body that is not text arrives exactly (the Rust `asb` writes the
+bytes), unless it contains the credential, in which case the call fails with `credential_in_response`. If the upstream sent
+more than the cap, `asb` prints `asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body` on
+stderr (the exit code is still decided by the status).
+
+    asb http photos GET https://photos.example.com/api/assets/ID/original \
+        -H 'Authorization: Bearer {{PHOTOS_TOKEN}}' -o photo.jpg
+    asb http backups GET https://backup.example.com/dump.sql.gz -H 'X-Token: {{T}}' -o - | gunzip | head
+
+`-o FILE` asks for the same approval as any call, then streams the body from the broker to FILE, byte for byte, up to the broker's
+`downloads.max_bytes` (256 MB by default), with no partial file ever at FILE:
+
+- The body goes to a temporary file in FILE's directory (`.FILE.asb-XXXXXX`, mode 0600, created once the call is
+  approved; the directory is checked before the request, so an unwritable one fails before you are asked). It is renamed over FILE only when the broker records the transfer as
+  `complete` with exactly the byte count `asb` received (never on the connection ending alone). Any other end deletes
+  the temporary file and leaves FILE as it was (absent, or the old file untouched).
+- If FILE is a symlink, the symlink is replaced by the new file, not written through. The result has mode 0600, whatever
+  FILE had before.
+- `HTTP <status>` goes to stderr when the response starts, then `asb: wrote N bytes to FILE`. A 4xx or 5xx body is still
+  written (it is what the server said) and the exit code is 22.
+- `-o -` writes to stdout. The bytes are the same, but an abort can leave partial output already on stdout; `asb` says how
+  many bytes (`N bytes already on stdout are incomplete`) and exits 3.
+- `-o` works with `--session` (it costs one call; header and cookie captures work, `json:` captures do not) and `--plan`
+  (the frozen request, under the plan's rule). With a session, `asb` prints the same `asb: session: N calls left, Ss left;
+  captured ...` note as the in-memory path.
+
+A download is never masked: the first credential spelling aborts it. Refused up front with exit 2 and no request: a `json:`
+capture together with `-o`, and a FILE that is an existing directory. Exit codes: 0 done (status below 400), 22 done with a
+status of 400 or more, 2 usage, 7 or 8 a session or plan ended or refused (as for any call), 4 and 5 as for any call, and 3
+for an aborted download, with a fixed message and nothing written:
+
+| `asb: download aborted: ...` | cause |
+|---|---|
+| `the response contained the credential` | the scanner found it |
+| `the response is larger than the broker's download limit` | `downloads.max_bytes` |
+| `the server's connection failed` / `the server stopped sending` | upstream error / 30 s without a byte |
+| `access was revoked while it ran` | the plan, session or client was revoked or closed |
+| `the broker refused the download (access ended or the request no longer matches)` | refused before any body byte in a way no other exit code covers (for example, this client was disabled); an ended plan or session exits 7 and a plan request that no longer matches exits 8 instead |
+| `the server sent a compressed or encoded response the broker cannot check` | `Content-Encoding` other than identity |
+| `the transfer was interrupted` | anything else, including a missing or inconsistent record from the broker |
+
+An `asb` killed during the transfer (Ctrl-C) can leave a `.FILE.asb-*` file behind (nothing is on disk while it waits
+for approval); FILE itself is never touched. How it works, the wire format and the
+masking rule: [reference.md](reference.md#responses-one-masking-rule-binary-bodies-and-downloads).
+
 ### Proposing risk guidance
 
     asb guidance propose FILE|-            JSON: a list of {"name","text"} or {"entries": [...]}
@@ -328,8 +381,10 @@ it. Details, limits, the threat model and the audit events are in
 For services that speak WebSocket (Home Assistant's `/api/websocket`). The broker connects, signs in with the credential's
 operator-configured handshake and relays **text** frames; the token never reaches you. The card is always high risk and is
 never auto-approved. Once approved, **what you send is not filtered**, so send only what the task needs. `export
-ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked; binary frames are not
-shown (a note with the length goes to stderr); `recv` says when the broker paused reading because the buffer was full
+ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked. Rust `asb` only: a binary frame arrives with
+`recv --json` (base64 in `b64`, inside the one JSON object `recv --json` prints, whose `frames` array holds text and binary
+frames), or as `withheld: "credential"` when it carried the credential or part of it (the broker audits `ws_frame_withheld`);
+without `--json` a note with its length goes to stderr. The Python client never shows binary frames; `recv` says when the broker paused reading because the buffer was full
 (nothing is dropped). In the line relay, newlines inside a received frame print as spaces.
 
     ID=$(asb ws ha wss://ha.example.com:8123/api/websocket --ttl 10m)
@@ -350,7 +405,7 @@ header sign-in), limits and the threat model: [reference.md](reference.md#websoc
 | 0 | OK |
 | 1 | Nothing found (`which`, `list`, `audit`); `audit verify`: the chain is broken |
 | 2 | Usage or configuration error |
-| 3 | Broker unreachable, or it refused the request (`status` too; `enroll`: refused) |
+| 3 | Broker unreachable, or it refused the request (`status` too; `enroll`: refused); `http -o`: the download was aborted (nothing written) |
 | 4 | Denied by you or by policy |
 | 5 | Expired or timed out waiting for approval |
 | 6 | Env mode: a script changed between the request and the run (`asb: script PATH changed after it was reviewed`); nothing was executed |

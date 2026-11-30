@@ -37,11 +37,12 @@ CLI for four platforms and runs the Python suite against the Rust binary (`tools
   issue (`Fixes #N`). Look at `git log` for the house style.
 - **Docs move with behavior.** If you change what the broker or CLI does, update `docs/reference.md` (and
   `docs/cli.md` or the README table where relevant) in the same PR.
-- **`client/asb` is the source of truth for CLI text and behavior** until the Rust CLI replaces it. After editing any
-  help, guide or usage text in `client/asb`, run `python tools/sync_cli_text.py` and commit the regenerated
-  `crates/asb-cli/text/*` (`tests/test_cli_text_sync.py` fails otherwise). Parsing/analysis logic the Rust port must
-  reproduce is pinned by `python tools/gen_cli_golden.py` (`--check` to verify). Do not make Rust change behavior
-  that Python does not.
+- **The Rust `asb` (`crates/asb-cli`) is the source of truth for CLI text and behavior** and the only maintained
+  client (decided 2026-11-27). `client/asb` (Python) is deprecated and frozen: fix nothing there but breakage, and
+  add new CLI features to Rust only. After editing any help, guide or usage text in `client/asb`, run
+  `python tools/sync_cli_text.py` and commit the regenerated `crates/asb-cli/text/*` (`tests/test_cli_text_sync.py`
+  fails otherwise). Parsing/analysis logic the Rust port reproduces is pinned by `python tools/gen_cli_golden.py`
+  (`--check` to verify).
 - Put a new protocol or policy rule in one shared place, not in each caller. Where two code paths must agree on what
   something *is* (what counts as a `{{placeholder}}`, what is a credential header), they call one function. The two
   disagreeing is how a card shows one thing and the send does another.

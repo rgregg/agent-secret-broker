@@ -35,9 +35,18 @@ pub fn obtain(payload: Map<String, Value>, waiting: &str) -> Result<Value, Die> 
 
 pub fn obtain_with(
     client: &Client,
-    mut payload: Map<String, Value>,
+    payload: Map<String, Value>,
     waiting: &str,
 ) -> Result<Value, Die> {
+    obtain_request(client, payload, waiting).map(|(_, answer)| answer)
+}
+
+/// `obtain_with`, and also the request id (a download fetches its body under it).
+pub fn obtain_request(
+    client: &Client,
+    mut payload: Map<String, Value>,
+    waiting: &str,
+) -> Result<(String, Value), Die> {
     payload.insert("source".into(), Value::String(source()));
     let (code, r) = broker::call(client, "/v1/requests", Some(&Value::Object(payload)), 40)?;
     if code != 202 {
@@ -63,7 +72,7 @@ pub fn obtain_with(
         let (_, r2) = broker::call(client, &format!("/v1/requests/{id}?wait=25"), None, 40)?;
         let status = r2.get("status").map(py_str).unwrap_or_default();
         if status == "approved" {
-            return Ok(r2);
+            return Ok((id, r2));
         }
         if matches!(
             status.as_str(),
@@ -161,21 +170,30 @@ pub fn plan_refusal(code: u16, r: &Value) -> Die {
 }
 
 /// POST an http request that names a plan, and return the response object.
-pub fn run_plan_http(mut payload: Map<String, Value>, plan: &str) -> Result<Value, Die> {
+pub fn run_plan_http(payload: Map<String, Value>, plan: &str) -> Result<Value, Die> {
     let client = broker::client()?;
+    run_plan_request(&client, payload, plan).map(|(_, r)| r["http"].clone())
+}
+
+/// POST an http request that names a plan; the request id and the whole approved answer.
+pub fn run_plan_request(
+    client: &Client,
+    mut payload: Map<String, Value>,
+    plan: &str,
+) -> Result<(String, Value), Die> {
     payload.insert("plan".into(), Value::String(plan_id(plan)?));
     payload.insert("source".into(), Value::String(source()));
-    let (code, r) = broker::call(&client, "/v1/requests", Some(&Value::Object(payload)), 60)?;
+    let (code, r) = broker::call(client, "/v1/requests", Some(&Value::Object(payload)), 60)?;
     if code != 202 {
         return Err(plan_refusal(code, &r));
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     let id = py_str(&r["id"]);
     while Instant::now() < deadline {
-        let (_, r2) = broker::call(&client, &format!("/v1/requests/{id}?wait=25"), None, 40)?;
+        let (_, r2) = broker::call(client, &format!("/v1/requests/{id}?wait=25"), None, 40)?;
         let status = r2.get("status").map(py_str).unwrap_or_default();
         if status == "approved" {
-            return Ok(r2["http"].clone());
+            return Ok((id, r2));
         }
         if matches!(
             status.as_str(),
