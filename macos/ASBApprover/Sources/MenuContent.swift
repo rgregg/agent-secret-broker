@@ -150,6 +150,9 @@ struct MenuContent: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Text(verbatim: "Version \(Updater.shared.version)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
