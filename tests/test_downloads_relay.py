@@ -522,6 +522,14 @@ class Limits(DBase):
         self.assertTrue(out["complete"])
         self.assertEqual(out["n"], 2 * MB)
 
+    def test_no_body_response_is_not_refused_for_its_declared_length(self):
+        # a 304 (like a HEAD or a 204) carries no body, whatever its Content-Length says
+        rid, out = self.get(f"/b/{3 * MB}/5/code=304")
+        self.assertEqual(out["status"], 200)
+        self.assertTrue(out["complete"])
+        self.assertEqual(out["n"], 0)
+        self.assertEqual(self.outcome(rid, ts.KEY), "complete")
+
     def test_content_length_over_max_refused_before_body(self):
         rid, out = self.get(f"/b/{3 * MB}/5")
         self.assertEqual(out["status"], 413)

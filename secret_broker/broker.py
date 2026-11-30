@@ -5193,13 +5193,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     def secret_values(self, names, env):
         """The values of `env` that response masking treats as secret: every variable of `names` except a
-        username field and one marked "secret": false, plus the proxy secret. One rule for every path."""
-        secret_vars = set()
+        username field and one marked "secret": false, plus the proxy secret. One rule for every path.
+        Fails closed: a variable is left unmasked only when the catalog, read now, still holds it under one of
+        `names` as not secret, so a credential renamed, deleted or edited since `env` was read is masked whole."""
+        public, secret = set(), set()
+        cat = self.cfg["secrets"]
         for n in names:
-            for var, ref in (self.cfg["secrets"].get(n) or {}).get("vars", {}).items():
-                if masking.var_is_secret(ref):
-                    secret_vars.add(var)
-        return [v for k, v in env.items() if k in secret_vars] + list(self.dest_guard.mask_values)
+            for var, ref in (cat.get(n) or {}).get("vars", {}).items():
+                (secret if masking.var_is_secret(ref) else public).add(var)
+        public -= secret                    # a name secret under any of the credentials stays masked
+        return [v for k, v in env.items() if k not in public] + list(self.dest_guard.mask_values)
 
     def _read_env(self, req):
         """{VAR: value} for the request's secrets, read from the vault (audited as secret_read)."""

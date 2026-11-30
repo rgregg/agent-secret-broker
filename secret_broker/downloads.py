@@ -292,7 +292,9 @@ def relay(handler, upstream_response, scanner, max_bytes, masked_headers, status
     msg = upstream_response.headers
     handler.close_connection = True
     cl = content_length(msg)
-    if cl is not None and cl > max_bytes:
+    # http.client sets length to 0 when no body can follow (HEAD, 204, 304, 1xx), whatever Content-Length says
+    no_body = getattr(upstream_response, "length", None) == 0
+    if cl is not None and cl > max_bytes and not no_body:
         try:
             _json_error(handler, 413, {"error": "too_large"})
         except OSError:

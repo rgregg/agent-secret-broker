@@ -44,6 +44,19 @@ class Rule(ce.Base):
                 Broker._entry("Svc", meta)
             self.assertTrue(str(cm.exception).startswith("X_ID: secret must be"))
 
+    def test_a_credential_gone_from_the_catalog_is_masked_whole(self):
+        # renamed or deleted between the vault read and the masker: fail closed, never unmasked
+        env = {"X_USERNAME": USER, "X_PASSWORD": PASSWORD}
+        del self.broker.cfg["secrets"]["svc"]
+        got = self.broker.secret_values(["svc"], env)
+        self.assertIn(PASSWORD, got)
+        self.assertIn(USER, got)
+
+    def test_a_variable_secret_under_any_credential_stays_masked(self):
+        self.broker.cfg["secrets"]["other"] = {"vars": {"X_USERNAME": {"item": "O", "field": "token"}}}
+        got = self.broker.secret_values(["svc", "other"], {"X_USERNAME": USER, "X_PASSWORD": PASSWORD})
+        self.assertIn(USER, got)
+
     def test_proxy_secret_always_included(self):
         self.broker.dest_guard.mask_values = ("proxy-secret-value-1",)
         got = self.broker.secret_values(["svc"], {"X_USERNAME": USER})
