@@ -19,7 +19,10 @@ own request or replay an old one. If the broker is down, denies, or does not ans
 
 ## Install (once per machine, as root)
 
-1. **Build and install the helper.** Needs Rust 1.88 or newer.
+1. **Install the helper.** Each release has `asb-root-exec-linux-amd64.tar.gz` and `-linux-arm64.tar.gz`, each
+   with a `.sha256`. Download, check and install it as shown in
+   [install.md](install.md#3-asb-root-exec-the-root-helper-optional-linux-only), or build it yourself (Rust 1.88 or
+   newer):
 
        cargo build --release --locked -p asb-root-exec
        sudo install -o root -g root -m 0755 target/release/asb-root-exec /usr/local/sbin/asb-root-exec

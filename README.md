@@ -55,8 +55,9 @@ push notification or the dashboard.
 ## Quick start
 
 1. **Run the broker** (Docker, a vault account, an SSO proxy): [docs/setup.md](docs/setup.md).
-2. **Install the CLI** on the agent's machine and point it at the broker:
-   [docs/cli.md](docs/cli.md).
+2. **Install the CLI** on the agent's machine and enroll it with the broker:
+   [docs/install.md](docs/install.md) (Homebrew or the release archive; also the optional root helper and macOS
+   approver app).
 3. **Tell the agent about it**: `asb agent-setup` writes a short, marked block into the
    instruction files of Claude Code, Codex and Copilot
    ([docs/cli.md](docs/cli.md#teaching-an-agent-to-use-it)). The CLI documents itself: `asb guide`.
@@ -84,6 +85,7 @@ dark setting and works on small screens.
 
 | | |
 |---|---|
+| [docs/install.md](docs/install.md) | What each release file is and how to install it: broker image, `asb`, the root helper, the macOS app |
 | [docs/setup.md](docs/setup.md) | Install and configure the broker, step by step |
 | [docs/deploy.md](docs/deploy.md) | Deploy through Komodo's API and verify with `asb status`, no host shell needed |
 | [docs/cli.md](docs/cli.md) | Install `asb`, use it, and set up agents; exit codes; troubleshooting |

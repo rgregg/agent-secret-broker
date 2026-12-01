@@ -212,7 +212,8 @@ or reload button, the header shows a small refresh button in this mode.
 The macOS approver app is a menu bar app that signs in through your OpenID Connect identity provider
 and shows pending requests with banners and Approve/Deny buttons. Anything running as you on the Mac where the approver app is signed in can act as the app and approve requests. Set `allowed_user` and an `approver_api` block
 (see "Approver app API" in the [reference](reference.md#approver-app-api-approver_api)), and read its Security notes first.
-Building the app, the identity-provider client it needs, and a checklist to try it: [macos/ASBApprover/README.md](../macos/ASBApprover/README.md).
+Each release has the signed app as `ASBApprover-macos.zip`; installing it: [install.md](install.md#4-asbapprover-the-macos-approver-app-optional).
+The identity-provider client it needs, building it yourself, and a checklist to try it: [macos/ASBApprover/README.md](../macos/ASBApprover/README.md).
 
 ## 6. Start it and check
 
@@ -502,8 +503,9 @@ fallback. Do this when you can afford a short restart.
 `docker compose` can report "Running" with a stale image, so check the new
 behaviour afterwards: run `asb status` and compare `version` with the commit you
 expect. To deploy and verify without a shell on the host, see [deploy.md](deploy.md).
-Images are built by CI on every push to `main` as
-`ghcr.io/rgregg/agent-secret-broker:latest`; pin a tag if you prefer.
+Images are built by CI on every push to `main` as `ghcr.io/rgregg/agent-secret-broker:latest` and
+`sha-<commit>`, and each release adds its version (`0.6.1` and `0.6`). Pin a version tag to choose when
+you upgrade ([install.md](install.md#1-the-broker-server)).
 
 ## Backups and recovery
 
