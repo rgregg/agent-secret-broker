@@ -54,9 +54,11 @@ jobs:
       # `rust-version` in Cargo.toml is a claim; build with exactly that compiler so it cannot go stale. (With the
       # locked dependencies the real minimum is 1.88: the ICU crates behind `ureq` need it.)
       - run: rustup toolchain install 1.88 --profile minimal && cargo +1.88 check --workspace --locked
+      # A build check only; releases ship the helper from cli-binaries. The name must not start with "asb-", or the
+      # release job (pattern asb-*) would publish this unlabelled binary too.
       - uses: actions/upload-artifact@v7
         with:
-          name: asb-root-exec-linux-x86_64
+          name: root-exec-check-linux-x86_64
           path: target/release/asb-root-exec
           if-no-files-found: error
 
@@ -142,6 +144,15 @@ jobs:
           mkdir -p dist
           tar -C target/release -czf "dist/asb-${{ matrix.name }}.tar.gz" asb
           cd dist && { sha256sum "asb-${{ matrix.name }}.tar.gz" 2>/dev/null || shasum -a 256 "asb-${{ matrix.name }}.tar.gz"; } > "asb-${{ matrix.name }}.tar.gz.sha256"
+      # The root helper (`asb sudo`) is Linux only. Smoke test: run as a normal user it must refuse (exit 2).
+      - name: build, smoke-test and package the root helper
+        if: startsWith(matrix.name, 'linux-')
+        run: |
+          cargo build --release --locked -p asb-root-exec
+          set +e; ./target/release/asb-root-exec -- /usr/bin/id 2> err.txt; code=$?; set -e
+          grep -q "must run as root" err.txt && test "$code" -eq 2
+          tar -C target/release -czf "dist/asb-root-exec-${{ matrix.name }}.tar.gz" asb-root-exec
+          cd dist && sha256sum "asb-root-exec-${{ matrix.name }}.tar.gz" > "asb-root-exec-${{ matrix.name }}.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: asb-${{ matrix.name }}
@@ -204,7 +215,10 @@ jobs:
         run: python3 tools/render_homebrew_formula.py "$TAG" dist > dist/asb.rb
       - name: publish the release
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --generate-notes \
+                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/${{ github.repository }}/blob/$TAG/docs/install.md)." \
+            || gh release view "$TAG" >/dev/null      # the macos workflow created it meanwhile
           gh release upload "$TAG" dist/* --clobber
       - name: update the Homebrew tap
         if: env.TAP_TOKEN != ''

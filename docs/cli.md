@@ -1,7 +1,7 @@
 # The `asb` command line and agents
 
-`asb` is a single Python 3 file with no dependencies. An agent (or you) runs it
-to find a credential and use it; each use waits for your approval.
+`asb` is a single binary (Rust; Linux and macOS). An agent (or you) runs it to find a credential and use it;
+each use waits for your approval.
 
 **The Python client is deprecated.** It prints `asb: this Python client is deprecated; install the Rust asb (see
 docs/cli.md)` on stderr once per run and gets no new features. The Rust `asb` (`crates/asb-cli`, from the release page)
@@ -10,30 +10,20 @@ frames. Where this page marks something *Rust asb only*, the Python client does 
 
 ## Install
 
-On each machine where an agent runs:
+On each machine where an agent runs, install `asb` from the release (Homebrew, or the archive for your platform,
+checked against its `.sha256`) and enroll the machine. [install.md](install.md#2-asb-the-command-line-every-agent-machine)
+has the exact commands. In short:
 
-    # 1. get the file (any of these)
-    git clone https://github.com/rgregg/agent-secret-broker ~/agent-secret-broker
-    # or: curl -fsSL -o ~/.local/bin/asb https://raw.githubusercontent.com/rgregg/agent-secret-broker/main/client/asb
-
-    # 2. put it on PATH
-    mkdir -p ~/.local/bin
-    ln -sf ~/agent-secret-broker/client/asb ~/.local/bin/asb     # (skip if you downloaded it above)
-    chmod +x ~/.local/bin/asb
-
-    # 3. tell it where the broker is
-    mkdir -p ~/.config/secret-broker
-    printf '{"url": "https://asb-api.example.com", "key": "THE-CLIENT-KEY"}\n' \
-        > ~/.config/secret-broker/client.json
-    chmod 600 ~/.config/secret-broker/client.json
-
-`url` is the broker's client API (port 8800 behind TLS) and `key` is the contents
-of the broker's `client_key` file. You can use the environment instead:
-`SECRET_BROKER_URL` and `SECRET_BROKER_KEY`. Needs Python 3.
-
-Check it:
-
+    brew install rgregg/tap/asb                                  # or the release archive, see install.md
+    asb enroll --name build-box --url https://asb-api.example.com
     asb list           # names, placeholder variables and hosts; no approval needed
+
+`--url` is the broker's client API (port 8800 behind TLS). `asb enroll` gives the machine its own key, after
+you approve it on the approval page (see [Several machines and several users](#several-machines-and-several-users)).
+Instead of `client.json` you can set `SECRET_BROKER_URL` and `SECRET_BROKER_KEY` in the environment.
+
+The deprecated Python client (`client/asb`, needs Python 3) still works with the same `client.json`, but gets no
+new features.
 
 ## Everyday use
 

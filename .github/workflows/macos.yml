@@ -174,5 +174,6 @@ jobs:
         run: |
           gh release view "$TAG" >/dev/null 2>&1 \
             || gh release create "$TAG" --title "$TAG" --generate-notes \
+                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/$GH_REPO/blob/$TAG/docs/install.md)." \
             || gh release view "$TAG" >/dev/null      # the ci workflow created it meanwhile
           gh release upload "$TAG" dist/ASBApprover-macos.zip dist/ASBApprover-macos.zip.sha256 dist/appcast.xml --clobber
