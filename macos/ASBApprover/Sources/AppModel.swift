@@ -288,8 +288,12 @@ final class AppModel {
     /// Sends a decision from the popover. Only decisions the request offers are sent.
     func decide(_ request: PendingRequest, _ decision: Decision) {
         guard request.actions.contains(decision) else { return }
-        send(id: request.id, decision)
+        send(id: request.id, decision, fromPopover: true)
     }
+
+    /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the
+    /// last pending request.
+    @ObservationIgnored var closePopover: (@MainActor () -> Void)?
 
     /// A banner button. The banner offered only the request's `banner_actions`. Before the first
     /// page the list is not known yet, so the action is queued (never sent unchecked).
@@ -329,7 +333,7 @@ final class AppModel {
         notifications.removeDelivered(ids)
     }
 
-    private func send(id: String, _ decision: Decision) {
+    private func send(id: String, _ decision: Decision, fromPopover: Bool = false) {
         guard let feed, !busyIDs.contains(id) else { return }
         busyIDs.insert(id)
         decideError = nil
@@ -343,6 +347,13 @@ final class AppModel {
                 case .ok, .alreadyDecided, .notFound:
                     // Settled either way; the feed already dropped the row. No error for 410.
                     self.notifications.removeDelivered([id])
+                    // That was the last one: close the popover. The feed's page without this row may
+                    // not have reached `requests` yet, so it is ignored here. Another decision still in
+                    // flight keeps it open (it might fail and show an error).
+                    if fromPopover, self.busyIDs.isEmpty, self.decideError == nil,
+                       self.requests.allSatisfy({ $0.id == id }) {
+                        self.closePopover?()
+                    }
                 case .refused:
                     self.decideError = "The broker refused that decision (it no longer offers it)."
                 }

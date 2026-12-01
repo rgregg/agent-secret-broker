@@ -43,6 +43,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func install(model: AppModel) {
         guard statusItem == nil else { return }
         self.model = model
+        model.closePopover = { [weak self] in self?.close() }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             let image = NSImage(named: "MenuBarIcon")
