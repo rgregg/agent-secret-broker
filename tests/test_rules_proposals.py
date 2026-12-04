@@ -194,6 +194,7 @@ class Safety(Base):
         self.assertIn("Agent's note (unverified): AGENT-NOTE-CANARY-7d1e &lt;b&gt;bold&lt;/b&gt;", page)
         self.assertNotIn("<b>bold</b>", page)
         self.assertIn("name=apply_all", page)
+        self.assertIn("asbRAll(t)", page)                                     # the Apply-all handler is on the page
         self.assertNotIn("approve_always", page.split(rid)[1].split("</article>")[0])
         self.assertRegex(page, r"<input type=checkbox name='apply_0' value=1 data-gapply>")
         self.assertNotRegex(page, r"name='apply_\d' value=1 data-gapply checked")    # nothing ticked by default

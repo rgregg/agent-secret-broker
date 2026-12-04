@@ -2849,7 +2849,8 @@ listed with:
   files or environment, and whether it is already on the list;
 - for guidance: the same diff view as a guidance proposal.
 
-Nothing is ticked by default. Tick entries one by one, or tick **Apply all N entries (I have reviewed them)**; pick
+Nothing is ticked by default. Tick entries one by one, or tick **Apply all N entries (I have reviewed them)** (it ticks
+every entry; untick one afterwards and Apply all clears, so the rest apply without it); pick
 **Expiry**: "as proposed", or at most 30 or 90 days (it only shortens: an entry proposed for 30 days stays 30). **Apply
 selected** applies the ticked entries; the rest are denied. **Deny all** and expiry change nothing.
 

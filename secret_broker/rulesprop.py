@@ -356,9 +356,12 @@ function asbRAll(c){var f=c.form||document;f.querySelectorAll('input[data-gapply
   x.checked=c.checked;});if(typeof asbGSync==='function')asbGSync(document);}
 """
 
-# run once in a real page (CSP allows no inline handlers): the Apply-all tick sets every entry's tick
+# run once in a real page (CSP allows no inline handlers): the Apply-all tick sets every entry's tick, and unticking
+# one entry afterwards clears Apply all (the server applies everything while it is ticked)
 JS_INIT = r"""
-;document.addEventListener('change',function(e){var t=e.target;if(t&&t.name==='apply_all'&&t.hasAttribute('data-gapply'))asbRAll(t);});
+;document.addEventListener('change',function(e){var t=e.target;if(!t||!t.hasAttribute||!t.hasAttribute('data-gapply'))return;
+  if(t.name==='apply_all'){asbRAll(t);return;}
+  var a=t.form&&t.form.querySelector('input[name=apply_all]');if(a&&!t.checked&&a.checked){a.checked=false;asbGSync(document);}});
 """
 
 
