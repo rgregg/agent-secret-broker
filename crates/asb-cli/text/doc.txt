@@ -33,6 +33,9 @@ asb: ask the broker for a secret, wait for approval, use it.
                                               prints a session id. Then: asb ws send|recv|close ID, or asb ws ID (line pipe)
   asb guidance propose FILE|- | --from-dir DIR  propose risk guidance; the human reviews it
   asb guidance status ID                      outcome of a proposal (no approval)
+  asb rules propose --file FILE|-             propose auto-approve rules, exec.readonly entries and guidance;
+                                              the human reviews every entry and applies what they tick
+  asb rules status ID                         outcome of a rules proposal (no approval)
   asb enroll [--name NAME] [--url URL] [--force]  get this machine its own credential; a human approves
   asb agent-setup [--agent claude|codex|copilot|all] [--scope user|project] [--dry-run] [--remove]
                                               install/remove the broker instructions in the agents' instruction files (local only)

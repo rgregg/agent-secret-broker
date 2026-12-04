@@ -34,6 +34,9 @@
                                               prints a session id. Then: asb ws send|recv|close ID, or asb ws ID (line pipe)
   asb guidance propose FILE|- | --from-dir DIR  propose risk guidance; the human reviews it
   asb guidance status ID                      outcome of a proposal (no approval)
+  asb rules propose --file FILE|-             propose auto-approve rules, exec.readonly entries and guidance;
+                                              the human reviews every entry and applies what they tick
+  asb rules status ID                         outcome of a rules proposal (no approval)
   asb enroll [--name NAME] [--url URL] [--force]  get this machine its own credential; a human approves
   asb agent-setup [--agent claude|codex|copilot|all] [--scope user|project] [--dry-run] [--remove]
                                               install/remove the broker instructions in the agents' instruction files (local only)
@@ -236,6 +239,20 @@ Proposing risk guidance (you cannot set it; the human decides)
   there is no command for it; write proposals from what you know about the credential.
   Never ask for broader trust than the credential's real use justifies, and do not
   retry a denial.
+
+Proposing auto-approve rules (you cannot add them; the human decides)
+  When the same safe call keeps asking the human, propose a rule instead of asking every time:
+    asb rules propose --file rules.json    {"rules": [...], "exec_readonly": [...], "guidance": [...]}
+    asb rules status ID                    applied / denied / failed entries
+  A rule is the broker's `auto_approve` shape for one credential ("secret"): http (host, methods,
+  path_prefix), env (argv), exec (an SSH key: host, account, argv), http_session or ws_session.
+  exec_readonly entries are "program [sub [sub]] [-flags...]" commands to rate low on every host.
+  Each entry may carry "note" (shown to the human, labelled as yours) and "expiry" ("30", "90" or
+  "never" days). The human sees every rule's full scope and the broker's own risk notes, ticks
+  entries (or all), and may shorten the expiry. Applied rules are stored on the credential and work
+  at once; they never match the legacy shared key. Exit 0 if at least one entry was applied, 4
+  denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
+  exact argv), never a write you have not been asked to automate, and do not retry a denial.
 
 Asking the human for a credential you do not have (you never see the value)
   asb request-credential myapi --kind token --for "read the Example API for the report" \\
@@ -599,6 +616,25 @@ entry was applied, 4 denied, 5 expired, 3 broker problem, 2 usage.
 `status ID` prints the same for a proposal you already sent (no approval); "pending"
 while the human has not decided. There is no command to read current guidance.
 example: asb guidance propose --from-dir ./guidance""",
+    "rules": """usage: asb rules propose --file FILE|-
+       asb rules status ID
+
+Propose policy for the human to review: auto-approve rules, exec.readonly entries and risk
+guidance. You can never add them yourself. FILE (- reads stdin) is one JSON object:
+  {"rules": [{"name": "ha states", "mode": "http", "secret": "ha", "host": "ha.example.com",
+              "methods": ["GET", "HEAD"], "path_prefix": "/api/states", "note": "why", "expiry": "90"}],
+   "exec_readonly": ["qm list", {"entry": "pct status --verbose", "note": "why"}],
+   "guidance": [{"name": "ha", "text": "..."}],
+   "note": "what this proposal is for"}
+Rules use the broker's auto_approve fields with one "secret" each (modes http, env, exec,
+http_session, ws_session; ssh_sign rules stay in the configuration). Up to 150 entries; the
+broker checks every rule before the human sees it and refuses the whole proposal naming the
+field. The human sees each entry's full scope and risk notes, ticks the ones to apply (or all),
+and may shorten the expiry. Waits for the decision (about an hour), then prints one
+"applied: ...", "denied: ..." or "failed: ..." line per entry. Exit 0 if at least one entry
+was applied, 4 denied, 5 expired, 3 broker problem, 2 usage. `status ID` prints the same for
+a proposal you already sent; "pending" while the human has not decided.
+example: asb rules propose --file ./rules.json""",
     "enroll": """usage: asb enroll [--name NAME] [--url URL] [--force]
 
 Give THIS machine its own broker credential instead of a copied shared key. asb makes a random
@@ -994,6 +1030,67 @@ def run_guidance(argv):
         if r2.get("status") in ("approved", "denied", "expired", "failed"):
             _print_guidance(r2.get("guidance") or {})
             return _guidance_exit(r2)
+    die("timed out waiting for approval", EXIT_EXPIRED)
+
+
+MAX_RULES_BODY = 512 * 1024         # what the broker accepts for one rules proposal
+_FINAL_STATES = ("approved", "denied", "expired", "failed")
+
+
+def _print_rules(res):
+    for k in ("applied", "denied", "failed"):
+        labels = res.get(k) or []
+        for label in labels:
+            print(f"{k}: {_srv(str(label))}")
+        if not labels:
+            print(f"{k}: -")
+
+
+def _rules_exit(r):
+    if r.get("status") == "approved":
+        return 0 if (r.get("rules") or {}).get("applied") else EXIT_BROKER
+    return status_exit(r.get("status"))
+
+
+def run_rules(argv):
+    if len(argv) >= 1 and argv[0] == "status":
+        if len(argv) != 2 or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", argv[1]):
+            die(HELP["rules"])
+        base, key = config()
+        code, r = call(base, key, f"/v1/requests/{argv[1]}?wait=0", timeout=15)
+        if code != 200:
+            die(_srv(r.get("error", f"broker returned {code}")), EXIT_BROKER)
+        if r.get("status") not in _FINAL_STATES:
+            print("pending")
+            return 0
+        _print_rules(r.get("rules") or {})
+        return _rules_exit(r)
+    if len(argv) != 3 or argv[0] != "propose" or argv[1] != "--file":
+        die(HELP["rules"])
+    try:
+        raw = sys.stdin.read() if argv[2] == "-" else open(argv[2], encoding="utf-8").read()
+        data = json.loads(raw)
+    except (OSError, ValueError) as e:
+        die(f"cannot read the proposal: {e}")
+    if not isinstance(data, dict):
+        die('the proposal must be one JSON object: {"rules": [...], "exec_readonly": [...], "guidance": [...]}')
+    payload = {**data, "mode": "rules", "source": f"{os.environ.get('USER', '?')}@{socket.gethostname()}"}
+    if len(json.dumps(payload).encode()) > MAX_RULES_BODY:
+        die(f"the proposal is larger than {MAX_RULES_BODY} bytes")
+    base, key = config()
+    code, r = call(base, key, "/v1/requests", payload)
+    if code != 202:
+        die(_srv(r.get("error", f"broker returned {code}")), EXIT_BROKER)
+    print(f"asb: proposal {r['id']} sent", file=sys.stderr)
+    if r["status"] in ("denied", "expired", "failed"):
+        die(_srv(r.get("error") or r["status"]), status_exit(r["status"]))
+    print("asb: waiting for approval... the human reviews each entry on the approval page", file=sys.stderr)
+    deadline = time.time() + r["expires_in"] + 15
+    while time.time() < deadline:
+        code, r2 = call(base, key, f"/v1/requests/{r['id']}?wait=25")
+        if r2.get("status") in _FINAL_STATES:
+            _print_rules(r2.get("rules") or {})
+            return _rules_exit(r2)
     die("timed out waiting for approval", EXIT_EXPIRED)
 
 
@@ -3680,6 +3777,9 @@ def main(argv):
     if argv[0] == "guidance":
         return run_guidance(argv[1:])
 
+    if argv[0] == "rules":
+        return run_rules(argv[1:])
+
     if argv[0] == "which":
         if len(argv) != 2:
             die(HELP["which"])
@@ -3765,7 +3865,7 @@ def main(argv):
 
     if "--" not in argv:
         die(f"unknown command {argv[0]!r}.\ncommands: list, which, status, version, audit, http, session, ws, plan, sudo, exec, store, update, "
-            "request-credential, guidance, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\n"
+            "request-credential, guidance, rules, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\n"
             "start with `asb guide`")
     i = argv.index("--")
     names, cmd = argv[0].split(",") if i == 1 else None, argv[i + 1:]

@@ -28,6 +28,8 @@ _EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "de
             # guidance proposals: names, counts, lengths and hash prefixes; never text
             "entry_names", "entry_lengths", "entry_sha256", "applied", "denied", "failed",
             "applied_names", "denied_names", "failed_names", "failed_classes", "count", "retry",
+            # policy proposals: entry labels and counts; never a note or guidance text
+            "rule_count", "readonly_count", "guidance_count", "rules_expiry",
             # credential requests: kind, hosts and counts; never the purpose text or any value
             "cred_kind", "cred_mode", "purpose_length", "purpose_sha256", "edited", "requested_name",
             "var_names", "no_hosts",
