@@ -281,8 +281,9 @@ class Integrity(Files):
     def test_interpreter_hooks_are_unset_for_a_reported_script_only(self):
         hook = self.write("hook.sh", "touch hook.flag\n")
         self.write("job.sh", "#!/bin/bash\necho \"pp=${PYTHONPATH:-none} keep=${KEEP_ME:-none}\"\n")
-        env = dict(os.environ, SECRET_BROKER_URL=f"http://127.0.0.1:{self.srv.server_address[1]}",
-                   SECRET_BROKER_KEY="k", BASH_ENV=hook, PYTHONPATH="/nowhere", KEEP_ME="yes")
+        env = {"PATH": os.environ["PATH"], "HOME": self.d,              # only these hooks set (CI may set others)
+               "SECRET_BROKER_URL": f"http://127.0.0.1:{self.srv.server_address[1]}", "SECRET_BROKER_KEY": "k",
+               "BASH_ENV": hook, "PYTHONPATH": "/nowhere", "KEEP_ME": "yes"}
         run = lambda *argv: subprocess.run([sys.executable, "-I", CLI, "svc", "--", *argv], env=env,
                                            capture_output=True, text=True, timeout=30, cwd=self.d)
         p = run("bash", "job.sh")
