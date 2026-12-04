@@ -157,7 +157,7 @@ class UiRulesMixin:
         else:
             sc.pop("auto_rules", None)
 
-    def add_auto_rule(self, name, fields, expiry, confirm, user, peer=None, client_ip=None):
+    def add_auto_rule(self, name, fields, expiry, confirm, user, peer=None, client_ip=None, channel="policies"):
         """The credential Policies page's 'Add rule'. `fields`: name, mode (http|env), host, scheme, methods (list),
         path_prefix, argv (list), client ("*" = any enrolled client, or a client id). Returns {"status":
         created|refused|failed, "message", "rule_id"?}; raises ValueError for an unknown or ssh credential."""
@@ -165,7 +165,7 @@ class UiRulesMixin:
         # an ssh key holds `exec` rules and nothing else; every other credential holds anything but `exec`
         if not sc or bool(sc.get("ssh")) != (fields.get("mode") == "exec"):
             raise ValueError("bad auto-approve rule change")
-        who = dict(credential=name, user=user, peer=peer, client_ip=client_ip, channel="policies")
+        who = dict(credential=name, user=user, peer=peer, client_ip=client_ip, channel=channel)
 
         def refused(reason, msg):
             self.log("auto_rule_refused", reason=reason, **who)
@@ -222,7 +222,7 @@ class UiRulesMixin:
                      "rule_max_ttl_s": rule["max_ttl_s"], "rule_max_calls": rule["max_calls"]}
         self.log("auto_rule_created", credential=name, rule_id=rule["id"], rule_name=rule["name"],
                  rule_mode=rule["mode"], rule_client=client, expires_at=rule["expires_at"], created_by=user,
-                 channel="policies", approver_peer=peer, approver_ip=client_ip, **extra)
+                 channel=channel, approver_peer=peer, approver_ip=client_ip, **extra)
         return {"status": "created", "message": "", "rule_id": rule["id"]}
 
     def revoke_auto_rule(self, name, rule_id, user, peer=None, client_ip=None):

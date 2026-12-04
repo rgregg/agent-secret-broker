@@ -4347,9 +4347,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing
                 if req is not None and req.mode == "session":
-                    # no Always, grant or SSH rule; the approver may only shorten the limits
+                    # no grant or SSH rule; an Always stores a session rule bounded by this card
+                    # (_session_always_create); the approver may only shorten the limits
                     fin = sessions_mod.check_limits(session_limits, req.spec) if approve else (0, 0)
-                    if always or grant_minutes is not None or ssh_rule is not None or fin is None:
+                    if always not in (False, True) or grant_minutes is not None or ssh_rule is not None or fin is None:
                         req, code = None, 400   # nothing is claimed or changed
                     elif approve:
                         req.spec["final"] = fin
@@ -4397,7 +4398,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._finish(req, "denied", **who)
             return 200, req
         rscope = "any" if rule_scope == "any" else "client"
-        if always:
+        if always and req.mode == "session":
+            self._session_always_create(req, actor, channel, who, rscope)
+        elif always:
             self._always_create(req, actor, channel, who, rscope, bound=always == "script")
         if grant_minutes is not None:
             self._grant_create(req, grant_minutes, actor, channel, who, rscope)

@@ -1289,6 +1289,88 @@ class SessionsMixin:
         self._release_and_finish(req, dict(via="policy", **who))
         return True
 
+    # -- Always on a session card: a stored session rule bounded by exactly that card ----------------
+    @staticmethod
+    def session_always_fields(req, limits):
+        """The `add_auto_rule` fields of the session rule an Always on `req`'s card stores, for `limits` =
+        (ttl_s, max_calls): the manifest's hosts and methods (HTTP) or its scheme, host, port and path, with a
+        query allowed only when the url has one (WebSocket). No name, no client: the creator adds them."""
+        sp = req.spec
+        ttl, calls = limits
+        if sp.get("kind") == "ws":
+            path, qmark, _ = str(sp.get("target") or "").partition("?")
+            return {"mode": "ws_session", "host": sp.get("host"), "scheme": sp.get("scheme"), "port": sp.get("port"),
+                    "path_prefix": path, "allow_query": bool(qmark), "max_ttl_s": ttl, "max_frames": calls}
+        return {"mode": "http_session", "hosts": list(sp.get("hosts") or []), "methods": list(sp.get("methods") or []),
+                "max_ttl_s": ttl, "max_calls": calls}
+
+    def session_always_eligibility(self, req):
+        """(ok, reason) for an Always on a session card. `reason` is shown to the approver when not ok. A session
+        open request is high by code, so the usual Always ceiling does not apply: what this stores is a session
+        rule, which bounds the window and ignores risk by design (sessionrules.py)."""
+        if req.mode != "session":
+            return False, "not a session request"
+        if len(req.names) != 1:
+            return False, "a session covers one credential"
+        if self._internal_hit(req.names) is not None:
+            return False, "this credential is internal"
+        cid = req.client["id"]
+        if not clients_mod.ID_RE.fullmatch(str(cid)) or not self.clients.is_active(cid):
+            return False, "only an enrolled client can have a session rule (not the shared key)"
+        if self.client_never_auto(cid):
+            return False, "this client is set to never auto-approve"
+        if "set_meta" not in self.backend.capabilities:
+            return False, "the vault backend cannot record rules"
+        from . import autorules
+        sc = self.cfg["secrets"].get(req.names[0]) or {}
+        if len(sc.get("auto_rules") or []) >= autorules.MAX_STORED:
+            return False, f"this credential already has the maximum number of rules ({autorules.MAX_STORED})"
+        f = self.session_always_fields(req, (req.spec.get("ttl_s"), req.spec.get("max_calls")))
+        mode = f.pop("mode")
+        try:
+            sessionrules.parse(mode, f, "rule")
+        except ValueError:
+            return False, "a rule cannot describe this session exactly (its path or hosts are not plain)"
+        return True, ""
+
+    def _session_always_name(self, req, existing):
+        base = (f"Always: {req.names[0]} "
+                + ("WebSocket session" if req.spec.get("kind") == "ws" else "session"))
+        from . import autorules
+        taken = {r["name"].lower() for r in existing}
+        for n in range(1, 10):
+            suffix = "" if n == 1 else f" ({n})"
+            name = base[:autorules.MAX_NAME - len(suffix)] + suffix
+            if name.lower() not in taken:
+                return name
+        return None
+
+    def _session_always_create(self, req, actor, channel, who, rule_scope="client"):
+        """Store the session rule a human asked for with Always on this session card. Never raises; sets
+        req.always: applied | exists | not applied: <why>. The session itself is approved whatever happens here."""
+        from . import autorules
+        ok, why = self.session_always_eligibility(req)
+        if not ok:
+            req.always = f"not applied: {why}"
+            self.audit("policy_change_refused", req, reason=why, **who)
+            return
+        name, final = req.names[0], tuple(req.spec["final"])
+        mode = "ws_session" if req.spec.get("kind") == "ws" else "http_session"
+        stored = (self.cfg["secrets"].get(name) or {}).get("auto_rules") or []
+        probe = {**req.spec, "ttl_s": final[0], "max_calls": final[1]}
+        rule = autorules.find(self.auto_rules + list(stored), mode, req.names, probe, req.client)
+        if rule is not None and sessionrules.within(rule, mode, probe) == final:
+            req.always = "exists"
+            return
+        rname = self._session_always_name(req, stored)
+        if rname is None:
+            req.always = "not applied: this credential already has rules with that name"
+            return
+        fields = {**self.session_always_fields(req, final), "name": rname, "client": self._rule_client(req, rule_scope)}
+        res = self.add_auto_rule(name, fields, "never", True, actor, peer=who.get("approver_peer"),
+                                 client_ip=who.get("approver_ip"), channel=channel)
+        req.always = "applied" if res["status"] == "created" else f"not applied: {res['message'] or 'refused'}"
+
     def _session_open(self, req, who):
         """The human approved: create the session. Returns the result handed to the agent once."""
         if req.spec.get("kind") == "ws":
