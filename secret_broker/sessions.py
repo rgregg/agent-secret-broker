@@ -14,7 +14,8 @@ Invariants (enforced in broker.py and here, tested in tests/test_sessions.py):
     the approval site, a notification button (push, Home Assistant, Telegram) or the approver app,
     and only the approval site can shorten its limits. The one other
     way in is an explicit `http_session` / `ws_session` rule (sessionrules.py) that bounds the
-    whole manifest and caps the limits;
+    whole manifest and caps the limits; an Always on the session card (approval site or app, never a
+    notification) stores such a rule bounded by exactly that card (`_session_always_create`);
   * absolute expiry: the deadline is fixed at approval time (default 15 minutes, hard maximum
     configurable). No sliding extension, no renewal, no idle refresh: use never moves it. At the
     deadline the session is abandoned: jar and captured values are dropped, it is marked expired,

@@ -4,7 +4,8 @@ A session is a window of many calls, so a rule here BOUNDS the window instead of
 request matches a rule only when its whole manifest is a SUBSET of what the rule allows, and the session it gets is
 cut down to the rule's caps. This module is the one place that knows what the fields are (`parse`, `serialize`,
 `describe`) and the one place that decides whether a manifest is inside a rule (`within`). The config
-`auto_approve` list, the rules stored on a credential and the Policies-page form all go through `parse`; the matcher
+`auto_approve` list, the rules stored on a credential, the Policies-page form and an Always on a session card (which
+stores a rule bounded by that card, sessions.SessionsMixin._session_always_create) all go through `parse`; the matcher
 (`autorules.find`) and the approval path both go through `within`. A check that read the manifest differently from the
 way the session will run it could be bypassed, so the manifest is read with the session's own host parser
 (`sessions.parse_host_entry`) and anything unreadable does not match.

@@ -1522,7 +1522,9 @@ Anything running as you on the Mac where the approver app is signed in can act a
 - The app's banner shows only the same title and text line as a Web Push notification, never the
   request details. Request text in the app is shown as plain text.
 - `session` requests (HTTP and WebSocket sessions) get Deny and Approve; Approve opens the session
-  with the limits the agent asked for (shorten them on the approval site).
+  with the limits the agent asked for (shorten them on the approval site). They also get `always` when an
+  [Always on the session card](#always-on-a-session-card) is possible: it opens the session and stores a session rule
+  bounded by that request.
 - Requests in the modes `guidance`, `credential`, `plan` and `sudo`, and `exec`
   requests that need host-state input, can only be denied in the app (`actions: ["deny"]`); the
   row carries a `browser_url` for the approval site. An `exec` request whose host check has not
@@ -2378,6 +2380,31 @@ rule's `rule_name`, preceded by `auto_rule_used` carrying the effective `ttl_s`,
 names: the agent audit API still hides `auto_rule_used` and shows no rule name. The history says "Policies rule "name"
 (auto-approved)" or "configuration rule". `auto_rule_created` for a session rule carries `rule_hosts`,
 `rule_max_ttl_s` and `rule_max_calls`.
+
+### Always on a session card
+
+The approval page's session card (HTTP and WebSocket) and the approver app offer **Always**. It approves the session
+and stores a stored session rule on the credential, exactly as the Policies form would, bounded by that card
+(code: `SessionsMixin._session_always_create` in `secret_broker/sessions.py`):
+
+- **HTTP:** the manifest's hosts as written and its methods. **WebSocket:** its scheme, host and port, the url's path as
+  `path_prefix` (so a path below it matches too; the card says "and any path below it"), and `allow_query` only when the
+  url had a query string (then any query matches; the card says so).
+- **Caps:** the session's final limits: what the approver shortened them to on the card, else what the agent asked for.
+- **Client:** the requesting client only. **No expiry.** Name `Always: NAME session` (or `… WebSocket session`), with
+  ` (2)` … ` (9)` appended when the name is taken on the credential.
+- **Already covered:** when a rule already gives this manifest the same limits, nothing is stored (`exists`).
+- **Not offered** (the card says why): an internal credential, the legacy shared key (a rule never matches it), a client
+  set to never auto-approve, a backend that cannot store rules, a credential at the rule cap, or a manifest a rule cannot
+  describe exactly (for example a WebSocket path with a dot segment).
+- **Notifications** (push, Home Assistant, Telegram) never offer it: they create no Always of any kind.
+- **The session is approved whatever happens to the rule**; the outcome is shown on the result page and audited
+  (`auto_rule_created` with the approver, the `channel` (`dashboard`, `link` or `app`) and the rule's hosts and caps,
+  or `policy_change_refused`).
+
+This is the one Always made from a high request. A single-call Always is never offered on a high request, but a session
+rule ignores the risk rating by design: it bounds the window instead (hosts, methods or path, time and calls). Revoke it
+on the credential's Policies page like any stored rule.
 
 **What this does not cover.** The rule does not pin the credential's WebSocket sign-in or blocked message types: those
 are the operator's settings on the credential and apply to every session however it was approved. There is no rate
@@ -3483,8 +3510,9 @@ with every non-ASCII character escaped. You may shorten the time and the cap on 
 lengthen them.
 
 **Opening needs a human, unless a session rule covers it.** The open request is high by code (no model sees it), never
-auto-approved by `approval: allow`, Always, timed grants or SSH rules, has no Always or timed
-chips. A human decides it on the approval site, with a notification button (push, Home Assistant,
+auto-approved by `approval: allow`, a single-call Always, timed grants or SSH rules, and has no timed chips. Its
+**Always** chip is different: it stores a session rule bounded by the card (see
+[Always on a session card](#always-on-a-session-card)). A human decides it on the approval site, with a notification button (push, Home Assistant,
 Telegram; the usual `notify_actions` policy applies, and the request is always high) or in the approver app.
 A button or app Approve opens the session with the limits the agent asked for; only the approval site can shorten
 them. The one exception is an explicit `http_session` rule that bounds the whole manifest
@@ -3631,9 +3659,10 @@ revoke and the Clients tab are one implementation) and is a separate kind. Code:
 config, handshake steps), `secret_broker/wsproto.py` (a minimal RFC 6455 client over `socket`/`ssl`, stdlib only).
 
 **Approval.** `asb ws NAME URL [--ttl N] [--max-frames N]` asks for a session. The card is **always HIGH**, decided
-by code with no model call, never auto-approved by policy `allow`, Always, timed grants, SSH rules or `auto_approve_max`
-(only an explicit `ws_session` rule bounding the whole manifest can, see
-[Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)). A human decides it on the approval
+by code with no model call, never auto-approved by policy `allow`, a single-call Always, timed grants, SSH rules or
+`auto_approve_max` (only an explicit `ws_session` rule bounding the whole manifest can, see
+[Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session); the card's Always chip stores one, see
+[Always on a session card](#always-on-a-session-card)). A human decides it on the approval
 site, with a notification button or in the approver app; a button or app Approve opens it with the requested limits, and
 only the approval site can shorten them. The card names the credential,
 `scheme://host:port`, how the credential signs in, the time limit (fixed from approval, never extended) and the caps; the
