@@ -2830,16 +2830,21 @@ The file is one JSON object; any of the three lists may be missing, not all:
   words after an entry are free and an entry applies on every host for every key, a proposal may not add:
   interpreters, shells and command runners (`bash`, `sh`, `python3`, `perl`, `node`, `awk`, `sed`, `env`, `xargs`,
   `sudo`, `su`, `nice`, `nohup`, `timeout`, `setsid`, `chroot`, `nsenter`, `watch`, `find`, `ssh`, `scp`, `rsync`,
-  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, and the like); commands that run inside a guest or
-  container (`docker exec|run|compose`, `kubectl exec`, `pct exec|enter`, `qm guest`); programs that change things
-  (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`, `apt-get`, `mount`, ...); a multi-verb tool
-  (`systemctl`, `docker`, `zfs`, `qm`, `ip`, ...) unless the entry ends with a read-only verb (`list`, `status`,
-  `show`, `get`, `ps`, ...: `docker compose ps` is fine, `docker compose` is not); and flags that make a program act
-  (`-exec`, `--delete`, `--output`, ...). A program the broker does not know is allowed, with a WARNING on the card.
-  Owner-written `exec.readonly` entries in the configuration are not restricted.
+  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, and the like); commands that run inside a guest,
+  container or namespace (`docker exec|run|compose`, `kubectl exec`, `pct exec|enter`, `qm guest`, `ip netns`), and a
+  program that has such a subcommand without a harmless subcommand fixed right after it (`docker`, `qm`, `ip`,
+  `docker --context x`); programs that change things (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`,
+  `apt-get`, `mount`, ...); a multi-verb tool (`systemctl`, `docker`, `zfs`, `qm`, `ip`, `terraform`, `ceph`, ...)
+  unless the entry ends with a read-only verb (`list`, `status`, `show`, `get`, `ps`, ...; nouns such as `state` or
+  `health` do not count, since `terraform state rm` and `ceph health mute` follow them; `docker compose ps` is fine,
+  `docker compose` is not); flags that make a program act (`-exec`, `--delete`, `--output`, `--fix`, `--yes`, ...);
+  and any other program the broker does not know to be read-only (a short list of single-purpose readers such as
+  `lsblk`, `findmnt`, `df`, `uptime`, `pveversion` and `journalctl`; not `date`, `hostname`, `route` or `ifconfig`,
+  which change things with plain words). Owner-written `exec.readonly` entries in the configuration are not
+  restricted.
 - **Exec rules** (an SSH key's `exec` mode) match any plain command that **starts with** the rule's words, so a
-  proposed exec rule whose words would let any program follow (an interpreter, shell, wrapper or `docker exec` as
-  above) is refused; an explicit rule such as `systemctl restart nginx` is allowed and its card says it can change
+  proposed exec rule whose words would let any program follow (an interpreter, shell, wrapper, `docker exec`, or a
+  bare `docker`, `qm` or `ip` with no harmless subcommand fixed after it, as above) is refused; an explicit rule such as `systemctl restart nginx` is allowed and its card says it can change
   things. `id`, `by`, `at` and `expires_at` are set by the broker and are refused in a proposed rule.
 - **`guidance`** entries are what `asb guidance propose` sends (the same validator).
 - Each entry may carry a `note` (plain text, up to 500 characters; shown escaped and labelled "Agent's note
@@ -2864,7 +2869,7 @@ listed with:
   enrolled client (never the legacy shared key)"); the
   proposed expiry; the exact JSON that will be stored; the agent's note;
 - for a read-only command: what it rates low (on every host, for every key), a warning for programs that can print
-  files or environment, a WARNING for a program the broker does not know, and whether it is already on the list;
+  files or environment, and whether it is already on the list;
 - for guidance: the same diff view as a guidance proposal.
 
 Nothing is ticked by default. Tick entries one by one, or tick **Apply all N entries (I have reviewed them)** (it ticks

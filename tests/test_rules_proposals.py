@@ -168,7 +168,7 @@ class Runners(Base):
         for e in ("docker exec", "docker run", "docker compose", "kubectl exec", "pct exec", "pct enter",
                   "qm guest", "podman exec"):
             with self.subTest(e):
-                self.bad("runs commands inside a guest or container", exec_readonly=[e])
+                self.bad("runs commands inside a guest, container or namespace", exec_readonly=[e])
 
     def test_mutating_programs_are_refused(self):
         for e in ("rm", "mv", "dd", "kill", "pkill", "reboot", "shutdown", "chmod", "chown", "truncate", "tee",
@@ -177,10 +177,30 @@ class Runners(Base):
                 self.bad("changes or deletes things", exec_readonly=[e])
 
     def test_open_verbs_are_refused(self):
-        for e in ("systemctl", "systemctl restart", "docker", "zfs", "zfs destroy", "qm", "qm stop", "ip", "ip addr",
-                  "kubectl delete"):
+        for e in ("systemctl", "systemctl restart", "zfs", "zfs destroy", "qm stop", "ip addr", "kubectl delete",
+                  "terraform state", "ceph health", "zpool history"):
             with self.subTest(e):
                 self.bad("end the entry with a read-only verb", exec_readonly=[e])
+        for e in ("docker", "qm", "ip", "kubectl", "docker --context"):                  # a subcommand that runs commands could follow
+            with self.subTest(e):
+                self.bad("needs its subcommand right after it", exec_readonly=[e])
+
+    def test_an_unknown_program_is_refused(self):
+        for e in ("mytool status", "date", "hostname", "route", "ifconfig", "pvesubscription"):
+            with self.subTest(e):
+                self.bad("the broker does not know", exec_readonly=[e])
+        self.bad("makes the program act", exec_readonly=["zpool status --fix"])
+
+    def test_an_exec_rule_must_fix_a_harmless_subcommand(self):
+        for argv in (["docker"], ["qm"], ["kubectl"], ["ip"], ["docker", "-H", "x"], ["pct"]):
+            with self.subTest(argv):
+                self.bad("needs its subcommand right after it", rules=[{**EXEC, "argv": argv}])
+        for argv in (["ip", "netns"], ["docker", "compose"], ["docker", "compose", "exec"]):
+            with self.subTest(argv):
+                self.bad("so anything could follow it", rules=[{**EXEC, "argv": argv}])
+        for argv in (["docker", "ps"], ["qm", "list"], ["ip", "addr"], ["docker", "compose", "ps"]):
+            with self.subTest(argv):                                       # controls
+                self.assertIsNone(rulesprop.runner_problem(argv), argv)
 
     def test_acting_flags_are_refused(self):
         self.bad("makes the program act", exec_readonly=["lsblk --output"])
@@ -202,13 +222,12 @@ class Runners(Base):
 
     def test_the_card_says_exec_rules_match_by_prefix_and_warns(self):
         rid = self.one(rules=[{**EXEC, "argv": ["uptime"]}, {**EXEC, "name": "y", "argv": ["systemctl", "restart"]}],
-                       exec_readonly=["mytool status"])
+                       exec_readonly=["uptime -p"])
         code, page = self.get("/")
         self.assertIn("Runs ANY plain command that starts with these words", page)
         self.assertNotIn("Runs exactly this command over SSH", page)
         self.assertIn("Only one word is fixed: every uptime command on those hosts is covered.", page)
         self.assertIn("This program can change things on the host.", page)
-        self.assertIn("WARNING: the broker does not know what mytool does.", page)
         self.assertIn(rid, page)
 
     def test_a_script_rule_note(self):

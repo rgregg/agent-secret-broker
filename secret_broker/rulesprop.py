@@ -86,10 +86,18 @@ MULTI_VERB = frozenset({
     "loginctl", "networkctl", "resolvectl", "machinectl", "ceph", "rbd", "mdadm", "tailscale", "pm2",
     "supervisorctl", "consul", "nomad", "vault",
     "terraform", "ansible", "aws", "gcloud", "az", "gh", "brew"})
+# Verbs only: a noun here (`state`, `health`, `check`) would let its own sub-verbs follow (`terraform state rm`,
+# `ceph health mute`).
 READ_VERBS = frozenset({
-    "list", "ls", "status", "show", "get", "info", "version", "ps", "images", "df", "top", "stats", "history",
-    "describe", "query", "state", "health", "check", "verify", "display", "summary", "pending", "list-units",
-    "list-unit-files", "list-timers", "is-active", "is-enabled", "is-failed", "uptime", "nodes", "resources"})
+    "list", "ls", "status", "show", "get", "info", "version", "ps", "images", "df", "top", "stats",
+    "describe", "display", "summary", "list-units", "list-unit-files", "list-timers", "is-active", "is-enabled",
+    "is-failed", "uptime"})
+# Subcommands that run a command inside a container, guest or namespace: anything could follow them.
+_RUNNER_SUBS = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp", "debug"),
+                "podman": ("exec", "run", "container", "start", "attach", "cp", "compose"),
+                "kubectl": ("exec", "run", "debug", "attach", "cp"), "pct": ("exec", "enter", "push"),
+                "qm": ("guest", "terminal", "monitor"), "lxc": ("exec",), "incus": ("exec",), "virsh": ("console",),
+                "machinectl": ("shell", "login"), "ip": ("netns",)}
 
 
 def _program_of(word):
@@ -98,22 +106,26 @@ def _program_of(word):
 
 
 def runner_problem(words):
-    """Why an argv prefix lets an arbitrary program or script follow, or None. `words` are the prefix words."""
+    """Why an argv prefix lets an arbitrary program or script follow, or None. `words` are the prefix words; the words
+    after them are free (rules and the read-only list match by prefix), so a program with a subcommand that runs
+    commands (`docker exec`, `qm guest exec`, `ip netns exec`) must have a harmless subcommand fixed right after it."""
     prog = _program_of(words[0])
     if prog is None:
         return "the program must be a bare name or an absolute path in a standard bin directory"
     if prog in RUNNERS or _INTERPRETER.fullmatch(prog):
         return (f"{prog} runs other programs, scripts or code, so anything could follow it; "
                 "propose the exact read-only command instead")
-    subs = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp"),
-            "podman": ("exec", "run", "container", "start", "attach", "cp"),
-            "kubectl": ("exec", "run", "debug", "attach", "cp"), "pct": ("exec", "enter", "push"),
-            "qm": ("guest", "terminal", "monitor"), "lxc": ("exec",), "incus": ("exec",), "virsh": ("console",),
-            "machinectl": ("shell", "login")}.get(prog, ())
+    subs = _RUNNER_SUBS.get(prog, ())
+    if not subs:
+        return None
+    compose_read = prog in ("docker", "podman") and words[1:2] == ["compose"] and len(words) >= 3 \
+        and words[2] in READ_VERBS
+    if len(words) < 2 or words[1].startswith("-"):
+        return (f"{prog} needs its subcommand right after it (for example `{prog} list`): with nothing fixed there, "
+                f"`{prog} {subs[0]}` could follow and run anything")
     for w in words[1:]:
-        if w.lower() in subs and not (prog == "docker" and w == "compose" and len(words) == 3
-                                      and words[2] in READ_VERBS):
-            return f"{prog} {w} runs commands inside a guest or container, so anything could follow it"
+        if w.lower() in subs and not (compose_read and w == "compose"):
+            return f"{prog} {w} runs commands inside a guest, container or namespace, so anything could follow it"
     return None
 
 
@@ -130,9 +142,13 @@ def readonly_problem(entry):
     if prog in MULTI_VERB and (len(prefix) < 2 or prefix[-1] not in READ_VERBS):
         return (f"{prog} does different things by its next word; end the entry with a read-only verb such as "
                 f"`{prog} list` or `{prog} status`")
+    if prog not in MULTI_VERB and prog not in _KNOWN_READERS:
+        return (f"the broker does not know {prog} to be read-only; a proposal can add only programs it knows (the "
+                "operator can still add others to exec.readonly in the config)")
     bad = sorted(f for f in flags if f.lstrip("-").split("=")[0] in (
         "exec", "execdir", "ok", "okdir", "delete", "fprint", "fprintf", "fls", "remove", "force", "write",
-        "output", "in-place", "eval", "command", "script", "file"))
+        "output", "in-place", "eval", "command", "script", "file", "repair", "fix", "apply", "yes", "purge", "prune",
+        "reset", "set", "kill"))
     if bad:
         return f"the flag {bad[0]} makes the program act, not read"
     return None
@@ -319,13 +335,15 @@ def rule_notes(rule, sc):
 
 
 # single-purpose programs known to only read (anything else gets a strong warning on the card)
+# (Not here: programs that change things with plain words, such as `date MMDDhhmm`, `hostname NAME`, `route add`,
+# `ifconfig eth0 down` and `pvesubscription set`.) A proposal may add only these or a MULTI_VERB read verb.
 _KNOWN_READERS = frozenset({
-    "pveversion", "findmnt", "lsblk", "df", "du", "uptime", "free", "uname", "hostname", "lscpu", "lspci", "lsusb",
-    "lsmod", "ss", "sensors", "nproc", "id", "whoami", "date", "who", "w", "last", "vmstat", "iostat", "mpstat",
+    "pveversion", "findmnt", "lsblk", "df", "du", "uptime", "free", "uname", "lscpu", "lspci", "lsusb",
+    "lsmod", "ss", "sensors", "nproc", "id", "whoami", "who", "w", "last", "vmstat", "iostat", "mpstat",
     "pidstat", "nvidia-smi", "dmidecode", "blkid", "stat", "file", "wc", "ls", "ps", "pgrep", "pidof", "lsof",
-    "getent", "dig", "host", "nslookup", "ping", "traceroute", "mtr", "arp", "route", "netstat", "ifconfig",
-    "iwconfig", "ethtool", "numfmt", "uname", "arch", "zdb", "arcstat", "pvs", "vgs", "lvs", "pvdisplay",
-    "vgdisplay", "lvdisplay", "pvesubscription", "pveperf", "cat", "head", "tail", "grep", "printenv", "strings"})
+    "getent", "dig", "host", "nslookup", "ping", "traceroute", "mtr", "arp", "netstat",
+    "ethtool", "numfmt", "arch", "zdb", "arcstat", "pvs", "vgs", "lvs", "pvdisplay",
+    "vgdisplay", "lvdisplay", "pveperf", "cat", "head", "tail", "grep", "printenv", "strings", "journalctl"})
 
 
 def readonly_notes(entry, have):
@@ -336,9 +354,6 @@ def readonly_notes(entry, have):
     prog = _program_of(prefix[0])
     if prog in _LEAKY:
         out.append("This program can print file contents, configuration or environment: check what it may read.")
-    if prog not in MULTI_VERB and prog not in _KNOWN_READERS:
-        out.append(f"WARNING: the broker does not know what {prog} does. Every {' '.join(prefix)} command with plain "
-                   "words will run without asking on every host: approve only if it can never change anything.")
     if entry in have:
         out.append("Already on the list: applying it changes nothing.")
     return out
