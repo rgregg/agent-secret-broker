@@ -9,7 +9,10 @@ guidance. You can never add them yourself. FILE (- reads stdin) is one JSON obje
    "guidance": [{"name": "ha", "text": "..."}],
    "note": "what this proposal is for"}
 Rules use the broker's auto_approve fields with one "secret" each (modes http, env, exec,
-http_session, ws_session; ssh_sign rules stay in the configuration). Up to 150 entries; the
+http_session, ws_session; ssh_sign rules stay in the configuration). exec_readonly entries and
+exec rules that would let any program follow (bash, python3, env, sudo, docker exec...) or rate a
+program that changes things low are refused. A denied proposal makes you wait 10 minutes before
+the next one. Up to 150 entries; the
 broker checks every rule before the human sees it and refuses the whole proposal naming the
 field. The human sees each entry's full scope and risk notes, ticks the ones to apply (or all),
 and may shorten the expiry. Waits for the decision (about an hour), then prints one

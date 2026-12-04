@@ -143,7 +143,10 @@ Proposing auto-approve rules (you cannot add them; the human decides)
     asb rules status ID                    applied / denied / failed entries
   A rule is the broker's `auto_approve` shape for one credential ("secret"): http (host, methods,
   path_prefix), env (argv), exec (an SSH key: host, account, argv), http_session or ws_session.
-  exec_readonly entries are "program [sub [sub]] [-flags...]" commands to rate low on every host.
+  exec_readonly entries are "program [sub [sub]] [-flags...]" commands to rate low on every host;
+  interpreters, shells, wrappers (sudo, env, xargs, timeout...), container exec, programs that change
+  things and multi-verb tools not ending in a read verb (list, status, show, get) are refused. An exec
+  rule matches any command that STARTS with its words, so one that starts with a runner is refused.
   Each entry may carry "note" (shown to the human, labelled as yours) and "expiry" ("30", "90" or
   "never" days). The human sees every rule's full scope and the broker's own risk notes, ticks
   entries (or all), and may shorten the expiry. Applied rules are stored on the credential and work

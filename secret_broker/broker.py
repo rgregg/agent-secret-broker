@@ -348,6 +348,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._by_id = {}
         self._by_nonce = {}
         self._denied_at = {}
+        self._rules_denied_at = {}      # client id -> when its last rule proposal was denied
         if backend_base.CAP_ON_EVENT in backend.capabilities:
             backend.on_event = self.log
         self._auto_max, warn = risk_mod.parse_auto_approve_max(config.get("risk"), "risk")
@@ -390,9 +391,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         try:
             self.readonly_store = rulesprop_mod.ReadonlyStore(rpath)
         except (OSError, ValueError) as e:       # fail safe: no stored entry rates anything low
-            self.log("exec_readonly_load_failed", error=type(e).__name__)
+            aside = None
+            try:                                 # keep the bad file as evidence; the next apply starts a new one
+                aside = f"{rpath}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+                os.replace(rpath, aside)
+            except OSError:
+                aside = None
+            self.log("exec_readonly_load_failed", error=type(e).__name__, moved_to=os.path.basename(aside or "") or None)
             self.readonly_store = rulesprop_mod.ReadonlyStore(None)
             self.readonly_store.path = rpath
+            self.readonly_store.load_problem = os.path.basename(aside) if aside else "unreadable"
         if not self.dest_guard.allow_loopback:
             for w in self.trust_warnings():
                 self.log("config_warning", warning=w)
@@ -2174,9 +2182,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     err = "too many pending guidance proposals"
                 ttl = self.proposals_cfg["ttl_s"]
             elif mode == "rules":
+                cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
                 if sum(r.status == "pending" and r.mode == "rules"
                        for r in self._by_id.values()) >= rulesprop_mod.MAX_PENDING:
                     err = "too many pending rule proposals"
+                elif time.time() - self._rules_denied_at.get(cid_, 0) < rulesprop_mod.DENY_COOLDOWN_S:
+                    err = "your last rule proposal was denied; do not propose again without asking the human"
                 ttl = self.proposals_cfg["ttl_s"]
             else:
                 if sum(r.status == "pending" and r.mode not in ("guidance", "rules", "plan")
@@ -2570,6 +2581,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     try:
                         [rule] = autorules_mod.parse_stored([raw], cred, ssh=bool(sc.get("ssh")))
                     except ValueError:
+                        fail(x, "invalid")
+                        continue
+                    if rulesprop_mod.session_hosts_problem(rule, sc):     # the credential's hosts may have changed
                         fail(x, "invalid")
                         continue
                     if not all(self.clients.is_active(c) for c in rule["clients"]):
@@ -3939,6 +3953,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req.result = rulesprop_mod.outcome(req, status)
         if req.mode == "plan" and status != "approved" and req.plan_id:
             self.plans.settle(req.plan_id, status, cooldown=extra.get("via") not in ("client_revoked", "client_disabled"))  # the plan follows its card
+        if status == "denied" and req.mode == "rules":       # a denied proposal: that client waits before the next one
+            self._rules_denied_at[req.client["id"]] = time.time()
         if status == "denied" and req.mode not in ("guidance", "rules", "plan") and extra.get("via") not in ("client_revoked", "client_disabled"):
             now = time.time()
             for n in req.names:
@@ -7661,7 +7677,8 @@ def client_handler(broker, client_key):
                 if mode == "guidance":
                     spec = {"entries": body.get("entries")}
                 elif mode == "rules":
-                    spec = {"proposal": {k: body[k] for k in ("rules", "exec_readonly", "guidance", "note") if k in body}}
+                    # every field but the envelope goes to the validator, so a misspelt field is refused by name
+                    spec = {"proposal": {k: v for k, v in body.items() if k not in ("mode", "source")}}
                 elif mode == "http":
                     # a plan call keeps its method exactly as sent: the matcher requires uppercase
                     spec = {"method": str(body["method"]) if "plan" in body else str(body["method"]).upper(),

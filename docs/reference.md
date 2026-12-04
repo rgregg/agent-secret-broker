@@ -2826,11 +2826,27 @@ The file is one JSON object; any of the three lists may be missing, not all:
   is checked by the same parser as the Policies page (`autorules.parse_stored`) before you see it; a session rule's
   hosts must be among the credential's allowed hosts; `clients` must be active client ids. The broker's internal
   credentials cannot be named.
-- **`exec_readonly`** entries have the `exec.readonly` shape (program, up to two subcommand words, flags).
+- **`exec_readonly`** entries have the `exec.readonly` shape (program, up to two subcommand words, flags). Because the
+  words after an entry are free and an entry applies on every host for every key, a proposal may not add:
+  interpreters, shells and command runners (`bash`, `sh`, `python3`, `perl`, `node`, `awk`, `sed`, `env`, `xargs`,
+  `sudo`, `su`, `nice`, `nohup`, `timeout`, `setsid`, `chroot`, `nsenter`, `watch`, `find`, `ssh`, `scp`, `rsync`,
+  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, and the like); commands that run inside a guest or
+  container (`docker exec|run|compose`, `kubectl exec`, `pct exec|enter`, `qm guest`); programs that change things
+  (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`, `apt-get`, `mount`, ...); a multi-verb tool
+  (`systemctl`, `docker`, `zfs`, `qm`, `ip`, ...) unless the entry ends with a read-only verb (`list`, `status`,
+  `show`, `get`, `ps`, ...: `docker compose ps` is fine, `docker compose` is not); and flags that make a program act
+  (`-exec`, `--delete`, `--output`, ...). A program the broker does not know is allowed, with a WARNING on the card.
+  Owner-written `exec.readonly` entries in the configuration are not restricted.
+- **Exec rules** (an SSH key's `exec` mode) match any plain command that **starts with** the rule's words, so a
+  proposed exec rule whose words would let any program follow (an interpreter, shell, wrapper or `docker exec` as
+  above) is refused; an explicit rule such as `systemctl restart nginx` is allowed and its card says it can change
+  things. `id`, `by`, `at` and `expires_at` are set by the broker and are refused in a proposed rule.
 - **`guidance`** entries are what `asb guidance propose` sends (the same validator).
 - Each entry may carry a `note` (plain text, up to 500 characters; shown escaped and labelled "Agent's note
   (unverified)") and an `expiry` of `never` (the default), `30` or `90` days (rules and read-only entries).
-- Up to 150 entries (25 guidance), 512 KiB, at most 2 open proposals. Anything malformed refuses the whole proposal
+- Up to 150 entries (25 guidance), 512 KiB, at most 2 open proposals; after a denied proposal the same client may not
+  propose again for 10 minutes (an expired one starts no wait). A field other than `rules`, `exec_readonly`,
+  `guidance` and `note` is refused by name. Anything malformed refuses the whole proposal
   with HTTP 400 naming the field (`rules[3].host`). Disabled together with guidance proposals
   (`guidance_proposals.enabled: false`); it uses the same `ttl_s`.
 
@@ -2843,10 +2859,12 @@ listed with:
 - for a rule: the credential, mode and name; its **full scope** in the words of the Policies table
   (`https://ha.example.com/api/states (GET, HEAD)`); the broker's own **risk notes** (methods that can change things,
   a rule that covers every path, plain http, a host the credential does not allow, an env rule's program receiving the
-  values, a session rule's reach, which clients it covers: "Any enrolled client (never the legacy shared key)"); the
+  values (an env rule matches exactly its words), an exec rule matching any command that starts with its words, a
+  one-word exec rule, a program that can change the host, a session rule's reach, which clients it covers: "Any
+  enrolled client (never the legacy shared key)"); the
   proposed expiry; the exact JSON that will be stored; the agent's note;
 - for a read-only command: what it rates low (on every host, for every key), a warning for programs that can print
-  files or environment, and whether it is already on the list;
+  files or environment, a WARNING for a program the broker does not know, and whether it is already on the list;
 - for guidance: the same diff view as a guidance proposal.
 
 Nothing is ticked by default. Tick entries one by one, or tick **Apply all N entries (I have reviewed them)** (it ticks
@@ -2858,8 +2876,10 @@ selected** applies the ticked entries; the rest are denied. **Deny all** and exp
 the approver, so they are live at once and show on the credential's Policies page, where each can be revoked; like
 every stored rule they never match the legacy shared key. A rule whose name the credential already has fails
 (`duplicate_name`), as does one past the 50-rule cap or on a backend that cannot store metadata; the others still
-apply. Read-only entries go into `exec_readonly.json` (a corrupt file is ignored and logged as
-`exec_readonly_load_failed`, so nothing is rated low by mistake). Guidance goes through the guidance path (vault first,
+apply. A session rule is checked again against the credential's allowed hosts at that moment. Read-only entries go
+into `exec_readonly.json` (a corrupt file is moved aside as `exec_readonly.json.corrupt-<time>`, logged as
+`exec_readonly_load_failed` and named in a banner on the SSH keys' Policies pages; none of its entries apply, so
+nothing is rated low by mistake). Guidance goes through the guidance path (vault first,
 retried when the vault is busy). The agent's result lists entry labels only (`rule ha: ha states`,
 `exec.readonly: qm list`, `guidance ha`) under `applied`, `denied` and `failed`; `asb` prints one line per entry and
 exits 0 if at least one entry was applied, 4 denied, 5 expired.

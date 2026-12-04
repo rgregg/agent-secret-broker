@@ -70,6 +70,12 @@ pub fn run(argv: &[String]) -> R {
             println!("pending");
             return Ok(0);
         }
+        if !r.get("rules").is_some_and(Value::is_object) {
+            return Err(die(
+                format!("{} is not a rules proposal", argv[1]),
+                crate::exit::BROKER,
+            ));
+        }
         print_rules(r.get("rules").unwrap_or(&Value::Null));
         return Ok(exit_for(&r));
     }

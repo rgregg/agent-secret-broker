@@ -110,7 +110,7 @@ class Validation(Base):
                                 pad="y" * rulesprop.BODY_CAP)
         self.assertEqual(code, 413)
 
-    def test_cap_of_pending_proposals_and_no_cooldown(self):
+    def test_cap_of_pending_proposals_and_a_cooldown_after_a_deny(self):
         for _ in range(rulesprop.MAX_PENDING):
             self.one(rules=[rule()])
         code, r = self.rpropose(rules=[rule()])
@@ -119,7 +119,101 @@ class Validation(Base):
         self.rdecide(rid, "deny")
         self.settle(rid)
         code, r = self.api("POST", "/v1/requests", {"mode": "env", "names": ["alpha"], "argv": ["true"]})
-        self.assertEqual(code, 202, r)                                       # a denied proposal blocks nothing
+        self.assertEqual(code, 202, r)                                       # no credential cooldown
+        code, r = self.rpropose(rules=[rule(name="again")])
+        self.assertEqual(code, 403, r)                                       # but this client waits to re-propose
+        self.assertIn("your last rule proposal was denied", r["error"])
+        box = ClientMixin.mk(self, "box")                                    # another client is not held back
+        code, out = self.api("POST", "/v1/requests", {"mode": "rules", "rules": [rule(name="other")]}, key=box.secret)
+        self.assertEqual(code, 202, out)
+        cid = self.broker._by_id[rid].client["id"]
+        self.broker._rules_denied_at[cid] -= rulesprop.DENY_COOLDOWN_S + 1  # the cooldown ends
+        self.broker._by_id[json.loads(out)["id"]].status = "expired"
+        self.assertEqual(self.rpropose(rules=[rule(name="later")])[0], 202)
+
+    def test_an_expired_proposal_starts_no_cooldown(self):
+        rid = self.one(rules=[rule()])
+        self.broker._by_id[rid].expires = time.time() - 1
+        self.broker.pending()
+        self.assertEqual(self.rpropose(rules=[rule(name="again")])[0], 202)
+
+    def test_a_misspelt_field_is_refused_by_name_over_the_wire(self):
+        self.bad("exec_read_only is not a proposal field", rules=[rule()], exec_read_only=["qm list"])
+
+    def test_broker_set_rule_keys_are_refused(self):
+        for k, v in (("id", "abcd1234"), ("by", "ryan"), ("at", "2026-12-04T00:00:00Z"),
+                     ("expires_at", "2026-12-05T00:00:00Z")):
+            self.bad(f"rules[0].{k} is set by the broker", rules=[rule(**{k: v})])
+
+
+EXEC = {"name": "x", "mode": "exec", "secret": "sshk", "host": "h.example.com", "account": "u"}
+
+
+class Runners(Base):
+    """exec.readonly entries and exec rules that would let any program follow, or rate a mutating program low."""
+
+    def bad(self, needle, **body):
+        code, r = self.rpropose(**body)
+        self.assertEqual(code, 400, (body, r))
+        self.assertIn(needle, r["error"])
+
+    def test_interpreters_shells_and_wrappers_are_refused(self):
+        for e in ("bash", "sh", "zsh", "/bin/bash", "python3", "python3.11", "perl", "node", "env", "xargs", "sudo",
+                  "doas", "su", "nice", "nohup", "timeout", "stdbuf", "setsid", "chroot", "nsenter", "flock",
+                  "watch", "ssh", "scp", "rsync", "awk", "sed", "find", "psql", "redis-cli", "sqlite3", "git"):
+            with self.subTest(e):
+                self.bad("runs other programs, scripts or code", exec_readonly=[e])
+
+    def test_container_and_guest_exec_is_refused(self):
+        for e in ("docker exec", "docker run", "docker compose", "kubectl exec", "pct exec", "pct enter",
+                  "qm guest", "podman exec"):
+            with self.subTest(e):
+                self.bad("runs commands inside a guest or container", exec_readonly=[e])
+
+    def test_mutating_programs_are_refused(self):
+        for e in ("rm", "mv", "dd", "kill", "pkill", "reboot", "shutdown", "chmod", "chown", "truncate", "tee",
+                  "curl", "wget", "apt-get", "mount"):
+            with self.subTest(e):
+                self.bad("changes or deletes things", exec_readonly=[e])
+
+    def test_open_verbs_are_refused(self):
+        for e in ("systemctl", "systemctl restart", "docker", "zfs", "zfs destroy", "qm", "qm stop", "ip", "ip addr",
+                  "kubectl delete"):
+            with self.subTest(e):
+                self.bad("end the entry with a read-only verb", exec_readonly=[e])
+
+    def test_acting_flags_are_refused(self):
+        self.bad("makes the program act", exec_readonly=["lsblk --output"])
+
+    def test_the_plans_entries_still_pass(self):
+        for e in ("qm list", "qm status --verbose", "pct list", "pct status --verbose", "pvesm status",
+                  "pveversion -v", "findmnt -t -o -n -l -J -D", "lsblk -f -o -J -n -l", "zfs get -H -p -o",
+                  "docker compose ps -a", "systemctl status", "journalctl --no-pager"):
+            with self.subTest(e):
+                self.assertIsNone(rulesprop.readonly_problem(e))
+
+    def test_exec_rules_whose_first_words_run_anything_are_refused(self):
+        for argv in (["bash"], ["bash", "-c"], ["sudo", "systemctl"], ["python3", "x.py"], ["docker", "exec"],
+                     ["env"], ["xargs"]):
+            with self.subTest(argv):
+                self.bad("rules[0].argv", rules=[{**EXEC, "argv": argv}])
+        code, r = self.rpropose(rules=[{**EXEC, "argv": ["systemctl", "restart", "nginx"]}])
+        self.assertEqual(code, 202, r)                                       # an explicit mutating rule is allowed
+
+    def test_the_card_says_exec_rules_match_by_prefix_and_warns(self):
+        rid = self.one(rules=[{**EXEC, "argv": ["uptime"]}, {**EXEC, "name": "y", "argv": ["systemctl", "restart"]}],
+                       exec_readonly=["mytool status"])
+        code, page = self.get("/")
+        self.assertIn("Runs ANY plain command that starts with these words", page)
+        self.assertNotIn("Runs exactly this command over SSH", page)
+        self.assertIn("Only one word is fixed: every uptime command on those hosts is covered.", page)
+        self.assertIn("This program can change things on the host.", page)
+        self.assertIn("WARNING: the broker does not know what mytool does.", page)
+        self.assertIn(rid, page)
+
+    def test_a_script_rule_note(self):
+        notes = rulesprop.rule_notes({"mode": "exec", "argv": (), "script_sha256": ("a" * 64,), "clients": ()}, {})
+        self.assertIn("Runs only a script whose exact text has one of the pinned SHA-256 hashes", notes[0])
 
 
 class Safety(Base):
@@ -330,6 +424,17 @@ class Apply(Base):
         self.assertEqual(self.result(rid)["rules"]["failed"][0], "rule alpha: alpha reads")
         self.assertEqual(self.stored(), [])
 
+    def test_a_session_rule_whose_host_was_removed_before_the_decision_fails(self):
+        srule = {"name": "s", "mode": "http_session", "secret": "alpha", "hosts": ["127.0.0.1"], "methods": ["GET"],
+                 "max_ttl_s": 600, "max_calls": 10}
+        rid = self.one(rules=[srule, rule()])
+        self.broker.cfg["secrets"]["alpha"]["allowed_hosts"] = ["other.example.com"]
+        self.rdecide(rid, apply_all="1")
+        req = self.settle(rid)
+        self.assertEqual(self.result(rid)["rules"]["failed"], ["rule alpha: s"])
+        self.assertEqual(req.gclasses, {"rule alpha: s": "invalid"})
+        self.assertEqual([r["name"] for r in self.stored()], ["alpha reads"])
+
     def test_stored_rules_never_match_the_legacy_key(self):
         rid = self.one(rules=[rule()])
         self.rdecide(rid, apply_all="1")
@@ -343,6 +448,7 @@ class Apply(Base):
         self.rdecide(rid, "deny")
         self.settle(rid)
         self.assertEqual(self.result(rid)["rules"]["applied"], [])
+        self.broker._rules_denied_at.clear()                                 # (the cooldown is tested on its own)
         rid = self.one()
         self.broker._by_id[rid].expires = time.time() - 1
         self.broker.pending()
@@ -410,13 +516,35 @@ class Readonly(Base):
         b2 = Broker({"approve_base_url": "https://s.example", "allowed_user": "alice"}, self.broker.backend,
                     FakeNotifier(), self.audit)
         self.assertEqual(b2.exec_readonly_entries(), [])
-        self.assertTrue(any(r.get("event") == "exec_readonly_load_failed" for r in self.records()))
+        ev = [r for r in self.records() if r.get("event") == "exec_readonly_load_failed"][0]
+        self.assertTrue(ev["moved_to"].startswith("exec_readonly.json.corrupt-"))
+        aside = os.path.join(os.path.dirname(self.audit), ev["moved_to"])
+        with open(aside) as f:
+            self.assertIn("rm -rf", f.read())                                 # the evidence is kept
+        self.assertFalse(os.path.exists(path))
+        b2.readonly_store.add(["qm list"], "alice", None, "p")               # the next apply starts a new file
+        with open(aside) as f:
+            self.assertIn("rm -rf", f.read())
+        html_ = rulesprop.section_html(b2.readonly_store, [], "t", "sshk")
+        self.assertIn("could not be read at startup", html_)
+        self.assertIn(ev["moved_to"], html_)
 
     def test_expired_entries_do_not_count(self):
         st = rulesprop.ReadonlyStore(None)
         st.add(["qm list"], "alice", 30, "p", now=0)
         self.assertEqual(st.entries(now=29 * 86400), ["qm list"])
         self.assertEqual(st.entries(now=31 * 86400), [])
+
+
+class Status(Base):
+    def test_status_of_another_kind_of_request_says_so(self):
+        code, out = self.api("POST", "/v1/requests", {"mode": "env", "names": ["alpha"], "argv": ["true"]})
+        rid = json.loads(out)["id"]
+        self.broker.decide_via("dashboard", rid, "deny", "alice")
+        self.settle(rid)
+        rc, out, err = Cli.cli_run(self, ["rules", "status", rid])
+        self.assertEqual(rc, 3, err)
+        self.assertIn("is not a rules proposal", err)
 
 
 class Cli(Base):

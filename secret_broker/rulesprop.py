@@ -45,6 +45,7 @@ MAX_PENDING = 2                 # open rule proposals at once
 BODY_CAP = 512 * 1024           # whole request body, bytes
 MAX_NOTE = 500                  # an agent's note on one entry, characters
 MAX_READONLY_STORED = 100
+DENY_COOLDOWN_S = 600           # after a denied proposal, that client may not propose again for this long
 REASON = "rule proposals always need a human review; always high"
 WARNING = ("These change what agents may do without asking you. Every ticked rule releases matching requests at "
            "any risk level; every read-only entry is rated low on every host; guidance can lower ratings.")
@@ -55,6 +56,86 @@ _SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
 # programs whose read-only output can still carry secrets: a note, never a block
 _LEAKY = frozenset({"cat", "head", "tail", "less", "more", "grep", "journalctl", "env", "printenv", "strings",
                     "docker", "kubectl", "qm", "pct"})
+# Programs that run another program, a script or code given as words: on the read-only list (or as an exec rule's
+# first word) they would let ANY command follow. Refused outright.
+RUNNERS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "ash", "busybox",
+    "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "lua", "luajit", "tclsh", "wish", "rscript", "julia",
+    "pwsh", "powershell", "java", "jshell", "groovy", "scala", "osascript", "awk", "gawk", "mawk", "nawk", "sed",
+    "expect", "gdb", "make", "env", "xargs", "sudo", "doas", "su", "runuser", "pkexec", "nice", "renice", "nohup",
+    "timeout", "stdbuf", "setsid", "chroot", "nsenter", "unshare", "flock", "watch", "time", "exec", "eval",
+    "command", "builtin", "strace", "ltrace", "taskset", "chrt", "ionice", "systemd-run", "at", "batch", "crontab",
+    "ssh", "scp", "sftp", "rsync", "mosh", "telnet", "nc", "ncat", "netcat", "socat", "script", "screen", "tmux",
+    "parallel", "find", "vi", "vim", "nvim", "nano", "emacs", "ed", "ex", "less", "more", "man", "git",
+    "redis-cli", "mysql", "mariadb", "psql", "sqlite3", "mongosh", "mongo", "influx", "cqlsh", "clickhouse-client"})
+_INTERPRETER = re.compile(r"(?:python|pypy|perl|ruby|php|lua|node|tclsh|wish)[0-9.]*", re.ASCII)
+# Programs that change or destroy things whatever their words: never rated low by a proposal.
+MUTATORS = frozenset({
+    "rm", "rmdir", "mv", "cp", "dd", "ln", "mkdir", "touch", "truncate", "tee", "shred", "wipefs", "mkfs", "fdisk",
+    "sfdisk", "parted", "mkswap", "swapon", "swapoff", "mount", "umount", "chmod", "chown", "chgrp", "chattr",
+    "setfacl", "kill", "killall", "pkill", "reboot", "shutdown", "poweroff", "halt", "init", "telinit", "useradd",
+    "userdel", "usermod", "groupadd", "groupdel", "passwd", "chpasswd", "iptables", "ip6tables", "nft", "ufw",
+    "sysctl", "modprobe", "rmmod", "insmod", "apt", "apt-get", "dpkg", "dnf", "yum", "rpm", "snap", "flatpak",
+    "pip", "pip3", "npm", "yarn", "gem", "cargo", "curl", "wget", "install", "patch", "service", "update-rc.d",
+    "hostnamectl", "timedatectl", "localectl", "vzdump", "qmrestore", "pct-restore"})
+# Tools whose first word picks what they do: an entry must end with one of these read-only verbs (the words after
+# the entry are free, so `docker` alone would allow `docker rm`, and `docker compose` would allow `docker compose down`).
+MULTI_VERB = frozenset({
+    "systemctl", "docker", "podman", "kubectl", "helm", "zfs", "zpool", "qm", "pct", "pvesm", "pvecm", "pvesh",
+    "pveam", "pvenode", "ha-manager", "ip", "virsh", "lxc", "incus", "btrfs", "lvm", "nmcli",
+    "loginctl", "networkctl", "resolvectl", "machinectl", "ceph", "rbd", "mdadm", "tailscale", "pm2",
+    "supervisorctl", "consul", "nomad", "vault",
+    "terraform", "ansible", "aws", "gcloud", "az", "gh", "brew"})
+READ_VERBS = frozenset({
+    "list", "ls", "status", "show", "get", "info", "version", "ps", "images", "df", "top", "stats", "history",
+    "describe", "query", "state", "health", "check", "verify", "display", "summary", "pending", "list-units",
+    "list-unit-files", "list-timers", "is-active", "is-enabled", "is-failed", "uptime", "nodes", "resources"})
+
+
+def _program_of(word):
+    p = execmode._program(word)
+    return p.lower() if p else p
+
+
+def runner_problem(words):
+    """Why an argv prefix lets an arbitrary program or script follow, or None. `words` are the prefix words."""
+    prog = _program_of(words[0])
+    if prog is None:
+        return "the program must be a bare name or an absolute path in a standard bin directory"
+    if prog in RUNNERS or _INTERPRETER.fullmatch(prog):
+        return (f"{prog} runs other programs, scripts or code, so anything could follow it; "
+                "propose the exact read-only command instead")
+    subs = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp"),
+            "podman": ("exec", "run", "container", "start", "attach", "cp"),
+            "kubectl": ("exec", "run", "debug", "attach", "cp"), "pct": ("exec", "enter", "push"),
+            "qm": ("guest", "terminal", "monitor"), "lxc": ("exec",), "incus": ("exec",), "virsh": ("console",),
+            "machinectl": ("shell", "login")}.get(prog, ())
+    for w in words[1:]:
+        if w.lower() in subs and not (prog == "docker" and w == "compose" and len(words) == 3
+                                      and words[2] in READ_VERBS):
+            return f"{prog} {w} runs commands inside a guest or container, so anything could follow it"
+    return None
+
+
+def readonly_problem(entry):
+    """Why an exec.readonly entry cannot be proposed (it would rate a runner, a mutating program or an open verb
+    low on every host), or None."""
+    prefix, flags = execmode._extension_split(entry)
+    why = runner_problem(prefix)
+    if why:
+        return why
+    prog = _program_of(prefix[0])
+    if prog in MUTATORS:
+        return f"{prog} changes or deletes things; it can never be rated low by a proposal"
+    if prog in MULTI_VERB and (len(prefix) < 2 or prefix[-1] not in READ_VERBS):
+        return (f"{prog} does different things by its next word; end the entry with a read-only verb such as "
+                f"`{prog} list` or `{prog} status`")
+    bad = sorted(f for f in flags if f.lstrip("-").split("=")[0] in (
+        "exec", "execdir", "ok", "okdir", "delete", "fprint", "fprintf", "fls", "remove", "force", "write",
+        "output", "in-place", "eval", "command", "script", "file"))
+    if bad:
+        return f"the flag {bad[0]} makes the program act, not read"
+    return None
 
 
 def _note(v, where):
@@ -116,6 +197,9 @@ def validate(body, secrets_cfg, internal, client_active, now=None):
         if not execmode._extension_ok(entry):
             raise ValueError(f"{where} must be a program name (or an absolute path in a standard bin directory), "
                              "up to two plain subcommand words, then up to 10 flags such as -a or --all")
+        why = readonly_problem(entry)
+        if why:
+            raise ValueError(f"{where}: {why}")
         if entry in seen_ro:
             raise ValueError(f"{where} is listed twice")
         seen_ro.add(entry)
@@ -156,17 +240,21 @@ def _rule_entry(r, where, secrets_cfg, known, client_active, now, seen):
     if r.get("mode") == "ssh_sign":
         raise ValueError(f"{where}.mode ssh_sign: SSH signing rules stay in the configuration or are made from an "
                          "approval card; propose http, env, exec, http_session or ws_session rules")
+    stored = sorted(set(r) & autorules.STORED_KEYS)
+    if stored:
+        raise ValueError(f"{where}.{stored[0]} is set by the broker when the rule is stored; leave it out")
     raw = {k: v for k, v in r.items() if k not in ("secret", "note", "expiry")}
     probe = {**raw, "id": "proposal", "by": "proposal", "at": sshrules.iso(now)}
     try:
         [rule] = autorules.parse_stored([probe], cred, field="rules", ssh=bool(sc.get("ssh")))
     except ValueError as e:
         raise ValueError(str(e).replace("rules[0]", where, 1)) from None
-    if rule["mode"] in sessionrules.MODES:
-        allowed = destguard.host_parts(sc.get("allowed_hosts") or [])
-        hosts = ([h.rsplit(":", 1)[0] for h in rule["hosts"]] if rule["mode"] == "http_session" else [rule["host"]])
-        if not all(h in allowed for h in hosts):
-            raise ValueError(f"{where}: a session rule's hosts must be among the credential's allowed hosts")
+    if session_hosts_problem(rule, sc):
+        raise ValueError(f"{where}: a session rule's hosts must be among the credential's allowed hosts")
+    if rule["mode"] == "exec" and rule.get("argv"):
+        why = runner_problem(list(rule["argv"]))
+        if why:
+            raise ValueError(f"{where}.argv: {why}")
     for c in rule["clients"]:
         if not client_active(c):
             raise ValueError(f"{where}.clients: {c} is not an active enrolled client")
@@ -178,6 +266,15 @@ def _rule_entry(r, where, secrets_cfg, known, client_active, now, seen):
             "scope": uirules.describe(rule), "notes": rule_notes(rule, sc), "clients": sorted(rule["clients"]),
             "note": _note(r.get("note"), where), "expiry": _expiry(r.get("expiry"), where),
             "label": f"rule {cred}: {rule['name']}"}
+
+
+def session_hosts_problem(rule, sc):
+    """True when a session rule names a host the credential does not allow (it could never match)."""
+    if rule["mode"] not in sessionrules.MODES:
+        return False
+    allowed = destguard.host_parts(sc.get("allowed_hosts") or [])
+    hosts = [h.rsplit(":", 1)[0] for h in rule["hosts"]] if rule["mode"] == "http_session" else [rule["host"]]
+    return not all(h in allowed for h in hosts)
 
 
 def rule_notes(rule, sc):
@@ -196,10 +293,18 @@ def rule_notes(rule, sc):
         if allowed and rule["host"] not in allowed:
             out.append("The host is not among the credential's allowed hosts, so this rule can never match.")
     elif m == "env":
-        out.append("Runs exactly this command with the credential's values in its environment; the program "
-                   "decides what it does with them.")
+        out.append("Runs exactly this command (these words, no more) with the credential's values in its "
+                   "environment; the program decides what it does with them.")
+    elif m == "exec" and rule.get("script_sha256"):
+        out.append("Runs only a script whose exact text has one of the pinned SHA-256 hashes, over SSH on the listed "
+                   "hosts, without asking.")
     elif m == "exec":
-        out.append("Runs exactly this command over SSH on the listed hosts without asking.")
+        out.append("Runs ANY plain command that starts with these words, over SSH on the listed hosts, without "
+                   "asking: the words after them are free.")
+        if len(rule["argv"]) == 1:
+            out.append(f"Only one word is fixed: every {rule['argv'][0]} command on those hosts is covered.")
+        if _program_of(rule["argv"][0]) in MUTATORS or _program_of(rule["argv"][0]) in MULTI_VERB:
+            out.append("This program can change things on the host.")
     elif m == "http_session":
         unsafe = sorted(set(rule["methods"]) - _SAFE)
         out.append("Opens a whole session without asking: every call inside it is released."
@@ -213,13 +318,27 @@ def rule_notes(rule, sc):
     return out
 
 
+# single-purpose programs known to only read (anything else gets a strong warning on the card)
+_KNOWN_READERS = frozenset({
+    "pveversion", "findmnt", "lsblk", "df", "du", "uptime", "free", "uname", "hostname", "lscpu", "lspci", "lsusb",
+    "lsmod", "ss", "sensors", "nproc", "id", "whoami", "date", "who", "w", "last", "vmstat", "iostat", "mpstat",
+    "pidstat", "nvidia-smi", "dmidecode", "blkid", "stat", "file", "wc", "ls", "ps", "pgrep", "pidof", "lsof",
+    "getent", "dig", "host", "nslookup", "ping", "traceroute", "mtr", "arp", "route", "netstat", "ifconfig",
+    "iwconfig", "ethtool", "numfmt", "uname", "arch", "zdb", "arcstat", "pvs", "vgs", "lvs", "pvdisplay",
+    "vgdisplay", "lvdisplay", "pvesubscription", "pveperf", "cat", "head", "tail", "grep", "printenv", "strings"})
+
+
 def readonly_notes(entry, have):
     prefix, flags = execmode._extension_split(entry)
     out = ["Rated low on every host for every SSH key (released without asking when your policy allows low): "
            f"{' '.join(prefix)} with " + (f"only the flags {', '.join(sorted(flags))}" if flags else "no flags")
            + " and plain words."]
-    if execmode._program(prefix[0]) in _LEAKY:
+    prog = _program_of(prefix[0])
+    if prog in _LEAKY:
         out.append("This program can print file contents, configuration or environment: check what it may read.")
+    if prog not in MULTI_VERB and prog not in _KNOWN_READERS:
+        out.append(f"WARNING: the broker does not know what {prog} does. Every {' '.join(prefix)} command with plain "
+                   "words will run without asking on every host: approve only if it can never change anything.")
     if entry in have:
         out.append("Already on the list: applying it changes nothing.")
     return out
@@ -255,6 +374,7 @@ class ReadonlyStore:
         self.path = path
         self.lock = threading.Lock()
         self.items = []
+        self.load_problem = None        # set by the broker when the file on disk could not be read
         if path and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -323,6 +443,11 @@ class ReadonlyStore:
 def section_html(store, config_entries, csrf, secret):
     """The Policies page section of an SSH key: the stored read-only entries with Remove, and the config ones."""
     e = html.escape
+    banner = ("" if not store.load_problem else
+              "<p class=err>The stored list could not be read at startup, so none of its entries apply. "
+              + (f"The file was kept as <code>{e(store.load_problem)}</code> beside the audit log. "
+                 if store.load_problem != "unreadable" else "")
+              + "Check it, then re-add what you still want.</p>")
     rows = "".join(
         f"<tr><td data-label=Entry><span class=mono>{e(d['entry'])}</span></td><td data-label=Added>{e(d['at'])}"
         f"<br><small class=muted>{e(d['by'])}</small></td><td data-label=Expires>{e(d['expires_at'] or 'never')}</td>"
@@ -334,7 +459,7 @@ def section_html(store, config_entries, csrf, secret):
     return ("<section class=arules><h3>Read-only commands (every SSH key)</h3>"
             "<p class=muted>Commands added here are rated low on every host, for every key, like the built-in "
             "read-only list. They were applied from agent proposals you approved; remove one and the next such "
-            "command asks again.</p>"
+            "command asks again.</p>" + banner
             + ("<table class=tbl><thead><tr><th>Entry</th><th>Added</th><th>Expires</th><th></th></tr></thead>"
                f"<tbody>{rows}</tbody></table>" if rows else "<p class=muted>None stored.</p>")
             + f"<p><small class=muted>From the configuration (edit <code>exec.readonly</code>): {cfg}</small></p>"
