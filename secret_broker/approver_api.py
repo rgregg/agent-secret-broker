@@ -280,6 +280,7 @@ def _details(broker, req):
 def request_view(broker, req):
     """One pending request as the app shows it (plain text only; see the module docstring)."""
     banner = broker.approver.feed.notified(req.id) if broker.approver is not None else None
+    actions = offered_actions(broker, req)
     risk = None
     if req.risk:
         risk = {"level": req.risk.get("level"),
@@ -298,8 +299,10 @@ def request_view(broker, req):
         "details": _details(broker, req),
         "notified": banner is not None,
         "banner_actions": banner or [],
-        "actions": offered_actions(broker, req),
+        "actions": actions,
         "browser_url": broker._approve_url(req),
+        # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
+        "always_scope": broker.session_always_scope(req) if req.mode == "session" and "always" in actions else None,
     }
 
 

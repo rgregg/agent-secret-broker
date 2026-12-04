@@ -188,10 +188,12 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     /// The decisions the app may offer, in the broker's order (unknown ids are dropped).
     public var actions: [Decision]
     public var browserUrl: URL?
+    /// For a session offering Always: what the stored rule lets later sessions open (plain text), else nil.
+    public var alwaysScope: String?
 
     enum CodingKeys: String, CodingKey {
         case id, mode, created, expires, credentials, client, summary, summarySource, risk, target,
-             details, notified, bannerActions, actions, browserUrl
+             details, notified, bannerActions, actions, browserUrl, alwaysScope
     }
 
     public init(id: String, mode: String, created: Double, expires: Double, credentials: [String],
@@ -235,6 +237,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         actions = (try c.decodeIfPresent([String].self, forKey: .actions) ?? [])
             .compactMap(Decision.init(actionID:))
         browserUrl = try c.decodeIfPresent(URL.self, forKey: .browserUrl)
+        alwaysScope = try c.decodeIfPresent(String.self, forKey: .alwaysScope)
     }
 
     public var createdDate: Date { Date(timeIntervalSince1970: created) }

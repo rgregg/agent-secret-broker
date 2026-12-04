@@ -195,6 +195,14 @@ class HttpAlways(AlwaysMixin, SBase):
         self.assertEqual((code, done.always), (200, "applied"))
         self.assertEqual(self.events("auto_rule_created")[-1]["channel"], "app")
 
+    def test_app_view_carries_the_rule_scope(self):
+        from secret_broker import approver_api
+        _, req = self.asked()
+        v = approver_api.request_view(self.broker, req)
+        self.assertEqual(v["always_scope"], f"HTTP sessions on {self.hp()} (GET, HEAD)")
+        with mock.patch.object(type(self.broker), "client_never_auto", lambda s, c: True):
+            self.assertIsNone(approver_api.request_view(self.broker, req)["always_scope"])
+
 
 class WsAlways(AlwaysMixin, WsBase):
     def setUp(self):
@@ -219,6 +227,17 @@ class WsAlways(AlwaysMixin, WsBase):
         [rule] = self.stored("ha")
         self.assertEqual((rule["path_prefix"], rule["allow_query"]), ("/api/websocket", True))
 
+    def test_ws_paths_the_matcher_refuses_are_not_offered(self):
+        ok_r = self.wask(self.key)                                     # positive control
+        self.assertTrue(self.broker.session_always_eligibility(self.broker._by_id[ok_r["id"]])[0])
+        for target in ("/api/./websocket", "/api;x/websocket", "/a%41b", "/api/websocket?x=%2541"):
+            with self.subTest(target=target):
+                req = self.broker._by_id[ok_r["id"]]
+                req.spec["target"] = target
+                ok, why = self.broker.session_always_eligibility(req)
+                self.assertFalse(ok, target)
+                self.assertTrue(why)
+
     def test_ws_path_a_rule_cannot_hold_is_not_offered(self):
         ok_r = self.wask(self.key)                                     # positive control
         self.assertTrue(self.broker.session_always_eligibility(self.broker._by_id[ok_r["id"]])[0])
@@ -227,6 +246,13 @@ class WsAlways(AlwaysMixin, WsBase):
         ok, why = self.broker.session_always_eligibility(req)
         self.assertFalse(ok)
         self.assertTrue(why)
+
+    def test_app_view_shows_the_ws_widening(self):
+        from secret_broker import approver_api
+        r = self.wask(self.key, url=self.wurl("/?x=1"))
+        v = approver_api.request_view(self.broker, self.broker._by_id[r["id"]])
+        self.assertEqual(v["always_scope"],
+                         f"WebSocket sessions on ws://127.0.0.1:{self.stub.port} (any path), with any query string")
 
     def test_ws_card_shows_the_prefix_and_query_scope(self):
         self.wask(self.key, url=self.wurl("/api/websocket?x=1"))

@@ -277,7 +277,8 @@ class Views(Base):
         v = self.view(req)
         self.assertEqual(set(v), {"id", "mode", "created", "expires", "credentials", "client", "summary",
                                   "summary_source", "risk", "target", "details", "notified", "banner_actions",
-                                  "actions", "browser_url"})
+                                  "actions", "browser_url", "always_scope"})
+        self.assertIsNone(v["always_scope"])                        # only a session's Always has one
         self.assertEqual((v["id"], v["mode"], v["credentials"]), (req.id, "http", ["svc"]))
         self.assertEqual(v["client"], {"name": req.client["name"], "id": req.client["id"]})
         self.assertEqual(v["target"], self.broker._what(req))

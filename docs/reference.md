@@ -1573,8 +1573,10 @@ Each request row: `id`, `mode`, `created`, `expires`, `credentials` (names), `cl
 shows: method and URL, host, or argv), `details` (the masked request-details view, or null),
 `notified` (true once a human is really being asked; before that the row is still being assessed),
 `banner_actions` (the action ids the banner offered), `actions` (the decisions the app may offer:
-`deny`, `approve`, `grant:<minutes>` for each offered duration, `always`, `always_script`) and
-`browser_url`. Text fields are cleaned of control and invisible characters and capped (the summary
+`deny`, `approve`, `grant:<minutes>` for each offered duration, `always`, `always_script`),
+`browser_url` and `always_scope` (for a session offering `always`: what the stored rule lets later sessions open, as
+the approval card says it, for example "WebSocket sessions on wss://ha.example:443/api and any path below it, without
+a query string"; otherwise null). Text fields are cleaned of control and invisible characters and capped (the summary
 at 500 characters); no secret value is ever in a row.
 
 `decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes`, `always`
@@ -2396,7 +2398,8 @@ and stores a stored session rule on the credential, exactly as the Policies form
 - **Already covered:** when a rule already gives this manifest the same limits, nothing is stored (`exists`).
 - **Not offered** (the card says why): an internal credential, the legacy shared key (a rule never matches it), a client
   set to never auto-approve, a backend that cannot store rules, a credential at the rule cap, or a manifest a rule cannot
-  describe exactly (for example a WebSocket path with a dot segment).
+  describe exactly: one the session-rule matcher would not match itself (a WebSocket path with a `.` or `..` segment,
+  a `%` escape, `;` or a backslash, or a query that is not plain).
 - **Notifications** (push, Home Assistant, Telegram) never offer it: they create no Always of any kind.
 - **The session is approved whatever happens to the rule**; the outcome is shown on the result page and audited
   (`auto_rule_created` with the approver, the `channel` (`dashboard`, `link` or `app`) and the rule's hosts and caps,

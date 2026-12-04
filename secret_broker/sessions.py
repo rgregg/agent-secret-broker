@@ -1351,9 +1351,12 @@ class SessionsMixin:
         f = self.session_always_fields(req, (req.spec.get("ttl_s"), req.spec.get("max_calls")))
         mode = f.pop("mode")
         try:
-            sessionrules.parse(mode, f, "rule")
+            rule = {**sessionrules.parse(mode, f, "rule"), "mode": mode}
         except ValueError:
-            return False, "a rule cannot describe this session exactly (its path or hosts are not plain)"
+            rule = None
+        # The matcher's own test: a rule that would not match this very session could never open one.
+        if rule is None or sessionrules.within(rule, mode, req.spec) is None:
+            return False, "a rule cannot describe this session exactly (its path, query or hosts are not plain)"
         return True, ""
 
     def session_always_scope(self, req):
