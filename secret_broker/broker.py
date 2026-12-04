@@ -237,6 +237,7 @@ class Request:
         self.late_seq = 0           # bumps when a late description or rating arrives (card refresh)
         self.risk = None          # {"level","model","reasons"}
         self.always = None        # outcome of an "always allow" click, if any
+        self.session_rule_name = None  # the session rule an Always on a session card stored or found
         self.ssh_rule = None      # outcome of an "Always: this host" click: created|exists|refused|...
         self.approver = None
         self.action_hash = None   # sha256 of the push-button token; None once spent
@@ -4347,9 +4348,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing
                 if req is not None and req.mode == "session":
-                    # no Always, grant or SSH rule; the approver may only shorten the limits
+                    # no grant or SSH rule; an Always stores a session rule bounded by this card
+                    # (_session_always_create); the approver may only shorten the limits
                     fin = sessions_mod.check_limits(session_limits, req.spec) if approve else (0, 0)
-                    if always or grant_minutes is not None or ssh_rule is not None or fin is None:
+                    if always not in (False, True) or grant_minutes is not None or ssh_rule is not None or fin is None:
                         req, code = None, 400   # nothing is claimed or changed
                     elif approve:
                         req.spec["final"] = fin
@@ -4397,7 +4399,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._finish(req, "denied", **who)
             return 200, req
         rscope = "any" if rule_scope == "any" else "client"
-        if always:
+        if always and req.mode == "session":
+            self._session_always_create(req, actor, channel, who, rscope)
+        elif always:
             self._always_create(req, actor, channel, who, rscope, bound=always == "script")
         if grant_minutes is not None:
             self._grant_create(req, grant_minutes, actor, channel, who, rscope)
@@ -8955,9 +8959,16 @@ def approval_handler(broker):
             if req is None:
                 return _page(self, 404, "<h1>Request not found or already handled</h1>")
             if req.mode == "session":
+                note = ""
+                if approve and req.always in ("applied", "exists"):
+                    note = (f"<p>Later sessions like this one open without asking (rule "
+                            f"<b>{html.escape(req.session_rule_name or '')}</b>). Revoke it on "
+                            f"{_revoke_where(req.names)}.</p>")
+                elif approve and req.always:
+                    note = f"<p><small>Always {html.escape(req.always)}.</small></p>"
                 return _page(self, 200, "<h1>Denied</h1>" if not approve else
                              "<h1>Session approved</h1><p>The clock started now and cannot be extended. "
-                             "Revoke it any time on the <a href='/clients'>Clients</a> tab.</p>")
+                             "Revoke it any time on the <a href='/clients'>Clients</a> tab.</p>" + note)
             if req.mode == "guidance":
                 return _page(self, 200, "<h1>Denied</h1><p>Nothing was changed.</p>" if not approve else
                              f"<h1>Applying the selected guidance</h1><p>Applying {len(req.apply or ())} "

@@ -943,7 +943,8 @@ class Approval(WsBase):
         r = self.wask()
         self.assertEqual(r["status"], "pending")
         self.assertFalse(self.broker._auto_allowed("session", ["ha"], {}))
-        for kw in ({"always": True}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
+        # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session
+        for kw in ({"always": "script"}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)
             self.assertEqual(code, 400)
         for ch in ("push", "ha"):

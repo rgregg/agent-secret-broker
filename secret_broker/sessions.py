@@ -14,7 +14,8 @@ Invariants (enforced in broker.py and here, tested in tests/test_sessions.py):
     the approval site, a notification button (push, Home Assistant, Telegram) or the approver app,
     and only the approval site can shorten its limits. The one other
     way in is an explicit `http_session` / `ws_session` rule (sessionrules.py) that bounds the
-    whole manifest and caps the limits;
+    whole manifest and caps the limits; an Always on the session card (approval site or app, never a
+    notification) stores such a rule bounded by exactly that card (`_session_always_create`);
   * absolute expiry: the deadline is fixed at approval time (default 15 minutes, hard maximum
     configurable). No sliding extension, no renewal, no idle refresh: use never moves it. At the
     deadline the session is abandoned: jar and captured values are dropped, it is marked expired,
@@ -1006,9 +1007,30 @@ def describe_html(req):
     return what, WARNING
 
 
+def always_html(broker, req):
+    """The Always chip of a session card (HTTP or WebSocket) with the exact scope of the rule it stores, or a line
+    saying why it is not offered. Its confirm button sits in the card's form, so shortened limits apply."""
+    e = html.escape
+    ok, why = broker.session_always_eligibility(req)
+    if not ok:
+        return f"<p class=scope><small class=muted>Always not offered: {e(why)}.</small></p>"
+    who = e(req.client["name"])
+    scope = e(broker.session_always_scope(req))
+    where = credlinks.link(req.names[0], tab="policies", text="the credential's Policies page")
+    tip = (f"Approve this session, and open later {scope} for {who} without asking, up to the limits above. "
+           "Revoke it on the credential's Policies page.")
+    return ("<div class=auto><div class=chips>"
+            f"<details class=alw><summary class='chip always' data-tip='{tip}' aria-label='Always: {tip}'>Always"
+            f"</summary><div class=confirm><span>Approve this session, and open later <b>{scope}</b> for "
+            f"<b>{who}</b> without asking, up to the limits above? A session asking for more asks again. "
+            f"Revoke it on {where}.</span>"
+            "<button class='btn sm approve' name=decision value=approve_always>Confirm</button>"
+            "<span class=muted>Click Always again to cancel.</span></div></details></div></div>")
+
+
 def actions_html(broker, req):
-    """The decision controls: shorten the limits if you want, then Approve or Deny. No Always, no
-    timed grant. A notification or app Approve opens the session with the requested limits."""
+    """The decision controls: shorten the limits if you want, then Approve, Always (a session rule bounded by this
+    card) or Deny. A notification or app Approve opens the session with the requested limits."""
     sp = req.spec
     return (
         "<div class=sesbox><small class=muted>You may shorten these; you cannot lengthen them.</small><br>"
@@ -1018,9 +1040,10 @@ def actions_html(broker, req):
         f"max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>"
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
-        "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
-        "Clients tab.</small></p>")
+        + always_html(broker, req) +
+        "<p class=scope><small class=muted>Needs you unless a session rule covers it: no timed grant or "
+        "single-call Always does. A notification or app Approve opens it with the limits above. Revoke it any time "
+        "on the Clients tab.</small></p>")
 
 
 def sessions_section(broker, csrf, now=None):
@@ -1288,6 +1311,102 @@ class SessionsMixin:
             who = dict(decision_source="config_rule", rule_name=rule["name"])
         self._release_and_finish(req, dict(via="policy", **who))
         return True
+
+    # -- Always on a session card: a stored session rule bounded by exactly that card ----------------
+    @staticmethod
+    def session_always_fields(req, limits):
+        """The `add_auto_rule` fields of the session rule an Always on `req`'s card stores, for `limits` =
+        (ttl_s, max_calls): the manifest's hosts and methods (HTTP) or its scheme, host, port and path, with a
+        query allowed only when the url has one (WebSocket). No name, no client: the creator adds them."""
+        sp = req.spec
+        ttl, calls = limits
+        if sp.get("kind") == "ws":
+            path, qmark, _ = str(sp.get("target") or "").partition("?")
+            return {"mode": "ws_session", "host": sp.get("host"), "scheme": sp.get("scheme"), "port": sp.get("port"),
+                    "path_prefix": path, "allow_query": bool(qmark), "max_ttl_s": ttl, "max_frames": calls}
+        return {"mode": "http_session", "hosts": list(sp.get("hosts") or []), "methods": list(sp.get("methods") or []),
+                "max_ttl_s": ttl, "max_calls": calls}
+
+    def session_always_eligibility(self, req):
+        """(ok, reason) for an Always on a session card. `reason` is shown to the approver when not ok. A session
+        open request is high by code, so the usual Always ceiling does not apply: what this stores is a session
+        rule, which bounds the window and ignores risk by design (sessionrules.py)."""
+        if req.mode != "session":
+            return False, "not a session request"
+        if len(req.names) != 1:
+            return False, "a session covers one credential"
+        if self._internal_hit(req.names) is not None:
+            return False, "this credential is internal"
+        cid = req.client["id"]
+        if not clients_mod.ID_RE.fullmatch(str(cid)) or not self.clients.is_active(cid):
+            return False, "only an enrolled client can have a session rule (not the shared key)"
+        if self.client_never_auto(cid):
+            return False, "this client is set to never auto-approve"
+        if "set_meta" not in self.backend.capabilities:
+            return False, "the vault backend cannot record rules"
+        from . import autorules
+        sc = self.cfg["secrets"].get(req.names[0]) or {}
+        if len(sc.get("auto_rules") or []) >= autorules.MAX_STORED:
+            return False, f"this credential already has the maximum number of rules ({autorules.MAX_STORED})"
+        f = self.session_always_fields(req, (req.spec.get("ttl_s"), req.spec.get("max_calls")))
+        mode = f.pop("mode")
+        try:
+            rule = {**sessionrules.parse(mode, f, "rule"), "mode": mode}
+        except ValueError:
+            rule = None
+        # The matcher's own test: a rule that would not match this very session could never open one.
+        if rule is None or sessionrules.within(rule, mode, req.spec) is None:
+            return False, "a rule cannot describe this session exactly (its path, query or hosts are not plain)"
+        return True, ""
+
+    def session_always_scope(self, req):
+        """What the rule an Always on this card stores lets later sessions open, as plain text (validated fields)."""
+        f = self.session_always_fields(req, (1, 1))
+        if f["mode"] == "ws_session":
+            path = (" (any path)" if f["path_prefix"] == "/" else f"{f['path_prefix']} and any path below it")
+            q = ", with any query string" if f["allow_query"] else ", without a query string"
+            return f"WebSocket sessions on {f['scheme']}://{f['host']}:{f['port']}{path}{q}"
+        return f"HTTP sessions on {', '.join(host_label(h) for h in f['hosts'])} ({', '.join(f['methods'])})"
+
+    def _session_always_name(self, req, existing):
+        base = (f"Always: {req.names[0]} "
+                + ("WebSocket session" if req.spec.get("kind") == "ws" else "session"))
+        from . import autorules
+        taken = {r["name"].lower() for r in existing}
+        for n in range(1, 10):
+            suffix = "" if n == 1 else f" ({n})"
+            name = base[:autorules.MAX_NAME - len(suffix)] + suffix
+            if name.lower() not in taken:
+                return name
+        return None
+
+    def _session_always_create(self, req, actor, channel, who, rule_scope="client"):
+        """Store the session rule a human asked for with Always on this session card. Never raises; sets
+        req.always: applied | exists | not applied: <why>. The session itself is approved whatever happens here."""
+        from . import autorules
+        ok, why = self.session_always_eligibility(req)
+        if not ok:
+            req.always = f"not applied: {why}"
+            self.audit("policy_change_refused", req, reason=why, **who)
+            return
+        name, final = req.names[0], tuple(req.spec["final"])
+        mode = "ws_session" if req.spec.get("kind") == "ws" else "http_session"
+        stored = (self.cfg["secrets"].get(name) or {}).get("auto_rules") or []
+        probe = {**req.spec, "ttl_s": final[0], "max_calls": final[1]}
+        rule = autorules.find(self.auto_rules + list(stored), mode, req.names, probe, req.client)
+        if rule is not None and sessionrules.within(rule, mode, probe) == final:
+            req.always, req.session_rule_name = "exists", rule["name"]
+            return
+        rname = self._session_always_name(req, stored)
+        if rname is None:
+            req.always = "not applied: this credential already has rules with that name"
+            return
+        fields = {**self.session_always_fields(req, final), "name": rname, "client": self._rule_client(req, rule_scope)}
+        res = self.add_auto_rule(name, fields, "never", True, actor, peer=who.get("approver_peer"),
+                                 client_ip=who.get("approver_ip"), channel=channel)
+        req.always = "applied" if res["status"] == "created" else f"not applied: {res['message'] or 'refused'}"
+        if res["status"] == "created":
+            req.session_rule_name = rname
 
     def _session_open(self, req, who):
         """The human approved: create the session. Returns the result handed to the agent once."""

@@ -253,6 +253,8 @@ def offered_actions(broker, req):
     if req.mode == "exec" and req.spec.get("probe") != "ready":
         return out                      # the host check is unfinished or failed: deny only
     out.append("approve")
+    if req.mode == "session":       # never a grant; Always stores a session rule bounded by this request
+        return out + (["always"] if broker.session_always_eligibility(req)[0] else [])
     if broker.grant_eligibility(req)[0]:
         out += [f"grant:{m}" for m in broker.grant_durations()]
     if broker.always_allow_eligibility(req)[0]:
@@ -278,6 +280,7 @@ def _details(broker, req):
 def request_view(broker, req):
     """One pending request as the app shows it (plain text only; see the module docstring)."""
     banner = broker.approver.feed.notified(req.id) if broker.approver is not None else None
+    actions = offered_actions(broker, req)
     risk = None
     if req.risk:
         risk = {"level": req.risk.get("level"),
@@ -296,8 +299,10 @@ def request_view(broker, req):
         "details": _details(broker, req),
         "notified": banner is not None,
         "banner_actions": banner or [],
-        "actions": offered_actions(broker, req),
+        "actions": actions,
         "browser_url": broker._approve_url(req),
+        # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
+        "always_scope": broker.session_always_scope(req) if req.mode == "session" and "always" in actions else None,
     }
 
 

@@ -10,7 +10,8 @@ operator-configured handshake template, and from then on only relays text frames
 Invariants (tests/test_ws_sessions.py):
   * a session is always opened by a human: HIGH by code, no model call, never auto-approved (policy, Always,
     timed grants, SSH rules, `auto_approve_max`), decided by a human on the approval site, a notification button or
-    the approver app (only the approval site can shorten the limits);
+    the approver app (only the approval site can shorten the limits), unless a `ws_session` rule bounds the whole
+    manifest; an Always on the card stores one bounded by that card (sessions.SessionsMixin._session_always_create);
   * what the agent sends once approved is NOT filtered (no message allowlist): the session is the unit of
     approval. It is bounded instead: a fixed TTL (never extended), frame and byte caps in each direction,
     a frame size cap, an idle timeout, one connection, a per-client cap, a rate limit, a bounded receive
@@ -826,9 +827,10 @@ def actions_html(broker, req):
         f"max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>"
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
-        "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
-        "Clients tab.</small></p>")
+        + S.always_html(broker, req) +
+        "<p class=scope><small class=muted>Needs you unless a session rule covers it: no timed grant or "
+        "single-call Always does. A notification or app Approve opens it with the limits above. Revoke it any time "
+        "on the Clients tab.</small></p>")
 
 
 # ---------------------------------------------------------------- broker mixin
