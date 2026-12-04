@@ -217,6 +217,30 @@ class WsAuto(WsBase):
         self.assertEqual(self.stub.auth_msgs, [{"type": "auth", "access_token": TOKEN}])
         self.assertNoSecret()
 
+    def set_allow(self, allow):
+        sc = self.broker.cfg["secrets"]["ha"]
+        sc["_ws"] = {**sc["_ws"], **({"allow_send": allow} if allow is not None else {})}
+        if allow is None:
+            sc["_ws"].pop("allow_send", None)
+
+    def test_a_rule_pinned_to_an_allow_list_matches_only_a_credential_inside_it(self):
+        reads = ["get_states", "get_config", "ping"]
+        self.use_config_rule(allow_send=reads)
+        self.set_allow(["get_states", "ping"])                                   # inside the rule's list
+        ok = self.wask(self.key)
+        self.assertEqual(ok["status"], "approved")                              # positive control: no prompt
+        sid = self.result(ok["id"], self.key)["session"]["id"]
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "call_service"}', self.key)[0], 403)   # and it is enforced
+        self.broker._sess.clear()
+        for label, allow in (("no allow list", None), ("wider list", reads + ["call_service"])):
+            self.set_allow(allow)
+            n = len(self.events("approved"))
+            r = self.wask(self.key)
+            self.assertEqual(r["status"], "pending", label)
+            self.assertEqual(len(self.events("approved")), n, label)
+            self.broker._by_id[r["id"]].status = "denied"
+            self.broker._denied_at.clear()
+
     def test_a_path_host_port_query_or_scheme_outside_the_rule_is_asked_as_before(self):
         self.use_config_rule()
         ok = self.wask(self.key)                                                # control
@@ -367,6 +391,21 @@ class SessionRulePage(PoliciesTab):
                          ("ws_session", "127.0.0.1", "/api/websocket", 300, 100))
         self.assertNotIn("allow_query", rule)
         self.assertIn("WebSocket session on wss://127.0.0.1:443/api/websocket", self.section())
+
+    def test_the_ws_form_can_pin_the_rule_to_an_allow_list(self):
+        code, body = self.post(self.ADD, **self.form(name="svc reads", mode="ws_session", whost="127.0.0.1",
+                                                     wscheme="wss", wport="", wpath="/api/websocket", ttl_min="5",
+                                                     max_frames="100", wallow="get_states\r\n  ping \n\n"))
+        self.assertEqual(code, 200, body)
+        [rule] = self.stored()
+        self.assertEqual(rule["allow_send"], ["get_states", "ping"])
+        self.assertIn("only if the credential allows sending no more than: get_states, ping", self.section())
+        code, body = self.post(self.ADD, **self.form(name="bad list", mode="ws_session", whost="127.0.0.1",
+                                                     wscheme="wss", wport="", wpath="/api/websocket", ttl_min="5",
+                                                     max_frames="100", wallow="get states"))
+        self.assertEqual(code, 400, body)
+        self.assertIn("Not a valid value for allow_send.", body)
+        self.assertEqual(len(self.stored()), 1)
 
     def test_a_blank_cap_or_unticked_box_is_refused_not_defaulted(self):
         self.assertEqual(self.post(self.ADD, **self.session_form())[0], 200)          # control

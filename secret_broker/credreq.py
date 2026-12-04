@@ -110,11 +110,14 @@ def ws_html(ws):
             else "Custom setup")
     body = "" if preset else f"<pre class=crws>{e(json.dumps(ws, indent=2, sort_keys=True))}</pre>"
     from . import crededitor        # here, not at the top: crededitor -> wssessions -> sessions -> credreq
-    blocked = crededitor.ws_blocked(ws)
+    blocked, allowed = crededitor.ws_blocked(ws), crededitor.ws_allowed(ws)
+    if allowed is not None:
+        body += (f"<div>Only these message types may be sent ({len(allowed)}): "
+                 + " ".join(f"<code>{_esc(a)}</code>" for a in allowed) + "</div>")
     if blocked:
         body += (f"<div>Blocked message types ({len(blocked)}): "
                  + " ".join(f"<code>{_esc(b)}</code>" for b in blocked) + "</div>")
-    else:
+    elif allowed is None:
         body += "<div class=crerr>No message types are blocked: a session may send anything.</div>"
     return f"<b>{head}</b>{body}"
 

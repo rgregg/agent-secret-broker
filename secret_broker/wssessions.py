@@ -47,6 +47,7 @@ from . import destguard
 from . import errclass
 from . import httpcheck
 from . import masking
+from . import sessionrules
 from . import sessions as S
 from . import wsproto
 
@@ -85,7 +86,8 @@ MAX_STEPS = 8
 STEP_TIMEOUT_DEFAULT, STEP_TIMEOUT_MAX = 10.0, 30.0
 STEP_BYTES_DEFAULT, STEP_BYTES_MAX = 65536, 1 << 20
 STEP_SKIP_MAX = 16
-HEADER_ALLOW = ("authorization", "sec-websocket-protocol", "origin")   # the only upgrade headers config may set
+HEADER_ALLOW = ("authorization", "sec-websocket-protocol", "origin")
+   # the only upgrade headers config may set
 _QKEY_RE = re.compile(r"^[A-Za-z0-9_.~-]{1,64}\Z")
 
 PRESETS = {
@@ -247,17 +249,27 @@ def parse_cred_config(raw, var_names):
         "deny_send": ["auth/long_lived_access_token"]   outgoing text frames whose JSON `type` is listed are refused;
             with a list set, frames must be strict JSON (anything else is refused: fail closed). The home-assistant
             preset blocks credential and user-management commands by default; `"deny_send": []` clears that.
+        "allow_send": ["get_states", "get_config"]   the opposite, and stricter: ONLY a strict-JSON object whose `type`
+            is listed may be sent; everything else is refused (fail closed). 1 to 50 exact names, no patterns. It is
+            checked before `deny_send`, which still applies (the preset's default blocks stay in force unless
+            cleared). The broker never inspects an allowed message's other fields, so list only types that change
+            nothing whatever their arguments.
     The broker owns Host, Upgrade, Connection and every Sec-WebSocket-Key/Version/Extensions header: they are
     never settable. `{{VAR}}` is the credential's only variable (with several, name one: `{{MY_TOKEN}}`)."""
     if not isinstance(raw, dict):
         raise ValueError("ws must be an object")
     for k in raw:
-        if k not in ("handshake", "origin", "subprotocols", "query", "headers", "deny_send"):
+        if k not in ("handshake", "origin", "subprotocols", "query", "headers", "deny_send", "allow_send"):
             # fixed text: an agent's proposal reaches this (credreq.ws_proposal), so never repeat its key
             raise ValueError("ws has an option that is not known (handshake, origin, subprotocols, query, "
-                             "headers, deny_send)")
+                             "headers, deny_send, allow_send)")
     names = set(var_names)
     out = {"steps": None, "origin": None, "subprotocols": [], "query": {}, "headers": {}, "deny_send": []}
+    if "allow_send" in raw:             # absent means no allow list; present means only these (never empty)
+        al = raw["allow_send"]
+        if not sessionrules.ws_types_ok(al):
+            raise ValueError("ws.allow_send is a list of 1 to 50 message type names (plain printable ASCII)")
+        out["allow_send"] = list(dict.fromkeys(al))
     if "deny_send" in raw:
         ds = raw["deny_send"]
         if (not isinstance(ds, list) or len(ds) > 50
@@ -452,12 +464,10 @@ def _jsonish(text):
 MAX_DENY_DEPTH = 16
 
 
-def deny_verdict(text, deny):
-    """None when an outgoing frame may go; else the refusal class. FAIL CLOSED: with a deny list set, a frame must
-    parse as strict JSON by Python's rules (no duplicate keys, no NaN/Infinity, nested at most 16 deep, no lone
-    surrogate, no BOM), because a frame the server's parser reads differently from ours must not slip past. The
-    `type` of the top-level object, or of every object in a top-level array, must be text and not denied, and as a
-    backstop no denied name may appear anywhere in the frame, raw or after decoding (case-insensitively)."""
+def _strict_json(text):
+    """The frame parsed as strict JSON by Python's rules, or None: no duplicate keys, no NaN/Infinity, nested at most
+    MAX_DENY_DEPTH deep, no lone surrogate (a BOM is refused by `json.loads` on a str). One parser for the deny and
+    the allow list, so the two can never read a frame differently from each other."""
     def pairs(items):
         d = {}
         for k, v in items:
@@ -471,20 +481,33 @@ def deny_verdict(text, deny):
     try:
         obj = json.loads(text, object_pairs_hook=pairs, parse_constant=const)
     except (ValueError, RecursionError):
-        return "not_json"
+        return None
     stack = [(obj, 1)]
     while stack:                                    # depth and lone surrogates, without recursion
         v, depth = stack.pop()
         if depth > MAX_DENY_DEPTH:
-            return "not_json"
+            return None
         if isinstance(v, str):
             if any("\ud800" <= c <= "\udfff" for c in v):
-                return "not_json"
+                return None
         elif isinstance(v, list):
             stack += [(x, depth + 1) for x in v]
         elif isinstance(v, dict):
             for k, x in v.items():
                 stack += [(k, depth + 1), (x, depth + 1)]
+    return (obj,)
+
+
+def deny_verdict(text, deny):
+    """None when an outgoing frame may go; else the refusal class. FAIL CLOSED: with a deny list set, a frame must
+    parse as strict JSON (`_strict_json`), because a frame the server's parser reads differently from ours must not
+    slip past. The `type` of the top-level object, or of every object in a top-level array, must be text and not
+    denied, and as a backstop no denied name may appear anywhere in the frame, raw or after decoding
+    (case-insensitively)."""
+    parsed = _strict_json(text)
+    if parsed is None:
+        return "not_json"
+    obj = parsed[0]
     items = obj if isinstance(obj, list) else [obj]
     for item in items:
         if isinstance(item, dict) and "type" in item:
@@ -494,6 +517,37 @@ def deny_verdict(text, deny):
     if any(d.lower() in hay for d in deny):
         return "denied_type"
     return None
+
+
+def allow_verdict(text, allow):
+    """None when an outgoing frame may go under an allow list; else the refusal class. FAIL CLOSED, stricter than the
+    deny list: the frame must parse as strict JSON (`_strict_json`) and be ONE object (never an array, a batch some
+    servers would run item by item) whose `type` is text and exactly one of the listed names (case-sensitive, no
+    patterns). Anything else, including an object with no `type`, is refused. The other fields of an allowed message
+    are not inspected: allow only message types that cannot change anything whatever their arguments."""
+    parsed = _strict_json(text)
+    if parsed is None:
+        return "not_json"
+    obj = parsed[0]
+    if not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or obj["type"] not in allow:
+        return "not_allowed"
+    return None
+
+
+def allowed_types(wsc):
+    """The sorted allow list of a normalized ws setting, or None when it has none (what a session request records,
+    and what a `ws_session` rule's `allow_send` is compared with)."""
+    al = (wsc or {}).get("allow_send")
+    return None if al is None else sorted(al)
+
+
+def _allowed_line(sp):
+    """The card's line about the allow list: every allowed type when there is one (validated plain ASCII names)."""
+    al = sp.get("allow_send")
+    if al is None:
+        return "Message types the agent may send: any not blocked below<br>"
+    return ("Message types the agent may send (only these, set by the operator): "
+            + ", ".join(f"<code>{html.escape(t)}</code>" for t in al) + "<br>")
 
 
 def target_audit(sp):
@@ -515,13 +569,15 @@ class WsSession(S.Session):
 
     kind = "ws"
 
-    def __init__(self, sid, pid, client, cred, hp, ttl_s, caps, opened, approver, clock, conn, values, deny_send=()):
+    def __init__(self, sid, pid, client, cred, hp, ttl_s, caps, opened, approver, clock, conn, values, deny_send=(),
+                 allow_send=None):
         super().__init__(sid, pid, client, cred, [hp], [], ttl_s, caps["max_frames"], opened, "", approver, clock)
         self.clock, self.caps, self.conn = clock, caps, conn
         self.masker = masking.get_masker(values)
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
         self.guard = masking.FrameGuard(self.masker)    # the cross-frame rule: one rolling byte buffer, text and binary
         self.deny_send = frozenset(deny_send)
+        self.allow_send = None if allow_send is None else frozenset(allow_send)    # None: no allow list
         self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
         self.cond = threading.Condition(self.lock)
@@ -808,6 +864,7 @@ def describe_html(req):
             f"Server: {e(sp['scheme'])}://{e(sp['host'])}:{sp['port']}<br>"
             f"Path and query, as the agent wrote them (unverified): <code>{e(sp['target'])}</code><br>"
             f"Sign-in, set by the operator on this credential: {e(sp.get('signin', ''))}<br>"
+            + _allowed_line(sp) +
             f"Message types blocked by the operator: {sp.get('deny_n', 0)}<br>"
             f"Time limit: {e(S._fmt_ttl(sp['ttl_s']))} from the moment you approve (fixed, never extended)<br>"
             f"Caps: {sp['max_calls']} frames and {sp['max_bytes'] // 1024} KB in each direction, "
@@ -895,7 +952,8 @@ class WsMixin:
                      "hosts": [hostport(host, port)], "methods": [], "ttl_s": ttl, "max_calls": frames,
                      "purpose": "", "max_bytes": cfg["max_bytes"], "max_frame_bytes": cfg["max_frame_bytes"],
                      "idle_s": cfg["idle_s"], "signin": signin_summary(sc["_ws"]),
-                     "deny_n": len(sc["_ws"]["deny_send"]), "sig": self._ws_sig(sc)})
+                     "deny_n": len(sc["_ws"]["deny_send"]), "allow_send": allowed_types(sc["_ws"]),
+                     "sig": self._ws_sig(sc)})
 
     def _ws_count(self, cid):
         self.sweep_sessions()
@@ -976,7 +1034,7 @@ class WsMixin:
                 sid = secrets.token_urlsafe(24)
             s = WsSession(sid, sid[:8], req.client, name, hostport(host, port), ttl, caps, now, who.get("approver"),
                           lambda: self.sessions_clock(), conn,
-                          self.secret_values([name], env), wsc["deny_send"])
+                          self.secret_values([name], env), wsc["deny_send"], wsc.get("allow_send"))
             s.sig = sp.get("sig")
             s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
                                                     bytes=n)       # a count, never the frame
@@ -1072,6 +1130,12 @@ class WsMixin:
         if len(data) > s.caps["max_frame"]:
             self._refuse(client, s, "frame_size", f"a frame is limited to {s.caps['max_frame'] // 1024} KB",
                          _event="ws_session_refused")
+        if s.allow_send is not None:
+            why = allow_verdict(text, s.allow_send)
+            if why:
+                self._refuse(client, s, why, "that message type is not allowed for this credential"
+                             if why == "not_allowed" else "this credential accepts only JSON frames",
+                             _event="ws_session_refused")
         if s.deny_send:
             why = deny_verdict(text, s.deny_send)
             if why:

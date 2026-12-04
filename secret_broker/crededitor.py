@@ -121,6 +121,13 @@ def ws_blocked(ws):
     return list(PRESET_DENY.get(ws.get("handshake"), [])) if isinstance(ws.get("handshake"), str) else []
 
 
+def ws_allowed(ws):
+    """The only message types a WebSocket session may send (`allow_send`), or None when the setting has no allow list."""
+    if not isinstance(ws, dict) or not isinstance(ws.get("allow_send"), list):
+        return None
+    return [str(x) for x in ws["allow_send"]]
+
+
 def _lines(text, what):
     if not isinstance(text, str):
         raise ValueError(f"{what} must be text")
@@ -920,8 +927,13 @@ def edit_section(name, meta, token, stored, *, can_write, error="", preview=None
         f"<label><input type=radio name=ws value={m}{' checked' if wmode == m else ''}{wdis}><span><b>{t}</b>"
         f"<small class=muted>{h}</small></span></label>" for m, t, h in wopts)
     blocked = ws_blocked(meta.get("ws")) if wmode != "off" else []
+    allowed = ws_allowed(meta.get("ws")) if wmode != "off" else None
     if wmode == "off":
         wnote = "" if can_ws else "<p class=hint>A WebSocket session needs allowed hosts and is not for an SSH key.</p>"
+    elif allowed is not None:
+        wnote = (f"<details><summary>Only {len(allowed)} message type{'s' if len(allowed) != 1 else ''} may be sent"
+                 f"</summary><p>" + " ".join(f"<code>{e(a)}</code>" for a in allowed) + "</p></details>"
+                 + (f"<p class=hint>{len(blocked)} also blocked.</p>" if blocked else ""))
     elif blocked:
         wnote = (f"<details><summary>{len(blocked)} message type{'s' if len(blocked) != 1 else ''} blocked"
                  f"</summary><p>" + " ".join(f"<code>{e(b)}</code>" for b in blocked) + "</p></details>")

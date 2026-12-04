@@ -225,6 +225,36 @@ class WsWithin(unittest.TestCase):
         self.assertIsNotNone(find(ws(path_prefix="/"), "ws_session", wmanifest(target="/x/y"), names=("ha",)))
 
 
+class WsAllowSend(unittest.TestCase):
+    def test_a_rule_with_allow_send_matches_only_a_credential_list_inside_it(self):
+        rule = ws(allow_send=["get_states", "ping"])
+        self.assertIsNotNone(find(rule, "ws_session", wmanifest(allow_send=["get_states"]), names=("ha",)))
+        self.assertIsNotNone(find(rule, "ws_session", wmanifest(allow_send=["get_states", "ping"]), names=("ha",)))
+        for label, m in {"no allow list on the credential": wmanifest(allow_send=None),
+                         "field missing": wmanifest(),
+                         "a type outside the rule": wmanifest(allow_send=["get_states", "call_service"]),
+                         "empty list": wmanifest(allow_send=[]),
+                         "not a list": wmanifest(allow_send="get_states")}.items():
+            self.assertIsNone(find(rule, "ws_session", m, names=("ha",)), label)
+        self.assertIsNotNone(find(ws(), "ws_session", wmanifest(allow_send=None), names=("ha",)))   # no pin: as before
+
+    def test_parse_serialize_and_describe(self):
+        extra = {"id": "r0001", "by": "alice", "at": "2026-11-18T00:00:00Z", "expires_at": None}
+        raw = ws(allow_send=["ping", "get_states"], **extra)
+        raw.pop("secret")
+        rules = autorules.parse_stored([raw], "ha")
+        self.assertEqual(rules[0]["allow_send"], frozenset({"ping", "get_states"}))
+        self.assertEqual(autorules.serialize_stored(rules)[0]["allow_send"], ["get_states", "ping"])
+        self.assertEqual(autorules.parse_stored(autorules.serialize_stored(rules), "ha"), rules)
+        self.assertIn("only if the credential allows sending no more than: get_states, ping",
+                      sessionrules.describe(rules[0]))
+        self.assertIsNone(autorules.parse([ws()])[0]["allow_send"])
+        for bad in ([], "ping", [""], ["a b"], [1], ["x"] * 51):
+            with self.assertRaises(ValueError) as cm:
+                autorules.parse([ws(allow_send=bad)])
+            self.assertIn("auto_approve[0].allow_send", str(cm.exception))
+
+
 class Standing(unittest.TestCase):
     def test_clients_credentials_and_expiry(self):
         rule = hs(clients=[BOX])

@@ -1664,6 +1664,104 @@ class DenySend(WsBase):
         self.assertIn("Message types blocked by the operator: 10", page)
 
 
+HA_READS = ["get_states", "get_config", "get_services", "config/entity_registry/list",
+            "config/device_registry/list", "config/area_registry/list", "render_template", "ping"]
+
+
+class AllowSend(WsBase):
+    """`ws.allow_send`: only listed message types reach the server; everything else is refused, fail closed."""
+
+    def addcred(self, name, ws):
+        _, ent = self.broker._entry(name.title(), {"name": name, "vars": {"HA_TOKEN": {}}, "allowed_hosts": ["127.0.0.1"],
+                                                   "ws": ws})
+        self.assertNotIn("error", ent)                       # premise: the setting loaded
+        self.broker.cfg["secrets"][name] = {**ent, "vars": {"HA_TOKEN": {"item": "Ha", "field": "token"}}}
+        return name
+
+    def haread(self):
+        return self.addcred("haread", {"handshake": "home-assistant", "allow_send": HA_READS})
+
+    def test_only_listed_types_reach_the_server(self):
+        sid = self.wopen(cred=self.haread())
+        for i, t in enumerate(HA_READS):
+            self.assertEqual(self.wsend(sid, json.dumps({"id": i + 1, "type": t}))[0], 200, t)
+        refused = ['{"id": 20, "type": "call_service", "domain": "lock", "service": "unlock"}',
+                   '{"id": 21, "type": "execute_script", "sequence": []}',
+                   '{"id": 22, "type": "subscribe_trigger"}', '{"id": 23, "type": "GET_STATES"}',
+                   '{"id": 24, "type": "get_states "}', '{"id": 25}', '{"id": 26, "type": 5}',
+                   '{"id": 27, "type": ["get_states"]}', '[{"id": 28, "type": "get_states"}]', '"get_states"', '7']
+        for frame_ in refused:
+            code, text = self.wsend(sid, frame_)
+            self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"), frame_)
+            self.assertNotIn("call_service", text)            # fixed text: nothing the agent sent is echoed
+        got = [json.loads(data)["type"] for op, data in self.stub.wait_frames(len(HA_READS))]
+        self.assertEqual(got, HA_READS)                       # every allowed frame arrived, in order, and nothing else
+        self.assertEqual({e["reason_class"] for e in self.events("ws_session_refused")}, {"not_allowed"})
+
+    def test_it_fails_closed_on_anything_the_servers_parser_might_read_differently(self):
+        # no deny list at all, so the allow list alone has to refuse these
+        sid = self.wopen(cred=self.addcred("haonly", {"handshake": "home-assistant", "deny_send": [],
+                                                      "allow_send": HA_READS}))
+        evil = ["not json at all", "", '\ufeff{"type": "get_states"}', '{"type": "get_states", "type": "call_service"}',
+                '{"type": "call_service", "type": "get_states"}', '{"type": "get_states", "id": NaN}',
+                '{"type": "get_states", "x": ' + "[" * 20 + "]" * 20 + '}', '{"type": "get_states", "x": "\\ud800"}',
+                '{"type": "get_states"} trailing', '{"type": "get_states"}{"type": "call_service"}']
+        for frame_ in evil:
+            code, text = self.wsend(sid, frame_)
+            self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"), frame_[:60])
+        self.assertEqual(self.stub.received, [])
+        self.assertEqual({e["reason_class"] for e in self.events("ws_session_refused")}, {"not_json"})
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "get_states"}')[0], 200)    # positive control
+
+    def test_the_deny_list_still_applies_to_an_allowed_type(self):
+        name = self.addcred("hamixed", {"handshake": "home-assistant", "allow_send": ["get_states", "auth/sign_path"]})
+        sid = self.wopen(cred=name)
+        code, _ = self.wsend(sid, '{"id": 1, "type": "auth/sign_path", "path": "/x"}')
+        self.assertEqual(code, 403)                           # allowed by the list, blocked by the preset default
+        self.assertEqual(self.events("ws_session_refused")[0]["reason_class"], "denied_type")
+        self.assertEqual(self.wsend(sid, '{"id": 2, "type": "get_states"}')[0], 200)
+        self.assertEqual(len(self.stub.wait_frames(1)), 1)
+
+    def test_without_an_allow_list_any_unblocked_type_goes(self):
+        sid = self.wopen()                                    # credential "ha": no allow list, nothing blocked
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "call_service"}')[0], 200)
+        self.assertIsNone(self.sess().allow_send)
+
+    def test_config_parse(self):
+        out = W.parse_cred_config({"handshake": "home-assistant", "allow_send": HA_READS + ["ping"]}, ["T"])
+        self.assertEqual(out["allow_send"], HA_READS)        # duplicates dropped, order kept
+        self.assertEqual(out["deny_send"], W.PRESET_DENY["home-assistant"])   # the preset's blocks stay
+        self.assertNotIn("allow_send", W.parse_cred_config({"handshake": "home-assistant"}, ["T"]))
+        for bad in ([], "get_states", [1], [""], ["a b"], ["get_st\u00e4tes"], ["x\u200b"], ['"q"'],
+                    [str(i) for i in range(51)], ["x" * 129], {"get_states": 1}, None):
+            with self.assertRaises(ValueError, msg=repr(bad)[:40]):
+                W.parse_cred_config({"allow_send": bad}, ["T"])
+
+    def test_the_card_lists_the_allowed_types(self):
+        r = self.wask(cred=self.haread())
+        page = self.get("/")[1]
+        self.assertIn("Message types the agent may send (only these, set by the operator):", page)
+        for t in ("get_states", "config/entity_registry/list", "render_template"):
+            self.assertIn(f"<code>{t}</code>", page)
+        self.assertEqual(self.broker._by_id[r["id"]].spec["allow_send"], sorted(HA_READS))
+
+    def test_a_card_without_an_allow_list_says_so(self):
+        r = self.wask()
+        self.assertIn("Message types the agent may send: any not blocked below", self.get("/")[1])
+        self.assertIsNone(self.broker._by_id[r["id"]].spec["allow_send"])
+
+    def test_widening_the_allow_list_ends_an_open_session(self):
+        name = self.haread()
+        sid = self.wopen(cred=name)
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "get_states"}')[0], 200)      # premise: the session works
+        sc = self.broker.cfg["secrets"][name]
+        sc["_ws"] = {**sc["_ws"], "allow_send": HA_READS + ["call_service"]}
+        code, text = self.wsend(sid, '{"id": 2, "type": "call_service"}')
+        self.assertEqual((code, json.loads(text)["code"]), (410, "session_expired"))
+        texts = [json.loads(data)["type"] for op, data in self.stub.wait_frames(1) if op == wsproto.OP_TEXT]
+        self.assertEqual(texts, ["get_states"])                                          # only the first frame went
+
+
 class Masking(WsBase):
     def echo(self, sid, text, n=1):
         self.wsend(sid, "ECHO:" + text)

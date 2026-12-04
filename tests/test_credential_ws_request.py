@@ -103,6 +103,17 @@ class NewCredential(Base):
         _, form, _ = self.get(f"/credential/{r['id']}")
         self.assertIn("No message types are blocked", form)
 
+    def test_a_proposed_allow_list_is_shown_and_stored(self):
+        ws = {"handshake": "home-assistant", "allow_send": ["get_states", "ping"]}
+        r = self.ask(ws=ws)
+        _, form, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("Only these message types may be sent (2): <code>get_states</code> <code>ping</code>", form)
+        self.assertIn("Blocked message types", form)                    # the preset's default blocks still apply
+        self.assertNotIn("No message types are blocked", form)
+        self.submit(r["id"], allow_ws="1")
+        self.settle(r["id"])
+        self.assertEqual(self.broker.cfg["secrets"]["newapi"]["_ws"]["allow_send"], ["get_states", "ping"])
+
     def test_a_bad_setup_is_refused_before_anyone_is_asked(self):
         cases = {"ws has an option that is not known": {"bogus": 1},
                  "ws must be home-assistant or a JSON object": 7,

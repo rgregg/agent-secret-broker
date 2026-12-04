@@ -20,6 +20,8 @@ log. The audit log gets paths, sizes, hashes and marker classes only. The
 history pop-over shows the text from the separate, short-lived request-details
 store (request_details.py), cut to request_details.max_script_bytes.
 """
+import hashlib
+import hmac
 import html
 import os
 import re
@@ -315,12 +317,29 @@ def validate(raw):
             if not isinstance(text, str) or len(text) > MAX_TEXT:
                 raise ValueError(f"scripts[{i}].text must be a string of at most {MAX_TEXT} characters")
             out.append({"path": _path(e["path"], i), "size": size, "sha256": e["sha256"].lower(),
-                        "text": scrub(clean_text(text)), "truncated": e["truncated"]})
+                        "text": scrub(clean_text(text)), "truncated": e["truncated"],
+                        "hash_verified": hash_verified(text, e["sha256"], size, e["truncated"])})
             if given is not None:
                 out[-1]["given"] = _path(given, i)
         else:
             raise ValueError(f"scripts[{i}] has unexpected or missing keys")
     return out
+
+
+def hash_verified(text, sha256, size, truncated):
+    """True only when the broker can confirm, from the text it was sent, that the client's `sha256` is the hash of
+    exactly that text: the text was not cut off and its UTF-8 bytes have that size and that SHA-256. The client
+    reports the hash of the file's bytes and sends the file decoded as UTF-8, so a file that is not valid UTF-8 (or a
+    client that sends one text and the hash of another) is never verified. This is what a rule's `script_sha256` is
+    compared with: the text the human and the risk model see is the text the hash pins, and the client's own check
+    just before running (exit 6 when the file changed) compares the same hash."""
+    if truncated or not isinstance(text, str) or not isinstance(sha256, str):
+        return False
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:              # a lone surrogate: not text any file could hold
+        return False
+    return len(data) == size and hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha256.lower())
 
 
 def _path(p, i):
@@ -618,7 +637,7 @@ def card_html(scripts):
         else:
             parts.append(
                 f"<p class=note><code>{e(s['path'])}</code><br>{e(_size(s['size']))}, sha256 "
-                f"<code>{e(s['sha256'][:12])}</code>"
+                f"<code>{e(s['sha256'])}</code>"
                 + ("<br><b>Only the start of this script is shown.</b>" if s.get("truncated") else "")
                 + f"</p><pre class=scripttext tabindex=0>{e(s['text'])}</pre>")
     return ("<details class=scripts><summary>Script contents (reported by the client)</summary>"
@@ -1252,7 +1271,29 @@ def script_not_visible(argv, scripts, cwd=None):
         return True
     if not argv_understood(argv):
         return True
-    for p in argv_runs_script(argv):
-        if p == "-" or not any(_same_path(p, s[k], cwd) for s in scripts for k in ("path", "given") if k in s):
-            return True
-    return False
+    return any(p == "-" or not found for p, found in operand_entries(argv, scripts, cwd))
+
+
+def operand_entries(argv, scripts, cwd=None):
+    """[(operand, [entries])]: each script file `argv` runs (argv_runs_script) with the `scripts` entries that name
+    it (by `path` or `given`, see _same_path). The one place that pairs an operand with its text, for visibility and
+    for a rule's `script_sha256`."""
+    scripts = scripts or []
+    return [(p, [s for s in scripts if any(_same_path(p, s[k], cwd) for k in ("path", "given") if k in s)])
+            for p in argv_runs_script(argv)]
+
+
+def pinned_by(argv, scripts, cwd, hashes):
+    """True when every script file `argv` runs has text the broker verified (hash_verified) and whose SHA-256 is one
+    of `hashes`, and there is at least one such file. Every entry that names an operand must pass, so a second entry
+    for the same path cannot carry a different text past the pin. False for code on stdin or an operand with no
+    entry."""
+    pairs = operand_entries(argv, scripts, cwd)
+    if not pairs:
+        return False
+    for p, found in pairs:
+        if p == "-" or not found:
+            return False
+        if not all(e.get("hash_verified") is True and e.get("sha256") in hashes for e in found):
+            return False
+    return True

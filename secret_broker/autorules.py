@@ -29,6 +29,11 @@ What a rule can and cannot do:
   * Matching uses only facts the broker checked: an SSH server is matched by its verified host key (by
     fingerprint, or by a name the key's `known_hosts` gives that verified fingerprint), never by what the client
     claimed; an env request whose script text nobody could read never matches.
+  * A rule can pin a script by its SHA-256 (`script_sha256`, one hash or a list). An `env` rule then matches only
+    when every script file the command runs was sent whole and its text hashes, as the broker checks it
+    (scripts.hash_verified), to one of the hashes. An `exec` rule with `script_sha256` instead of `argv` matches
+    only an `asb exec --script` whose exact text (hashed by the broker, as on the card) is pinned and runs under
+    the rule's `interpreter` (sh by default, or bash). Editing the script by one character makes it prompt again.
 """
 import base64
 import re
@@ -54,14 +59,31 @@ MAX_NAME = 80
 KEYS = {
     "ssh_sign": {"name", "mode", "secret", "secrets", "clients", "host", "host_fp", "account"},
     "http": {"name", "mode", "secret", "secrets", "clients", "scheme", "host", "methods", "path_prefix"},
-    "env": {"name", "mode", "secret", "secrets", "clients", "argv"},
-    "exec": {"name", "mode", "secret", "clients", "host", "account", "port", "argv"},
+    "env": {"name", "mode", "secret", "secrets", "clients", "argv", "script_sha256"},
+    "exec": {"name", "mode", "secret", "clients", "host", "account", "port", "argv", "script_sha256", "interpreter"},
     **{m: sessionrules.COMMON | sessionrules.KEYS[m] for m in sessionrules.MODES},
 }
 _SECRET = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
 _METHOD = re.compile(r"[A-Z]{3,10}")
 _FP = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+_SHA = re.compile(r"[0-9a-f]{64}")
+MAX_SCRIPT_HASHES = 10
+INTERPRETERS = ("sh", "bash")       # what `asb exec --script` may run a script with (execmode)
+
+
+def _hashes(r, where):
+    """A rule's `script_sha256`: one SHA-256 (64 hex digits) or a list of up to MAX_SCRIPT_HASHES -> a frozenset of
+    lower-case hex, or None when absent. Upper-case hex is accepted and folded, as the cards show it either way."""
+    v = r.get("script_sha256")
+    if v is None:
+        return None
+    items = v if isinstance(v, list) else [v]
+    if (not 1 <= len(items) <= MAX_SCRIPT_HASHES
+            or not all(isinstance(x, str) and _SHA.fullmatch(x.lower()) for x in items)):
+        raise ValueError(f"{where}.script_sha256 must be a SHA-256 (64 hex digits) or a list of up to "
+                         f"{MAX_SCRIPT_HASHES} of them")
+    return frozenset(x.lower() for x in items)
 
 
 def _strings(rule, field, where, *, max_n=50, max_len=255, required=False):
@@ -152,11 +174,19 @@ def _parse_rule(r, where, *, implicit_secret=None, extra_keys=(), stored_modes=S
         acct = r.get("account")
         if not isinstance(acct, str) or not re.fullmatch(r"[\x21-\x7e]{1,64}", acct) or acct.startswith("-"):
             raise ValueError(f"{where}.account is required (the login name, e.g. \"ryan\")")
-        argv = r.get("argv")
-        if (not isinstance(argv, list) or not argv or len(argv) > 64 or not argv[0]
+        hashes, argv = _hashes(r, where), r.get("argv")
+        if (hashes is None) == (argv is None):
+            raise ValueError(f"{where} needs exactly one of argv (the words a plain command starts with) or "
+                             "script_sha256 (the SHA-256 of a script, as the approval card shows it)")
+        interp = r.get("interpreter")
+        if interp is not None and (hashes is None or interp not in INTERPRETERS):
+            raise ValueError(f"{where}.interpreter is sh (the default) or bash, and only with script_sha256")
+        if hashes is not None:
+            argv = None
+        elif (not isinstance(argv, list) or not argv or len(argv) > 64 or not argv[0]
                 or not all(isinstance(a, str) and len(a) <= 4096 for a in argv)):
             raise ValueError(f"{where}.argv is required: the words every matching command starts with")
-        for w in argv:      # the rules table is where "run with no approval" is consented to: no look-alikes or hidden text
+        for w in argv or ():    # the rules table is where "run with no approval" is consented to: no look-alikes or hidden text
             if not w.isascii() or guidance_mod.hidden_problem(w):
                 raise ValueError(f"{where}.argv words must be plain ASCII text (no hidden or look-alike characters)")
         ports = _exec_list(r.get("port", 22), where, "port", int)
@@ -164,13 +194,15 @@ def _parse_rule(r, where, *, implicit_secret=None, extra_keys=(), stored_modes=S
             raise ValueError(f"{where}.port must be a whole number from 1 to 65535 (default 22), or a list of up to "
                              f"{MAX_EXEC_LIST} of them")
         rule.update(hosts=tuple(dict.fromkeys(h.lower() for h in hosts)), account=acct,
-                    ports=tuple(dict.fromkeys(ports)), argv=tuple(argv))
+                    ports=tuple(dict.fromkeys(ports)), argv=None if argv is None else tuple(argv),
+                    script_sha256=hashes, interpreter=(interp or "sh") if hashes is not None else None)
     else:
         argv = r.get("argv")
         if (not isinstance(argv, list) or not argv or len(argv) > 64
                 or not all(isinstance(a, str) and len(a) <= 4096 for a in argv)):
             raise ValueError(f"{where}.argv is required: the exact command as a list of words")
         rule["argv"] = tuple(argv)
+        rule["script_sha256"] = _hashes(r, where)
     return rule
 
 
@@ -267,15 +299,27 @@ def serialize_stored(rules):
         elif r["mode"] in sessionrules.MODES:
             d.update(sessionrules.serialize(r))
         elif r["mode"] == "exec":
-            d.update(host=_exec_json(r["hosts"]), account=r["account"], port=_exec_json(r["ports"]),
-                     argv=list(r["argv"]))
+            d.update(host=_exec_json(r["hosts"]), account=r["account"], port=_exec_json(r["ports"]))
+            if r.get("script_sha256"):
+                d["script_sha256"] = _hash_json(r["script_sha256"])
+                if r.get("interpreter") != "sh":
+                    d["interpreter"] = r["interpreter"]
+            else:
+                d["argv"] = list(r["argv"])
         else:
             d["argv"] = list(r["argv"])
+            if r.get("script_sha256"):
+                d["script_sha256"] = _hash_json(r["script_sha256"])
         if r["clients"]:
             d["clients"] = sorted(r["clients"])
         d.update(by=r["by"], at=r["at"], expires_at=r["expires_at"])
         out.append(d)
     return out
+
+
+def _hash_json(hashes):
+    """The stored form of `script_sha256`: the bare value for one hash (the common case), else a sorted list."""
+    return next(iter(hashes)) if len(hashes) == 1 else sorted(hashes)
 
 
 def is_expired(rule, now):
@@ -373,18 +417,31 @@ def _http_ok(rule, spec):
 
 
 def _env_ok(rule, spec):
+    """The exact argv, with every script it runs visible; with `script_sha256`, also every script file it runs pinned
+    to one of the rule's hashes, as verified by the broker from the text it was sent (scripts.pinned_by)."""
     argv = spec.get("argv")
     if not isinstance(argv, list) or tuple(argv) != rule["argv"]:
         return False
-    return not scripts_mod.script_not_visible(argv, spec.get("scripts"), spec.get("cwd"))
+    if scripts_mod.script_not_visible(argv, spec.get("scripts"), spec.get("cwd")):
+        return False
+    hashes = rule.get("script_sha256")
+    return hashes is None or scripts_mod.pinned_by(argv, spec.get("scripts"), spec.get("cwd"), hashes)
 
 
 def _exec_ok(rule, spec):
-    """A remote command matches only when it is a plain command (execmode.parse_simple) on the rule's host and
-    port as the rule's account whose words begin with the rule's words. Never a script and never a command that
-    uses shell syntax: those are compared on nothing a rule can read."""
-    if ("command" not in spec or spec.get("host") not in rule["hosts"] or spec.get("user") != rule["account"]
-            or spec.get("port") not in rule["ports"]):
+    """On the rule's host and port as the rule's account. A command rule (argv) matches only a plain command
+    (execmode.parse_simple) whose words begin with the rule's words: never a script and never a command that uses
+    shell syntax. A script rule (script_sha256) matches only a --script whose exact text hashes to one of the
+    rule's hashes and runs under the rule's interpreter: never a command."""
+    if spec.get("host") not in rule["hosts"] or spec.get("user") != rule["account"] or spec.get("port") not in rule["ports"]:
+        return False
+    if rule.get("script_sha256") is not None:
+        # a script rule: the exact text the broker will send on stdin (its SHA-256 is computed by the broker, as on
+        # the card), run by the rule's interpreter. Never a command, and never another interpreter.
+        sc = spec.get("script")
+        return (isinstance(sc, dict) and "command" not in spec and sc.get("interpreter") == rule["interpreter"]
+                and execmode.script_sha256(spec) in rule["script_sha256"])
+    if "command" not in spec:
         return False
     argv = execmode.parse_simple(spec["command"])
     return argv is not None and tuple(argv[:len(rule["argv"])]) == rule["argv"]

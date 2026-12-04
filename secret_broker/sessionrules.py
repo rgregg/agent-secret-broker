@@ -21,7 +21,10 @@ way the session will run it could be bypassed, so the manifest is read with the 
     443), `methods` (default GET and HEAD). A http session manifest carries no path, so there is no `path_prefix`:
     a rule could not verify one.
   * `ws_session`: `host`, `scheme` (default `wss`), `port` (default 443, or 80 for `ws`), `path_prefix` (required),
-    `allow_query` (default false: a manifest with a query string does not match).
+    `allow_query` (default false: a manifest with a query string does not match), and optionally `allow_send`: a list
+    of message types. With it the rule matches only when the credential's own WebSocket setting has an allow list
+    (`ws.allow_send`) and every type on it is on the rule's list, so a rule written for a read-only credential stops
+    matching the moment someone widens or removes that credential's list.
   * Both need `max_ttl_s` and `max_calls` (`max_frames` for ws). The session gets the lower of what it asked for and
     what the rule allows, so a rule can never open an unbounded session.
 """
@@ -34,12 +37,23 @@ MODES = ("http_session", "ws_session")
 COMMON = {"name", "mode", "secret", "secrets", "clients"}
 KEYS = {
     "http_session": {"hosts", "methods", "max_ttl_s", "max_calls"},
-    "ws_session": {"scheme", "host", "port", "path_prefix", "allow_query", "max_ttl_s", "max_frames"},
+    "ws_session": {"scheme", "host", "port", "path_prefix", "allow_query", "max_ttl_s", "max_frames", "allow_send"},
 }
 WS_FRAMES_CEIL = 100_000
 _METHOD = re.compile(r"[A-Z]{3,10}")
 _HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
 DEFAULT_HOST_PORTS = (80, 443)
+MAX_WS_TYPES = 50
+# a WebSocket message type name in an allow list: printable ASCII without spaces or quotes, so the card, the editor and
+# the audit can show it as it is and a look-alike or hidden character can never stand in for a real message type
+_WS_TYPE = re.compile(r"[!#-~]{1,128}")
+
+
+def ws_types_ok(names):
+    """True for a list of 1 to MAX_WS_TYPES message type names (the one check for `ws.allow_send` on a credential and
+    `allow_send` on a ws_session rule)."""
+    return (isinstance(names, list) and 1 <= len(names) <= MAX_WS_TYPES
+            and all(isinstance(x, str) and _WS_TYPE.fullmatch(x) for x in names))
 
 
 # ---------------------------------------------------------------- text helpers shared with autorules
@@ -111,8 +125,12 @@ def parse(mode, r, where):
         allow_query = r.get("allow_query", False)
         if not isinstance(allow_query, bool):
             _bad(where, "allow_query", "must be true or false")
+        allow_send = r.get("allow_send")
+        if allow_send is not None and not ws_types_ok(allow_send):
+            _bad(where, "allow_send", f"must be a list of 1 to {MAX_WS_TYPES} message type names (plain printable ASCII)")
         out.update(host=host.lower(), scheme=scheme, port=port, path_prefix=prefix, allow_query=allow_query,
-                   max_calls=_cap(r, "max_frames", where, 1, WS_FRAMES_CEIL))
+                   max_calls=_cap(r, "max_frames", where, 1, WS_FRAMES_CEIL),
+                   allow_send=None if allow_send is None else frozenset(allow_send))
     out["max_ttl_s"] = _cap(r, "max_ttl_s", where, S.TTL_FLOOR, S.TTL_CEIL)
     return out
 
@@ -130,6 +148,8 @@ def serialize(rule):
         d["port"] = rule["port"]
     if rule["allow_query"]:
         d["allow_query"] = True
+    if rule.get("allow_send") is not None:
+        d["allow_send"] = sorted(rule["allow_send"])
     return d
 
 
@@ -144,8 +164,10 @@ def describe(rule):
                 f"({', '.join(sorted(rule['methods']))}), up to {_minutes(rule['max_ttl_s'])} and "
                 f"{rule['max_calls']} calls")
     q = ", query allowed" if rule["allow_query"] else ""
+    al = rule.get("allow_send")
+    only = "" if al is None else f", only if the credential allows sending no more than: {', '.join(sorted(al))}"
     return (f"WebSocket session on {rule['scheme']}://{rule['host']}:{rule['port']}{rule['path_prefix']}{q}, "
-            f"up to {_minutes(rule['max_ttl_s'])} and {rule['max_calls']} frames")
+            f"up to {_minutes(rule['max_ttl_s'])} and {rule['max_calls']} frames{only}")
 
 
 # ---------------------------------------------------------------- the one subset check
@@ -193,6 +215,10 @@ def _ws_within(rule, spec):
         return None
     if qmark and (not rule["allow_query"] or not_plain(query)):
         return None
+    if rule.get("allow_send") is not None:     # the broker wrote spec["allow_send"] from the credential, not the agent
+        sent = spec.get("allow_send")
+        if not ws_types_ok(sent) or not set(sent) <= rule["allow_send"]:
+            return None
     return _limits(rule, spec)
 
 

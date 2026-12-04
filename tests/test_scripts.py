@@ -407,7 +407,7 @@ class BrokerScripts(test_e2e.Harness):
         page = urllib.request.urlopen(r, timeout=10).read().decode()
         self.assertIn("<details class=scripts><summary>Script contents (reported by the client)</summary>", page)
         self.assertIn("/srv/job.sh", page)
-        self.assertIn(SHA[:12], page)
+        self.assertIn(f"<code>{SHA}</code>", page)          # the whole hash: what a script_sha256 rule pins
         self.assertIn("curl -s https://api.example.com/status", page)
         self.assertIn("Script could not be read: binary", page)
         self.assertIn("Script is read from standard input and cannot be shown", page)

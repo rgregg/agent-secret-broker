@@ -930,6 +930,23 @@ class WebSocketCard(Base):
         card = self.card(self.get("/credentials/svc")[1])
         self.assertIn("<code>auth/long_lived_access_token</code>", card)
 
+    def test_an_allow_list_is_listed_and_not_flagged_as_send_anything(self):
+        allow = {"handshake": "home-assistant", "deny_send": [], "allow_send": ["get_states", "x/canary_read"]}
+        self.reset_to({**self.stored(), "ws": allow})
+        self.assertEqual(self.broker.cfg["secrets"]["svc"]["_ws"]["allow_send"], ["get_states", "x/canary_read"])
+        card = self.card(self.get("/credentials/svc")[1])
+        self.assertIn("Only 2 message types may be sent", card)
+        self.assertIn("<code>x/canary_read</code>", card)
+        self.assertNotIn("No message types are blocked", card)
+
+    def test_removing_an_allow_list_is_a_widening_change(self):
+        allow = {"handshake": "home-assistant", "allow_send": ["get_states"]}
+        self.reset_to({**self.stored(), "ws": allow})
+        code, body = self.direct(advanced=crededitor.pretty({**self.stored(), "ws": HA_WS}))
+        self.assertEqual(code, 200)
+        self.assertIn(crededitor.WIDEN_TEXT["ws_changed"], body)
+        self.assertEqual(self.stored()["ws"], allow)                    # not saved without the confirmation
+
     def test_a_custom_setup_is_kept_and_shown_as_custom(self):
         custom = {"headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}}
         self.reset_to({**self.stored(), "ws": custom})

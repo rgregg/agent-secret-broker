@@ -196,10 +196,12 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
     asb ws recv ID --wait 5                           frames from the server, one per line (waits up to 25 s)
     printf '%s\\n' '{"id":2,"type":"ping"}' | asb ws ID   line pipe: each stdin line is a frame, replies on stdout
     asb ws close ID
-  What you send is not filtered, with one exception: the operator may block message types for a credential (the
+  What you send is not filtered, with two exceptions the operator sets per credential: blocked message types (the
   Home Assistant preset blocks creating or deleting tokens, users and auth providers, signed paths and the
-  supervisor API). A blocked message is refused ("that message is blocked for this credential") and never reaches
-  the server; such a credential accepts only strict JSON frames. Do not try to work around a block (other
+  supervisor API), refused with "that message is blocked for this credential"; and an allow list (a read-only
+  credential may allow only get_states, get_config, ping and the like), where any other type is refused with
+  "that message type is not allowed for this credential". A refused message never reaches the server; such a
+  credential accepts only strict JSON frames. Do not try to work around a block (other
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the
   human approved, so send only what the task needs, and never use it to create new credentials or tokens on the
   server. Frames you receive have the credential masked; binary frames are not shown (a note with
@@ -493,7 +495,9 @@ After -- every word is one argument, joined with shell quoting, so `-- ls -l /va
 `-- echo 'a b'` passes one argument. A pipe, redirect or variable needs a shell: `-- sh -c 'a | b'`, or put
 the lines in a file and use --script (sent byte for byte to `sh -s` or `bash -s` on standard input; at most
 32 KiB of text; the human sees the whole script and its SHA-256). A script or a command with shell syntax
-is never treated as plain read-only: expect a human or the risk check to decide.
+is never treated as plain read-only: expect a human or the risk check to decide, unless the human made a rule
+for that exact script (pinned to its SHA-256 and interpreter): then it runs without a tap, and any edit to the
+script, even one character, asks again. Keep a script you run often unchanged.
 --user defaults to your local $USER (pass --user when the account on HOST differs; with no usable $USER it is
 required); --port defaults to 22. --timeout is seconds, 1 to 600 (default 60), after
 which the broker stops the command. A command is at most 4096 characters; control characters other than
@@ -514,7 +518,8 @@ approval; stdout/stderr of the command are masked. Exits with the command's code
 If the command runs a script file (bash deploy.sh, python3 sync.py, ./run.sh) its text
 (up to 32 KB, up to 3 files, text only) is sent with the request for the approver and
 the risk check; it is re-hashed just before running and, if it changed after approval,
-nothing runs and asb exits 6. Advisory and best effort.
+nothing runs and asb exits 6. Advisory and best effort. A human may pin an auto-approve rule
+to a script's SHA-256: that exact script then runs without a prompt, and an edited one asks again.
 example: asb grafana -- sh -c 'curl -s -H "Authorization: Bearer $GRAFANA_TOKEN" $URL'""",
     "store": """usage: asb store NAME --hosts H[,H] [--field F] [--item I] [--var V|--keys]   < value
 
