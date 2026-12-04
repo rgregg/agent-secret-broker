@@ -186,6 +186,15 @@ class HttpAlways(AlwaysMixin, SBase):
         self.assertIn("Policies", text)
         self.assertEqual(len(self.stored("unifi")), 1)
 
+    # -- the Mac app (Task 3) ---------------------------------------------------------------------
+    def test_app_always_stores_the_rule(self):
+        from secret_broker import approver_api
+        r, req = self.asked()
+        self.assertIn("always", approver_api.offered_actions(self.broker, req))
+        code, done = self.always(r["id"], channel="app")
+        self.assertEqual((code, done.always), (200, "applied"))
+        self.assertEqual(self.events("auto_rule_created")[-1]["channel"], "app")
+
 
 class WsAlways(AlwaysMixin, WsBase):
     def setUp(self):

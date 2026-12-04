@@ -214,6 +214,12 @@ struct RequestRow: View {
         if d == .alwaysScript {
             return "Approve \(what) for \(who) now, and every later request from this script, without asking?"
         }
+        if r.mode == "session" {
+            // The broker stores a session rule bounded by this request: its hosts and methods (or WebSocket path)
+            // and its limits. A session asking for more asks again.
+            return "Approve this session (\(what)) for \(who) now, and open later sessions on the same hosts and "
+                + "methods, up to these limits, without asking?"
+        }
         return "Approve \(what) for \(who) now, and every later matching request, without asking?"
     }
 }

@@ -247,9 +247,13 @@ class Views(Base):
                 self.broker._push(req)
                 self.broker.flush_notifications(10)
                 v = self.view(req)
-                self.assertEqual(v["actions"], ["deny", "approve"])     # never a grant or Always
+                self.assertEqual(v["actions"], ["deny", "approve"])     # the legacy key: no Always, never a grant
                 self.assertEqual(v["banner_actions"], ["deny", "approve"])
                 self.assertTrue(v["notified"])
+                with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (True, "")):
+                    v = self.view(req)
+                self.assertEqual(v["actions"], ["deny", "approve", "always"])   # a session rule, never a grant
+                self.assertEqual(v["banner_actions"], ["deny", "approve"])      # a notification never stores one
 
     def test_offered_actions_grants_and_always(self):
         req = self.pushed()

@@ -253,6 +253,8 @@ def offered_actions(broker, req):
     if req.mode == "exec" and req.spec.get("probe") != "ready":
         return out                      # the host check is unfinished or failed: deny only
     out.append("approve")
+    if req.mode == "session":       # never a grant; Always stores a session rule bounded by this request
+        return out + (["always"] if broker.session_always_eligibility(req)[0] else [])
     if broker.grant_eligibility(req)[0]:
         out += [f"grant:{m}" for m in broker.grant_durations()]
     if broker.always_allow_eligibility(req)[0]:
