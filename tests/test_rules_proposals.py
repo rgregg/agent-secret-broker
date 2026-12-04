@@ -190,14 +190,24 @@ class Runners(Base):
             with self.subTest(e):
                 self.bad("the broker does not know", exec_readonly=[e])
         self.bad("makes the program act", exec_readonly=["zpool status --fix"])
+        for e in ("ss -K", "sensors -s", "file -C", "ip addr show -b"):          # short acting flags
+            with self.subTest(e):
+                self.bad("makes the program act", exec_readonly=[e])
+        for e in ("ethtool", "arp", "nvidia-smi", "nerdctl ps", "crictl ps", "docker-compose ps"):
+            with self.subTest(e):
+                self.assertIsNotNone(rulesprop.readonly_problem(e), e)
 
     def test_an_exec_rule_must_fix_a_harmless_subcommand(self):
         for argv in (["docker"], ["qm"], ["kubectl"], ["ip"], ["docker", "-H", "x"], ["pct"]):
             with self.subTest(argv):
                 self.bad("needs its subcommand right after it", rules=[{**EXEC, "argv": argv}])
-        for argv in (["ip", "netns"], ["docker", "compose"], ["docker", "compose", "exec"]):
+        for argv in (["ip", "netns"], ["ip", "net"], ["ip", "netn"], ["docker", "compose"],
+                     ["docker", "compose", "exec"], ["docker", "service"], ["kubectl", "apply"]):
             with self.subTest(argv):
                 self.bad("so anything could follow it", rules=[{**EXEC, "argv": argv}])
+        for argv in (["nerdctl", "ps"], ["docker-compose", "ps"], ["crictl", "ps"], ["systemd-nspawn"]):
+            with self.subTest(argv):                                       # container runners are runners
+                self.bad("runs other programs", rules=[{**EXEC, "argv": argv}])
         for argv in (["docker", "ps"], ["qm", "list"], ["ip", "addr"], ["docker", "compose", "ps"]):
             with self.subTest(argv):                                       # controls
                 self.assertIsNone(rulesprop.runner_problem(argv), argv)

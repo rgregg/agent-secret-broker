@@ -2830,17 +2830,19 @@ The file is one JSON object; any of the three lists may be missing, not all:
   words after an entry are free and an entry applies on every host for every key, a proposal may not add:
   interpreters, shells and command runners (`bash`, `sh`, `python3`, `perl`, `node`, `awk`, `sed`, `env`, `xargs`,
   `sudo`, `su`, `nice`, `nohup`, `timeout`, `setsid`, `chroot`, `nsenter`, `watch`, `find`, `ssh`, `scp`, `rsync`,
-  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, and the like); commands that run inside a guest,
-  container or namespace (`docker exec|run|compose`, `kubectl exec`, `pct exec|enter`, `qm guest`, `ip netns`), and a
-  program that has such a subcommand without a harmless subcommand fixed right after it (`docker`, `qm`, `ip`,
-  `docker --context x`); programs that change things (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`,
+  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, container runners such as `docker-compose`,
+  `nerdctl`, `crictl`, `lxc-attach` and `systemd-nspawn`, and the like); commands that run or create something inside
+  a guest, container or namespace (`docker exec|run|compose|create|service|build`, `kubectl exec|apply|create`,
+  `pct exec|enter`, `qm guest`, `ip netns`, also abbreviated: `ip net`), and a program that has such a subcommand
+  without a harmless subcommand fixed right after it (`docker`, `qm`, `ip`, `docker --context x`); programs that change things (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`,
   `apt-get`, `mount`, ...); a multi-verb tool (`systemctl`, `docker`, `zfs`, `qm`, `ip`, `terraform`, `ceph`, ...)
   unless the entry ends with a read-only verb (`list`, `status`, `show`, `get`, `ps`, ...; nouns such as `state` or
   `health` do not count, since `terraform state rm` and `ceph health mute` follow them; `docker compose ps` is fine,
-  `docker compose` is not); flags that make a program act (`-exec`, `--delete`, `--output`, `--fix`, `--yes`, ...);
+  `docker compose` is not); flags that make a program act (`-exec`, `--delete`, `--output`, `--fix`, `--yes`, ..., and
+  short ones per program: `ss -K`, `sensors -s`, `file -C`, `ping -f`, `ip -b`);
   and any other program the broker does not know to be read-only (a short list of single-purpose readers such as
   `lsblk`, `findmnt`, `df`, `uptime`, `pveversion` and `journalctl`; not `date`, `hostname`, `route` or `ifconfig`,
-  which change things with plain words). Owner-written `exec.readonly` entries in the configuration are not
+  which change things with plain words, nor `ethtool`, `arp` or `nvidia-smi`, which do with short flags). Owner-written `exec.readonly` entries in the configuration are not
   restricted.
 - **Exec rules** (an SSH key's `exec` mode) match any plain command that **starts with** the rule's words, so a
   proposed exec rule whose words would let any program follow (an interpreter, shell, wrapper, `docker exec`, or a

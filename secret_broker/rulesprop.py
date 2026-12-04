@@ -67,7 +67,9 @@ RUNNERS = frozenset({
     "command", "builtin", "strace", "ltrace", "taskset", "chrt", "ionice", "systemd-run", "at", "batch", "crontab",
     "ssh", "scp", "sftp", "rsync", "mosh", "telnet", "nc", "ncat", "netcat", "socat", "script", "screen", "tmux",
     "parallel", "find", "vi", "vim", "nvim", "nano", "emacs", "ed", "ex", "less", "more", "man", "git",
-    "redis-cli", "mysql", "mariadb", "psql", "sqlite3", "mongosh", "mongo", "influx", "cqlsh", "clickhouse-client"})
+    "redis-cli", "mysql", "mariadb", "psql", "sqlite3", "mongosh", "mongo", "influx", "cqlsh", "clickhouse-client",
+    "docker-compose", "podman-compose", "nerdctl", "crictl", "ctr", "runc", "crun", "lxc-attach", "lxc-execute",
+    "systemd-nspawn", "toolbox", "distrobox", "flatpak-spawn", "firejail", "bwrap", "proot", "fakeroot", "unbuffer"})
 _INTERPRETER = re.compile(r"(?:python|pypy|perl|ruby|php|lua|node|tclsh|wish)[0-9.]*", re.ASCII)
 # Programs that change or destroy things whatever their words: never rated low by a proposal.
 MUTATORS = frozenset({
@@ -93,9 +95,11 @@ READ_VERBS = frozenset({
     "describe", "display", "summary", "list-units", "list-unit-files", "list-timers", "is-active", "is-enabled",
     "is-failed", "uptime"})
 # Subcommands that run a command inside a container, guest or namespace: anything could follow them.
-_RUNNER_SUBS = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp", "debug"),
-                "podman": ("exec", "run", "container", "start", "attach", "cp", "compose"),
-                "kubectl": ("exec", "run", "debug", "attach", "cp"), "pct": ("exec", "enter", "push"),
+_RUNNER_SUBS = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp", "debug", "create", "service",
+                           "stack", "build", "buildx", "builder", "plugin"),
+                "podman": ("exec", "run", "container", "start", "attach", "cp", "compose", "create", "build",
+                           "kube", "play", "pod"),
+                "kubectl": ("exec", "run", "debug", "attach", "cp", "apply", "create", "replace", "patch", "plugin"), "pct": ("exec", "enter", "push"),
                 "qm": ("guest", "terminal", "monitor"), "lxc": ("exec",), "incus": ("exec",), "virsh": ("console",),
                 "machinectl": ("shell", "login"), "ip": ("netns",)}
 
@@ -124,7 +128,10 @@ def runner_problem(words):
         return (f"{prog} needs its subcommand right after it (for example `{prog} list`): with nothing fixed there, "
                 f"`{prog} {subs[0]}` could follow and run anything")
     for w in words[1:]:
-        if w.lower() in subs and not (compose_read and w == "compose"):
+        lw = w.lower()
+        # (also an abbreviation: iproute2 reads `ip net exec` as `ip netns exec`)
+        hit = lw in subs or (not lw.startswith("-") and any(sub.startswith(lw) for sub in subs))
+        if hit and not (compose_read and w == "compose"):
             return f"{prog} {w} runs commands inside a guest, container or namespace, so anything could follow it"
     return None
 
@@ -145,10 +152,11 @@ def readonly_problem(entry):
     if prog not in MULTI_VERB and prog not in _KNOWN_READERS:
         return (f"the broker does not know {prog} to be read-only; a proposal can add only programs it knows (the "
                 "operator can still add others to exec.readonly in the config)")
-    bad = sorted(f for f in flags if f.lstrip("-").split("=")[0] in (
+    acting = _ACTING_FLAGS.get(prog, ())
+    bad = sorted(f for f in flags if f.split("=")[0] in acting or f.lstrip("-").split("=")[0] in (
         "exec", "execdir", "ok", "okdir", "delete", "fprint", "fprintf", "fls", "remove", "force", "write",
         "output", "in-place", "eval", "command", "script", "file", "repair", "fix", "apply", "yes", "purge", "prune",
-        "reset", "set", "kill"))
+        "reset", "set", "kill", "batch", "compile"))
     if bad:
         return f"the flag {bad[0]} makes the program act, not read"
     return None
@@ -335,14 +343,16 @@ def rule_notes(rule, sc):
 
 
 # single-purpose programs known to only read (anything else gets a strong warning on the card)
+# Short flags that make an otherwise read-only program act (the long names are refused for every program).
+_ACTING_FLAGS = {"ss": ("-K",), "sensors": ("-s",), "file": ("-C",), "ping": ("-f",), "ip": ("-b", "-force")}
 # (Not here: programs that change things with plain words, such as `date MMDDhhmm`, `hostname NAME`, `route add`,
-# `ifconfig eth0 down` and `pvesubscription set`.) A proposal may add only these or a MULTI_VERB read verb.
+# `ifconfig eth0 down` and `pvesubscription set`, or with short flags, such as `ethtool -s`, `arp -d` and
+# `nvidia-smi -r`.) A proposal may add only these or a MULTI_VERB read verb.
 _KNOWN_READERS = frozenset({
     "pveversion", "findmnt", "lsblk", "df", "du", "uptime", "free", "uname", "lscpu", "lspci", "lsusb",
     "lsmod", "ss", "sensors", "nproc", "id", "whoami", "who", "w", "last", "vmstat", "iostat", "mpstat",
-    "pidstat", "nvidia-smi", "dmidecode", "blkid", "stat", "file", "wc", "ls", "ps", "pgrep", "pidof", "lsof",
-    "getent", "dig", "host", "nslookup", "ping", "traceroute", "mtr", "arp", "netstat",
-    "ethtool", "numfmt", "arch", "zdb", "arcstat", "pvs", "vgs", "lvs", "pvdisplay",
+    "pidstat", "dmidecode", "blkid", "stat", "file", "wc", "ls", "ps", "pgrep", "pidof", "lsof",
+    "getent", "dig", "host", "nslookup", "ping", "traceroute", "mtr", "netstat", "numfmt", "arch", "zdb", "arcstat", "pvs", "vgs", "lvs", "pvdisplay",
     "vgdisplay", "lvdisplay", "pveperf", "cat", "head", "tail", "grep", "printenv", "strings", "journalctl"})
 
 
