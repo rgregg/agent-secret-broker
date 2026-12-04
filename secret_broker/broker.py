@@ -3471,9 +3471,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         elif req.mode == "sudo":        # the command is the point; the card has the rest. No buttons below.
             msg = f"{what}\n{head}From {req.source}. Open the approval page to read it and approve or deny."
             title = "Root command requested [HIGH]"
-        elif req.mode == "ws_message":  # the type only: the message itself is on the approval page
-            msg = (f"{what}\nFrom {req.client['name']}. Approve sends this one message; open the approval page to "
-                   "read it or to always allow this type.")
+        elif req.mode == "ws_message":  # the type only: the message itself is on the approval page. No buttons below.
+            msg = (f"{what}\nFrom {req.client['name']}. Open the approval page to read the whole message and send it "
+                   "or deny it.")
             title = "WebSocket message waiting"
         elif req.mode == "session":     # no purpose (untrusted agent text); the card has everything
             msg = (f"{what}\nFrom {req.source}. Approve opens it with these limits; "
@@ -3486,7 +3486,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
             default_policy=self.action_policy)
-        if req.mode in ("guidance", "credential", "plan", "sudo") or (
+        if req.mode in ("guidance", "credential", "plan", "sudo", "ws_message") or (
                 req.mode == "exec" and req.spec.get("host_state")):
             # no buttons on any transport: only the dashboard or the link page can decide
             n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
@@ -3777,6 +3777,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             req.spec.pop("secret", None)
             if req.mode == "guidance" and req.result is None:
                 req.result = proposals_mod.outcome(req, status)
+        if req.mode == "ws_message":
+            self._ws_held_finished(req, status)     # the frame is forgotten; a deny refuses the type on the session
         if req.mode == "plan" and status != "approved" and req.plan_id:
             self.plans.settle(req.plan_id, status, cooldown=extra.get("via") not in ("client_revoked", "client_disabled"))  # the plan follows its card
         if status == "denied" and req.mode not in ("guidance", "plan", "ws_message") and extra.get("via") not in ("client_revoked", "client_disabled"):
@@ -4306,7 +4308,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     if match is None:
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (decision not in match.offered
-                                                or match.mode in ("guidance", "credential", "plan", "sudo")
+                                                or match.mode in ("guidance", "credential", "plan", "sudo", "ws_message")
                                                 or (match.mode == "exec" and match.spec.get("host_state"))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
@@ -5433,6 +5435,18 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 out = {"status": st, "error": req.error}
                 if st != "pending" and req.result is not None:
                     out["guidance"] = {k: list(v) for k, v in req.result.items()}
+            return out
+        if req.mode == "ws_message":
+            # what was sent (counts, never the frame): repeatable, so a lost response cannot read as a failure
+            with self._lock:
+                st = "pending" if req.status == "deciding" else req.status
+                if st in ("approved", "released"):
+                    first, req.status = req.status == "approved", "released"
+                    out = {"status": "approved", **(req.result or {})}
+                else:
+                    first, out = False, {"status": st, "error": req.error}
+            if first:
+                self.audit("delivered", req, to_peer=peer, kind="ws_message_sent")
             return out
         if req.mode == "plan":
             # a plan id is an identifier, not a secret: repeatable, so a lost response costs nothing

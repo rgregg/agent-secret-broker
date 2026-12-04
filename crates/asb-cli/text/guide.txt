@@ -100,9 +100,10 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   Home Assistant preset blocks creating or deleting tokens, users and auth providers, signed paths and the
   supervisor API), refused with "that message is blocked for this credential"; and an allow list (a read-only
   credential may send get_states, get_config, ping and the like without asking). With an allow list, any other
-  type is HELD for the human: `ws send` (or the pipe line) prints that it is waiting, the human sees the message
-  type and a masked preview, and may send it once or always allow that type for the credential; denied exits 4,
-  expired 5, and the session stays open meanwhile (one held message at a time). A refused or denied message
+  type is HELD for the human: `ws send` (or the pipe line) prints that it is waiting, the human sees the whole
+  message, and may send it once or always allow that type for the credential; denied exits 4, expired 5, and the
+  session stays open meanwhile (one held message at a time, at most 8 KB; after a denial that type is refused for
+  the rest of the session, so do not send it again: ask the human). A refused or denied message
   never reaches the server; such a credential accepts only strict JSON frames with a plain `type`. Do not try to
   work around a block (other
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the

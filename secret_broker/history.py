@@ -12,6 +12,8 @@ import threading
 import urllib.parse
 from collections import OrderedDict
 
+from . import sessionrules
+
 OUTCOMES = ("pending", "approved", "auto-approved", "denied", "expired", "failed")
 _FINAL = ("approved", "denied", "expired", "failed")
 
@@ -205,7 +207,7 @@ class History:
             row["session_kind"] = rec.get("kind") if rec.get("kind") in ("ws", "http") else "http"
         if ev == "requested" and row["mode"] == "ws_message":     # the type only (a plain name); never the message
             mt = rec.get("message_type")
-            row["message_type"] = mt if isinstance(mt, str) and re.fullmatch(r"[!#-~]{1,128}", mt) else None
+            row["message_type"] = mt if isinstance(mt, str) and sessionrules._WS_TYPE.fullmatch(mt) else None
         if ev == "escalated":
             row["escalated"] = True
         elif ev == "delivered":

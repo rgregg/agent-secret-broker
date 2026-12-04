@@ -178,6 +178,22 @@ class ExistingCredential(Base):
         self.assertNotIn("ws", self.svc_meta())
         self.assertIsNone(self.broker.cfg["secrets"]["svc"]["_ws"])
 
+    def test_removing_or_growing_the_allow_list_is_flagged_as_a_widening(self):
+        self.set_svc_meta(ws={**HA, "allow_send": ["get_states", "ping"]})
+        r = self.ws_change(HA)                                        # the preset still blocks types; no list
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("No allow list: every message type that is not blocked is sent without asking", page)
+        self.assertIn("This REMOVES the allow list", page)
+        self.broker._finish(self.broker._by_id[r["id"]], "expired")
+        r = self.ws_change({**HA, "allow_send": ["get_states", "ping", "call_service"]})
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("This ADDS 1 type(s) to the allow list: <code>call_service</code>", page)
+        self.broker._finish(self.broker._by_id[r["id"]], "expired")
+        r = self.ws_change({**HA, "allow_send": ["get_states"]})     # a narrowing: no warning
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertNotIn("This REMOVES", page)
+        self.assertNotIn("This ADDS", page)
+
     def test_deny_changes_nothing(self):
         r = self.ws_change(HA)
         self.post("/credential", {"id": r["id"], "decision": "deny", "csrf": self.csrf()})

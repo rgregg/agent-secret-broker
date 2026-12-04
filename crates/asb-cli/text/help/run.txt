@@ -7,4 +7,6 @@ If the command runs a script file (bash deploy.sh, python3 sync.py, ./run.sh) it
 the risk check; it is re-hashed just before running and, if it changed after approval,
 nothing runs and asb exits 6. Advisory and best effort. A human may pin an auto-approve rule
 to a script's SHA-256: that exact script then runs without a prompt, and an edited one asks again.
+When a script was sent, variables that would run other code (BASH_ENV, PYTHONPATH, NODE_OPTIONS,
+LD_PRELOAD and the like) are unset for the command; files it sources or imports are not pinned.
 example: asb grafana -- sh -c 'curl -s -H "Authorization: Bearer $GRAFANA_TOKEN" $URL'

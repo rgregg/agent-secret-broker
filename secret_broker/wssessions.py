@@ -34,6 +34,7 @@ Invariants (tests/test_ws_sessions.py):
 import base64
 import html
 import json
+import math
 import re
 import ssl
 import threading
@@ -41,6 +42,7 @@ import time
 import urllib.parse
 from collections import deque
 import hashlib
+import hmac
 import secrets
 
 from . import clock as clock_mod
@@ -89,8 +91,7 @@ MAX_STEPS = 8
 STEP_TIMEOUT_DEFAULT, STEP_TIMEOUT_MAX = 10.0, 30.0
 STEP_BYTES_DEFAULT, STEP_BYTES_MAX = 65536, 1 << 20
 STEP_SKIP_MAX = 16
-HEADER_ALLOW = ("authorization", "sec-websocket-protocol", "origin")
-   # the only upgrade headers config may set
+HEADER_ALLOW = ("authorization", "sec-websocket-protocol", "origin")   # the only upgrade headers config may set
 _QKEY_RE = re.compile(r"^[A-Za-z0-9_.~-]{1,64}\Z")
 
 PRESETS = {
@@ -102,7 +103,7 @@ PRESETS = {
 
 REASON = "a WebSocket session always needs a human to approve it; always high"
 HELD_REASON = "a message type that is not on this credential's WebSocket allow list; only a human can send it"
-MAX_PREVIEW = 400               # characters of a held message shown on its card (masked, scrubbed, one line)
+HOLD_MAX_BYTES = 8192           # a held message larger than this is refused: its card must show all of it
 HOLD_MIN_S = 15                 # a session with less time left than this cannot ask about a held message
 WARNING = ("The requesting agent asked for this session. If you approve, this client may send ANY text "
            "frames it likes to the server below, authenticated with the stored credential, and read what "
@@ -485,8 +486,14 @@ def _strict_json(text):
 
     def const(name):
         raise ValueError("not strict JSON")
+
+    def num(t):                                     # 1e999 is a number to the grammar but infinity to Python
+        v = float(t)
+        if not math.isfinite(v):
+            raise ValueError("not strict JSON")
+        return v
     try:
-        obj = json.loads(text, object_pairs_hook=pairs, parse_constant=const)
+        obj = json.loads(text, object_pairs_hook=pairs, parse_constant=const, parse_float=num)
     except (ValueError, RecursionError):
         return None
     stack = [(obj, 1)]
@@ -548,16 +555,20 @@ def send_verdict(text, allow):
     return ("ok" if t in allow else "held"), t
 
 
-_PREVIEW_BAD = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+")
-
-
-def preview(mask, text):
-    """What a held message's card shows: the frame masked of the credential (`mask`, the session's masker), with
-    obvious secrets replaced (execmode.scrub: tokens, passwords, long opaque strings), control and direction-changing
-    characters turned into spaces, cut to MAX_PREVIEW characters. Display only: the frame that is sent is the one the
-    agent sent, unchanged."""
-    t = _PREVIEW_BAD.sub(" ", execmode.scrub(mask(text)))
-    return t if len(t) <= MAX_PREVIEW else t[:MAX_PREVIEW - 1] + "\u2026"
+def held_shown(mask, text):
+    """What a held message's card shows: ALL of the frame, as the object the server will parse (it already passed
+    `_strict_json`: one object, no duplicate keys), pretty-printed with every non-ASCII and control character as a
+    \\uXXXX escape, so nothing in it is hidden, reordered by direction marks or cut. None when it cannot be shown as
+    sent: it carries the credential (`mask`, the session's masker, would change it, raw or decoded). Nothing is
+    scrubbed: the human approves exactly what is sent."""
+    parsed = _strict_json(text)
+    if parsed is None:
+        return None
+    shown = json.dumps(parsed[0], indent=2, ensure_ascii=True)
+    if mask(text) != text or mask(shown) != shown or mask(json.dumps(parsed[0], ensure_ascii=False)) != \
+            json.dumps(parsed[0], ensure_ascii=False):
+        return None
+    return shown
 
 
 def allowed_types(wsc):
@@ -607,6 +618,8 @@ class WsSession(S.Session):
         self.guard = masking.FrameGuard(self.masker)    # the cross-frame rule: one rolling byte buffer, text and binary
         self.deny_send = frozenset(deny_send)
         self.held = None                # the ws_message request of a message waiting for a human (one at a time)
+        self.denied_types = set()       # message types the human denied on this session: refused from then on
+        self.allow_pin = None           # a ws_session rule's allow_send when a rule opened it: the list cannot grow
         self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
         self.cond = threading.Condition(self.lock)
@@ -928,16 +941,24 @@ def held_what(sp, name):
 
 
 def held_describe_html(req):
-    """(what_html, note_html) for a held message's card: the type, the server, the session and a masked, scrubbed
-    preview of the frame (escaped; it is agent text)."""
+    """(what_html, note_html) for a held message's card: the type, the server, the session and the WHOLE frame
+    (`held_shown`, escaped; it is agent text) with its SHA-256, which the send checks again. The frame lives only on
+    the request in memory, never in the spec."""
     sp, e = req.spec, html.escape
     allowed = (", ".join(f"<code>{e(t)}</code>" for t in sp["allowed"]) or "none")
+    shown = getattr(req, "ws_shown", None)
+    body = (f"<pre class=scripttext tabindex=0>{e(shown)}</pre>" if shown is not None else
+            "<p class=muted>(no longer held: the message was sent, denied or dropped)</p>")
+    warn = ("<p class=crerr>It contains text that looks like a password, token or key, shown in full above.</p>"
+            if shown is not None and execmode.scrub(shown) != shown else "")
+    pin = ("<br>This session was opened by a rule pinned to its own list: in this session the type keeps waiting "
+           "for you even if you choose Always" if sp.get("pinned") else "")
     what = (f"<b>WebSocket message</b> waiting on a session with credential <b>{e(req.names[0])}</b><br>"
             f"Server: {e(sp['host'])} (session {e(sp['session'])})<br>"
-            f"Message type: <code>{e(sp['type'])}</code> ({sp['bytes']} bytes)<br>"
-            f"Message, as the agent wrote it (the credential masked, obvious secrets removed, shortened):"
-            f"<pre class=scripttext tabindex=0>{e(sp['preview'])}</pre>"
-            f"Sent without asking on this credential: {allowed}")
+            f"Message type: <code>{e(sp['type'])}</code> ({sp['bytes']} bytes, SHA-256 <code>{e(sp['sha256'])}</code>)<br>"
+            f"The whole message, every field as the server will read it (pretty-printed; non-ASCII and control "
+            f"characters as \\uXXXX; the bytes sent are the agent's, checked against the SHA-256):{body}{warn}"
+            f"Sent without asking on this session: {allowed}{pin}")
     note = ("The agent's session stays open while you decide. Send once sends exactly this message, once. Always "
             "also adds this message type to the credential's allow list, so later messages of this type, with any "
             "content, are sent without asking (remove it on the credential's Policies page). The broker reads only "
@@ -964,6 +985,14 @@ def held_actions_html(broker, req):
             f"without asking? Remove it on {where}.</span>"
             "<button class='btn sm approve' name=decision value=approve_always>Confirm</button>"
             "<span class=muted>Click Always again to cancel.</span></div></details></div></div>")
+
+
+class _Reserved:
+    """`WsSession.held` while a held message's request is being created: counts as waiting."""
+    status = "pending"
+
+
+_RESERVED = _Reserved()
 
 
 # ---------------------------------------------------------------- broker mixin
@@ -1112,6 +1141,8 @@ class WsMixin:
                           lambda: self.sessions_clock(), conn,
                           self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
+            pin = getattr(req, "ws_pin", None)
+            s.allow_pin = frozenset(pin) if pin is not None else None
             s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
                                                     bytes=n)       # a count, never the frame
             self._sess[self._skey(sid)] = s
@@ -1217,6 +1248,8 @@ class WsMixin:
             self._refuse(client, s, "frame_size", f"a frame is limited to {s.caps['max_frame'] // 1024} KB",
                          _event="ws_session_refused")
         allow = ((self.cfg["secrets"].get(s.cred) or {}).get("_ws") or {}).get("allow_send")   # live: see _ws_sig
+        if s.allow_pin is not None:             # opened by a rule pinned to a list: the live list, never wider
+            allow = [t for t in allow if t in s.allow_pin] if allow is not None else sorted(s.allow_pin)
         verdict, mtype = send_verdict(text, allow)
         if verdict in ("not_json", "untyped"):
             self._refuse(client, s, verdict, "this credential accepts one JSON object with a plain `type` per frame",
@@ -1268,35 +1301,89 @@ class WsMixin:
     def _ws_hold(self, s, text, data, mtype, allow, client, peer):
         """Make the held message its own request (mode `ws_message`, one per session at a time) and ask the human.
         The frame stays in memory on the request only (never in the spec, the audit log or a notification); the card
-        shows the type and a masked, scrubbed preview. The session stays open while it waits (the idle timer is
-        paused; its fixed deadline is not)."""
+        shows all of it (`held_shown`) and its SHA-256, which `_ws_message_send` checks again, so what the human
+        approves is what is sent. Refused instead: a frame over HOLD_MAX_BYTES or one the card cannot show as sent
+        (it carries the credential), a type the human denied earlier on this session, and a second message while
+        one waits (reserved under the session lock, so two at once cannot both be held). The session stays open
+        while it waits (the idle timer is paused; its fixed deadline is not)."""
+        if len(data) > HOLD_MAX_BYTES:
+            self._refuse(client, s, "held_too_large", f"this message type needs the human's approval, and a message "
+                         f"they approve is limited to {HOLD_MAX_BYTES // 1024} KB so they can read all of it",
+                         _event="ws_session_refused")
+        shown = held_shown(s._mask_one, text)
+        if shown is None:
+            self._refuse(client, s, "held_unshowable", "this message type needs the human's approval, but this "
+                         "message cannot be shown to them as it would be sent", _event="ws_session_refused")
         now = self.sessions_clock()
         with s.lock:
-            busy = s.held is not None and s.held.status in ("pending", "deciding")
+            denied = mtype in s.denied_types
+            busy = not denied and s.held is not None and s.held.status in ("pending", "deciding")
             left = s.expires - now
+            ttl = min(float(self.cfg.get("ttl_seconds", 120)), left - 2)
+            if not (denied or busy or ttl < HOLD_MIN_S):
+                s.held = _RESERVED                  # taken now: a concurrent send sees it as waiting
+        if denied:
+            self._refuse(client, s, "held_denied", "the human denied this message type on this session; do not send "
+                         "it again without asking the human", _event="ws_session_refused")
         if busy:
             self._refuse(client, s, "held_waiting", "a message on this session is already waiting for the human; "
                          "wait for its answer first", http=409, _event="ws_session_refused")
-        ttl = min(float(self.cfg.get("ttl_seconds", 120)), left - 2)
         if ttl < HOLD_MIN_S:
             self._refuse(client, s, "held_too_late", "this message type needs the human's approval, but the session "
                          "ends too soon to ask; open a new session", _event="ws_session_refused")
         spec = {"kind": "ws_message", "session": s.pid, "host": s.hosts[0], "type": mtype, "bytes": len(data),
-                "preview": preview(s._mask_one, text), "allowed": sorted(allow or ()),
-                "sha256": hashlib.sha256(data).hexdigest()}
-        req = self._enqueue_request("ws_message", [s.cred], spec, f"WebSocket session {s.pid}", ttl, peer, client)
-        req.ws_frame, req.ws_session = text, s
+                "allowed": sorted(allow or ()), "sha256": hashlib.sha256(data).hexdigest(),
+                "pinned": s.allow_pin is not None}
+        try:
+            req = self._enqueue_request("ws_message", [s.cred], spec, f"WebSocket session {s.pid}", ttl, peer, client)
+        except BaseException:
+            with s.lock:
+                if s.held is _RESERVED:
+                    s.held = None
+            raise
+        req.ws_frame, req.ws_shown, req.ws_session = text, shown, s
         with s.lock:
             s.held = req
             s.last_activity = now
+            dead = s.dead
         self.audit("requested", req)
         req.risk = {"level": "medium", "model": None, "reasons": [HELD_REASON]}
         self.audit("assessed", req, model=None, reasons=req.risk["reasons"], summary_source=None, summary_reason=None)
+        if dead:                                    # ended while we enqueued: settle it now, nothing is sent
+            self._ws_settle_held(req)
+            return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
         try:
             self._push(req)
         except Exception:  # noqa: BLE001 -- the card is on the page whatever the transport does
             self._finish(req, "failed", error="could not notify")
         return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
+
+    def _ws_settle_held(self, req):
+        """The session a held message waits on has ended: settle its card (failed, "the session ended") unless a human
+        is already deciding it. Safe to call more than once."""
+        with self._lock:
+            if req.status != "pending":
+                return
+            req.status = "deciding"                 # a human decision and this never both act
+        self._finish(req, "failed", error="message not sent: the session ended")
+
+    def _ws_held_ended(self, s):
+        """Called (under _sess_lock) when a ws session ends: its held message, if any, is settled on a thread, since
+        settling notifies and must not run under the session lock."""
+        req = s.held
+        if req is None or req is _RESERVED or req.status != "pending":
+            return
+        threading.Thread(target=self._ws_settle_held, args=(req,), daemon=True, name="ws-held-settle").start()
+
+    def _ws_held_finished(self, req, status):
+        """A ws_message request reached a final status (from Broker._finish): forget the frame, and after a deny refuse
+        that type for the rest of the session, counting the denial against its refusal budget."""
+        s = getattr(req, "ws_session", None)
+        req.ws_frame = req.ws_shown = req.ws_session = None
+        if s is not None and status == "denied":
+            with s.lock:
+                s.denied_types.add(req.spec["type"])
+            self._meter_refusal(s)
 
     def _ws_message_send(self, req, who):
         """The human approved a held message: send exactly the frame the agent sent, on the session it came from, if
@@ -1306,11 +1393,14 @@ class WsMixin:
         req.ws_frame = None                         # sent at most once, whatever happens next
         if s is None or text is None:
             raise S.SessionError(*S.ENDED["unknown"])
+        data = text.encode("utf-8")
+        if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), req.spec["sha256"]):
+            raise S.SessionError("the message is not the one that was shown", "session_refused", 409)
         with s.lock:
             dead = s.dead
         if dead or not self._ws_scope_ok(s):        # (the deny list is part of that binding: a change ends the session)
             raise S.SessionError(*S.ENDED["revoked"])
-        out = self._ws_write(s, text.encode("utf-8"), req.client)
+        out = self._ws_write(s, data, req.client)
         return {**out, "type": req.spec["type"]}
 
     def ws_allow_type_eligibility(self, req):

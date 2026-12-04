@@ -32,7 +32,7 @@ SUMMARY_MAX = 500
 TEXT_MAX = 2000             # target lines, risk reasons
 MAX_REASONS = 10
 MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forgotten at once)
-BROWSER_ONLY = ("guidance", "credential", "plan", "sudo")
+BROWSER_ONLY = ("guidance", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "always", "rule_scope", "device"})
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
@@ -255,8 +255,6 @@ def offered_actions(broker, req):
     out.append("approve")
     if req.mode == "session":       # never a grant; Always stores a session rule bounded by this request
         return out + (["always"] if broker.session_always_eligibility(req)[0] else [])
-    if req.mode == "ws_message":    # never a grant; Always adds the message type to the credential's allow list
-        return out + (["always"] if broker.ws_allow_type_eligibility(req)[0] else [])
     if broker.grant_eligibility(req)[0]:
         out += [f"grant:{m}" for m in broker.grant_durations()]
     if broker.always_allow_eligibility(req)[0]:
@@ -304,9 +302,8 @@ def request_view(broker, req):
         "actions": actions,
         "browser_url": broker._approve_url(req),
         # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
-        "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions else
-                         f"WebSocket messages of type {req.spec['type']} on {req.names[0]}, with any content, from any "
-                         "client" if req.mode == "ws_message" and "always" in actions else None),
+        "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
+                         else None),
     }
 
 

@@ -2299,7 +2299,13 @@ approve whatever `deploy.sh` holds tomorrow. `script_sha256` pins the text:
   matches only when the command runs at least one script file and **every** entry for **every** script file it runs is
   verified with a pinned hash; code on standard input, an inline `-c` with no script file, a second entry for the same
   path with other text, or a script with no entry never match. The client re-hashes the files just before running them
-  and exits 6 if one changed (as for any env approval).
+  and exits 6 if one changed (as for any env approval). When it reported a script, the client also unsets the
+  variables that make an interpreter or the loader run code the file does not contain (`BASH_ENV`, `ENV`,
+  `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `NODE_OPTIONS`, `NODE_PATH`,
+  `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
+  `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`) and says so on stderr. Files the script sources or imports (a sibling
+  module, a `source`d file) are **not** pinned, and there is a moment between the re-hash and the interpreter opening
+  the file.
 - **exec.** The hash is of exactly the bytes the broker will send to `<interpreter> -s` (computed by the broker, shown
   on the card). A one-character edit, a trailing newline, another interpreter, another host, port or account, or a
   command instead of a script: no match.
@@ -3824,7 +3830,7 @@ made-up id, an HTTP session id and a revoked client all get the same `404 sessio
 
 **Audit.** `ws_session_requested`, `ws_session_opened` (client, `host:port`, ttl, caps, `tls`, whether a handshake ran, a fixed-vocabulary
 `signin` summary), `ws_session_refused` (coalesced like `session_refused`; reason class such as `frames_cap`, `bytes_cap`,
-`frame_size`, `rate`, `denied_type`, `not_json`, `untyped`, `held_waiting`, `held_too_late`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
+`frame_size`, `rate`, `denied_type`, `not_json`, `untyped`, `held_waiting`, `held_too_late`, `held_too_large`, `held_unshowable`, `held_denied`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
 ws_error; `frames_in/out`, `bytes_in/out`, `messages_in`, `close_reason`, `host`), `ws_allow_changed` (`op`, the `types`, `allowed_n`, `user`, `channel`, `request`) and, for a held message, `requested` with mode `ws_message` (`message_type`, `message_bytes`, `message_sha256` prefix). **Counts and byte totals only, never frame
 contents.** Only the first 8 characters of the id are logged. The agent's audit view shows its own ws events through the
 same deny-by-default whitelist.
@@ -3862,28 +3868,45 @@ asks the human, as a request of mode `ws_message` (risk medium, never auto-appro
 answers `202 {"status": "pending", "id", "type", "expires_in"}`; `asb ws send` and the line pipe print
 `asb: message type X is not on this credential's allow list; waiting for the human to approve it...` on stderr and wait
 (exit 4 denied, 5 expired). The session stays open while it waits (a held message does not count as idle), but only one
-message may be held per session: another unlisted type meanwhile is refused (`409`, reason `held_waiting`). The wait is
-capped by the session's remaining time; with under 15 s left the message is refused (`held_too_late`).
+message may be held per session: another unlisted type meanwhile is refused (`409`, reason `held_waiting`; the slot is
+taken under the session's lock, so two sends at once make one card). The wait is capped by the session's remaining
+time; with under 15 s left the message is refused (`held_too_late`). Also refused instead of held: a frame over 8 KB
+(`held_too_large`: the human must be able to read all of it), a frame the card cannot show as it would be sent because
+it carries the credential, raw or escaped (`held_unshowable`), and, after the human denied a type, any later message of
+that type on the same session (`held_denied`, for the rest of the session; the denial and each such refusal count
+against the session's refusal budget).
 
-The card shows the message type, server and session, the frame's size, a **preview** (the frame with the credential
-masked and token-shaped strings scrubbed, clipped to 400 characters, shown only on the approval page, never in a
-notification or the audit log) and the current allow list. The human can:
+The card shows the message type, server and session, the frame's size and full SHA-256, the current allow list and the
+**whole message**: the object the server will parse (strict JSON, so no duplicate keys), pretty-printed, every
+non-ASCII and control character as a `\uXXXX` escape, nothing cut or scrubbed, in a scrolling box (with a warning
+when part of it looks like a password, token or key). It is shown only on the approval page, never in a notification,
+the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Because
+only that page shows the message, only that page can send it: its notifications carry no buttons and the approver app
+offers only Deny (and a link to the page). The human can:
 
-- **Send once**: the held frame is sent as is (its SHA-256 is fixed at hold time), and the next such frame asks again.
+- **Send once**: the held frame is sent as is; the broker checks its SHA-256 against the one the card showed before
+  sending, and the next such frame asks again.
 - **Always allow this type**: adds the type to the credential's stored `ws.allow_send` (vault metadata, the same
   list the Policies tab edits) and sends the frame, so the type passes without asking from then on, in this
   session and every later one. Audited `ws_allow_changed` with `channel` and `request`. Offered only when the list
   has room and the broker can write credential metadata.
 - **Deny**: nothing is sent; the agent's command exits 4. Denying a held message does not put the credential in the
-  deny cooldown (the session is already approved).
+  deny cooldown (the session is already approved), but that type is refused on that session from then on.
 
 An approved message is sent only if the session is still open and still within the credential's current setup when
 the human decides; otherwise it fails ("message not sent: ..."). The audit log records the session, host,
 `message_type`, `message_bytes` and the first 16 hex characters of `message_sha256`, never the frame.
 
+When a session ends (closed, expired, revoked, idle or ended by the server) while a message waits, its card is settled
+at once as failed ("message not sent: the session ended") and the frame is dropped; whatever way a held message ends,
+the broker forgets its frame. The agent's poll of a sent message answers `approved` with the same counts every time
+(a lost response is not a failure), and both clients also read an older broker's `released` as sent.
+
 A `ws_session` rule with `allow_send` still pins the list as before: once a type is added (by Always or on the
 Policies tab) the credential's list is no longer inside the rule's, so the rule stops matching and the next session
-asks a human, who sees the widened list once.
+asks a human, who sees the widened list once. A session such a rule opened is bound to the rule's list for its whole
+life: it sends without asking only the types on both the rule's list and the credential's current one, so a type
+added later is held in that session (its card says so) and a type removed later is held too.
 
 **Editing the list on the Policies tab.** A credential with a `ws` setup gets a **WebSocket message types** section on its
 Policies page: the current list with a **Remove** button per type, a box to add types (one per line, confirm tick

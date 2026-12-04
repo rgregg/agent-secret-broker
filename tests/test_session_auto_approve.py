@@ -243,6 +243,28 @@ class WsAuto(WsBase):
             self.broker._by_id[r["id"]].status = "denied"
             self.broker._denied_at.clear()
 
+    def test_a_session_a_pinned_rule_opened_does_not_pick_up_a_wider_list(self):
+        reads = ["get_states", "get_config", "ping"]
+        self.use_config_rule(allow_send=reads)
+        self.set_allow(["get_states", "ping"])
+        r = self.wask(self.key)
+        self.assertEqual(r["status"], "approved")
+        sid = self.result(r["id"], self.key)["session"]["id"]
+        s = next(iter(self.broker._sess.values()))
+        self.assertEqual(s.allow_pin, frozenset(reads))
+        self.set_allow(["get_states", "ping", "call_service"])                  # widened after the rule opened it
+        code, text = self.wsend(sid, '{"id": 1, "type": "call_service"}', self.key)
+        self.assertEqual((code, json.loads(text)["status"]), (202, "pending"))   # still held in this session
+        req = self.broker._by_id[json.loads(text)["id"]]
+        self.assertTrue(req.spec["pinned"])
+        self.assertNotIn("call_service", req.spec["allowed"])
+        self.assertIn("pinned to its own list", self.get("/")[1])
+        self.assertEqual(self.wsend(sid, '{"id": 2, "type": "ping"}', self.key)[0], 200)   # pinned types still go
+        self.broker._finish(req, "expired")
+        self.set_allow(["get_states"])                                          # a narrower live list still applies
+        code, text = self.wsend(sid, '{"id": 3, "type": "ping"}', self.key)
+        self.assertEqual(code, 202, text)
+
     def test_a_path_host_port_query_or_scheme_outside_the_rule_is_asked_as_before(self):
         self.use_config_rule()
         ok = self.wask(self.key)                                                # control

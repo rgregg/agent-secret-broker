@@ -52,7 +52,11 @@ fn ws_wait_held(client: &Client, r: &Value) -> Result<Result<Value, (i32, String
         if st == "approved" {
             return Ok(Ok(r2));
         }
-        if matches!(st.as_str(), "denied" | "expired" | "failed" | "released") {
+        if st == "released" {
+            // sent; an earlier poll carried the result and its response was lost
+            return Ok(Ok(json!({"status": "released"})));
+        }
+        if matches!(st.as_str(), "denied" | "expired" | "failed") {
             let err = match r2.get("error") {
                 Some(e) if truthy(e) => format!(": {}", srv(&py_str(e), 160)),
                 _ => String::new(),
@@ -237,11 +241,15 @@ pub fn run(argv: &[String]) -> R {
                 let (rc, msg) = ws_rc(code, &r);
                 return Err(die(msg, rc));
             }
-            eprintln!(
-                "sent ({} frames left, {}s left)",
-                py_str(&r["frames_left"]),
-                py_str(&r["expires_in"])
-            );
+            if r.get("frames_left").is_some() {
+                eprintln!(
+                    "sent ({} frames left, {}s left)",
+                    py_str(&r["frames_left"]),
+                    py_str(&r["expires_in"])
+                );
+            } else {
+                eprintln!("sent (the broker had already reported it)");
+            }
             Ok(0)
         }
         "recv" => {
