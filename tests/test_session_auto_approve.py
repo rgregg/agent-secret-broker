@@ -230,7 +230,9 @@ class WsAuto(WsBase):
         ok = self.wask(self.key)
         self.assertEqual(ok["status"], "approved")                              # positive control: no prompt
         sid = self.result(ok["id"], self.key)["session"]["id"]
-        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "call_service"}', self.key)[0], 403)   # and it is enforced
+        code, text = self.wsend(sid, '{"id": 1, "type": "call_service"}', self.key)
+        self.assertEqual((code, json.loads(text)["status"]), (202, "pending"))   # enforced: held for a human
+        self.broker._by_id[json.loads(text)["id"]].status = "expired"
         self.broker._sess.clear()
         for label, allow in (("no allow list", None), ("wider list", reads + ["call_service"])):
             self.set_allow(allow)

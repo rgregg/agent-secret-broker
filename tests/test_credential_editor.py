@@ -935,9 +935,23 @@ class WebSocketCard(Base):
         self.reset_to({**self.stored(), "ws": allow})
         self.assertEqual(self.broker.cfg["secrets"]["svc"]["_ws"]["allow_send"], ["get_states", "x/canary_read"])
         card = self.card(self.get("/credentials/svc")[1])
-        self.assertIn("Only 2 message types may be sent", card)
+        self.assertIn("2 message types sent without asking; any other waits for your approval", card)
         self.assertIn("<code>x/canary_read</code>", card)
         self.assertNotIn("No message types are blocked", card)
+
+    def test_only_a_narrower_allow_list_skips_the_widening_tick(self):
+        base = {"allowed_hosts": ["h.example.com"], "ws": {"handshake": "home-assistant", "allow_send": ["a", "b"]}}
+        def ws(**kw):
+            return {**base, "ws": {**base["ws"], **kw}}
+        self.assertEqual(crededitor.widened(base, ws(allow_send=["a"])), [])             # a type removed
+        self.assertEqual(crededitor.widened(base, ws(allow_send=[])), [])                # every message asks
+        no_list = {**base, "ws": {"handshake": "home-assistant"}}
+        self.assertEqual(crededitor.widened(no_list, base), [])                          # a list started
+        self.assertEqual(crededitor.widened({**base, "ws": "home-assistant"},          # the preset's short form
+                                            {**base, "ws": {"handshake": "home-assistant", "allow_send": []}}), [])
+        for label, new in (("type added", ws(allow_send=["a", "b", "c"])), ("list removed", no_list),
+                           ("list narrowed but another option changed", ws(allow_send=["a"], deny_send=[]))):
+            self.assertEqual(crededitor.widened(base, new), ["ws_changed"], label)
 
     def test_removing_an_allow_list_is_a_widening_change(self):
         allow = {"handshake": "home-assistant", "allow_send": ["get_states"]}

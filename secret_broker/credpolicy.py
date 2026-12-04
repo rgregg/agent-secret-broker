@@ -2,7 +2,7 @@
 without a tap, and what the decision model knows about it, in one place.
 
 Sections, in order: standing approvals (timed, Always, and the legacy whole-credential allow), auto-approve rules
-(credentials that are not SSH keys), risk guidance, SSH host policy and SSH host rules (SSH keys). Each section is
+(credentials that are not SSH keys), WebSocket message types (a credential with a `ws` setup), risk guidance, SSH host policy and SSH host rules (SSH keys). Each section is
 its own form with its own CSRF field and a hidden field naming the credential; none sits inside the Settings form.
 The caller passes in only what belongs to this credential (see Broker.standing_by_credential).
 """
@@ -144,6 +144,8 @@ def body(name, sc, ctx):
                      "this credential and names exactly what it covers. Never shown to agents.</small></p>")
         parts.append(uirules.card(name, sc, ctx.config_rules, ctx.csrf, ctx.usage_auto, None, st.get("auto_rules"),
                                   ctx.client_names, ctx.client_choices, open_=True))
+    if sc.get("_ws") is not None:
+        parts.append(ws_allow_section(name, sc["_ws"], ctx.csrf, st.get("ws_allow")))
     parts.append("<h3>Risk guidance</h3><p><small class=muted>" + html.escape(guidance.NOTE) +
                  " Guidance is never shown to agents.</small></p>")
     gs_state = st.get("guidance")
@@ -167,3 +169,40 @@ def body(name, sc, ctx):
         parts.append(sshrules.card(name, sc, ctx.csrf, ctx.usage_ssh, None, st.get("ssh_rules"), ctx.client_names,
                                    ctx.client_choices, open_=True))
     return "".join(parts)
+
+
+def ws_allow_section(name, wsc, csrf, state=None):
+    """'WebSocket message types': the credential's allow list (`ws.allow_send`), each type with a Remove button, a box
+    to add types (a widening: it needs the tick), and a way to start or remove the list. Every form posts to
+    /policies/ws_allow (Broker.ws_allow_change). `state` = {"error": text} re-renders a refused change."""
+    e = html.escape
+    al = wsc.get("allow_send")
+    hid = (f"<input type=hidden name=csrf value='{e(csrf)}'><input type=hidden name=secret value='{e(name)}'>")
+    err = f"<p class=err>{e(state['error'])}</p>" if state and state.get("error") else ""
+    head = (f"<h3>WebSocket message types ({'no list' if al is None else len(al)})</h3><p><small class=muted>"
+            "Which messages an agent's WebSocket session sends without asking. With a list, a listed type is sent at "
+            "once and any other type waits for your approval (Send once, Always, or Deny on its card). Blocked types "
+            "(the credential's deny list) are never sent. Never shown to agents.</small></p>")
+    if al is None:
+        return (head + err + "<div class=card><p>No allow list: a session sends every message type that is not "
+                "blocked, without asking.</p>"
+                f"<form method=post action='/policies/ws_allow' class=add>{hid}<input type=hidden name=op value=start>"
+                "<button class='btn sm'>Start an allow list</button> <small class=muted>Every message then waits for "
+                "your approval until you allow its type.</small></form></div>")
+    rows = "".join(
+        f"<tr><td><code>{e(t)}</code></td><td><form method=post action='/policies/ws_allow' class=inline>{hid}"
+        f"<input type=hidden name=op value=remove><input type=hidden name=types value='{e(t)}'>"
+        f"<button class='btn sm deny' aria-label='Remove {e(t)}'>Remove</button></form></td></tr>" for t in al)
+    table = (f"<table class=rules><thead><tr><th>Sent without asking</th><th></th></tr></thead><tbody>{rows}</tbody>"
+             "</table>" if al else "<p>The list is empty: every message waits for your approval.</p>")
+    add = (f"<form method=post action='/policies/ws_allow' class=add>{hid}<input type=hidden name=op value=add>"
+           f"<label for='wsal-{e(name)}'>Add message types, one per line</label>"
+           f"<textarea id='wsal-{e(name)}' name=types rows=3 autocomplete=off spellcheck=false "
+           "placeholder='get_states&#10;ping'></textarea>"
+           "<label><input type=checkbox name=confirm value=1> I understand: messages of these types, with any "
+           "content, are sent without asking</label><button class='btn sm approve'>Add</button></form>")
+    clear = (f"<form method=post action='/policies/ws_allow' class=add>{hid}<input type=hidden name=op value=clear>"
+             "<label><input type=checkbox name=confirm value=1> Remove the whole list: every message type that is not "
+             "blocked is then sent without asking (open sessions end)</label>"
+             "<button class='btn sm deny'>Remove the list</button></form>")
+    return head + err + f"<div class=card>{table}{add}{clear}</div>"

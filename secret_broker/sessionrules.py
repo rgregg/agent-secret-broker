@@ -49,10 +49,11 @@ MAX_WS_TYPES = 50
 _WS_TYPE = re.compile(r"[!#-~]{1,128}")
 
 
-def ws_types_ok(names):
-    """True for a list of 1 to MAX_WS_TYPES message type names (the one check for `ws.allow_send` on a credential and
-    `allow_send` on a ws_session rule)."""
-    return (isinstance(names, list) and 1 <= len(names) <= MAX_WS_TYPES
+def ws_types_ok(names, empty_ok=False):
+    """True for a list of 1 (0 with `empty_ok`) to MAX_WS_TYPES message type names (the one check for `ws.allow_send`
+    on a credential, which may be empty: every message then waits for a human, and `allow_send` on a ws_session
+    rule, which may not)."""
+    return (isinstance(names, list) and (0 if empty_ok else 1) <= len(names) <= MAX_WS_TYPES
             and all(isinstance(x, str) and _WS_TYPE.fullmatch(x) for x in names))
 
 
@@ -217,7 +218,7 @@ def _ws_within(rule, spec):
         return None
     if rule.get("allow_send") is not None:     # the broker wrote spec["allow_send"] from the credential, not the agent
         sent = spec.get("allow_send")
-        if not ws_types_ok(sent) or not set(sent) <= rule["allow_send"]:
+        if not ws_types_ok(sent, empty_ok=True) or not set(sent) <= rule["allow_send"]:
             return None
     return _limits(rule, spec)
 

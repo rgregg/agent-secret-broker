@@ -230,10 +230,10 @@ class WsAllowSend(unittest.TestCase):
         rule = ws(allow_send=["get_states", "ping"])
         self.assertIsNotNone(find(rule, "ws_session", wmanifest(allow_send=["get_states"]), names=("ha",)))
         self.assertIsNotNone(find(rule, "ws_session", wmanifest(allow_send=["get_states", "ping"]), names=("ha",)))
+        self.assertIsNotNone(find(rule, "ws_session", wmanifest(allow_send=[]), names=("ha",)))   # every message asks
         for label, m in {"no allow list on the credential": wmanifest(allow_send=None),
                          "field missing": wmanifest(),
                          "a type outside the rule": wmanifest(allow_send=["get_states", "call_service"]),
-                         "empty list": wmanifest(allow_send=[]),
                          "not a list": wmanifest(allow_send="get_states")}.items():
             self.assertIsNone(find(rule, "ws_session", m, names=("ha",)), label)
         self.assertIsNotNone(find(ws(), "ws_session", wmanifest(allow_send=None), names=("ha",)))   # no pin: as before

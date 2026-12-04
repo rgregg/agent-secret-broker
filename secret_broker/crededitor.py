@@ -306,9 +306,24 @@ def widened(old, new):
     if new.get("ws") is not None:           # any change to how a session signs in or what it may send
         if old.get("ws") is None:
             out.append("ws_enabled")
-        elif old["ws"] != new["ws"]:
+        elif old["ws"] != new["ws"] and not _allow_list_narrowed(old["ws"], new["ws"]):
             out.append("ws_changed")
     return out
+
+
+def _allow_list_narrowed(old_ws, new_ws):
+    """True when the only change between two `ws` settings is to `allow_send`, and it lets fewer message types through
+    without asking: a list added where there was none, or types removed. Those changes need no "widens" tick."""
+    o = {"handshake": old_ws} if isinstance(old_ws, str) else old_ws
+    n = {"handshake": new_ws} if isinstance(new_ws, str) else new_ws
+    if not isinstance(o, dict) or not isinstance(n, dict):
+        return False
+    oa, na = o.get("allow_send"), n.get("allow_send")
+    if {k: v for k, v in o.items() if k != "allow_send"} != {k: v for k, v in n.items() if k != "allow_send"}:
+        return False
+    if not isinstance(na, list):
+        return False                        # a list removed (or not a list): every type may be sent, a widening
+    return oa is None or (isinstance(oa, list) and set(na) <= set(oa))
 
 
 WIDEN_TEXT = {
@@ -931,8 +946,11 @@ def edit_section(name, meta, token, stored, *, can_write, error="", preview=None
     if wmode == "off":
         wnote = "" if can_ws else "<p class=hint>A WebSocket session needs allowed hosts and is not for an SSH key.</p>"
     elif allowed is not None:
-        wnote = (f"<details><summary>Only {len(allowed)} message type{'s' if len(allowed) != 1 else ''} may be sent"
-                 f"</summary><p>" + " ".join(f"<code>{e(a)}</code>" for a in allowed) + "</p></details>"
+        wnote = (f"<details><summary>{len(allowed)} message type{'s' if len(allowed) != 1 else ''} sent without "
+                 f"asking; any other waits for your approval</summary><p>"
+                 + (" ".join(f"<code>{e(a)}</code>" for a in allowed) or "none: every message asks") + "</p>"
+                 f"<p class=hint>Edit the list on the <a href='/credentials/{e(name)}?tab=policies'>Policies</a> "
+                 "tab.</p></details>"
                  + (f"<p class=hint>{len(blocked)} also blocked.</p>" if blocked else ""))
     elif blocked:
         wnote = (f"<details><summary>{len(blocked)} message type{'s' if len(blocked) != 1 else ''} blocked"

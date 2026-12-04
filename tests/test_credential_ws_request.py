@@ -107,7 +107,8 @@ class NewCredential(Base):
         ws = {"handshake": "home-assistant", "allow_send": ["get_states", "ping"]}
         r = self.ask(ws=ws)
         _, form, _ = self.get(f"/credential/{r['id']}")
-        self.assertIn("Only these message types may be sent (2): <code>get_states</code> <code>ping</code>", form)
+        self.assertIn("Message types sent without asking (2): <code>get_states</code> <code>ping</code>. Any other type "
+                      "waits for your approval.", form)
         self.assertIn("Blocked message types", form)                    # the preset's default blocks still apply
         self.assertNotIn("No message types are blocked", form)
         self.submit(r["id"], allow_ws="1")

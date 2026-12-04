@@ -215,7 +215,7 @@ class Request:
         # credential presented), unlike `source`, which is the client's own user@host claim.
         self.client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
         self.nonce = secrets.token_urlsafe(24)
-        self.mode = mode          # "env" | "http" | "store" | "ssh_sign" | "guidance" | "credential" | "plan" | "session" | "sudo" | "exec"
+        self.mode = mode          # "env" | "http" | "store" | "ssh_sign" | "guidance" | "credential" | "plan" | "session" | "sudo" | "exec" | "ws_message"
         self.plan_id = None       # mode "plan": the plan this card would start
         self.names = names
         self.aliases_used = {}    # {alias: canonical} when the agent asked by a former name
@@ -1097,6 +1097,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                          ("max_calls", sp["max_calls"]), ("purpose_length", len(sp["purpose"])),
                          ("purpose_sha256", credreq_mod.purpose_digest(sp["purpose"]))):
                 rec.setdefault(k, v)
+        elif req.mode == "ws_message":
+            sp = req.spec       # the type, size and a hash prefix; never the message or its preview
+            rec.update(session=sp["session"], host=sp["host"], message_type=sp["type"], message_bytes=sp["bytes"],
+                       message_sha256=sp["sha256"][:16])
         elif req.mode == "sudo":
             rec.update(sudo_mod.audit_fields(req.spec))     # the command's first words; never an environment
         elif req.mode == "exec":
@@ -2229,6 +2233,28 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if mode == "session":
             return self._session_pending(req)
         return self._assess_and_route(req)
+
+    def _enqueue_request(self, mode, names, spec, source, ttl, peer, client):
+        """Register a request that a broker component built itself (a held WebSocket message): the same client check
+        and pending cap as `create`, nothing else. Raises PermissionError with the fixed text."""
+        with self._lock:
+            self._expire_locked()
+            cl = client or clients_mod.ClientStore.LEGACY_VIEW
+            err = None
+            if not self.clients.is_active(cl["id"]):
+                err = "this client has been revoked"
+            elif sum(r.status == "pending" and r.mode not in ("guidance", "plan")
+                     for r in self._by_id.values()) >= MAX_PENDING:
+                err = "too many pending requests"
+            if err is None:
+                req = Request(mode, names, spec, source, ttl, peer, client)
+                self._by_id[req.id] = req
+                self._by_nonce[req.nonce] = req
+        if err:
+            self.log("rejected", reason=err, names=names, mode=mode, source=source, peer=peer,
+                     **self._client_fields(client))
+            raise PermissionError(err)
+        return req
 
     def _assess_and_route(self, req):
         """Rate a request, then let a rule, a policy or a standing approval release it, or ask the human. The rest of
@@ -3404,6 +3430,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         f"({', '.join(sp['methods'])}), {sessions_mod._fmt_ttl(sp['ttl_s'])}, up to {sp['max_calls']} calls")
         elif req.mode == "sudo":
             return sudo_mod.push_text(req.spec)
+        elif req.mode == "ws_message":
+            return ws_mod.held_what(req.spec, req.names[0])
         elif req.mode == "exec":
             return exec_mod.push_text(req.spec)
         elif req.mode == "ssh_sign":
@@ -3443,6 +3471,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         elif req.mode == "sudo":        # the command is the point; the card has the rest. No buttons below.
             msg = f"{what}\n{head}From {req.source}. Open the approval page to read it and approve or deny."
             title = "Root command requested [HIGH]"
+        elif req.mode == "ws_message":  # the type only: the message itself is on the approval page
+            msg = (f"{what}\nFrom {req.client['name']}. Approve sends this one message; open the approval page to "
+                   "read it or to always allow this type.")
+            title = "WebSocket message waiting"
         elif req.mode == "session":     # no purpose (untrusted agent text); the card has everything
             msg = (f"{what}\nFrom {req.source}. Approve opens it with these limits; "
                    "open the approval page to shorten them.")
@@ -3747,7 +3779,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req.result = proposals_mod.outcome(req, status)
         if req.mode == "plan" and status != "approved" and req.plan_id:
             self.plans.settle(req.plan_id, status, cooldown=extra.get("via") not in ("client_revoked", "client_disabled"))  # the plan follows its card
-        if status == "denied" and req.mode not in ("guidance", "plan") and extra.get("via") not in ("client_revoked", "client_disabled"):
+        if status == "denied" and req.mode not in ("guidance", "plan", "ws_message") and extra.get("via") not in ("client_revoked", "client_disabled"):
             now = time.time()
             for n in req.names:
                 self._denied_at[n] = now
@@ -4347,6 +4379,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         req, code = None, 400
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing
+                if req is not None and req.mode == "ws_message" and (
+                        always not in (False, True) or grant_minutes is not None or ssh_rule is not None
+                        or credential is not None or plan is not None or session_limits is not None):
+                    req, code = None, 400   # sent once as shown, or with Always: its type added to the allow list
                 if req is not None and req.mode == "session":
                     # no grant or SSH rule; an Always stores a session rule bounded by this card
                     # (_session_always_create); the approver may only shorten the limits
@@ -4401,6 +4437,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         rscope = "any" if rule_scope == "any" else "client"
         if always and req.mode == "session":
             self._session_always_create(req, actor, channel, who, rscope)
+        elif always and req.mode == "ws_message":
+            self._ws_allow_type_always(req, actor, channel, who)
         elif always:
             self._always_create(req, actor, channel, who, rscope, bound=always == "script")
         if grant_minutes is not None:
@@ -4774,6 +4812,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                token=token or "", peer=peer, client_ip=client_ip)
 
     def _release_and_finish(self, req, who):
+        if req.mode == "ws_message":
+            try:
+                result = self._ws_message_send(req, who)
+            except sessions_mod.SessionError as e:
+                self._finish(req, "failed", error=f"message not sent: {e}", **who)
+                return
+            except Exception as e:  # noqa: BLE001 -- the request must always settle; class only
+                self._finish(req, "failed", error=f"message not sent: {type(e).__name__}", **who)
+                return
+            self._finish(req, "approved", result=result, **who)
+            return
         if req.mode == "session":
             try:
                 result = self._session_open(req, who)
@@ -5039,6 +5088,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             raise BackendError("plans are started only by a human decision")
         if req.mode == "session":       # opened only by _session_open, after a human decision
             raise BackendError("sessions are opened only by a human decision")
+        if req.mode == "ws_message":    # sent only by _ws_message_send, after a human decision
+            raise BackendError("held WebSocket messages are sent only by a human decision")
         if req.mode == "sudo":          # there is no value: the approval itself is the answer
             return {"approved": True}
         if req.mode == "exec":          # runs the approved text over ssh; the result is the answer (see take_result)
@@ -5404,7 +5455,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if delivered:
             self.audit("delivered", req, to_peer=peer, kind={"env": "env", "ssh_sign": "ssh_signature",
                                                              "credential": "stored", "session": "session",
-                                                             "sudo": "approval",
+                                                             "sudo": "approval", "ws_message": "ws_message_sent",
                                                              "exec": "exec_result"}.get(req.mode, "http_response"))
             # a remote command's result is `released` (the wire contract): the one delivery carries it
             return {"status": "released" if req.mode == "exec" else "approved", **(out or {})}
@@ -6687,6 +6738,8 @@ def _describe(req):
         return plans_mod.describe_html(req)
     if req.mode == "session":
         return (ws_mod if req.spec.get("kind") == "ws" else sessions_mod).describe_html(req)
+    if req.mode == "ws_message":
+        return ws_mod.held_describe_html(req)
     if req.mode == "sudo":
         return sudo_mod.describe_html(req)
     if req.mode == "exec":
@@ -6772,7 +6825,8 @@ _CHANNEL_LABEL = {"dashboard": "web dashboard", "push": "browser push notificati
                   "ha": "Home Assistant", "link": "approval link", "telegram": "Telegram"}
 _MODE_LABEL = {"http": "web", "env": "run-with-secret", "ssh_sign": "ssh signing",
                "guidance": "guidance proposal", "credential": "credential request", "plan": "plan",
-               "session": "http session", "sudo": "root command", "exec": "remote command"}
+               "session": "http session", "sudo": "root command", "exec": "remote command",
+               "ws_message": "WebSocket message"}
 _CLIENT_NOTES = {"planrevoked": "Plan revoked: it stops matching before its next call.",
                  "plangone": "That plan is no longer active.", "sesrevoked": "Session revoked. Its next call fails.",
                  "sesgone": "That session had already ended.", "renamed": "Client renamed.", "revoked": "Client revoked. Its next request fails.",
@@ -6805,6 +6859,8 @@ def _approve_actions(broker, req):
         return plans_mod.card_actions_html(req)
     if req.mode == "session":       # shorten-only limits, Approve or Deny; no Always, no timed grant
         return (ws_mod if req.spec.get("kind") == "ws" else sessions_mod).actions_html(broker, req)
+    if req.mode == "ws_message":    # Send once, Always (the type joins the allow list) or Deny
+        return ws_mod.held_actions_html(broker, req)
     e = html.escape
     names = e(", ".join(req.names))                # for attributes (a link cannot sit in an attribute)
     names_html = credlinks_mod.links(req.names)    # for visible text
@@ -7516,7 +7572,9 @@ def client_handler(broker, client_key):
                 if not isinstance(body, dict):
                     raise ValueError("bad request")
                 if path == "/v1/ws/send":
-                    out = broker.ws_send(body.get("session"), body.get("text"), self.client)
+                    out = broker.ws_send(body.get("session"), body.get("text"), self.client, peer=self._ip)
+                    if out.get("status") == "pending":      # held for a human: wait on /v1/requests/<id> like any request
+                        return _json(self, 202, out)
                 else:
                     wait, mx = body.get("wait", 0), body.get("max", ws_mod.RECV_MAX_FRAMES)
                     if isinstance(wait, int) and not isinstance(wait, bool):
@@ -7797,7 +7855,8 @@ def approval_handler(broker):
                 if arg("outcome") in OUTCOMES + ("unknown",) and arg("outcome") != "pending":
                     a["outcome"] = arg("outcome")
                 a["secret"] = arg("secret")
-                if arg("mode") in ("http", "env", "store", "ssh_sign", "guidance", "credential", "plan", "session", "sudo", "exec"):
+                if arg("mode") in ("http", "env", "store", "ssh_sign", "guidance", "credential", "plan", "session", "sudo", "exec",
+                                   "ws_message"):
                     a["mode"] = arg("mode")
             try:
                 n = int(arg("limit") or HIST_PAGE)
@@ -7838,6 +7897,8 @@ def approval_handler(broker):
                     what = "plan"
                 elif r["mode"] == "session":
                     what = ("WebSocket session for " if r.get("session_kind") == "ws" else "http session for ") + ", ".join(r["names"])
+                elif r["mode"] == "ws_message":
+                    what = "WebSocket message " + str(r.get("message_type") or "")
                 elif r["mode"] == "guidance":
                     what = f"guidance proposal ({len(r['names'])} credential{'' if len(r['names']) == 1 else 's'})"
                 else:
@@ -8318,7 +8379,7 @@ def approval_handler(broker):
                 tab="credentials", script=crededitor_mod.JS + peek_mod.JS, badge=broker.attention(), user=user, wide=True)
 
         def _credential_policies(self, user, name, note="", status=200, ssh_hosts=None, ssh_rules=None,
-                                 auto_rules=None, guidance_draft=None):
+                                 auto_rules=None, guidance_draft=None, ws_allow=None):
             """A credential's page on its Policies sub-tab: every per-credential policy in one place. The policy
             forms answer with this page (same note, same status). `note` is a ready-made HTML snippet;
             the three states re-render a refused or saved form (see the section cards)."""
@@ -8332,7 +8393,7 @@ def approval_handler(broker):
                 csrf=self._tok(user), usage_ssh=broker.ssh_rule_usage, usage_auto=broker.auto_rule_usage,
                 client_names=broker.clients.names(), client_choices=broker.clients.active_choices(),
                 standing_rows=rows, config_rules=cfg_rules, grants_enabled=broker.grants_cfg["enabled"],
-                states={"ssh_hosts": ssh_hosts, "ssh_rules": ssh_rules, "auto_rules": auto_rules,
+                states={"ssh_hosts": ssh_hosts, "ssh_rules": ssh_rules, "auto_rules": auto_rules, "ws_allow": ws_allow,
                         "guidance": {"draft": guidance_draft,
                                      "available": bool(getattr(broker.summarizer, "completion_model", None))}})
             off = ("" if backend_base.CAP_SET_META in broker.backend.capabilities else
@@ -8742,7 +8803,7 @@ def approval_handler(broker):
                         "/enroll/decide", "/clients/rename", "/clients/revoke", "/clients/remove", "/clients/disable",
                         "/clients/enable", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
-                        "/policies/auto_rules/revoke", "/push/subscribe",
+                        "/policies/auto_rules/revoke", "/policies/ws_allow", "/push/subscribe",
                         "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke")) and not (
                     self._csrf_ok(user, form.get("csrf", [""])[0]) and (not link or bool(self.headers.get("Origin")))):
                 broker.log("csrf_refused", path=path, peer=self._ip,
@@ -8860,6 +8921,21 @@ def approval_handler(broker):
                 return self._credential_policies(
                     user, name, f"<p>Could not add the rule: {html.escape(name)}</p>",
                     status=400 if res["status"] == "refused" else 500, auto_rules={"error": res["message"]})
+            if path == "/policies/ws_allow":
+                name = form.get("secret", [""])[0]
+                if name not in cfg["secrets"]:
+                    return _page(self, 400, "<h1>Bad request</h1>")
+                one = lambda k: form.get(k, [""])[0]  # noqa: E731
+                types = [t.strip() for t in one("types").replace("\r", "").split("\n") if t.strip()]
+                res = broker.ws_allow_change(name, one("op"), types, user, confirm=one("confirm") == "1",
+                                             peer=self._ip, client_ip=self._fwd())
+                if res["status"] in ("saved", "unchanged"):
+                    msg = "WebSocket allow list saved" if res["status"] == "saved" else "WebSocket allow list unchanged"
+                    return self._credential_policies(user, name, f"<p>{msg}: {html.escape(name)}</p>")
+                code = {"conflict": 409, "failed": 500}.get(res["status"], 400)
+                return self._credential_policies(
+                    user, name, f"<p>Could not change the WebSocket allow list: {html.escape(name)}</p>", status=code,
+                    ws_allow={"error": res["message"]})
             if path == "/policies/ssh_hosts":
                 name = form.get("secret", [""])[0]
                 if name not in cfg["secrets"]:
@@ -8969,6 +9045,15 @@ def approval_handler(broker):
                 return _page(self, 200, "<h1>Denied</h1>" if not approve else
                              "<h1>Session approved</h1><p>The clock started now and cannot be extended. "
                              "Revoke it any time on the <a href='/clients'>Clients</a> tab.</p>" + note)
+            if req.mode == "ws_message":
+                note = ""
+                if approve and req.always in ("applied", "exists"):
+                    note = (f"<p><code>{html.escape(req.spec['type'])}</code> is on the allow list now: later messages "
+                            f"of that type are sent without asking. Remove it on {_revoke_where(req.names)}.</p>")
+                elif approve and req.always:
+                    note = f"<p><small>Always {html.escape(req.always)}.</small></p>"
+                return _page(self, 200, "<h1>Denied</h1><p>The message was not sent.</p>" if not approve else
+                             "<h1>Message approved</h1><p>It is being sent on the agent's session.</p>" + note)
             if req.mode == "guidance":
                 return _page(self, 200, "<h1>Denied</h1><p>Nothing was changed.</p>" if not approve else
                              f"<h1>Applying the selected guidance</h1><p>Applying {len(req.apply or ())} "

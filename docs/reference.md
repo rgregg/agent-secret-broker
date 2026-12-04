@@ -770,7 +770,9 @@ Policies tab, and no route on the agent-facing port. Agents cannot reach it, and
   **Custom**, which keeps it as it is (change a custom setup in Advanced). Choosing the mode a credential already
   has keeps its stored setting, tweaks included (`allow_send`, `deny_send`, `origin`). The card lists the message
   types a session may send when `allow_send` is set, and those it may not send (the stored `deny_send`, else the
-  preset's default), and says so when neither list limits anything. Removing or widening `allow_send` is a widening change. It is
+  preset's default), and says so when neither list limits anything. Removing or widening `allow_send` is a widening change;
+narrowing it (a subset of the old list) is not. The Policies tab edits the list one type at a time
+([Held messages](#held-messages-a-type-not-on-the-allow-list)). It is
   disabled for a credential with no allowed hosts or an SSH key, where the loader rejects `ws`. **Advanced** shows the whole metadata as JSON; if you change it, it replaces the form's fields.
 - **Save, Review, Close.** The edit page has a bar that stays on screen with **Save**, **Review changes** and
   **Close** (back to the list; it asks first if the form has unsaved changes). **Save** posts the form to
@@ -2394,7 +2396,7 @@ changes once it is open: the same masking, header allowlists, scope checks, caps
 | `path_prefix` | ws_session | Required (`/` for any path). The manifest's path must be plain (no `%` escape, `;`, backslash or dot segment) and at or below it. A http session manifest carries no path, so an `http_session` rule has no `path_prefix` (it could not be verified); path-bounded unattended work is what plans are for. |
 | `allow_query` | ws_session | Default `false`: a manifest whose url has a query string does not match. |
 | `max_ttl_s`, `max_calls` / `max_frames` | both | **Required**, never defaulted: 30 to 86400 seconds; 1 to 10000 calls (HTTP) or 1 to 100000 frames (WebSocket). |
-| `allow_send` | ws_session | Optional list of message types (up to 50). The rule then matches only while the credential's own `ws.allow_send` is set and lies inside this list, so the rule approves only sessions that can send nothing else. Widen or remove the credential's list and the rule stops matching (and open sessions end: the session is bound to the `ws` setting). This is what makes a `ws_session` rule reasonable for a credential like Home Assistant: pair it with a read-only allow list (see [WebSocket sessions](#websocket-sessions-the-broker-holds-the-connection)). |
+| `allow_send` | ws_session | Optional list of message types (up to 50). The rule then matches only while the credential's own `ws.allow_send` is set and lies inside this list, so the rule approves only sessions that send nothing else without asking (any other type is held for a human). Widen or remove the credential's list and the rule stops matching, so the next session asks a human once (removing the list also ends open sessions; added types apply to open sessions at once). This is what makes a `ws_session` rule reasonable for a credential like Home Assistant: pair it with a read-only allow list (see [WebSocket sessions](#websocket-sessions-the-broker-holds-the-connection)). |
 
 **Matching is a subset test, in one function** (`sessionrules.within`; the config parser, the stored-rule parser and the
 Policies form share the one parser). The request matches only if every host and port it asks for, every method, and for
@@ -2443,7 +2445,8 @@ on the credential's Policies page like any stored rule.
 
 **What this does not cover.** The rule does not pin the credential's WebSocket sign-in or blocked message types: those
 are the operator's settings on the credential and apply to every session however it was approved. It pins the allowed
-message types only when it has `allow_send`; without it, the rule matches whatever the credential allows. There is no rate
+message types only when it has `allow_send` (a message of another type is then held for a human, never sent by the
+rule); without it, the rule matches whatever the credential allows. There is no rate
 limit beyond the existing per-client caps on open and pending sessions, so a rule lets an agent open a fresh session
 when the last one ends; revoke the rule (or give it an expiry) to stop that, and revoke open sessions on the Clients
 tab. `session_close` is not an approval: the owning client can always close its own session, which only shortens a window.
@@ -3708,7 +3711,8 @@ only the approval site can shorten them. The card names the credential,
 approver may shorten the time and frame cap, never lengthen them. The agent supplies no purpose text (it is refused); the
 path and query it chose are shown escaped and labelled unverified, and are not in the notification. The session is the
 unit of approval: **what the agent sends once approved is filtered only by the credential's own lists**, `ws.allow_send`
-(only these message types) and `ws.deny_send` (never these), both set by the operator and listed on the card.
+(these message types go without asking; any other waits for the human, see [Held messages](#held-messages-a-type-not-on-the-allow-list))
+and `ws.deny_send` (never these), both set by the operator and listed on the card.
 
 **Setup (never agent input without the human).** The Credentials tab's WebSocket card sets it (see
 [Editing credentials](#editing-credentials-the-credentials-tab)); an agent can only propose one for the human to
@@ -3724,7 +3728,7 @@ the certificate and name are verified, with SNI set to the original host name.
       "headers": {"Authorization": "Bearer {{VAR}}"},    // optional: Authorization, Sec-WebSocket-Protocol, Origin only
       "origin": "https://app.example.com",               // optional: no Origin is sent unless configured
       "subprotocols": ["graphql-ws"],                    // optional: offered, at most one may be chosen by the server
-      "allow_send": ["get_states", "ping"],              // optional: the only message types the agent may send
+      "allow_send": ["get_states", "ping"],              // optional: types sent without asking; others wait for the human
       "deny_send": ["auth/sign_path"]                    // optional: types never sent (a preset has its own default)
     }
 
@@ -3820,8 +3824,8 @@ made-up id, an HTTP session id and a revoked client all get the same `404 sessio
 
 **Audit.** `ws_session_requested`, `ws_session_opened` (client, `host:port`, ttl, caps, `tls`, whether a handshake ran, a fixed-vocabulary
 `signin` summary), `ws_session_refused` (coalesced like `session_refused`; reason class such as `frames_cap`, `bytes_cap`,
-`frame_size`, `rate`, `not_allowed`, `denied_type`, `not_json`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
-ws_error; `frames_in/out`, `bytes_in/out`, `messages_in`, `close_reason`, `host`). **Counts and byte totals only, never frame
+`frame_size`, `rate`, `denied_type`, `not_json`, `untyped`, `held_waiting`, `held_too_late`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
+ws_error; `frames_in/out`, `bytes_in/out`, `messages_in`, `close_reason`, `host`), `ws_allow_changed` (`op`, the `types`, `allowed_n`, `user`, `channel`, `request`) and, for a held message, `requested` with mode `ws_message` (`message_type`, `message_bytes`, `message_sha256` prefix). **Counts and byte totals only, never frame
 contents.** Only the first 8 characters of the id are logged. The agent's audit view shows its own ws events through the
 same deny-by-default whitelist.
 
@@ -3834,19 +3838,60 @@ non-JSON frames are refused too, so a credential with `deny_send` set accepts JS
 `auth/delete_refresh_token`, `config/auth/create|update|delete`, `config/auth_provider/homeassistant/create|admin_change_password|delete`, `supervisor/api`)
 and `"deny_send": []` clears that. The list is a guardrail, not a complete list. This is a
 blocklist for known dangerous commands, not a filter: everything else is relayed. For a credential that should only read,
-set **`ws.allow_send`** instead (or as well): a list of up to 50 exact `type` values, and a frame is sent only when it is
-one strict-JSON object (no top-level array) whose `type` is text and on the list. Anything else is refused before it
-reaches the server ("that message type is not allowed for this credential", or "this credential accepts only JSON frames";
-audited `ws_session_refused` with reason `not_allowed` or `not_json`), and the deny list still applies to an allowed type. A read-only Home
+set **`ws.allow_send`** instead (or as well): a list of up to 50 exact `type` values (it may be empty: then every
+message asks). A frame must be one strict-JSON object (no top-level array) whose `type` is plain text; anything else is
+refused before it reaches the server ("this credential accepts one JSON object with a plain `type` per frame", audited
+`ws_session_refused` with reason `not_json` or `untyped`). A listed type is sent; a denied type is refused as below,
+whether or not it is listed; any other type is **held** for the human (see
+[Held messages](#held-messages-a-type-not-on-the-allow-list)). A read-only Home
 Assistant session, for example, is `"allow_send": ["get_states", "get_config", "get_services",
 "config/area_registry/list", "config/device_registry/list", "config/entity_registry/list", "render_template", "ping"]`.
-The card, the Credentials tab and a proposed setup list the allowed types. A change to the list ends open sessions (the
-`ws` setting is part of the session's binding). It fails closed: with a deny list set, a frame must parse as strict JSON
+The card, the Credentials tab, the Policies tab and a proposed setup list the allowed types. The list's entries are read
+on every send, so adding or removing a type applies to open sessions at once; adding or removing the whole list ends
+open sessions (whether a list exists is part of the session's binding). It fails closed: with a deny list set, a frame must parse as strict JSON
 (no duplicate keys, no NaN/Infinity, nesting at most 16, no lone surrogate, no BOM), the `type` of the object (or of each object in a top-level array)
 must be text and not denied, and no denied name may appear anywhere in the frame (raw or decoded, any case), so a parser difference with the server cannot
 smuggle one through. A prompt-injected agent can spend the
 session but cannot extend it, reach another host, read the configured token from a frame, or turn a refusal into a prompt. A hostile server can send frames up to the caps, pause the reader only by flow control,
 and hold a slow frame for 30 s; it cannot make the broker dial elsewhere (no redirects, one pinned connection).
+
+### Held messages: a type not on the allow list
+
+On a credential with `ws.allow_send`, a frame whose `type` is on neither list is not refused: the broker holds it and
+asks the human, as a request of mode `ws_message` (risk medium, never auto-approved by any policy or rule). `/v1/ws/send`
+answers `202 {"status": "pending", "id", "type", "expires_in"}`; `asb ws send` and the line pipe print
+`asb: message type X is not on this credential's allow list; waiting for the human to approve it...` on stderr and wait
+(exit 4 denied, 5 expired). The session stays open while it waits (a held message does not count as idle), but only one
+message may be held per session: another unlisted type meanwhile is refused (`409`, reason `held_waiting`). The wait is
+capped by the session's remaining time; with under 15 s left the message is refused (`held_too_late`).
+
+The card shows the message type, server and session, the frame's size, a **preview** (the frame with the credential
+masked and token-shaped strings scrubbed, clipped to 400 characters, shown only on the approval page, never in a
+notification or the audit log) and the current allow list. The human can:
+
+- **Send once**: the held frame is sent as is (its SHA-256 is fixed at hold time), and the next such frame asks again.
+- **Always allow this type**: adds the type to the credential's stored `ws.allow_send` (vault metadata, the same
+  list the Policies tab edits) and sends the frame, so the type passes without asking from then on, in this
+  session and every later one. Audited `ws_allow_changed` with `channel` and `request`. Offered only when the list
+  has room and the broker can write credential metadata.
+- **Deny**: nothing is sent; the agent's command exits 4. Denying a held message does not put the credential in the
+  deny cooldown (the session is already approved).
+
+An approved message is sent only if the session is still open and still within the credential's current setup when
+the human decides; otherwise it fails ("message not sent: ..."). The audit log records the session, host,
+`message_type`, `message_bytes` and the first 16 hex characters of `message_sha256`, never the frame.
+
+A `ws_session` rule with `allow_send` still pins the list as before: once a type is added (by Always or on the
+Policies tab) the credential's list is no longer inside the rule's, so the rule stops matching and the next session
+asks a human, who sees the widened list once.
+
+**Editing the list on the Policies tab.** A credential with a `ws` setup gets a **WebSocket message types** section on its
+Policies page: the current list with a **Remove** button per type, a box to add types (one per line, confirm tick
+required), **Remove the list** (confirm tick; every message then goes without asking and open sessions end) and,
+for a credential without one, **Start an allow list** (empty: every message asks). It posts to `/policies/ws_allow`
+(CSRF-protected) and saves through the same path as the Credentials tab (`credential_changed`, plus
+`ws_allow_changed` with `op` `add`, `remove`, `start` or `clear`). Removing a type or starting a list narrows and needs
+no widening tick; adding types or removing the list is widening.
 
 ## Vault session lifetime
 

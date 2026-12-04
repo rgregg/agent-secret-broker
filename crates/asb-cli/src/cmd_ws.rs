@@ -1,11 +1,11 @@
 //! `asb ws`: a WebSocket session the broker holds open; send, recv, close, and a line pipe. The credential
 //! never reaches this process.
 
-use crate::approval::obtain;
+use crate::approval::{obtain, status_exit};
 use crate::broker;
 use crate::cmd_http::is_session_id;
 use crate::cmd_session::parse_ttl;
-use crate::exit::{die, Die, BROKER, ENDED, R, REFUSED, USAGE};
+use crate::exit::{die, Die, BROKER, ENDED, EXPIRED, R, REFUSED, USAGE};
 use crate::pyfmt::{json_dumps, py_str, repr, srv, truthy};
 use crate::util::{check_name, universal_newlines};
 use asb_client::Client;
@@ -34,6 +34,33 @@ fn ws_rc(code: u16, r: &Value) -> (i32, String) {
         Some("session_refused") => (REFUSED, msg),
         _ => (BROKER, msg),
     }
+}
+
+/// A message the broker held (202: its type is not on the credential's allow list): wait for the human's answer like
+/// any request. Ok(send result), or Err((exit code, message)).
+fn ws_wait_held(client: &Client, r: &Value) -> Result<Result<Value, (i32, String)>, Die> {
+    eprintln!(
+        "asb: message type {} is not on this credential's allow list; waiting for the human to approve it...",
+        srv(&py_str(r.get("type").unwrap_or(&Value::Null)), 160)
+    );
+    let expires = r["expires_in"].as_f64().unwrap_or(0.0).max(0.0);
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(expires + 15.0);
+    let id = py_str(&r["id"]);
+    while Instant::now() < deadline {
+        let (_, r2) = broker::call(client, &format!("/v1/requests/{id}?wait=25"), None, 40)?;
+        let st = r2.get("status").map(py_str).unwrap_or_default();
+        if st == "approved" {
+            return Ok(Ok(r2));
+        }
+        if matches!(st.as_str(), "denied" | "expired" | "failed" | "released") {
+            let err = match r2.get("error") {
+                Some(e) if truthy(e) => format!(": {}", srv(&py_str(e), 160)),
+                _ => String::new(),
+            };
+            return Ok(Err((status_exit(&st), format!("message {st}{err}"))));
+        }
+    }
+    Ok(Err((EXPIRED, "timed out waiting for approval".to_string())))
 }
 
 fn ws_post(client: &Client, path: &str, body: &Value, timeout_s: u64) -> Result<Value, Die> {
@@ -198,12 +225,18 @@ pub fn run(argv: &[String]) -> R {
                 return Err(die("a frame is limited to 4 MB", USAGE));
             }
             let client = broker::client()?;
-            let r = ws_post(
+            let (code, mut r) = broker::call(
                 &client,
                 "/v1/ws/send",
-                &json!({"session": sid, "text": text}),
+                Some(&json!({"session": sid, "text": text})),
                 40,
             )?;
+            if code == 202 {
+                r = ws_wait_held(&client, &r)?.map_err(|(rc, msg)| die(msg, rc))?;
+            } else if code != 200 {
+                let (rc, msg) = ws_rc(code, &r);
+                return Err(die(msg, rc));
+            }
             eprintln!(
                 "sent ({} frames left, {}s left)",
                 py_str(&r["frames_left"]),
@@ -422,6 +455,25 @@ fn writer(client: &Client, st: &Shared, sid: &str) {
                     st.rc.store(rc, Ordering::SeqCst);
                     st.stop.store(true, Ordering::SeqCst);
                     return;
+                }
+                Ok((202, r)) => {
+                    // held for the human: this line waits, the reader keeps reading
+                    st.touch();
+                    let waited = ws_wait_held(client, &r);
+                    st.touch();
+                    let failed = match waited {
+                        Ok(Ok(_)) => None,
+                        Ok(Err((rc, msg))) => Some((rc, Some(msg))),
+                        Err(Die(rc)) => Some((rc, None)),
+                    };
+                    if let Some((rc, msg)) = failed {
+                        st.rc.store(rc, Ordering::SeqCst);
+                        if msg.is_some() {
+                            *st.msg.lock().unwrap() = msg;
+                        }
+                        st.stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
                 }
                 Ok((code, r)) => {
                     st.touch();

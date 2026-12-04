@@ -12,8 +12,10 @@ Invariants (tests/test_ws_sessions.py):
     timed grants, SSH rules, `auto_approve_max`), decided by a human on the approval site, a notification button or
     the approver app (only the approval site can shorten the limits), unless a `ws_session` rule bounds the whole
     manifest; an Always on the card stores one bounded by that card (sessions.SessionsMixin._session_always_create);
-  * what the agent sends once approved is NOT filtered (no message allowlist): the session is the unit of
-    approval. It is bounded instead: a fixed TTL (never extended), frame and byte caps in each direction,
+  * what the agent sends once approved is filtered only by the credential's own lists: `deny_send` (never sent, a
+    hard block) and, when set, `allow_send` (sent at once); with an allow list, any other message type is HELD and
+    becomes its own small approval (mode `ws_message`: send it once, always allow that type for the credential, or
+    deny), while the session stays open. Without an allow list the session is the unit of approval. It is bounded: a fixed TTL (never extended), frame and byte caps in each direction,
     a frame size cap, an idle timeout, one connection, a per-client cap, a rate limit, a bounded receive
     queue that PAUSES reading the socket when full (nothing is dropped silently; `truncated` is reported);
   * the secret exists only inside the broker: the handshake template is evaluated here, the credential
@@ -40,10 +42,11 @@ import urllib.parse
 from collections import deque
 import hashlib
 import secrets
-import urllib.parse
 
 from . import clock as clock_mod
+from . import credlinks
 from . import destguard
+from . import execmode
 from . import errclass
 from . import httpcheck
 from . import masking
@@ -98,6 +101,9 @@ PRESETS = {
 }
 
 REASON = "a WebSocket session always needs a human to approve it; always high"
+HELD_REASON = "a message type that is not on this credential's WebSocket allow list; only a human can send it"
+MAX_PREVIEW = 400               # characters of a held message shown on its card (masked, scrubbed, one line)
+HOLD_MIN_S = 15                 # a session with less time left than this cannot ask about a held message
 WARNING = ("The requesting agent asked for this session. If you approve, this client may send ANY text "
            "frames it likes to the server below, authenticated with the stored credential, and read what "
            "comes back, WITHOUT asking you again, until the time runs out or a cap is used. Nothing it "
@@ -249,11 +255,12 @@ def parse_cred_config(raw, var_names):
         "deny_send": ["auth/long_lived_access_token"]   outgoing text frames whose JSON `type` is listed are refused;
             with a list set, frames must be strict JSON (anything else is refused: fail closed). The home-assistant
             preset blocks credential and user-management commands by default; `"deny_send": []` clears that.
-        "allow_send": ["get_states", "get_config"]   the opposite, and stricter: ONLY a strict-JSON object whose `type`
-            is listed may be sent; everything else is refused (fail closed). 1 to 50 exact names, no patterns. It is
-            checked before `deny_send`, which still applies (the preset's default blocks stay in force unless
-            cleared). The broker never inspects an allowed message's other fields, so list only types that change
-            nothing whatever their arguments.
+        "allow_send": ["get_states", "get_config"]   message types sent without asking: a strict-JSON object whose
+            `type` is listed goes at once; one with any other plain `type` is HELD for a human (send once, always allow
+            the type, or deny: mode `ws_message`); anything that is not one such object is refused (fail closed). Up to
+            50 exact names, no patterns; an empty list holds every message. `deny_send` still applies and wins (the
+            preset's default blocks stay in force unless cleared). The broker never inspects an allowed message's other
+            fields, so list only types that change nothing whatever their arguments.
     The broker owns Host, Upgrade, Connection and every Sec-WebSocket-Key/Version/Extensions header: they are
     never settable. `{{VAR}}` is the credential's only variable (with several, name one: `{{MY_TOKEN}}`)."""
     if not isinstance(raw, dict):
@@ -265,10 +272,10 @@ def parse_cred_config(raw, var_names):
                              "headers, deny_send, allow_send)")
     names = set(var_names)
     out = {"steps": None, "origin": None, "subprotocols": [], "query": {}, "headers": {}, "deny_send": []}
-    if "allow_send" in raw:             # absent means no allow list; present means only these (never empty)
+    if "allow_send" in raw:             # absent: no allow list; present: these go without asking, others wait (may be empty)
         al = raw["allow_send"]
-        if not sessionrules.ws_types_ok(al):
-            raise ValueError("ws.allow_send is a list of 1 to 50 message type names (plain printable ASCII)")
+        if not sessionrules.ws_types_ok(al, empty_ok=True):
+            raise ValueError("ws.allow_send is a list of up to 50 message type names (plain printable ASCII)")
         out["allow_send"] = list(dict.fromkeys(al))
     if "deny_send" in raw:
         ds = raw["deny_send"]
@@ -519,19 +526,38 @@ def deny_verdict(text, deny):
     return None
 
 
-def allow_verdict(text, allow):
-    """None when an outgoing frame may go under an allow list; else the refusal class. FAIL CLOSED, stricter than the
-    deny list: the frame must parse as strict JSON (`_strict_json`) and be ONE object (never an array, a batch some
-    servers would run item by item) whose `type` is text and exactly one of the listed names (case-sensitive, no
-    patterns). Anything else, including an object with no `type`, is refused. The other fields of an allowed message
-    are not inspected: allow only message types that cannot change anything whatever their arguments."""
+def send_verdict(text, allow):
+    """(verdict, type) for an outgoing frame on a credential whose allow list is `allow` (None: no list).
+        "ok"       send it (no list, or its type is on the list)
+        "held"     its type is not on the list: a human decides (send once, always allow the type, or deny)
+        "not_json" / "untyped"   refused outright (fail closed)
+    With a list, the frame must parse as strict JSON (`_strict_json`) and be ONE object (never an array, a batch some
+    servers would run item by item) whose `type` is a plain name (printable ASCII, as an allow list holds them). The
+    list is compared exactly (case-sensitive, no patterns). The other fields of an allowed message are not inspected:
+    allow only message types that cannot change anything whatever their arguments. `deny_send` is checked separately
+    and is never overridden by a hold or an allow list."""
+    if allow is None:
+        return "ok", None
     parsed = _strict_json(text)
     if parsed is None:
-        return "not_json"
+        return "not_json", None
     obj = parsed[0]
-    if not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or obj["type"] not in allow:
-        return "not_allowed"
-    return None
+    t = obj.get("type") if isinstance(obj, dict) else None
+    if not isinstance(t, str) or not sessionrules._WS_TYPE.fullmatch(t):
+        return "untyped", None
+    return ("ok" if t in allow else "held"), t
+
+
+_PREVIEW_BAD = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+")
+
+
+def preview(mask, text):
+    """What a held message's card shows: the frame masked of the credential (`mask`, the session's masker), with
+    obvious secrets replaced (execmode.scrub: tokens, passwords, long opaque strings), control and direction-changing
+    characters turned into spaces, cut to MAX_PREVIEW characters. Display only: the frame that is sent is the one the
+    agent sent, unchanged."""
+    t = _PREVIEW_BAD.sub(" ", execmode.scrub(mask(text)))
+    return t if len(t) <= MAX_PREVIEW else t[:MAX_PREVIEW - 1] + "\u2026"
 
 
 def allowed_types(wsc):
@@ -546,8 +572,12 @@ def _allowed_line(sp):
     al = sp.get("allow_send")
     if al is None:
         return "Message types the agent may send: any not blocked below<br>"
-    return ("Message types the agent may send (only these, set by the operator): "
-            + ", ".join(f"<code>{html.escape(t)}</code>" for t in al) + "<br>")
+    if not al:
+        return ("Message types sent without asking: none (an empty allow list, set by the operator). Every message "
+                "waits for your approval<br>")
+    return ("Message types sent without asking (the allow list, set by the operator): "
+            + ", ".join(f"<code>{html.escape(t)}</code>" for t in al)
+            + ". Any other type waits for your approval, one message at a time<br>")
 
 
 def target_audit(sp):
@@ -569,15 +599,14 @@ class WsSession(S.Session):
 
     kind = "ws"
 
-    def __init__(self, sid, pid, client, cred, hp, ttl_s, caps, opened, approver, clock, conn, values, deny_send=(),
-                 allow_send=None):
+    def __init__(self, sid, pid, client, cred, hp, ttl_s, caps, opened, approver, clock, conn, values, deny_send=()):
         super().__init__(sid, pid, client, cred, [hp], [], ttl_s, caps["max_frames"], opened, "", approver, clock)
         self.clock, self.caps, self.conn = clock, caps, conn
         self.masker = masking.get_masker(values)
         self.hold = ""                  # raw text held back: a possible start of a secret that continues in the next message
         self.guard = masking.FrameGuard(self.masker)    # the cross-frame rule: one rolling byte buffer, text and binary
         self.deny_send = frozenset(deny_send)
-        self.allow_send = None if allow_send is None else frozenset(allow_send)    # None: no allow list
+        self.held = None                # the ws_message request of a message waiting for a human (one at a time)
         self.on_withheld = None         # called with the byte count of each binary frame withheld (the broker audits it)
         self.recv_inflight = 0
         self.cond = threading.Condition(self.lock)
@@ -837,8 +866,10 @@ class WsSession(S.Session):
             fs, ms = self.conn.frame_started, self.conn.msg_started
             if any(x is not None and now - x >= FRAME_DEADLINE_S for x in (fs, ms)):
                 return "ws_error"
-            if now - self.last_activity >= self.caps["idle_s"]:
-                return "idle"
+            held = self.held
+            if now - self.last_activity >= self.caps["idle_s"] and not (
+                    held is not None and held.status in ("pending", "deciding")):
+                return "idle"           # a message waiting for the human keeps the session open (the TTL still ends it)
         return None
 
     def drop(self, reason="expired"):
@@ -888,6 +919,51 @@ def actions_html(broker, req):
         "<p class=scope><small class=muted>Needs you unless a session rule covers it: no timed grant or "
         "single-call Always does. A notification or app Approve opens it with the limits above. Revoke it any time "
         "on the Clients tab.</small></p>")
+
+
+def held_what(sp, name):
+    """A held message's one-line text, as notifications and the approver app show it: the credential, server and
+    message type (validated plain names), never the message itself."""
+    return f"WebSocket message type {sp['type']} on {name} ({sp['host']}), not on the credential's allow list"
+
+
+def held_describe_html(req):
+    """(what_html, note_html) for a held message's card: the type, the server, the session and a masked, scrubbed
+    preview of the frame (escaped; it is agent text)."""
+    sp, e = req.spec, html.escape
+    allowed = (", ".join(f"<code>{e(t)}</code>" for t in sp["allowed"]) or "none")
+    what = (f"<b>WebSocket message</b> waiting on a session with credential <b>{e(req.names[0])}</b><br>"
+            f"Server: {e(sp['host'])} (session {e(sp['session'])})<br>"
+            f"Message type: <code>{e(sp['type'])}</code> ({sp['bytes']} bytes)<br>"
+            f"Message, as the agent wrote it (the credential masked, obvious secrets removed, shortened):"
+            f"<pre class=scripttext tabindex=0>{e(sp['preview'])}</pre>"
+            f"Sent without asking on this credential: {allowed}")
+    note = ("The agent's session stays open while you decide. Send once sends exactly this message, once. Always "
+            "also adds this message type to the credential's allow list, so later messages of this type, with any "
+            "content, are sent without asking (remove it on the credential's Policies page). The broker reads only "
+            "the type: allow only types that cannot change anything whatever their other fields.")
+    return what, note
+
+
+def held_actions_html(broker, req):
+    """Send once, Always (add the type to the allow list, then send) or Deny."""
+    e = html.escape
+    row = ("<div class=decide-row><button class='btn approve' name=decision value=approve>Send once</button>"
+           "<button class='btn deny' name=decision value=deny>Deny</button></div>")
+    ok, why = broker.ws_allow_type_eligibility(req)
+    if not ok:
+        return row + f"<p class=scope><small class=muted>Always not offered: {e(why)}.</small></p>"
+    t, name = e(req.spec["type"]), e(req.names[0])
+    where = credlinks.link(req.names[0], tab="policies", text="the credential's Policies page")
+    tip = (f"Send this message, and send every later {t} message on {name} without asking. Remove it on the "
+           "credential's Policies page.")
+    return (row + "<div class=auto><div class=chips>"
+            f"<details class=alw><summary class='chip always' data-tip='{tip}' aria-label='Always: {tip}'>Always"
+            f"</summary><div class=confirm><span>Send this message, and add <code>{t}</code> to the allow list of "
+            f"<b>{name}</b>, so every later <code>{t}</code> message, from any client and with any content, is sent "
+            f"without asking? Remove it on {where}.</span>"
+            "<button class='btn sm approve' name=decision value=approve_always>Confirm</button>"
+            "<span class=muted>Click Always again to cancel.</span></div></details></div></div>")
 
 
 # ---------------------------------------------------------------- broker mixin
@@ -1034,7 +1110,7 @@ class WsMixin:
                 sid = secrets.token_urlsafe(24)
             s = WsSession(sid, sid[:8], req.client, name, hostport(host, port), ttl, caps, now, who.get("approver"),
                           lambda: self.sessions_clock(), conn,
-                          self.secret_values([name], env), wsc["deny_send"], wsc.get("allow_send"))
+                          self.secret_values([name], env), wsc["deny_send"])
             s.sig = sp.get("sig")
             s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
                                                     bytes=n)       # a count, never the frame
@@ -1053,9 +1129,14 @@ class WsMixin:
     @staticmethod
     def _ws_sig(sc):
         """A fingerprint of everything about a credential that shapes a WebSocket session (its variables, TLS policy and ws
-        setting; never a value). A session is bound to the one it was approved with."""
-        blob = json.dumps({"vars": sc.get("vars"), "tls": sc.get("_tls"), "ws": sc.get("_ws")}, sort_keys=True,
-                          default=list)
+        setting; never a value). A session is bound to the one it was approved with. The allow list's ENTRIES are left
+        out on purpose: they are read live on every send, so a type a human allows (on a held message's card or the
+        Policies page) works in the open session, and one removed is held again at once. Whether there IS an allow list
+        is bound: adding or removing the whole list ends open sessions."""
+        ws = dict(sc.get("_ws") or {})
+        ws["allow_send"] = ws.get("allow_send") is not None
+        blob = json.dumps({"vars": sc.get("vars"), "tls": sc.get("_tls"), "ws": ws if sc.get("_ws") is not None else None},
+                          sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()
 
     def _ws_scope_problem(self, name, host, port, cid, sig, target=None):
@@ -1120,7 +1201,12 @@ class WsMixin:
                 if not s.dead:
                     self._sess_end_locked(s, r, self.sessions_clock())
 
-    def ws_send(self, sid, text, client):
+    def ws_send(self, sid, text, client, peer=None):
+        """Send one text frame, or hold it for a human. Returns the send result, or (a held message) {"status":
+        "pending", "id", "type", "expires_in"}, which the API answers with 202 and the agent then waits on like any
+        request. Order: the deny list is a hard block (never held, never overridable); then, with an allow list, a
+        listed type is sent and any other is held; a frame that is not one strict-JSON object with a plain `type` is
+        refused outright on a credential with a list."""
         if not self.ws_cfg["enabled"]:
             raise PermissionError("websocket sessions are disabled")
         s = self._ws_get(sid, client)
@@ -1130,18 +1216,23 @@ class WsMixin:
         if len(data) > s.caps["max_frame"]:
             self._refuse(client, s, "frame_size", f"a frame is limited to {s.caps['max_frame'] // 1024} KB",
                          _event="ws_session_refused")
-        if s.allow_send is not None:
-            why = allow_verdict(text, s.allow_send)
-            if why:
-                self._refuse(client, s, why, "that message type is not allowed for this credential"
-                             if why == "not_allowed" else "this credential accepts only JSON frames",
-                             _event="ws_session_refused")
+        allow = ((self.cfg["secrets"].get(s.cred) or {}).get("_ws") or {}).get("allow_send")   # live: see _ws_sig
+        verdict, mtype = send_verdict(text, allow)
+        if verdict in ("not_json", "untyped"):
+            self._refuse(client, s, verdict, "this credential accepts one JSON object with a plain `type` per frame",
+                         _event="ws_session_refused")
         if s.deny_send:
             why = deny_verdict(text, s.deny_send)
             if why:
                 self._refuse(client, s, why, "that message is blocked for this credential"
                              if why == "denied_type" else "this credential accepts only JSON frames",
                              _event="ws_session_refused")
+        if verdict == "held":
+            return self._ws_hold(s, text, data, mtype, allow, client, peer)
+        return self._ws_write(s, data, client)
+
+    def _ws_write(self, s, data, client):
+        """Write one frame the agent may send now (checked by the caller) and charge it to the session's caps."""
         with s.lock:
             if s.dead:
                 raise S.SessionError(*S.ENDED[s.end_reason if s.end_reason in S.ENDED else "unknown"])
@@ -1172,6 +1263,140 @@ class WsMixin:
                 raise S.SessionError(*S.ENDED[s.end_reason if s.end_reason in S.ENDED else "unknown"])
             left_f, left_s = s.max_calls - s.frames_out, max(0, int(s.expires - self.sessions_clock()))
         return {"sent": True, "frames_left": left_f, "expires_in": left_s}
+
+    # -- a message whose type is not on the allow list: held for a human ------------------------------
+    def _ws_hold(self, s, text, data, mtype, allow, client, peer):
+        """Make the held message its own request (mode `ws_message`, one per session at a time) and ask the human.
+        The frame stays in memory on the request only (never in the spec, the audit log or a notification); the card
+        shows the type and a masked, scrubbed preview. The session stays open while it waits (the idle timer is
+        paused; its fixed deadline is not)."""
+        now = self.sessions_clock()
+        with s.lock:
+            busy = s.held is not None and s.held.status in ("pending", "deciding")
+            left = s.expires - now
+        if busy:
+            self._refuse(client, s, "held_waiting", "a message on this session is already waiting for the human; "
+                         "wait for its answer first", http=409, _event="ws_session_refused")
+        ttl = min(float(self.cfg.get("ttl_seconds", 120)), left - 2)
+        if ttl < HOLD_MIN_S:
+            self._refuse(client, s, "held_too_late", "this message type needs the human's approval, but the session "
+                         "ends too soon to ask; open a new session", _event="ws_session_refused")
+        spec = {"kind": "ws_message", "session": s.pid, "host": s.hosts[0], "type": mtype, "bytes": len(data),
+                "preview": preview(s._mask_one, text), "allowed": sorted(allow or ()),
+                "sha256": hashlib.sha256(data).hexdigest()}
+        req = self._enqueue_request("ws_message", [s.cred], spec, f"WebSocket session {s.pid}", ttl, peer, client)
+        req.ws_frame, req.ws_session = text, s
+        with s.lock:
+            s.held = req
+            s.last_activity = now
+        self.audit("requested", req)
+        req.risk = {"level": "medium", "model": None, "reasons": [HELD_REASON]}
+        self.audit("assessed", req, model=None, reasons=req.risk["reasons"], summary_source=None, summary_reason=None)
+        try:
+            self._push(req)
+        except Exception:  # noqa: BLE001 -- the card is on the page whatever the transport does
+            self._finish(req, "failed", error="could not notify")
+        return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
+
+    def _ws_message_send(self, req, who):
+        """The human approved a held message: send exactly the frame the agent sent, on the session it came from, if
+        that session is still open and still allowed (its scope and caps are checked again now). Returns the
+        result handed to the agent once; raises SessionError (its fixed text becomes the request's error)."""
+        s, text = getattr(req, "ws_session", None), getattr(req, "ws_frame", None)
+        req.ws_frame = None                         # sent at most once, whatever happens next
+        if s is None or text is None:
+            raise S.SessionError(*S.ENDED["unknown"])
+        with s.lock:
+            dead = s.dead
+        if dead or not self._ws_scope_ok(s):        # (the deny list is part of that binding: a change ends the session)
+            raise S.SessionError(*S.ENDED["revoked"])
+        out = self._ws_write(s, text.encode("utf-8"), req.client)
+        return {**out, "type": req.spec["type"]}
+
+    def ws_allow_type_eligibility(self, req):
+        """(ok, reason) for "always allow this message type" on a held message's card."""
+        if req.mode != "ws_message":
+            return False, "not a held WebSocket message"
+        sc = self.cfg["secrets"].get(req.names[0]) or {}
+        al = (sc.get("_ws") or {}).get("allow_send")
+        if al is None:
+            return False, "this credential no longer has an allow list"
+        if len(al) >= sessionrules.MAX_WS_TYPES:
+            return False, f"the allow list already has {sessionrules.MAX_WS_TYPES} types"
+        if "set_meta" not in self.backend.capabilities:
+            return False, "the vault backend cannot record it"
+        return True, ""
+
+    def _ws_allow_type_always(self, req, actor, channel, who):
+        """Add the held message's type to the credential's stored allow list (vault metadata `ws.allow_send`), so the
+        next message of that type is sent without asking. Never raises; sets req.always. The message itself is sent
+        whatever happens here."""
+        ok, why = self.ws_allow_type_eligibility(req)
+        if not ok:
+            req.always = f"not applied: {why}"
+            self.audit("policy_change_refused", req, reason=why, **who)
+            return
+        res = self.ws_allow_change(req.names[0], "add", [req.spec["type"]], actor, confirm=True,
+                                   peer=who.get("approver_peer"), client_ip=who.get("approver_ip"), channel=channel,
+                                   request=req.id)
+        req.always = ("applied" if res["status"] == "saved" else "exists" if res["status"] == "unchanged"
+                      else f"not applied: {res['message'] or 'refused'}")
+
+    def ws_allow_change(self, name, op, types, user, confirm=False, peer=None, client_ip=None, channel="policies",
+                        request=None):
+        """Change a credential's stored WebSocket allow list (vault metadata `ws.allow_send`) through the Credentials
+        editor's save (Broker.set_credential_meta: the catalog's own validator, the vault-first write and the
+        credential_changed event). `op`:
+            add     add `types` (a list that exists already)        widens: needs `confirm`
+            remove  remove `types` (an empty list stays a list: every message then waits for a human)
+            start   create an empty list (no type is sent without asking): narrows
+            clear   remove the list (every type not denied is sent without asking): widens, needs `confirm`
+        Returns set_credential_meta's result ({"status", "message", ...}); audits ws_allow_changed on a save."""
+        sc = self.cfg["secrets"].get(name)
+        if sc is None or sc.get("_ws") is None or op not in ("add", "remove", "start", "clear"):
+            return {"status": "refused", "message": "This credential has no WebSocket setup", "reason": "invalid",
+                    "widen": []}
+        types = list(dict.fromkeys(types or []))
+        if op in ("add", "remove") and (not types or not sessionrules.ws_types_ok(types)):
+            return {"status": "refused", "message": "Message types are plain printable names (up to 128 characters)",
+                    "reason": "invalid", "widen": []}
+        try:
+            current = self.credential_stored_meta(name)
+        except Exception:  # noqa: BLE001 -- a vault read failure is a fixed answer
+            return {"status": "failed", "message": "Could not read the vault", "reason": "vault_read", "widen": []}
+        from . import crededitor as ce
+        meta = json.loads(json.dumps(current))
+        ws = meta.get("ws")
+        if isinstance(ws, str):
+            ws = {"handshake": ws}
+        if not isinstance(ws, dict):
+            return {"status": "refused", "message": "This credential has no WebSocket setup", "reason": "invalid",
+                    "widen": []}
+        al = ws.get("allow_send")
+        if op == "start":
+            if al is not None:
+                return {"status": "unchanged", "message": "", "reason": "", "widen": []}
+            ws["allow_send"] = []
+        elif op == "clear":
+            if al is None:
+                return {"status": "unchanged", "message": "", "reason": "", "widen": []}
+            ws.pop("allow_send")
+        else:
+            if al is None:
+                return {"status": "refused", "message": "This credential has no allow list", "reason": "invalid",
+                        "widen": []}
+            new = (list(dict.fromkeys(list(al) + types)) if op == "add" else [t for t in al if t not in types])
+            if new == list(al):
+                return {"status": "unchanged", "message": "", "reason": "", "widen": []}
+            ws["allow_send"] = new
+        meta["ws"] = ws
+        res = self.set_credential_meta(name, meta, ce.digest(current), user, confirm_widen=confirm, peer=peer,
+                                       client_ip=client_ip)
+        if res["status"] == "saved":
+            self.log("ws_allow_changed", secret=name, op=op, types=types if op in ("add", "remove") else [],
+                     user=user, peer=peer, client_ip=client_ip, channel=channel, request=request,
+                     allowed_n=None if op == "clear" else len(ws["allow_send"]))
+        return res
 
     def ws_recv(self, sid, client, wait=0.0, max_n=RECV_MAX_FRAMES):
         if not self.ws_cfg["enabled"]:

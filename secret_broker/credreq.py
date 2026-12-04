@@ -112,8 +112,9 @@ def ws_html(ws):
     from . import crededitor        # here, not at the top: crededitor -> wssessions -> sessions -> credreq
     blocked, allowed = crededitor.ws_blocked(ws), crededitor.ws_allowed(ws)
     if allowed is not None:
-        body += (f"<div>Only these message types may be sent ({len(allowed)}): "
-                 + " ".join(f"<code>{_esc(a)}</code>" for a in allowed) + "</div>")
+        body += (f"<div>Message types sent without asking ({len(allowed)}): "
+                 + (" ".join(f"<code>{_esc(a)}</code>" for a in allowed) or "none")
+                 + ". Any other type waits for your approval.</div>")
     if blocked:
         body += (f"<div>Blocked message types ({len(blocked)}): "
                  + " ".join(f"<code>{_esc(b)}</code>" for b in blocked) + "</div>")
