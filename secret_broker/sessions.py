@@ -1006,9 +1006,30 @@ def describe_html(req):
     return what, WARNING
 
 
+def always_html(broker, req):
+    """The Always chip of a session card (HTTP or WebSocket) with the exact scope of the rule it stores, or a line
+    saying why it is not offered. Its confirm button sits in the card's form, so shortened limits apply."""
+    e = html.escape
+    ok, why = broker.session_always_eligibility(req)
+    if not ok:
+        return f"<p class=scope><small class=muted>Always not offered: {e(why)}.</small></p>"
+    who = e(req.client["name"])
+    scope = e(broker.session_always_scope(req))
+    where = credlinks.link(req.names[0], tab="policies", text="the credential's Policies page")
+    tip = (f"Approve this session, and open later {scope} for {who} without asking, up to the limits above. "
+           "Revoke it on the credential's Policies page.")
+    return ("<div class=auto><div class=chips>"
+            f"<details class=alw><summary class='chip always' data-tip='{tip}' aria-label='Always: {tip}'>Always"
+            f"</summary><div class=confirm><span>Approve this session, and open later <b>{scope}</b> for "
+            f"<b>{who}</b> without asking, up to the limits above? A session asking for more asks again. "
+            f"Revoke it on {where}.</span>"
+            "<button class='btn sm approve' name=decision value=approve_always>Confirm</button>"
+            "<span class=muted>Click Always again to cancel.</span></div></details></div></div>")
+
+
 def actions_html(broker, req):
-    """The decision controls: shorten the limits if you want, then Approve or Deny. No Always, no
-    timed grant. A notification or app Approve opens the session with the requested limits."""
+    """The decision controls: shorten the limits if you want, then Approve, Always (a session rule bounded by this
+    card) or Deny. A notification or app Approve opens the session with the requested limits."""
     sp = req.spec
     return (
         "<div class=sesbox><small class=muted>You may shorten these; you cannot lengthen them.</small><br>"
@@ -1018,9 +1039,10 @@ def actions_html(broker, req):
         f"max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>"
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
-        "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
-        "Clients tab.</small></p>")
+        + always_html(broker, req) +
+        "<p class=scope><small class=muted>Needs you unless a session rule covers it: no timed grant or "
+        "single-call Always does. A notification or app Approve opens it with the limits above. Revoke it any time "
+        "on the Clients tab.</small></p>")
 
 
 def sessions_section(broker, csrf, now=None):
@@ -1333,6 +1355,15 @@ class SessionsMixin:
             return False, "a rule cannot describe this session exactly (its path or hosts are not plain)"
         return True, ""
 
+    def session_always_scope(self, req):
+        """What the rule an Always on this card stores lets later sessions open, as plain text (validated fields)."""
+        f = self.session_always_fields(req, (1, 1))
+        if f["mode"] == "ws_session":
+            path = (" (any path)" if f["path_prefix"] == "/" else f"{f['path_prefix']} and any path below it")
+            q = ", with any query string" if f["allow_query"] else ", without a query string"
+            return f"WebSocket sessions on {f['scheme']}://{f['host']}:{f['port']}{path}{q}"
+        return f"HTTP sessions on {', '.join(host_label(h) for h in f['hosts'])} ({', '.join(f['methods'])})"
+
     def _session_always_name(self, req, existing):
         base = (f"Always: {req.names[0]} "
                 + ("WebSocket session" if req.spec.get("kind") == "ws" else "session"))
@@ -1360,7 +1391,7 @@ class SessionsMixin:
         probe = {**req.spec, "ttl_s": final[0], "max_calls": final[1]}
         rule = autorules.find(self.auto_rules + list(stored), mode, req.names, probe, req.client)
         if rule is not None and sessionrules.within(rule, mode, probe) == final:
-            req.always = "exists"
+            req.always, req.session_rule_name = "exists", rule["name"]
             return
         rname = self._session_always_name(req, stored)
         if rname is None:
@@ -1370,6 +1401,8 @@ class SessionsMixin:
         res = self.add_auto_rule(name, fields, "never", True, actor, peer=who.get("approver_peer"),
                                  client_ip=who.get("approver_ip"), channel=channel)
         req.always = "applied" if res["status"] == "created" else f"not applied: {res['message'] or 'refused'}"
+        if res["status"] == "created":
+            req.session_rule_name = rname
 
     def _session_open(self, req, who):
         """The human approved: create the session. Returns the result handed to the agent once."""

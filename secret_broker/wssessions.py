@@ -826,9 +826,10 @@ def actions_html(broker, req):
         f"max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>"
         "<div class=decide-row><button class='btn approve' name=decision value=approve>Approve session</button>"
         "<button class='btn deny' name=decision value=deny>Deny</button></div>"
-        "<p class=scope><small class=muted>Always needs you: no standing approval, grant or Always "
-        "covers a session. A notification or app Approve opens it with the limits above. Revoke it any time on the "
-        "Clients tab.</small></p>")
+        + S.always_html(broker, req) +
+        "<p class=scope><small class=muted>Needs you unless a session rule covers it: no timed grant or "
+        "single-call Always does. A notification or app Approve opens it with the limits above. Revoke it any time "
+        "on the Clients tab.</small></p>")
 
 
 # ---------------------------------------------------------------- broker mixin

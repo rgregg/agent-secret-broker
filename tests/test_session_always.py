@@ -152,6 +152,40 @@ class HttpAlways(AlwaysMixin, SBase):
         self.assertEqual(ev["rule_client"], self.box["id"])
         self.assertNotIn("purpose", json.dumps(ev).lower())
 
+    # -- the approval page (Task 2) ----------------------------------------------------------------
+    def test_card_offers_always_with_its_scope(self):
+        self.asked()
+        _, page, _ = self.get("/")
+        self.assertIn("name=decision value=approve_always", page)
+        self.assertIn("Always", page)
+        self.assertIn(f"HTTP sessions on {self.hp()}", page)
+        self.assertIn("GET, HEAD", page)
+
+    def test_card_says_why_when_not_offered(self):
+        self.asked()
+        with mock.patch.object(type(self.broker), "client_never_auto", lambda s, c: True):
+            _, page, _ = self.get("/")
+        self.assertIn("Always not offered: this client is set to never auto-approve", page)
+        self.assertNotIn("value=approve_always", page)
+
+    def test_dashboard_post_with_shortened_minutes_stores_them(self):
+        r, req = self.asked()
+        status, _, hdr = self.post("/decide", {"id": r["id"], "decision": "approve_always", "session_ttl_min": "5"})
+        self.assertEqual(status, 303)
+        self.assertIn("note=always", str(hdr))
+        req.done.wait(10)
+        [rule] = self.stored("unifi")
+        self.assertEqual((rule["max_ttl_s"], rule["max_calls"]), (300, 40))
+
+    def test_link_page_says_the_rule_was_saved(self):
+        r, req = self.asked()
+        status, text, _ = self.post(f"/a/{req.nonce}", {"decision": "approve_always"}, csrf=False)
+        self.assertEqual(status, 200)
+        self.assertIn("Session approved", text)
+        self.assertIn("Always: unifi session", text)
+        self.assertIn("Policies", text)
+        self.assertEqual(len(self.stored("unifi")), 1)
+
 
 class WsAlways(AlwaysMixin, WsBase):
     def setUp(self):
@@ -184,6 +218,13 @@ class WsAlways(AlwaysMixin, WsBase):
         ok, why = self.broker.session_always_eligibility(req)
         self.assertFalse(ok)
         self.assertTrue(why)
+
+    def test_ws_card_shows_the_prefix_and_query_scope(self):
+        self.wask(self.key, url=self.wurl("/api/websocket?x=1"))
+        _, page, _ = self.get("/")
+        self.assertIn("name=decision value=approve_always", page)
+        self.assertIn(f"ws://127.0.0.1:{self.stub.port}/api/websocket and any path below it", page)
+        self.assertIn("any query string", page)
 
 
 if __name__ == "__main__":
