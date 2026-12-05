@@ -143,6 +143,24 @@ Proposing risk guidance (you cannot set it; the human decides)
   Never ask for broader trust than the credential's real use justifies, and do not
   retry a denial.
 
+Proposing auto-approve rules (you cannot add them; the human decides)
+  When the same safe call keeps asking the human, propose a rule instead of asking every time:
+    asb rules propose --file rules.json    {"rules": [...], "exec_readonly": [...], "guidance": [...]}
+    asb rules status ID                    applied / denied / failed entries
+  A rule is the broker's `auto_approve` shape for one credential ("secret"): http (host, methods,
+  path_prefix), env (argv), exec (an SSH key: host, account, argv), http_session or ws_session.
+  exec_readonly entries are "program [sub [sub]] [-flags...]" commands to rate low on every host;
+  interpreters, shells, wrappers (sudo, env, xargs, timeout...), container exec, programs that change
+  things, multi-verb tools not ending in a read verb (list, status, show, get) and programs the broker
+  does not know to be read-only are refused. An exec rule matches any command that STARTS with its
+  words, so one that starts with a runner, or with docker, qm or ip and no known-safe subcommand, is refused.
+  Each entry may carry "note" (shown to the human, labelled as yours) and "expiry" ("30", "90" or
+  "never" days). The human sees every rule's full scope and the broker's own risk notes, ticks
+  entries (or all), and may shorten the expiry. Applied rules are stored on the credential and work
+  at once; they never match the legacy shared key. Exit 0 if at least one entry was applied, 4
+  denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
+  exact argv), never a write you have not been asked to automate, and do not retry a denial.
+
 Asking the human for a credential you do not have (you never see the value)
   asb request-credential myapi --kind token --for "read the Example API for the report" \
       --host api.example.com

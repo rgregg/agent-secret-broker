@@ -19,7 +19,7 @@ from secret_broker.broker import CHANNELS  # noqa: E402
 from secret_broker.notify import FakeNotifier  # noqa: E402
 
 ISSUER = "https://idp.example/application/o/asb-app/"
-BROWSER_ONLY = ("guidance", "credential", "plan", "sudo")
+BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo")
 
 
 def fake_fetch(url):
@@ -219,7 +219,7 @@ class Views(Base):
 
     def browser_only(self, req, mode):
         req.mode = mode
-        req.spec = {"guidance": {}, "credential": {}, "plan": {"rules": [{}]},
+        req.spec = {"guidance": {}, "rules": {"entries": [], "note": ""}, "credential": {}, "plan": {"rules": [{}]},
                     "session": {"hosts": ["h.example"], "methods": ["GET"], "ttl_s": 600, "max_calls": 5},
                     "sudo": {"argv": ["ls", "/root"], "user": "root"}}[mode]
 

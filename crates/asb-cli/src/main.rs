@@ -18,6 +18,7 @@ mod cmd_fingerprint;
 mod cmd_guidance;
 mod cmd_http;
 mod cmd_plan;
+mod cmd_rules;
 mod cmd_session;
 mod cmd_ssh_agent;
 mod cmd_store;

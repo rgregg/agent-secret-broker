@@ -1,0 +1,22 @@
+usage: asb rules propose --file FILE|-
+       asb rules status ID
+
+Propose policy for the human to review: auto-approve rules, exec.readonly entries and risk
+guidance. You can never add them yourself. FILE (- reads stdin) is one JSON object:
+  {"rules": [{"name": "ha states", "mode": "http", "secret": "ha", "host": "ha.example.com",
+              "methods": ["GET", "HEAD"], "path_prefix": "/api/states", "note": "why", "expiry": "90"}],
+   "exec_readonly": ["qm list", {"entry": "pct status --verbose", "note": "why"}],
+   "guidance": [{"name": "ha", "text": "..."}],
+   "note": "what this proposal is for"}
+Rules use the broker's auto_approve fields with one "secret" each (modes http, env, exec,
+http_session, ws_session; ssh_sign rules stay in the configuration). exec_readonly entries and
+exec rules that would let any program follow (bash, python3, env, sudo, docker exec...) or rate a
+program that changes things low are refused. A denied proposal makes you wait 10 minutes before
+the next one. Up to 150 entries; the
+broker checks every rule before the human sees it and refuses the whole proposal naming the
+field. The human sees each entry's full scope and risk notes, ticks the ones to apply (or all),
+and may shorten the expiry. Waits for the decision (about an hour), then prints one
+"applied: ...", "denied: ..." or "failed: ..." line per entry. Exit 0 if at least one entry
+was applied, 4 denied, 5 expired, 3 broker problem, 2 usage. `status ID` prints the same for
+a proposal you already sent; "pending" while the human has not decided.
+example: asb rules propose --file ./rules.json

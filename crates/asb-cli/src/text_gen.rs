@@ -16,7 +16,7 @@ pub const RELEASE_URL: &str = "https://github.com/rgregg/agent-secret-broker/rel
 pub const UPDATE_STEPS: &str = include_str!("../text/update_steps.txt");
 
 /// The commands that have `asb help COMMAND` text, in the order the Python CLI lists them.
-pub const HELP_TOPICS: &[&str] = &["ws", "plan", "list", "which", "status", "version", "audit", "http", "session", "sudo", "exec", "run", "store", "request-credential", "update", "ssh-agent", "fingerprint", "guidance", "enroll", "agent-setup", "guide"];
+pub const HELP_TOPICS: &[&str] = &["ws", "plan", "list", "which", "status", "version", "audit", "http", "session", "sudo", "exec", "run", "store", "request-credential", "update", "ssh-agent", "fingerprint", "guidance", "rules", "enroll", "agent-setup", "guide"];
 
 /// The text of `asb help COMMAND`.
 pub fn help(topic: &str) -> Option<&'static str> {
@@ -39,6 +39,7 @@ pub fn help(topic: &str) -> Option<&'static str> {
         "ssh-agent" => Some(include_str!("../text/help/ssh-agent.txt")),
         "fingerprint" => Some(include_str!("../text/help/fingerprint.txt")),
         "guidance" => Some(include_str!("../text/help/guidance.txt")),
+        "rules" => Some(include_str!("../text/help/rules.txt")),
         "enroll" => Some(include_str!("../text/help/enroll.txt")),
         "agent-setup" => Some(include_str!("../text/help/agent-setup.txt")),
         "guide" => Some(include_str!("../text/help/guide.txt")),

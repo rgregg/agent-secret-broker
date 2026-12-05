@@ -59,6 +59,7 @@ from . import standing as standing_mod
 from . import guidance as guidance_mod
 from . import guidancesuggest as guidancesuggest_mod
 from . import proposals as proposals_mod
+from . import rulesprop as rulesprop_mod
 from . import credreq as credreq_mod
 from . import sudomode as sudo_mod
 from . import execmode as exec_mod
@@ -215,7 +216,7 @@ class Request:
         # credential presented), unlike `source`, which is the client's own user@host claim.
         self.client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
         self.nonce = secrets.token_urlsafe(24)
-        self.mode = mode          # "env" | "http" | "store" | "ssh_sign" | "guidance" | "credential" | "plan" | "session" | "sudo" | "exec" | "ws_message"
+        self.mode = mode          # "env" | "http" | "store" | "ssh_sign" | "guidance" | "rules" | "credential" | "plan" | "session" | "sudo" | "exec" | "ws_message"
         self.plan_id = None       # mode "plan": the plan this card would start
         self.names = names
         self.aliases_used = {}    # {alias: canonical} when the agent asked by a former name
@@ -347,6 +348,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._by_id = {}
         self._by_nonce = {}
         self._denied_at = {}
+        self._rules_denied_at = {}      # client id -> when its last rule proposal was denied
         if backend_base.CAP_ON_EVENT in backend.capabilities:
             backend.on_event = self.log
         self._auto_max, warn = risk_mod.parse_auto_approve_max(config.get("risk"), "risk")
@@ -385,6 +387,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             os.path.join(os.path.dirname(os.path.abspath(apath)), "auto_rules_state.json") if apath else None,
             self.log, prefix="auto_rules")
         self._init_ui_rules()
+        rpath = os.path.join(os.path.dirname(os.path.abspath(apath)), "exec_readonly.json") if apath else None
+        try:
+            self.readonly_store = rulesprop_mod.ReadonlyStore(rpath)
+        except (OSError, ValueError) as e:       # fail safe: no stored entry rates anything low
+            aside = None
+            try:                                 # keep the bad file as evidence; the next apply starts a new one
+                aside = f"{rpath}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+                os.replace(rpath, aside)
+            except OSError:
+                aside = None
+            self.log("exec_readonly_load_failed", error=type(e).__name__, moved_to=os.path.basename(aside or "") or None)
+            self.readonly_store = rulesprop_mod.ReadonlyStore(None)
+            self.readonly_store.path = rpath
+            self.readonly_store.load_problem = os.path.basename(aside) if aside else "unreadable"
         if not self.dest_guard.allow_loopback:
             for w in self.trust_warnings():
                 self.log("config_warning", warning=w)
@@ -1067,8 +1083,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if sp.get("hosts_after") is not None:
                 rec.update(hosts_added=sp["add_hosts"], hosts_removed=sp["remove_hosts"],
                            hosts=sp["hosts_after"])
-        elif req.mode == "guidance":
-            pass                # names and mode only; the proposal text is never logged
+        elif req.mode in ("guidance", "rules"):
+            pass                # names and mode only; the proposal's content is never logged here
         elif req.mode == "credential":
             sp = req.spec       # kind, suggestions and the purpose's length and hash; never the purpose or a value
             for k, v in (("cred_kind", sp["kind"]), ("cred_mode", sp["cred_mode"]), ("hosts", sp.get("hosts")),
@@ -2098,6 +2114,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise ValueError("scripts are only allowed for env requests")
             if mode == "guidance":
                 self._validate_proposal(names, spec)
+            elif mode == "rules":
+                self._validate_rules_proposal(names, spec)
             elif mode == "store":
                 self._validate_store(names, spec)
                 self._deny_internal(mode, names, spec, source, peer, client)    # defaults are filled in now
@@ -2167,8 +2185,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        for r in self._by_id.values()) >= proposals_mod.MAX_PENDING:
                     err = "too many pending guidance proposals"
                 ttl = self.proposals_cfg["ttl_s"]
+            elif mode == "rules":
+                cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
+                if sum(r.status == "pending" and r.mode == "rules"
+                       for r in self._by_id.values()) >= rulesprop_mod.MAX_PENDING:
+                    err = "too many pending rule proposals"
+                elif time.time() - self._rules_denied_at.get(cid_, 0) < rulesprop_mod.DENY_COOLDOWN_S:
+                    err = "your last rule proposal was denied; do not propose again without asking the human"
+                ttl = self.proposals_cfg["ttl_s"]
             else:
-                if sum(r.status == "pending" and r.mode not in ("guidance", "plan")
+                if sum(r.status == "pending" and r.mode not in ("guidance", "rules", "plan")
                        for r in self._by_id.values()) >= MAX_PENDING:
                     err = "too many pending requests"
                 if mode == "session":
@@ -2210,7 +2236,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req = Request(mode, names, spec, source, ttl, peer, client)
                 req.aliases_used = aliased
                 # these go straight to a human; every other mode is rated (and may be released) first
-                req.routing = mode not in ("sudo", "guidance", "credential", "session")
+                req.routing = mode not in ("sudo", "guidance", "rules", "credential", "session")
                 self._by_id[req.id] = req
                 self._by_nonce[req.nonce] = req
         if err:
@@ -2228,6 +2254,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return self._exec_probe_start(req)          # pending at once, whatever the host does; the check runs in the background
         if mode == "guidance":
             return self._propose(req)
+        if mode == "rules":
+            return self._propose_rules(req)
         if mode == "credential":
             return self._credential_pending(req)
         if mode == "session":
@@ -2452,6 +2480,174 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    applied=len(res["applied"]), denied=len(res["denied"]), failed=len(res["failed"]),
                    applied_names=res["applied"], denied_names=res["denied"], failed_names=res["failed"],
                    failed_classes=[req.gclasses.get(n, "other") for n in res["failed"]])
+
+    # -- policy proposals: rules, exec.readonly entries and guidance (see rulesprop.py) -------------
+    def exec_readonly_entries(self):
+        """The `exec.readonly` list the classifier uses: the configuration's plus the stored entries."""
+        return sorted(set(self.exec_cfg["readonly"]) | set(self.readonly_store.entries()))
+
+    def remove_exec_readonly(self, entry, user, peer=None, client_ip=None):
+        """The Policies page's Remove on a stored read-only entry. Returns "removed", "missing" or "failed"."""
+        try:
+            done = self.readonly_store.remove(entry)
+        except OSError as e:
+            self.log("exec_readonly_change_failed", op="remove", error=type(e).__name__, user=user)
+            return "failed"
+        if not done:
+            return "missing"
+        self.log("exec_readonly_removed", entry=entry, user=user, peer=peer, client_ip=client_ip, channel="policies")
+        return "removed"
+
+    def _validate_rules_proposal(self, names, spec):
+        """Validate an agent's policy proposal and rewrite `spec` as the entries to review (see
+        rulesprop.validate). `names` becomes the credentials it touches."""
+        if not self.proposals_cfg["enabled"]:
+            raise PermissionError("proposals are disabled")
+        internal = self._internal_secrets()[0]
+        ents, touched = rulesprop_mod.validate(spec.get("proposal"), self.cfg["secrets"], internal,
+                                               self.clients.is_active)
+        note = rulesprop_mod._note((spec.get("proposal") or {}).get("note"), "note")
+        spec.clear()
+        spec.update(entries=ents, note=note)
+        names[:] = touched
+
+    def _propose_rules(self, req):
+        """Hand a validated policy proposal to the human: high by code with no model call, never auto-approved,
+        notified by counts only with no action buttons (only the dashboard or the approval link decides it)."""
+        a = risk_mod.assess("rules", req.names, {}, None)
+        req.risk = {k: a[k] for k in ("level", "model", "reasons")}
+        self.audit("assessed", req, model=None, reasons=a["reasons"], summary_source=None, summary_reason=None)
+        ents = req.spec["entries"]
+        c = rulesprop_mod.counts(ents)
+        self.audit("rules_proposed", req, count=len(ents), ttl_s=self.proposals_cfg["ttl_s"],
+                   rule_count=c["rule"], readonly_count=c["readonly"], guidance_count=c["guidance"],
+                   entry_names=[e["label"] for e in ents])
+        try:
+            self._push(req)
+        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._finish(req, "failed", error="could not notify")
+        return req
+
+    def _apply_rules_proposal(self, req, who):
+        """Apply ONLY the ticked entries: guidance through the guidance path, read-only entries into the stored
+        list, rules into each credential's stored auto_rules (one vault write per credential, each rule parsed by
+        the same validator as the Policies page). An entry that fails is reported; the others still apply.
+        Returns {"applied", "denied", "failed"} as entry labels."""
+        ents, sel = req.spec["entries"], req.apply or frozenset()
+        override = getattr(req, "rules_expiry", None)
+        exp = lambda e: rulesprop_mod.shorter(e["expiry"], override) if override else e["expiry"]  # noqa: E731
+        days = lambda e: sshrules_mod.expiry_days(exp(e))  # noqa: E731
+        applied, failed, classes = [], [], {}
+        denied = [e["label"] for i, e in enumerate(ents) if i not in sel]
+        chosen = [e for i, e in enumerate(ents) if i in sel]
+        actor = who["approver"]
+        extra = dict(user=actor, peer=who.get("approver_peer"), client_ip=who.get("approver_ip"),
+                     channel="proposal", proposal=req.id)
+
+        def fail(e, cls):
+            failed.append(e["label"])
+            classes[e["label"]] = cls
+        for e in (x for x in chosen if x["kind"] == "guidance"):
+            try:
+                ok, cls = self._apply_guidance_entry(e["name"], e["text"], actor, who.get("approver_peer"),
+                                                     who.get("approver_ip"), "rules_proposal", req.id)
+            except Exception as ex:  # noqa: BLE001 -- one entry never stops the others
+                ok, cls = False, proposals_mod.classify(ex)
+            if ok:
+                applied.append(e["label"])
+            else:
+                fail(e, cls)
+        ro = [x for x in chosen if x["kind"] == "readonly"]
+        for d in sorted({days(x) or 0 for x in ro}):
+            group = [x for x in ro if (days(x) or 0) == d]
+            try:
+                self.readonly_store.add([x["entry"] for x in group], actor, d or None, req.id)
+            except ValueError:
+                for x in group:
+                    fail(x, "cap")
+                continue
+            except OSError:
+                for x in group:
+                    fail(x, "other")
+                continue
+            for x in group:
+                applied.append(x["label"])
+                self.log("exec_readonly_added", entry=x["entry"], expires_days=d or None, **extra)
+        by_cred = {}
+        for x in (x for x in chosen if x["kind"] == "rule"):
+            by_cred.setdefault(x["cred"], []).append(x)
+        now = time.time()
+        for cred, group in sorted(by_cred.items()):
+            sc = self.cfg["secrets"].get(cred)
+            if sc is None or "set_meta" not in self.backend.capabilities:
+                for x in group:
+                    fail(x, "backend" if sc is not None else "invalid")
+                continue
+            created = []
+            with self._cfg_lock:
+                sc = self.cfg["secrets"][cred]
+                existing = list(sc.get("auto_rules") or [])
+                taken = {r["id"] for r in existing}
+                names = {r["name"].lower() for r in existing}
+                new = []
+                for x in group:
+                    if x["name"].lower() in names:
+                        fail(x, "duplicate_name")
+                        continue
+                    if len(existing) + len(new) >= autorules_mod.MAX_STORED:
+                        fail(x, "cap")
+                        continue
+                    rid = secrets.token_hex(4)
+                    while rid in taken:
+                        rid = secrets.token_hex(4)
+                    taken.add(rid)
+                    d = days(x)
+                    raw = {**x["raw"], "id": rid, "by": str(actor)[:120] or "unknown", "at": sshrules_mod.iso(now),
+                           "expires_at": sshrules_mod.iso(now + d * 86400) if d else None}
+                    try:
+                        [rule] = autorules_mod.parse_stored([raw], cred, ssh=bool(sc.get("ssh")))
+                    except ValueError:
+                        fail(x, "invalid")
+                        continue
+                    if rulesprop_mod.session_hosts_problem(rule, sc):     # the credential's hosts may have changed
+                        fail(x, "invalid")
+                        continue
+                    if not all(self.clients.is_active(c) for c in rule["clients"]):
+                        fail(x, "invalid")
+                        continue
+                    names.add(x["name"].lower())
+                    new.append((x, rule))
+                if new:
+                    try:
+                        self._persist_auto_rules(cred, existing + [r for _, r in new], actor)
+                        created = new
+                    except (OSError, ValueError, KeyError, BackendError) as ex:
+                        self.log("auto_rule_change_failed", op="create", credential=cred,
+                                 error_class=backend_base.error_class(ex), **extra)
+                        for x, _ in new:
+                            fail(x, "backend")
+            for x, rule in created:
+                applied.append(x["label"])
+                self.log("auto_rule_created", credential=cred, rule_id=rule["id"], rule_name=rule["name"],
+                         rule_mode=rule["mode"], rule_client=",".join(sorted(rule["clients"])) or clients_mod.ANY,
+                         expires_at=rule["expires_at"], created_by=actor, approver_peer=who.get("approver_peer"),
+                         approver_ip=who.get("approver_ip"), channel="proposal", proposal=req.id,
+                         **({"rule_host": rule["host"]} if rule["mode"] == "http" else {}))
+        req.gclasses = classes
+        order = {e["label"]: i for i, e in enumerate(ents)}
+        return {"applied": sorted(applied, key=order.get), "denied": denied, "failed": sorted(failed, key=order.get)}
+
+    def _rules_settled(self, req, status):
+        """A policy proposal ended (any way): drop the content and record the outcome (labels and counts)."""
+        res = req.result or {"applied": [], "denied": [], "failed": []}
+        for ent in req.spec.get("entries") or ():
+            if ent["kind"] == "guidance":
+                ent["text"] = None
+        self.audit("rules_proposal_result", req, status=status,
+                   applied=len(res["applied"]), denied=len(res["denied"]), failed=len(res["failed"]),
+                   applied_names=res["applied"], denied_names=res["denied"], failed_names=res["failed"],
+                   failed_classes=[req.gclasses.get(n, "other") for n in res["failed"]],
+                   rules_expiry=getattr(req, "rules_expiry", None))
 
     def _validate_credential(self, names, spec):
         """Validate an agent's credential request and rewrite `spec` to what the card shows.
@@ -3257,7 +3453,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """The risk of a remote command: LOW with no model call for a plain command on the read-only table
         (execmode.classify); everything else is the risk model's call with the credential's guidance, and
         no verdict means high. The classification reason leads the reasons shown to the approver."""
-        cls = exec_mod.classify(req.spec, self.exec_cfg)
+        cls = exec_mod.classify(req.spec, {**self.exec_cfg, "readonly": self.exec_readonly_entries()})
         if cls["level"] == "low":
             return {"level": "low", "model": None, "reasons": [cls["reason"]],
                     "summary": riskmodel_mod.deterministic_summary("exec", req.names, req.spec),
@@ -3412,6 +3608,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         elif req.mode == "guidance":
             k = len(req.names)
             return f"Guidance change proposed for {k} credential{'' if k == 1 else 's'}"
+        elif req.mode == "rules":
+            return f"Policy change proposed: {rulesprop_mod.summary(req.spec['entries'])}"
         elif req.mode == "credential":
             return (f"Credential replacement requested: {req.names[0]}" if req.spec.get("replace")
                     else f"WebSocket setup change requested: {req.names[0]}" if req.spec.get("ws_change")
@@ -3456,6 +3654,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if req.mode == "guidance":      # names only: no proposal text, no model-written summary
             msg = f"{what}\nFrom {req.source}. Review each entry on the approval page."
             title = "Guidance proposal [HIGH]"
+        elif req.mode == "rules":       # counts only: no rule, entry or note text
+            msg = f"{what}\nFrom {req.source}. Review each entry on the approval page."
+            title = "Policy proposal [HIGH]"
         elif req.mode == "credential":  # name only: no purpose (untrusted agent text), never a value
             msg = f"{what}\nFrom {req.source}. Open the approval page to enter the value or deny."
             title = ("Credential replacement requested [HIGH]" if req.spec.get("replace")
@@ -3486,7 +3687,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
             default_policy=self.action_policy)
-        if req.mode in ("guidance", "credential", "plan", "sudo", "ws_message") or (
+        if req.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message") or (
                 req.mode == "exec" and req.spec.get("host_state")):
             # no buttons on any transport: only the dashboard or the link page can decide
             n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
@@ -3754,6 +3955,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if r.mode == "guidance":
                     r.result = proposals_mod.outcome(r, "expired")
                     self._proposal_settled(r, "expired")
+                if r.mode == "rules":
+                    r.result = rulesprop_mod.outcome(r, "expired")
+                    self._rules_settled(r, "expired")
                 if r.mode == "plan" and r.plan_id:
                     self.plans.settle(r.plan_id, "expired")
                 self._resolved(r, "expired")
@@ -3777,11 +3981,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             req.spec.pop("secret", None)
             if req.mode == "guidance" and req.result is None:
                 req.result = proposals_mod.outcome(req, status)
+            if req.mode == "rules" and req.result is None:
+                req.result = rulesprop_mod.outcome(req, status)
         if req.mode == "ws_message":
             self._ws_held_finished(req, status)     # the frame is forgotten; a deny refuses the type on the session
         if req.mode == "plan" and status != "approved" and req.plan_id:
             self.plans.settle(req.plan_id, status, cooldown=extra.get("via") not in ("client_revoked", "client_disabled"))  # the plan follows its card
-        if status == "denied" and req.mode not in ("guidance", "plan", "ws_message") and extra.get("via") not in ("client_revoked", "client_disabled"):
+        if status == "denied" and req.mode == "rules":       # a denied proposal: that client waits before the next one
+            self._rules_denied_at[req.client["id"]] = time.time()
+        if status == "denied" and req.mode not in ("guidance", "rules", "plan", "ws_message") and extra.get("via") not in ("client_revoked", "client_disabled"):
             now = time.time()
             for n in req.names:
                 self._denied_at[n] = now
@@ -3789,6 +3997,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.audit(status, req, error=error, **extra)
         if req.mode == "guidance":
             self._proposal_settled(req, status)
+        if req.mode == "rules":
+            self._rules_settled(req, status)
         if extra.get("via") not in ("policy", "session") and status != "approved":
             self._resolved(req, status)     # approvals were announced at decision time
         req.done.set()
@@ -4240,7 +4450,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def decide_via(self, channel, rid, decision, actor, *, token=None, always=False,
                    nonce=None, peer=None, client_ip=None, grant_minutes=None, ssh_rule=None,
                    apply=None, credential=None, rule_scope="client", plan=None, session_limits=None,
-                   exec_host=None, confirm_replace=False, **audit_extra):
+                   exec_host=None, confirm_replace=False, proposal=None, **audit_extra):
         """The single entry for every decision. Returns (http_status, req):
         200 decided; 403 wrong/missing token; 404 unknown; 410 already decided,
         expired or token spent (no state change). `decision` is "approve" or
@@ -4308,7 +4518,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     if match is None:
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (decision not in match.offered
-                                                or match.mode in ("guidance", "credential", "plan", "sudo", "ws_message")
+                                                or match.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message")
                                                 or (match.mode == "exec" and match.spec.get("host_state"))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
@@ -4331,6 +4541,18 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         req, code = None, 400   # nothing is claimed or changed
                     else:
                         req.apply = sel
+                if req is not None and req.mode == "rules":
+                    n_ent = len(req.spec.get("entries") or ())
+                    po = proposal or {}
+                    sel = (frozenset(range(n_ent)) if po.get("all") else frozenset(apply or ())) if approve else frozenset()
+                    exp = po.get("expiry") or ""
+                    if (always or grant_minutes is not None or ssh_rule is not None or credential is not None
+                            or exp not in ("",) + tuple(c for c in rulesprop_mod.EXPIRY_CHOICES if c != "never")
+                            or (approve and (not sel or any(
+                                not isinstance(i, int) or not 0 <= i < n_ent for i in sel)))):
+                        req, code = None, 400   # nothing is claimed or changed
+                    else:
+                        req.apply, req.rules_expiry = sel, exp or None
                 if req is not None and req.mode == "plan":
                     # a plan is approved only on the approval pages, with a chosen duration (never
                     # longer than asked) and, for a high plan, the second confirmation; never an
@@ -4852,6 +5074,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return
             self._finish(req, "approved", result=result, **who)
             return
+        if req.mode == "rules":
+            try:
+                result = self._apply_rules_proposal(req, who)
+            except Exception as e:  # noqa: BLE001 -- the proposal must always settle
+                self._finish(req, "failed", error=f"apply failed: {type(e).__name__}", **who)
+                return
+            self._finish(req, "approved", result=result, **who)
+            return
         if req.mode == "guidance":
             try:
                 result = self._apply_proposal(req, who)
@@ -5084,8 +5314,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             raise BackendError("this client was revoked")
         if req.mode == "credential":    # stored only by _credential_store, after a human decision
             raise BackendError("credential requests are stored only by a human decision")
-        if req.mode == "guidance":      # applied only by _apply_proposal, after a human decision
-            raise BackendError("guidance proposals are applied only by a human decision")
+        if req.mode in ("guidance", "rules"):   # applied only by _apply_proposal / _apply_rules_proposal, after a human decision
+            raise BackendError("proposals are applied only by a human decision")
         if req.mode == "plan":          # started only by _plan_activate, after a human decision
             raise BackendError("plans are started only by a human decision")
         if req.mode == "session":       # opened only by _session_open, after a human decision
@@ -5427,14 +5657,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     def take_result(self, req, peer=None):
         """Return the client-facing view; secret values are handed out once."""
-        if req.mode == "guidance":
-            # names only, and repeatable: the agent may poll the outcome more than once
+        if req.mode in ("guidance", "rules"):
+            # labels only, and repeatable: the agent may poll the outcome more than once
             with self._lock:
                 # while the entries are being applied (`deciding`) the agent still sees pending
                 st = "pending" if req.status == "deciding" else req.status
                 out = {"status": st, "error": req.error}
                 if st != "pending" and req.result is not None:
-                    out["guidance"] = {k: list(v) for k, v in req.result.items()}
+                    out[req.mode] = {k: list(v) for k, v in req.result.items()}
             return out
         if req.mode == "ws_message":
             # what was sent (counts, never the frame): repeatable, so a lost response cannot read as a failure
@@ -5866,7 +6096,7 @@ def sanitize_client_event(obj):
 # Open/closed state of the collapsible parts of a card ("Request details", "Script contents").
 # The card markup is replaced when its version changes (for example when the risk assessment
 # arrives); the keys below (request id, kind, position) let the poll put open ones back.
-_KEEP_JS = proposals_mod.JS + r'''
+_KEEP_JS = proposals_mod.JS + rulesprop_mod.JS + r'''
 function asbDetailKeys(root,fn){root.querySelectorAll('article[data-id]').forEach(function(a){
   a.querySelectorAll('details.reqdetails,details.asent,details.scripts,details.gentry').forEach(function(d,i){
     fn(d,a.getAttribute('data-id')+'|'+d.className+'|'+i);});});}
@@ -6287,7 +6517,7 @@ _DASH_JS = r'''
       +new Date().toLocaleTimeString()+'.');});
 })();
 '''
-_DASH_JS = _KEEP_JS + _DASH_JS + proposals_mod.JS_INIT
+_DASH_JS = _KEEP_JS + _DASH_JS + proposals_mod.JS_INIT + rulesprop_mod.JS_INIT
 
 # Single source of truth for the worker version: rendered into the worker, the
 # X-SW-Version header on /sw.js, and the Settings page ("expected" version).
@@ -6702,7 +6932,7 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
            f"<link rel=icon href=\"{_ICON}\">"
            f"<link rel=apple-touch-icon sizes=180x180 href=\"{_ICON_PNG_URI}\">"
            "<link rel=manifest href=/manifest.webmanifest crossorigin=use-credentials>"
-           f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}</style><body>{_chrome(tab, badge, user) if nav else ''}"
+           f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}</style><body>{_chrome(tab, badge, user) if nav else ''}"
            f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{scr}</body></html>")
     raw = emailsafe_mod.shield(raw).encode()        # user@host text must survive an address-rewriting edge proxy
     h.send_response(code)
@@ -6746,6 +6976,8 @@ def _describe(req):
                 "previous_value field. This will not run without your approval.")
     if req.mode == "guidance":
         return proposals_mod.describe_html(req)
+    if req.mode == "rules":
+        return rulesprop_mod.describe_html(req)
     if req.mode == "credential":
         return credreq_mod.describe_html(req)
     if req.mode == "plan":
@@ -6838,7 +7070,7 @@ def _iso(t):
 _CHANNEL_LABEL = {"dashboard": "web dashboard", "push": "browser push notification",
                   "ha": "Home Assistant", "link": "approval link", "telegram": "Telegram"}
 _MODE_LABEL = {"http": "web", "env": "run-with-secret", "ssh_sign": "ssh signing",
-               "guidance": "guidance proposal", "credential": "credential request", "plan": "plan",
+               "guidance": "guidance proposal", "rules": "policy proposal", "credential": "credential request", "plan": "plan",
                "session": "http session", "sudo": "root command", "exec": "remote command",
                "ws_message": "WebSocket message"}
 _CLIENT_NOTES = {"planrevoked": "Plan revoked: it stops matching before its next call.",
@@ -6867,6 +7099,8 @@ def _approve_actions(broker, req):
     when the request is eligible; the form values are unchanged."""
     if req.mode == "guidance":      # no Always, no timed grant, no approve-everything button
         return proposals_mod.actions_html(broker, req)
+    if req.mode == "rules":         # per-entry ticks or a reviewed Apply all; no Always, no timed grant
+        return rulesprop_mod.actions_html(broker, req)
     if req.mode == "credential":    # open the entry page, or deny; never an Approve button here
         return credreq_mod.card_actions_html(req)
     if req.mode == "plan":          # duration, Approve (second step for a high plan), Deny
@@ -7004,6 +7238,11 @@ def _session_limits(form, req):
 def _apply_set(form):
     """The entry indexes ticked on a guidance proposal form (fields apply_<index>)."""
     return {int(k[6:]) for k in form if k.startswith("apply_") and k[6:].isascii() and k[6:].isdigit() and len(k) <= 12}
+
+
+def _proposal_opts(form):
+    """A policy proposal's form choices: the reviewed Apply-all tick and the expiry (blank: as proposed)."""
+    return {"all": form.get("apply_all", [""])[0] == "1", "expiry": form.get("rules_expiry", [""])[0][:8]}
 
 
 def _fmt_minutes(m):
@@ -7220,6 +7459,19 @@ def _detail_html(r, evs, retained=""):
             f"<code>{e(str(shas[i]) if i < len(shas) else '')}</code>"
             + (f", {e(_says(n))}" if n in outc else "") for i, n in enumerate(ens)), True)
         add("Proposal text", "not retained after the decision")
+    elif r["mode"] == "rules":
+        # labels and counts only: notes and guidance text are not retained
+        prop, res = first("rules_proposed") or {}, last("rules_proposal_result") or {}
+        add("Proposed", f"{prop.get('rule_count', '?')} rules, {prop.get('readonly_count', '?')} read-only "
+            f"commands, {prop.get('guidance_count', '?')} guidance entries")
+        if res:
+            add("Applied / denied / failed", f"{res.get('applied', 0)} / {res.get('denied', 0)} / "
+                f"{res.get('failed', 0)}")
+            if res.get("rules_expiry"):
+                add("Expiry chosen", f"at most {res['rules_expiry']} days")
+        outc = {n: k for k in ("applied", "denied", "failed") for n in (res.get(k + "_names") or [])}
+        add("Entries", "<br>".join(f"<code>{e(str(n))}</code>" + (f", {e(outc[n])}" if n in outc else "")
+                                   for n in prop.get("entry_names") or []), True)
     else:
         if r.get("ssh_headline"):
             add("Connection", f"<strong>{e(r['ssh_headline'])}</strong>", True)
@@ -7484,12 +7736,19 @@ def client_handler(broker, client_key):
                     if n > proposals_mod.BODY_CAP:
                         return _json(self, 413, {"error": "guidance proposal too large"})
                     names = proposals_mod.names_of(body.get("entries"))
+                elif mode == "rules":
+                    if n > rulesprop_mod.BODY_CAP:
+                        return _json(self, 413, {"error": "rule proposal too large"})
+                    names = []
                 elif mode in ("session_close", "sudo"):
                     names = []
                 else:
                     names = list(body["names"])
                 if mode == "guidance":
                     spec = {"entries": body.get("entries")}
+                elif mode == "rules":
+                    # every field but the envelope goes to the validator, so a misspelt field is refused by name
+                    spec = {"proposal": {k: v for k, v in body.items() if k not in ("mode", "source")}}
                 elif mode == "http":
                     # a plan call keeps its method exactly as sent: the matcher requires uppercase
                     spec = {"method": str(body["method"]) if "plan" in body else str(body["method"]).upper(),
@@ -7869,8 +8128,8 @@ def approval_handler(broker):
                 if arg("outcome") in OUTCOMES + ("unknown",) and arg("outcome") != "pending":
                     a["outcome"] = arg("outcome")
                 a["secret"] = arg("secret")
-                if arg("mode") in ("http", "env", "store", "ssh_sign", "guidance", "credential", "plan", "session", "sudo", "exec",
-                                   "ws_message"):
+                if arg("mode") in ("http", "env", "store", "ssh_sign", "guidance", "rules", "credential", "plan", "session", "sudo",
+                                   "exec", "ws_message"):
                     a["mode"] = arg("mode")
             try:
                 n = int(arg("limit") or HIST_PAGE)
@@ -7911,6 +8170,8 @@ def approval_handler(broker):
                     what = "plan"
                 elif r["mode"] == "session":
                     what = ("WebSocket session for " if r.get("session_kind") == "ws" else "http session for ") + ", ".join(r["names"])
+                elif r["mode"] == "rules":
+                    what = "policy proposal"
                 elif r["mode"] == "ws_message":
                     what = "WebSocket message " + str(r.get("message_type") or "")
                 elif r["mode"] == "guidance":
@@ -8414,7 +8675,9 @@ def approval_handler(broker):
                    "<p class=err>This vault backend cannot store metadata, so policies cannot be changed here.</p>")
             page = (f"<div class=ced><h1>Edit {html.escape(name)}</h1>"
                     f"{crededitor_mod.tabs_html(name, 'policies', c['total'])}{note}{off}"
-                    f"{credpolicy_mod.body(name, sc, ctx)}</div>")
+                    f"{credpolicy_mod.body(name, sc, ctx)}"
+                    + (rulesprop_mod.section_html(broker.readonly_store, broker.exec_cfg["readonly"], ctx.csrf, name)
+                       if sc.get("ssh") else "") + "</div>")
             _page(self, status, page, tab="credentials", badge=broker.attention(), user=user, wide=True,
                   script=_GRANTS_JS + guidance_mod.JS + sshhosts_mod.JS)
 
@@ -8644,7 +8907,7 @@ def approval_handler(broker):
 <input type=hidden name=csrf value='{self._tok(user)}'>
 {_approve_actions(broker, req)}
 </form>
-<p id=w hidden>Working...</p>""", script=_WORKING_JS + proposals_mod.JS + proposals_mod.JS_INIT)
+<p id=w hidden>Working...</p>""", script=_WORKING_JS + proposals_mod.JS + rulesprop_mod.JS + proposals_mod.JS_INIT + rulesprop_mod.JS_INIT)
 
         def _push_post(self, path, form, user):
             peer, fwd = self._ip, self._fwd()
@@ -8817,7 +9080,8 @@ def approval_handler(broker):
                         "/enroll/decide", "/clients/rename", "/clients/revoke", "/clients/remove", "/clients/disable",
                         "/clients/enable", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
-                        "/policies/auto_rules/revoke", "/policies/ws_allow", "/push/subscribe",
+                        "/policies/auto_rules/revoke", "/policies/exec_readonly/remove", "/policies/ws_allow",
+                        "/push/subscribe",
                         "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke")) and not (
                     self._csrf_ok(user, form.get("csrf", [""])[0]) and (not link or bool(self.headers.get("Origin")))):
                 broker.log("csrf_refused", path=path, peer=self._ip,
@@ -8850,14 +9114,14 @@ def approval_handler(broker):
                 code, done = broker.decide_via(
                     "dashboard", rid, parsed[0], user, always=parsed[1], grant_minutes=parsed[2],
                     exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
-                    ssh_rule=rule, apply=_apply_set(form), rule_scope=_rule_scope(form),
+                    ssh_rule=rule, apply=_apply_set(form), proposal=_proposal_opts(form), rule_scope=_rule_scope(form),
                     session_limits=_session_limits(form, r),
                     peer=self._ip, client_ip=self._fwd())
                 if done is None:
                     return self._redirect("/?note=" + ("bad" if code == 400 else
                                                        "norule" if code in (403, 409) else "stale"))
                 tag = ("denied" if decision == "deny" else
-                       "gapplied" if done.mode == "guidance" else
+                       "gapplied" if done.mode in ("guidance", "rules") else
                        "sshrule" if done.ssh_rule in ("created", "exists") else
                        "always" if done.always in ("applied", "exists") else
                        "grant" if parsed[2] is not None else "approved")
@@ -8907,6 +9171,14 @@ def approval_handler(broker):
                 return self._credential_policies(
                     user, name, f"<p>Could not add the SSH rule: {html.escape(name)}</p>",
                     status=400 if res["status"] == "refused" else 500, ssh_rules={"error": res["message"]})
+            if path == "/policies/exec_readonly/remove":
+                name, entry = form.get("secret", [""])[0], form.get("entry", [""])[0][:300]
+                if name not in cfg["secrets"]:
+                    return _page(self, 400, "<h1>Bad request</h1>")
+                res = broker.remove_exec_readonly(entry, user, self._ip, self._fwd())
+                msg = {"removed": "Read-only command removed", "missing": "That entry is no longer stored",
+                       "failed": "Could not remove the entry"}[res]
+                return self._credential_policies(user, name, f"<p>{msg}.</p>", status=500 if res == "failed" else 200)
             if path == "/policies/auto_rules/revoke":
                 name, rid = form.get("secret", [""])[0], form.get("rule", [""])[0][:16]
                 if name not in cfg["secrets"]:
@@ -9018,7 +9290,7 @@ def approval_handler(broker):
             approve = parsed[0] == "approve"
             code, req = (broker.decide_via("link", None, parsed[0], user, nonce=nonce,
                                            always=parsed[1], grant_minutes=parsed[2],
-                                           ssh_rule=rule or None, apply=_apply_set(form),
+                                           ssh_rule=rule or None, apply=_apply_set(form), proposal=_proposal_opts(form),
                                            exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
                                            rule_scope=_rule_scope(form),
                                            session_limits=_session_limits(form, broker._by_nonce.get(nonce)),
@@ -9032,7 +9304,7 @@ def approval_handler(broker):
             if code in (400, 409) and held is not None and held.mode == "plan":
                 return _page(self, 400, "<h1>Use the plan page</h1><p>A plan is approved only on its own "
                              "page, with a chosen duration. The plan is still waiting.</p>")
-            if code == 400 and held is not None and held.mode == "guidance":
+            if code == 400 and held is not None and held.mode in ("guidance", "rules"):
                 return _page(self, 400, "<h1>Nothing selected</h1>"
                              "<p>Go back, tick at least one entry to apply (or press Deny all). "
                              "The proposal is still waiting.</p>")
@@ -9059,6 +9331,12 @@ def approval_handler(broker):
                 return _page(self, 200, "<h1>Denied</h1>" if not approve else
                              "<h1>Session approved</h1><p>The clock started now and cannot be extended. "
                              "Revoke it any time on the <a href='/clients'>Clients</a> tab.</p>" + note)
+            if req.mode == "rules":
+                return _page(self, 200, "<h1>Denied</h1><p>Nothing was changed.</p>" if not approve else
+                             f"<h1>Applying the selected entries</h1><p>Applying {len(req.apply or ())} "
+                             f"entr{'y' if len(req.apply or ()) == 1 else 'ies'}... Entries you did not tick were "
+                             "denied. Applied rules show on each credential's Policies page. You can close this "
+                             "page.</p>")
             if req.mode == "ws_message":
                 note = ""
                 if approve and req.always in ("applied", "exists"):

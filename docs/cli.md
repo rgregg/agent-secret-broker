@@ -241,6 +241,25 @@ An `asb` killed during the transfer (Ctrl-C) can leave a `.FILE.asb-*` file behi
 for approval); FILE itself is never touched. How it works, the wire format and the
 masking rule: [reference.md](reference.md#responses-one-masking-rule-binary-bodies-and-downloads).
 
+### Proposing auto-approve rules
+
+    asb rules propose --file FILE|-        JSON: {"rules": [...], "exec_readonly": [...], "guidance": [...], "note": "..."}
+    asb rules status ID                    outcome of a proposal (no approval)
+
+An agent cannot add auto-approve rules, `exec.readonly` entries or guidance; it can **propose** a batch. Each rule is
+the configuration's `auto_approve` shape with one `secret`; each entry may carry a `note` and an `expiry` (`never`,
+`30` or `90` days). The broker checks everything first (a bad entry refuses the whole proposal, exit 3, naming the
+field). The human sees every entry's full scope and risk notes, ticks entries or all of them, and may shorten the
+expiry. `propose` waits and prints one line per entry:
+
+    applied: rule ha: ha states
+    applied: exec.readonly: qm list
+    denied: guidance ha
+    failed: -
+
+Exit codes as for guidance: 0 if at least one entry was applied, 4 denied, 5 expired, 3 broker problem or nothing
+applied, 2 usage. Details: [reference.md](reference.md#policy-proposals-rules-read-only-commands-and-guidance).
+
 ### Proposing risk guidance
 
     asb guidance propose FILE|-            JSON: a list of {"name","text"} or {"entries": [...]}

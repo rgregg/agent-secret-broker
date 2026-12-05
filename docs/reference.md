@@ -2845,6 +2845,111 @@ other guidance events are hidden. The history pop-over for such a request shows 
 counts, per-entry outcome, lengths and hash prefixes, and "Proposal text: not retained after
 the decision".
 
+## Policy proposals: rules, read-only commands and guidance
+
+An agent can never change policy: auto-approve rules decide what it may do without asking. It may **propose** a
+batch, and you review and apply it on the approval page, with no configuration edit and no redeploy:
+
+    asb rules propose --file rules.json   (- reads stdin)
+    asb rules status ID                   applied / denied / failed entries (no approval)
+
+The file is one JSON object; any of the three lists may be missing, not all:
+
+    {"rules": [{"name": "ha states", "mode": "http", "secret": "ha", "host": "ha.example.com",
+                "methods": ["GET", "HEAD"], "path_prefix": "/api/states",
+                "note": "dashboards poll this", "expiry": "90"}],
+     "exec_readonly": ["qm list", {"entry": "pct status --verbose", "note": "status only", "expiry": "never"}],
+     "guidance": [{"name": "ha", "text": "...", "note": "..."}],
+     "note": "what the batch is for"}
+
+- **Rules** use the `auto_approve` fields of the configuration ([Approving by configuration rule](#approving-by-configuration-rule-auto_approve)) with
+  exactly one `secret`. Modes `http`, `env`, `http_session` and `ws_session` for an ordinary credential, `exec` for an
+  SSH key; `ssh_sign` rules stay in the configuration or are made from an approval card ("SSH host rules"). Each rule
+  is checked by the same parser as the Policies page (`autorules.parse_stored`) before you see it; a session rule's
+  hosts must be among the credential's allowed hosts; `clients` must be active client ids. The broker's internal
+  credentials cannot be named.
+- **`exec_readonly`** entries have the `exec.readonly` shape (program, up to two subcommand words, flags). Because the
+  words after an entry are free and an entry applies on every host for every key, a proposal may not add:
+  interpreters, shells and command runners (`bash`, `sh`, `python3`, `perl`, `node`, `awk`, `sed`, `env`, `xargs`,
+  `sudo`, `su`, `nice`, `nohup`, `timeout`, `setsid`, `chroot`, `nsenter`, `watch`, `find`, `ssh`, `scp`, `rsync`,
+  `git`, database shells such as `psql`, `redis-cli` and `sqlite3`, container runners such as `docker-compose`,
+  `nerdctl`, `crictl`, `lxc-attach` and `systemd-nspawn`, and the like); commands that run or create something inside
+  a guest, container or namespace (`docker exec|run|compose|create|service|build`, `kubectl exec|apply|create`,
+  `pct exec|enter`, `qm guest`, `ip netns|vrf`, also abbreviated: `ip net`); and for a program that has such
+  subcommands (`docker`, `podman`, `kubectl`, `pct`, `qm`, `lxc`, `incus`, `virsh`, `machinectl`, `ip`), anything but
+  a subcommand from the broker's allow list of ones that run nothing (`docker ps|images|logs|inspect|...`,
+  `qm list|status|config|...`, `ip addr|link|route|...`, spelled out in full) fixed right after the program; programs that change things (`rm`, `mv`, `dd`, `kill`, `reboot`, `chmod`, `tee`, `curl`,
+  `apt-get`, `mount`, ...); a multi-verb tool (`systemctl`, `docker`, `zfs`, `qm`, `ip`, `terraform`, `ceph`, ...)
+  unless the entry ends with a read-only verb (`list`, `status`, `show`, `get`, `ps`, ...; nouns such as `state` or
+  `health` do not count, since `terraform state rm` and `ceph health mute` follow them; `docker compose ps` is fine,
+  `docker compose` is not); flags that make a program act (`-exec`, `--delete`, `--output`, `--fix`, `--yes`, ...,
+  also abbreviated, `--del`, and short ones per program, also bundled: `ss -K` or `-Kt`, `sensors -s`, `file -C`,
+  `ping -f`, `ip -b`);
+  and any other program the broker does not know to be read-only (a short list of single-purpose readers such as
+  `lsblk`, `findmnt`, `df`, `uptime`, `pveversion` and `journalctl`; not `date`, `hostname`, `route` or `ifconfig`,
+  which change things with plain words, nor `ethtool`, `arp` or `nvidia-smi`, which do with short flags). Owner-written `exec.readonly` entries in the configuration are not
+  restricted.
+- **Exec rules** (an SSH key's `exec` mode) match any plain command that **starts with** the rule's words, so a
+  proposed exec rule whose words would let any program follow (an interpreter, shell, wrapper, `docker exec`, or a
+  `docker`, `qm` or `ip` without an allow-listed subcommand right after it, as above) is refused; an explicit rule such as `systemctl restart nginx` is allowed and its card says it can change
+  things. `id`, `by`, `at` and `expires_at` are set by the broker and are refused in a proposed rule.
+- **`guidance`** entries are what `asb guidance propose` sends (the same validator).
+- Each entry may carry a `note` (plain text, up to 500 characters; shown escaped and labelled "Agent's note
+  (unverified)") and an `expiry` of `never` (the default), `30` or `90` days (rules and read-only entries).
+- Up to 150 entries (25 guidance), 512 KiB, at most 2 open proposals; after a denied proposal the same client may not
+  propose again for 10 minutes (an expired one starts no wait). A field other than `rules`, `exec_readonly`,
+  `guidance` and `note` is refused by name. Anything malformed refuses the whole proposal
+  with HTTP 400 naming the field (`rules[3].host`). Disabled together with guidance proposals
+  (`guidance_proposals.enabled: false`); it uses the same `ttl_s`.
+
+**The card.** Always HIGH by code with no model call; never auto-approved by `approval: allow`, a timed grant,
+Always, any rule or `auto_approve_max`; the notification carries counts only ("Policy change proposed: 65 rules,
+10 read-only commands, 1 guidance entry") and **no buttons**, and no token channel (push, Home Assistant, Telegram,
+the approver app) can decide it: only the dashboard or the approval link, after you have seen it. Every entry is
+listed with:
+
+- for a rule: the credential, mode and name; its **full scope** in the words of the Policies table
+  (`https://ha.example.com/api/states (GET, HEAD)`); the broker's own **risk notes** (methods that can change things,
+  a rule that covers every path, plain http, a host the credential does not allow, an env rule's program receiving the
+  values (an env rule matches exactly its words), an exec rule matching any command that starts with its words, a
+  one-word exec rule, a program that can change the host, a session rule's reach, which clients it covers: "Any
+  enrolled client (never the legacy shared key)"); the
+  proposed expiry; the exact JSON that will be stored; the agent's note;
+- for a read-only command: what it rates low (on every host, for every key), a warning for programs that can print
+  files or environment, and whether it is already on the list;
+- for guidance: the same diff view as a guidance proposal.
+
+Nothing is ticked by default. Tick entries one by one, or tick **Apply all N entries (I have reviewed them)** (it ticks
+every entry; untick one afterwards and Apply all clears, so the rest apply without it); pick
+**Expiry**: "as proposed", or at most 30 or 90 days (it only shortens: an entry proposed for 30 days stays 30). **Apply
+selected** applies the ticked entries; the rest are denied. **Deny all** and expiry change nothing.
+
+**Applying.** Rules are added to each credential's stored `auto_rules` (one vault write per credential), with `by`
+the approver, so they are live at once and show on the credential's Policies page, where each can be revoked; like
+every stored rule they never match the legacy shared key. A rule whose name the credential already has fails
+(`duplicate_name`), as does one past the 50-rule cap or on a backend that cannot store metadata; the others still
+apply. A session rule is checked again against the credential's allowed hosts at that moment. Read-only entries go
+into `exec_readonly.json` (a corrupt file is moved aside as `exec_readonly.json.corrupt-<time>`, logged as
+`exec_readonly_load_failed` and named in a banner on the SSH keys' Policies pages; none of its entries apply, so
+nothing is rated low by mistake). Guidance goes through the guidance path (vault first,
+retried when the vault is busy). The agent's result lists entry labels only (`rule ha: ha states`,
+`exec.readonly: qm list`, `guidance ha`) under `applied`, `denied` and `failed`; `asb` prints one line per entry and
+exits 0 if at least one entry was applied, 4 denied, 5 expired.
+
+**Audit.** `rules_proposed` (counts per kind and the entry labels), one `auto_rule_created` per rule (`channel:
+proposal`, `proposal`: the request id), `exec_readonly_added`, `guidance_changed` per guidance entry, and
+`rules_proposal_result` (labels per outcome, failure classes, the chosen expiry). Notes and guidance text are never
+logged. All of these are hidden from the agent's audit view; the history pop-over shows the counts and each entry's
+outcome. Removing a stored read-only entry logs `exec_readonly_removed`.
+
+**What stays in the configuration.** Everything a proposal can carry is per-credential policy or the read-only list,
+which the broker can store itself. The other settings stay in `BROKER_CONFIG` on purpose: `legacy_client_key`,
+`risk.auto_approve_max` and `auto_modes`, `exec.enabled` and `exec.clients`, per-client risk ceilings, notifier and
+listener settings and the session caps decide *who may ask and how much a policy can release at all*. Letting an
+approved agent proposal change them would let one tick widen every rule at once, and some (listeners, the identity
+provider) only take effect at startup. The closest stored equivalent is what a proposal already does: narrow rules per
+credential, pinned to clients when that is wanted, with an expiry.
+
 ## Suggest guidance (a model drafts it; human-only)
 
 `POST /policies/guidance/suggest` (form fields `csrf`, `name`; the approval port only, behind the same session, CSRF,
@@ -3175,7 +3280,10 @@ comma-separated lists. A listed host that the key does not pin still goes to a h
    `head`, `tail`, `grep`), and anything that prints environment, configuration or application output that often holds
    secrets (`docker inspect`, `docker info`, `docker logs`, `systemctl show`, `journalctl`, `ps` with `e`, `aux`, `-ef` or an arguments column).
    The owner extends the table with `exec.readonly`: each entry is a program, up to two subcommand words, then **the flags
-   the owner allows** (`"smartctl -a --health"`); any other argument starting with `-` is not low.
+   the owner allows** (`"smartctl -a --health"`); any other argument starting with `-` is not low. Entries come from
+   the configuration and from agent proposals the human applied ([Policy proposals](#policy-proposals-rules-read-only-commands-and-guidance)),
+   which are stored in `exec_readonly.json` beside the audit log, apply at once and are listed with **Remove** on every
+   SSH key's Policies page ("Read-only commands (every SSH key)").
 3. **Everything else** (not simple, not on the table, or a script) goes to the risk model with the credential's guidance,
    exactly as an env or http request does; the model sees the text as untrusted data with obvious secrets
    (`password=...`, `Bearer ...`, long opaque strings) replaced and non-ASCII shown as `<U+XXXX>`. No verdict means high. A

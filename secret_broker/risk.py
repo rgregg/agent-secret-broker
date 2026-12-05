@@ -38,6 +38,11 @@ def assess(mode, names, spec, analyzer=None, guidance=None):
         return {"level": "high", "model": None, "summary": None, "summary_model": None,
                 "summary_source": None, "summary_reason": None,
                 "reasons": ["guidance proposals always need a human review; always high"]}
+    if mode == "rules":
+        # an agent's policy proposal (rules, read-only commands, guidance): high by code, no model sees it
+        return {"level": "high", "model": None, "summary": None, "summary_model": None,
+                "summary_source": None, "summary_reason": None,
+                "reasons": ["rule proposals always need a human review; always high"]}
     if mode == "credential":
         # an agent asking a human for a credential: high by code, and no model sees the request
         # (the purpose is untrusted agent text; there is no value at request time)

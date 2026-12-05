@@ -139,6 +139,9 @@ HIDDEN = frozenset({
     # an agent's guidance proposal: the `requested` event (names and mode only) is all it sees;
     # the entry hashes and the per-entry outcome are approval context
     "guidance_proposed", "guidance_proposal_result", "guidance_ignored",
+    # an agent's policy proposal (rules, read-only commands, guidance) and the stored read-only list: approval context
+    "rules_proposed", "rules_proposal_result", "exec_readonly_added", "exec_readonly_removed",
+    "exec_readonly_change_failed", "exec_readonly_load_failed",
     "ssh_hosts_changed", "ssh_hosts_change_refused", "ssh_hosts_change_failed",
     # the Credentials-tab editor: who changed a credential's policy is approval context
     "credentials_viewed", "credential_changed", "credential_change_refused", "credential_change_failed",
