@@ -54,7 +54,7 @@ struct TokenResponse {
     id_token: Option<String>,
 }
 
-fn is_https(u: &str) -> bool {
+pub fn is_https(u: &str) -> bool {
     url::Url::parse(u)
         .map(|p| p.scheme() == "https" && p.host_str().is_some_and(|h| !h.is_empty()))
         .unwrap_or(false)
@@ -144,12 +144,14 @@ pub fn authorization_code(callback: &str, expected_state: &str) -> Result<String
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.into_owned())
     };
-    if let Some(err) = value("error") {
-        return Err(Error::AuthorizationFailed(err));
-    }
+    // The state first: a callback that is not the answer to our request (an old tab, another program) must
+    // not be able to end the sign-in, not even with an `error`.
     match value("state") {
         Some(s) if s == expected_state => {}
         _ => return Err(Error::StateMismatch),
+    }
+    if let Some(err) = value("error") {
+        return Err(Error::AuthorizationFailed(err));
     }
     match value("code") {
         Some(c) if !c.is_empty() => Ok(c),
@@ -343,6 +345,14 @@ impl TokenProvider for OidcClient {
     fn refresh_after_401(&self) -> Result<String, Error> {
         self.refresh().map(|t| t.access_token)
     }
+
+    fn rejected(&self, token: &str) {
+        let mut i = self.inner.lock().unwrap();
+        // Only the session that sent `token`: a sign-in or refresh since then is left alone.
+        if i.tokens.as_ref().is_some_and(|t| t.access_token == token) {
+            self.sign_out_locked(&mut i);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +465,11 @@ mod tests {
         assert_eq!(
             authorization_code("asb-approver://callback?error=access_denied&state=s1", "s1"),
             Err(Error::AuthorizationFailed("access_denied".into()))
+        );
+        // An error without our state is not an answer to our request.
+        assert_eq!(
+            authorization_code("asb-approver://callback?error=access_denied", "s1"),
+            Err(Error::StateMismatch)
         );
         assert_eq!(
             authorization_code("asb-approver://callback?state=s1", "s1"),
@@ -587,5 +602,36 @@ mod tests {
         c.sign_out();
         assert_eq!(store.load(), None);
         assert_eq!(c.access_token(), Err(Error::SignInRequired));
+    }
+
+    #[test]
+    fn a_rejected_token_forgets_its_session_only() {
+        let t = FakeTransport::new(|_| panic!());
+        let store = Arc::new(MemoryTokenStore::new(Some(tokens("a1", Some("r1"), None))));
+        let c = client(t, store.clone(), 0.0);
+        c.rejected("a0"); // an older token: a refresh happened since, so nothing changes
+        assert!(c.is_signed_in());
+        assert!(store.load().is_some());
+        c.rejected("a1");
+        assert!(!c.is_signed_in());
+        assert_eq!(store.load(), None);
+    }
+
+    #[test]
+    fn a_second_401_clears_the_stored_tokens() {
+        use crate::api::ApiClient;
+        let t = FakeTransport::new(|r| {
+            if r.url.ends_with("/token") {
+                json(200, r#"{"access_token": "a2", "expires_in": 3600}"#)
+            } else {
+                json(401, "")
+            }
+        });
+        let store = Arc::new(MemoryTokenStore::new(Some(tokens("a1", Some("r1"), None))));
+        let c = Arc::new(client(t.clone(), store.clone(), 0.0));
+        let api = ApiClient::new("https://b", c.clone(), t);
+        assert_eq!(api.pending(None, 0).map(|_| ()), Err(Error::SignInRequired));
+        assert!(!c.is_signed_in());
+        assert_eq!(store.load(), None);
     }
 }

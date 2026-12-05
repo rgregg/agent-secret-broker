@@ -269,6 +269,7 @@ mod tests {
         fn refresh_after_401(&self) -> Result<String, Error> {
             Err(Error::SignInRequired)
         }
+        fn rejected(&self, _: &str) {}
     }
 
     fn row(id: &str, notified: bool) -> String {

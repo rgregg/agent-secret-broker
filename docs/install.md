@@ -123,9 +123,10 @@ Each release is also an apt repository, so add it once and updates arrive with y
 Updater, or `sudo apt upgrade`):
 
     sudo install -d -m 0755 /etc/apt/keyrings
-    curl -fsSL https://github.com/rgregg/agent-secret-broker/releases/latest/download/asb-approver-archive-keyring.asc \
+    curl -fsSL https://raw.githubusercontent.com/rgregg/agent-secret-broker/main/crates/asb-approver/packaging/asb-approver-archive-keyring.asc \
       | sudo tee /etc/apt/keyrings/asb-approver.asc > /dev/null
-    gpg --show-keys /etc/apt/keyrings/asb-approver.asc      # compare the fingerprint with the one the project publishes
+    gpg --show-keys --with-colons /etc/apt/keyrings/asb-approver.asc | grep -x 'fpr:::::::::824DB81B5C318063C36D3D6E589D4E4EA9364444:' \
+      || { echo "wrong key: do not continue"; sudo rm /etc/apt/keyrings/asb-approver.asc; }
     sudo tee /etc/apt/sources.list.d/asb-approver.sources > /dev/null <<'EOF'
     Types: deb
     URIs: https://github.com/rgregg/agent-secret-broker/releases/latest/download/
@@ -134,8 +135,13 @@ Updater, or `sudo apt upgrade`):
     EOF
     sudo apt update && sudo apt install asb-approver
 
-apt installs only what that key signed. To let unattended-upgrades install it too, add
-`"origin=asb-approver";` to `Unattended-Upgrade::Origins-Pattern` in `/etc/apt/apt.conf.d/50unattended-upgrades`.
+The repository's signing key is ed25519 "ASB Approver apt repository" with the fingerprint
+
+    824D B81B 5C31 8063 C36D  3D6E 589D 4E4E A936 4444
+
+The `grep` line deletes the downloaded key unless it is exactly that one, and `apt update` then refuses the
+source. Compare the fingerprint with this page on GitHub, not with a copy someone sent you. apt installs only what
+that key signed. To let unattended-upgrades install it too, add `"origin=asb-approver";` to `Unattended-Upgrade::Origins-Pattern` in `/etc/apt/apt.conf.d/50unattended-upgrades`.
 Without the repository, download `asb-approver_<version>_<arch>.deb` and its `.sha256`, check it with
 `sha256sum -c`, and `sudo apt install ./asb-approver_<version>_<arch>.deb`; you then upgrade by hand.
 

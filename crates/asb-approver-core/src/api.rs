@@ -14,6 +14,9 @@ pub trait TokenProvider: Send + Sync {
     /// The broker answered 401: refresh once and return the new token, or `Error::SignInRequired` when the
     /// session cannot be refreshed.
     fn refresh_after_401(&self) -> Result<String, Error>;
+    /// The broker refused `token` even after a refresh: the identity is not accepted (for example a changed
+    /// `allowed_user`). Forget the session, including the stored tokens, if `token` is still its token.
+    fn rejected(&self, token: &str);
 }
 
 pub struct ApiClient {
@@ -127,6 +130,7 @@ impl ApiClient {
         let fresh = self.tokens.refresh_after_401()?;
         let second = send(self.transport.as_ref(), &make(&fresh))?;
         if second.status == 401 {
+            self.tokens.rejected(&fresh);
             return Err(Error::SignInRequired);
         }
         Ok(second)
@@ -219,6 +223,7 @@ mod tests {
         current: Mutex<String>,
         refreshes: Mutex<u32>,
         fail_refresh: bool,
+        rejected: Mutex<Vec<String>>,
     }
 
     impl TokenProvider for Tok {
@@ -233,6 +238,9 @@ mod tests {
             *self.current.lock().unwrap() = "fresh".into();
             Ok("fresh".into())
         }
+        fn rejected(&self, token: &str) {
+            self.rejected.lock().unwrap().push(token.into());
+        }
     }
 
     fn tok(fail_refresh: bool) -> Arc<Tok> {
@@ -240,6 +248,7 @@ mod tests {
             current: Mutex::new("old".into()),
             refreshes: Mutex::new(0),
             fail_refresh,
+            rejected: Mutex::new(vec![]),
         })
     }
 
@@ -284,8 +293,11 @@ mod tests {
     #[test]
     fn a_second_401_means_sign_in_again() {
         let t = FakeTransport::new(|_| json(401, ""));
-        let api = ApiClient::new("https://b", tok(false), t);
+        let tokens = tok(false);
+        let api = ApiClient::new("https://b", tokens.clone(), t);
         assert_eq!(api.pending(None, 0), Err(Error::SignInRequired));
+        // The refreshed token was refused too: the session is forgotten.
+        assert_eq!(*tokens.rejected.lock().unwrap(), vec!["fresh".to_string()]);
     }
 
     #[test]

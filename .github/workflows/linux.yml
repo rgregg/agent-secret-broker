@@ -1,8 +1,8 @@
 name: linux
 
 # The Linux approver app (crates/asb-approver, crates/asb-approver-core). Runs when that code, the lockfile or this
-# workflow changes, and on every tag push (GitHub does not evaluate path filters for tags), so v* tags attach the
-# .debs and the signed apt repository to the release.
+# workflow changes, and on every tag push (GitHub does not evaluate path filters for tags). On v* tags it also signs
+# the apt repository; the ci workflow's release job attaches it to the release and publishes the release.
 on:
   push:
     paths:
@@ -10,6 +10,8 @@ on:
       - "crates/asb-approver-core/**"
       - "Cargo.lock"
       - "tools/make_apt_repo.sh"
+      - "tools/check_apt_repo.sh"
+      - "docs/install.md"
       - ".github/workflows/linux.yml"
   pull_request:
     paths:
@@ -17,11 +19,19 @@ on:
       - "crates/asb-approver-core/**"
       - "Cargo.lock"
       - "tools/make_apt_repo.sh"
+      - "tools/check_apt_repo.sh"
+      - "docs/install.md"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # The apt signing key's fingerprint, as published in docs/install.md and crates/asb-approver/README.md. Signing
+  # refuses any other key, and the repository's copy of the public key must match it. Changing it means every
+  # installed computer must import the new key by hand.
+  APT_KEY_FINGERPRINT: 824DB81B5C318063C36D3D6E589D4E4EA9364444
 
 jobs:
   # One native build per architecture on Ubuntu 24.04 (the oldest Ubuntu the app supports: GTK 4.14, libadwaita
@@ -43,7 +53,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev desktop-file-utils appstream
       - run: rustup toolchain install stable --profile minimal
+      # Release builds are signed and shipped, so they start from a clean target/ and a freshly built cargo-deb.
       - uses: actions/cache@v6
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           path: |
             ~/.cargo/registry
@@ -86,19 +98,28 @@ jobs:
           mkdir -p "$RUNNER_TEMP/x" && dpkg-deb -x "$DEB" "$RUNNER_TEMP/x"
           test "$("$RUNNER_TEMP/x/usr/bin/asb-approver" --version)" = "asb-approver $ASB_APP_VERSION"
           cd dist && sha256sum "$(basename "$DEB")" > "$(basename "$DEB").sha256"
+      - name: check the pinned apt key
+        if: matrix.arch == 'amd64'
+        run: |
+          KEY=crates/asb-approver/packaging/asb-approver-archive-keyring.asc
+          test "$(gpg --batch --show-keys --with-colons "$KEY" | awk -F: '/^fpr:/ {print $10}')" = "$APT_KEY_FINGERPRINT" \
+            || { echo "$KEY is not exactly the key $APT_KEY_FINGERPRINT"; exit 1; }
+          for doc in docs/install.md crates/asb-approver/README.md; do
+            grep -q "$APT_KEY_FINGERPRINT" "$doc" || { echo "$doc does not publish the fingerprint $APT_KEY_FINGERPRINT"; exit 1; }
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ASBApprover-linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
-  # v* tags: sign the apt repository index over both .debs. This job holds APT_SIGNING_KEY and cannot write to the
-  # repository; a release fails without the key, as the macOS one does without its Sparkle key.
-  apt-repo:
-    name: sign the apt repository
+  # Every run: the signing script and its checks, over both .debs, with a throwaway key (the real key is only
+  # available to v* tags).
+  apt-repo-test:
+    name: apt repository (throwaway key)
     needs: app
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -106,40 +127,56 @@ jobs:
           pattern: ASBApprover-linux-*
           path: dist
           merge-multiple: true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
+      - name: sign with a throwaway key, then install from the repository
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --quiet --passphrase '' --quick-gen-key "throwaway" ed25519 sign never
+          FPR="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')"
+          gpg --batch --armor --export > "$RUNNER_TEMP/pub.asc"
+          APT_SIGNING_KEY="$(gpg --batch --armor --export-secret-keys)" APT_KEY_FINGERPRINT="$FPR" \
+            APT_PUBLIC_KEY="$RUNNER_TEMP/pub.asc" tools/make_apt_repo.sh dist
+          # Signing with any key other than the pinned one is refused.
+          if APT_SIGNING_KEY="$(gpg --batch --armor --export-secret-keys)" tools/make_apt_repo.sh dist; then
+            echo "make_apt_repo.sh signed with a key that is not $APT_KEY_FINGERPRINT"; exit 1
+          fi
+          # What apt itself makes of it, served from a file: URI, with only this source configured.
+          sudo cp -r dist /srv/asb-apt && sudo chmod -R a+rX /srv/asb-apt
+          sudo install -D -m 0644 dist/asb-approver-archive-keyring.asc /etc/apt/keyrings/asb-approver-test.asc
+          printf 'Types: deb\nURIs: file:///srv/asb-apt/\nSuites: ./\nSigned-By: /etc/apt/keyrings/asb-approver-test.asc\n' \
+            | sudo tee "$RUNNER_TEMP/asb.sources"
+          APT=(-o Dir::Etc::sourceparts=/nonexistent -o "Dir::Etc::sourcelist=$RUNNER_TEMP/asb.sources")
+          sudo apt-get "${APT[@]}" update 2>&1 | tee apt.txt
+          if grep -qE '^(W|E|Err):' apt.txt; then echo "apt did not accept the repository"; exit 1; fi
+          apt-cache "${APT[@]}" policy asb-approver | tee policy.txt
+          grep -q 'file:/srv/asb-apt' policy.txt
+
+  # v* tags: sign the apt repository index over both .debs. Only this job sees APT_SIGNING_KEY, which lives in the
+  # "apt-release" environment (restricted to v* tags); it cannot write to the repository. The release job in the
+  # ci workflow attaches the result to the release, checks it again and publishes. A release fails without the key.
+  apt-repo:
+    name: sign the apt repository
+    needs: app
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: apt-release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ASBApprover-linux-*
+          path: dist
+          merge-multiple: true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
       - name: write and sign the index
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
         run: |
-          test -n "$APT_SIGNING_KEY" || { echo "a release needs the APT_SIGNING_KEY secret (crates/asb-approver/README.md)"; exit 1; }
+          test -n "$APT_SIGNING_KEY" || { echo "a release needs the APT_SIGNING_KEY secret in the apt-release environment (crates/asb-approver/README.md)"; exit 1; }
           tools/make_apt_repo.sh dist
       - uses: actions/upload-artifact@v7
         with:
           name: ASBApprover-linux-repo
           path: dist/
           if-no-files-found: error
-
-  # Attaches the .debs and the repository files to the GitHub release (created here if the other workflows have not
-  # created it yet). Only this job can write to the repository, and it sees no signing secret.
-  app-release:
-    name: attach the Linux app to the release
-    needs: apt-repo
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ASBApprover-linux-repo
-          path: dist
-      - name: upload to the release
-        run: |
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --title "$TAG" --generate-notes \
-                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/$GH_REPO/blob/$TAG/docs/install.md)." \
-            || gh release view "$TAG" >/dev/null      # another workflow created it meanwhile
-          gh release upload "$TAG" dist/* --clobber

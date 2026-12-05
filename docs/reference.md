@@ -1523,8 +1523,10 @@ Anything running as you on the computer where an approver app is signed in can a
   `SPARKLE_ED_PRIVATE_KEY` key and the app carries the same Developer ID team, so whoever holds both
   that key and the signing certificate can replace your approver. Guard them together.
 - The Linux app updates through apt from a repository each release publishes, signed with the
-  `APT_SIGNING_KEY` key (see `crates/asb-approver/README.md`). Whoever holds that key can replace your
-  approver there; guard it like the macOS keys. The app itself only says that an update exists.
+  `APT_SIGNING_KEY` key, fingerprint `824DB81B5C318063C36D3D6E589D4E4EA9364444` (see
+  `crates/asb-approver/README.md`). The secret lives in the `apt-release` environment, which only `v*` tags can
+  use, and CI refuses to sign with any other key. Whoever holds that key can replace your approver there; guard
+  it like the macOS keys. The app itself only says that an update exists.
 - To cut the app off: revoke its sessions (refresh tokens) at the identity provider, or remove
   `approver_api` and restart. Access tokens already issued work until they expire, normally minutes.
 - The app's banner shows only the same title and text line as a Web Push notification, never the

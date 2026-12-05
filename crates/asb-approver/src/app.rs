@@ -14,6 +14,7 @@ use asb_approver_core::oidc::{self, OidcClient};
 use asb_approver_core::pkce::{random_url_safe, Pkce};
 use asb_approver_core::presence::{BeatSender, Gate, IDLE_LIMIT};
 use asb_approver_core::session::{Effect, Phase, Session};
+use asb_approver_core::store::TokenStore;
 use asb_approver_core::{text, update, DecideResult, Decision, Error, PendingRequest};
 use async_channel::Sender;
 use gtk::{gio, glib};
@@ -110,6 +111,8 @@ pub struct Inner {
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     start_hidden: Cell<bool>,
     presence_busy: Cell<bool>,
+    /// A tick was asked for (a lock signal, say) while one was running: run another when it finishes.
+    presence_again: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -193,6 +196,7 @@ impl App {
             hold: RefCell::new(None),
             start_hidden: Cell::new(start_hidden),
             presence_busy: Cell::new(false),
+            presence_again: Cell::new(false),
         };
         let app = App(Rc::new(inner));
         let a = app.clone();
@@ -307,6 +311,12 @@ impl App {
     /// A stored session is loaded from the keyring on a worker; banner actions queue until its first page.
     fn launch(&self) {
         let saved = self.settings.borrow().saved.clone();
+        // settings.json is re-checked like typed input: an https (or loopback) broker and https endpoints.
+        let saved = saved.filter(|s| {
+            text::parse_broker_url(&s.broker_url).is_ok()
+                && oidc::is_https(&s.endpoints.authorization_endpoint)
+                && oidc::is_https(&s.endpoints.token_endpoint)
+        });
         let Some(saved) = saved else {
             let fx = self.session.borrow_mut().no_session();
             self.apply(fx);
@@ -457,20 +467,29 @@ impl App {
 
     /// The browser handed back `asb-approver://callback?...`.
     fn callback(&self, uri: &str) {
-        let Some(p) = self.pending.borrow_mut().take() else {
-            return; // not a sign-in this app run started
+        let state = match self.pending.borrow().as_ref() {
+            Some(p) => p.state.clone(),
+            None => return, // not a sign-in this app run started
         };
-        self.waiting_for_browser.set(false);
-        self.present();
-        let code = match oidc::authorization_code(uri, &p.state) {
+        let code = match oidc::authorization_code(uri, &state) {
             Ok(c) => c,
+            // Not the answer to our request (an old browser tab, another program): the sign-in goes on.
+            Err(Error::StateMismatch) => return,
             Err(e) => {
+                self.pending.borrow_mut().take();
+                self.waiting_for_browser.set(false);
                 self.signing_in.set(false);
                 *self.sign_in_error.borrow_mut() = Some(text::describe(&e));
+                self.present();
                 self.refresh();
                 return;
             }
         };
+        let Some(p) = self.pending.borrow_mut().take() else {
+            return;
+        };
+        self.waiting_for_browser.set(false);
+        self.present();
         // Only now end the previous session: a cancelled sign-in leaves it alone. Its tokens are cleared on the
         // same worker, before the new ones are stored.
         let old = self.end_live(false);
@@ -500,8 +519,14 @@ impl App {
 
     pub fn sign_out(&self) {
         let was_in = self.session.borrow().phase != Phase::SignedOut;
-        if let Some(o) = self.end_live(was_in) {
-            spawn_worker(move || o.sign_out());
+        match self.end_live(was_in) {
+            Some(o) => spawn_worker(move || o.sign_out()),
+            // No running session (it ended with "Sign in again", say): still make sure nothing is left in the
+            // keyring.
+            None => {
+                let store = self.store.clone();
+                spawn_worker(move || store.clear());
+            }
         }
         let fx = self.session.borrow_mut().sign_out();
         self.apply(fx);
@@ -616,7 +641,8 @@ impl App {
                     from_window,
                 } => self.send(id, decision, from_window),
                 Effect::StopFeed => {
-                    // The session is over (it already forgot its tokens): stop polling and presence.
+                    // The session is over (the OIDC client already forgot its tokens, keyring included): stop
+                    // polling and presence.
                     if let Some(mut live) = self.live.borrow_mut().take() {
                         live.feed.stop();
                         if let Some(b) = live.beats.take() {
@@ -697,10 +723,11 @@ impl App {
     /// Present means: this app's banners pop up (allowed in Settings, Do Not Disturb off), the screen is not
     /// locked, and there was keyboard or mouse input in the last 2 minutes. Anything unreadable means away.
     pub fn presence_tick(&self) {
-        if self.live.borrow().is_none()
-            || self.session.borrow().phase == Phase::SignedOut
-            || self.presence_busy.get()
-        {
+        if self.live.borrow().is_none() || self.session.borrow().phase == Phase::SignedOut {
+            return;
+        }
+        if self.presence_busy.get() {
+            self.presence_again.set(true);
             return;
         }
         let allowed = self.notifications.available()
@@ -720,22 +747,29 @@ impl App {
                 _ => false,
             };
             a.presence_busy.set(false);
-            if a.session.borrow().phase == Phase::SignedOut {
-                return;
-            }
-            if let Some(live) = a.live.borrow_mut().as_mut() {
-                if let (Some(beat), Some(b)) = (live.gate.tick(active), live.beats.as_ref()) {
-                    b.enqueue(beat);
+            if a.session.borrow().phase != Phase::SignedOut {
+                if let Some(live) = a.live.borrow_mut().as_mut() {
+                    if let (Some(beat), Some(b)) = (live.gate.tick(active), live.beats.as_ref()) {
+                        b.enqueue(beat);
+                    }
                 }
+            }
+            if a.presence_again.replace(false) {
+                a.presence_tick();
             }
         });
     }
 
     fn on_sleep(&self, sleeping: bool) {
-        let live = self.live.borrow();
-        let Some(l) = live.as_ref() else { return };
+        let mut live = self.live.borrow_mut();
+        let Some(l) = live.as_mut() else { return };
         if sleeping {
             l.feed.stop();
+            // Away from now on, so the phone push need not wait out the broker's presence TTL. The next tick
+            // after waking decides again.
+            if let (Some(beat), Some(b)) = (l.gate.tick(false), l.beats.as_ref()) {
+                b.enqueue(beat);
+            }
         } else if self.session.borrow().phase != Phase::SignedOut {
             // Resume at once rather than waiting out a backoff from the dead connection.
             l.feed.start();

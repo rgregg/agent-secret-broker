@@ -21,6 +21,9 @@ The code is two crates:
 ## Install
 
 Add the app's apt repository once ([docs/install.md](../../docs/install.md#5-asb-approver-for-linux-optional)).
+Its signing key is ed25519 "ASB Approver apt repository", fingerprint
+`824DB81B5C318063C36D3D6E589D4E4EA9364444` (`824D B81B 5C31 8063 C36D  3D6E 589D 4E4E A936 4444`); the public key is
+[packaging/asb-approver-archive-keyring.asc](packaging/asb-approver-archive-keyring.asc).
 After that, new releases arrive through Software Updater or `sudo apt upgrade` like any other package. Then
 configure the broker below, open **ASB Approver** from the app grid and sign in.
 
@@ -83,33 +86,43 @@ resumes on wake.
 ## Updates
 
 Each `v*` release attaches `asb-approver_<version>_amd64.deb` and `_arm64.deb`, plus a signed apt index
-(`Packages`, `Release`, `InRelease`, `Release.gpg`) and its public key (`asb-approver-archive-keyring.asc`). So
+(`Packages`, `Release`, `InRelease`, `Release.gpg`) and the public key (`asb-approver-archive-keyring.asc`). So
 `https://github.com/rgregg/agent-secret-broker/releases/latest/download/` is always an apt repository holding the
 newest release. apt checks every update against the key you installed once. Once a day, **Check for updates** (in
 the window and the tray) asks GitHub whether a newer release exists. If one does, the app posts a notification once
 and points you at Software Updater. It never installs anything itself. Development builds (`0.0.0-dev`) never
 check.
 
-For a few minutes while a release is being published, the latest release may not have its `InRelease` yet, and
-`apt update` reports an error for this source until it does.
+A release is published in one step. The ci workflow's `release` job waits for the macos and linux workflows,
+uploads everything to a draft, downloads the apt files back and checks them (`tools/check_apt_repo.sh`), and only
+then makes it the latest release. So `latest/download/` never serves a half-uploaded repository. If the Linux (or
+Mac) build fails on a tag, nothing is published and the previous release stays the latest. Re-run that workflow's
+failed jobs, then re-run the ci workflow's `release` job. Or fix the problem and push a new tag.
 
 **Anyone holding the apt signing key can ship you a different approver, which could approve anything. Guard the
-`APT_SIGNING_KEY` secret like the macOS signing certificate.**
+`APT_SIGNING_KEY` secret like the macOS signing certificate.** It lives in the `apt-release` GitHub environment,
+which only `v*` tags can use, so no branch's workflow can read it. Signing also refuses any key whose fingerprint is
+not the pinned `824DB81B5C318063C36D3D6E589D4E4EA9364444` (`APT_KEY_FINGERPRINT` in `.github/workflows/linux.yml`
+and `ci.yml`), and the public key published with each release is the copy in this repository, not one exported
+from the secret.
 
 ### Setting up the signing key (once)
 
-A `v*` tag's Linux build fails without it. On any machine with GnuPG:
+The key already exists (fingerprint above). Its secret goes in a GitHub environment, not a repository secret:
 
-    export GNUPGHOME="$(mktemp -d)"
-    gpg --batch --passphrase '' --quick-gen-key "ASB Approver apt repository" ed25519 sign never
-    gpg --batch --armor --export-secret-keys | gh secret set APT_SIGNING_KEY --repo rgregg/agent-secret-broker
-    gpg --fingerprint                  # note the fingerprint: users compare it when they add the repository
-    gpg --batch --armor --export-secret-keys > asb-approver-apt-private.asc   # back this up (password manager)
-    rm -rf "$GNUPGHOME"
+1. Settings > Environments > **New environment**, named `apt-release`.
+2. Deployment branches and tags: **Selected branches and tags**, add a rule of type **Tag** with pattern `v*`
+   (and no branch rules). Required reviewers are optional; with them, each release waits for approval.
+3. Add the environment secret `APT_SIGNING_KEY`: the ASCII-armored private key without a passphrase, for example
+   `gpg --batch --armor --export-secret-keys 824DB81B5C318063C36D3D6E589D4E4EA9364444 | gh secret set APT_SIGNING_KEY --env apt-release --repo rgregg/agent-secret-broker`.
 
-Then delete `asb-approver-apt-private.asc` once it is backed up. CI imports the key into a temporary keyring,
-signs, and publishes only the public half. If the key is ever replaced, every installed computer has to import the
-new public key once.
+A `v*` tag's Linux build fails without it.
+
+To replace the key (only if it is lost or exposed): make a new one
+(`gpg --batch --passphrase '' --quick-gen-key "ASB Approver apt repository" ed25519 sign never` in a temporary
+`GNUPGHOME`), back it up, then in one change replace `packaging/asb-approver-archive-keyring.asc`, the fingerprint
+here, in docs/install.md and in `APT_KEY_FINGERPRINT` in both workflows, and update the secret. Every installed
+computer then has to import the new public key by hand, as in docs/install.md.
 
 ## Build locally
 
@@ -126,8 +139,9 @@ local build, install the package:
     cargo deb -p asb-approver && sudo apt install ./target/debian/asb-approver_*.deb
 
 CI (`.github/workflows/linux.yml`) builds amd64 and arm64 on Ubuntu 24.04, runs the tests, builds the .deb and
-checks it: the files are there, the dependencies are computed, and the desktop file and metainfo validate. On `v*`
-tags it signs the apt index (`tools/make_apt_repo.sh`) and attaches everything to the release.
+checks it: the files are there, the dependencies are computed, and the desktop file and metainfo validate. It also
+signs a repository over both .debs with a throwaway key and runs `apt update` against it. On `v*` tags it builds
+without the cache and signs the real apt index (`tools/make_apt_repo.sh`), and the ci workflow publishes it.
 
 ## Manual verification
 
