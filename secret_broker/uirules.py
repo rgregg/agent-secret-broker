@@ -28,7 +28,8 @@ from .backends import base as backend_base
 
 REASONS = ("invalid", "not_confirmed", "cap", "backend", "duplicate_name")
 FIELDS = ("name", "mode", "host", "account", "scheme", "methods", "path_prefix", "argv", "port", "clients", "expires_at",
-          "hosts", "port", "allow_query", "max_ttl_s", "max_calls", "max_frames")
+          "hosts", "port", "allow_query", "max_ttl_s", "max_calls", "max_frames", "allow_send", "script_sha256",
+          "interpreter")
 _CATCH = (OSError, ValueError, KeyError, BackendError)
 _FIELD_IN_ERROR = re.compile(r"auto_rules\[0\]\.([a-z_]+)")
 MESSAGES = {
@@ -69,6 +70,7 @@ def fields_from_form(form):
              exec_port=one("xport").strip(),
              methods=form.get("methods", []), path_prefix=one("path_prefix"),
              argv=[w.strip() for w in one("argv").splitlines() if w.strip()],
+             script_sha256=one("script_sha256").strip() or None, interpreter=one("interpreter").strip() or None,
              client=one("client") or clients_mod.ANY)
     if f["mode"] == "http_session":
         f.update(hosts=one("shosts").split(), methods=form.get("smethods", []),
@@ -76,7 +78,8 @@ def fields_from_form(form):
     elif f["mode"] == "ws_session":
         f.update(host=one("whost").strip(), scheme=one("wscheme"), path_prefix=one("wpath"),
                  port=_count(one("wport")) if one("wport").strip() else None, allow_query=one("wquery") == "1",
-                 max_ttl_s=_secs(one("ttl_min")), max_frames=_count(one("max_frames")))
+                 max_ttl_s=_secs(one("ttl_min")), max_frames=_count(one("max_frames")),
+                 allow_send=[w.strip() for w in one("wallow").splitlines() if w.strip()] or None)
     return f
 
 
@@ -105,8 +108,18 @@ def _raw_rule(fields, rid, by, now, days, client):
                    methods=list(fields.get("methods") or []), path_prefix=fields.get("path_prefix") or "/")
     elif mode == "env":
         raw["argv"] = list(fields.get("argv") or [])
+        if fields.get("script_sha256"):
+            raw["script_sha256"] = fields["script_sha256"]
     elif mode == "exec":
-        raw.update(host=fields.get("host"), account=fields.get("account"), argv=list(fields.get("argv") or []))
+        raw.update(host=fields.get("host"), account=fields.get("account"))
+        if fields.get("script_sha256"):         # a script rule: the hash (and interpreter) instead of command words
+            raw["script_sha256"] = fields["script_sha256"]
+            if fields.get("interpreter"):
+                raw["interpreter"] = fields["interpreter"]
+            if fields.get("argv"):
+                raw["argv"] = list(fields["argv"])      # both given: the parser refuses it by name
+        else:
+            raw["argv"] = list(fields.get("argv") or [])
         raw["host"] = _comma_list(fields.get("host"), str)
         port = fields.get("exec_port")
         if port not in (None, ""):             # blank means the default, 22; anything else is validated by the parser
@@ -302,11 +315,21 @@ def _matches(rule):
     if rule["mode"] == "ssh_sign":
         return f"sign in as {rule['account']} on {rule['host'] or rule['host_fp']}"
     if rule["mode"] == "env":
-        return "run: " + " ".join(rule["argv"])
+        return "run: " + " ".join(rule["argv"]) + _pin_text(rule, "with script")
     if rule["mode"] == "exec":
         hosts, ports = ",".join(rule["hosts"]), ",".join(str(q) for q in rule["ports"])
+        if rule.get("script_sha256"):
+            return (f"run on {hosts}:{ports} as {rule['account']}: a {rule['interpreter']} script"
+                    + _pin_text(rule, "with"))
         return f"run on {hosts}:{ports} as {rule['account']}: " + " ".join(rule["argv"]) + " ..."
     return f"{rule['scheme']}://{rule['host']}{rule['path_prefix']} ({', '.join(sorted(rule['methods']))})"
+
+
+def _pin_text(rule, lead):
+    """ ', with script sha256 ab12..., cd34...' for a rule pinned to script hashes ('' otherwise). The whole hash is
+    shown: it is what the human compares with the card, and a prefix is not a pin."""
+    hashes = rule.get("script_sha256")
+    return f", {lead} sha256 " + ", ".join(sorted(hashes)) if hashes else ""
 
 
 def describe(rule):
@@ -401,9 +424,18 @@ def card(name, sc, config_rules, csrf, usage, now=None, state=None, client_names
             f"<label for='arac{i}'>Account</label><input id='arac{i}' name=account autocomplete=off placeholder='ryan'>"
             f"<label for='ara{i}'>The command starts with these words, one per line</label>"
             f"<textarea id='ara{i}' name=argv rows=3 autocomplete=off placeholder='systemctl&#10;status'></textarea>"
-            "<small class=muted>A plain command (no shell syntax, never a script) whose first words are these, "
+            "<small class=muted>A plain command (no shell syntax) whose first words are these, "
             "on that server as that account, is run without asking, whatever comes after the words (flags and "
             "arguments included): list as many words as the command needs to be specific.</small>"
+            f"<label for='arxs{i}'>Or a script: its SHA-256, as the approval card shows it (leave the words above "
+            "blank)</label>"
+            f"<input id='arxs{i}' name=script_sha256 autocomplete=off spellcheck=false maxlength=64 "
+            "placeholder='64 hex digits'>"
+            f"<label for='arip{i}'>Script interpreter</label><select id='arip{i}' name=interpreter>"
+            "<option value=sh selected>sh</option><option value=bash>bash</option></select>"
+            "<small class=muted>A script (<code>asb exec --script</code>) runs without asking only when its text is "
+            "exactly the one with this hash, sent to this interpreter, on that server as that account. Any change "
+            "to the script asks again.</small>"
             f"<label for='arc{i}'>Applies to</label><select id='arc{i}' name=client>{opts}</select>"
             f"<label for='are{i}'>Expires</label><select id='are{i}' name=expires>"
             "<option value=never selected>Never expires (default)</option><option value=30>30 days</option>"
@@ -438,7 +470,12 @@ def card(name, sc, config_rules, csrf, usage, now=None, state=None, client_names
         f"<input id='arp{i}' name=path_prefix autocomplete=off placeholder='/ (everything under the host)'>"
         "</fieldset>"
         f"<fieldset><legend>Run with secret</legend><label for='ara{i}'>Exact command, one word per line</label>"
-        f"<textarea id='ara{i}' name=argv rows=3 autocomplete=off></textarea></fieldset>"
+        f"<textarea id='ara{i}' name=argv rows=3 autocomplete=off></textarea>"
+        f"<label for='arss{i}'>Script SHA-256 (optional; as the approval card shows it, or <code>sha256sum FILE</code>)</label>"
+        f"<input id='arss{i}' name=script_sha256 autocomplete=off spellcheck=false maxlength=64 "
+        "placeholder='64 hex digits'>"
+        "<small class=muted>With a hash, the command matches only while the script it runs is exactly that text. "
+        "An edited script asks again.</small></fieldset>"
         "<fieldset><legend>HTTP session</legend><small class=muted>A session opened by this rule may use only "
         "these hosts and methods, for at most the time and calls below, with no approval and no further prompt. "
         "host:443 allows exactly port 443 on any scheme (a session does not check the scheme of each call, so this does "
@@ -458,7 +495,13 @@ def card(name, sc, config_rules, csrf, usage, now=None, state=None, client_names
         f"<input id='arwx{i}' name=wpath autocomplete=off placeholder='/api/websocket'>"
         "<label class=chk><input type=checkbox name=wquery value=1> <span>Allow a query string</span></label>"
         f"<label for='arwf{i}'>Most frames the session may send</label>"
-        f"<input id='arwf{i}' name=max_frames type=number min=1 max={sessionrules.WS_FRAMES_CEIL} value=500></fieldset>"
+        f"<input id='arwf{i}' name=max_frames type=number min=1 max={sessionrules.WS_FRAMES_CEIL} value=500>"
+        f"<label for='arwa{i}'>Only if the credential allows sending no more than these message types, one per line "
+        "(optional)</label>"
+        f"<textarea id='arwa{i}' name=wallow rows=3 autocomplete=off placeholder='get_states&#10;ping'></textarea>"
+        "<small class=muted>With a list here the rule matches only while the credential's own WebSocket setting "
+        "has an allow list (<code>allow_send</code>) inside it. Widen or remove that list and the rule stops "
+        "matching.</small></fieldset>"
         "<fieldset><legend>Session limits (HTTP and WebSocket session)</legend>"
         f"<label for='artl{i}'>Longest session, minutes</label>"
         f"<input id='artl{i}' name=ttl_min type=number min=0.5 max=1440 step=any value=15>"

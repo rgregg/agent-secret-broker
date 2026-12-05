@@ -199,10 +199,16 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
     asb ws recv ID --wait 5                           frames from the server, one per line (waits up to 25 s)
     printf '%s\\n' '{"id":2,"type":"ping"}' | asb ws ID   line pipe: each stdin line is a frame, replies on stdout
     asb ws close ID
-  What you send is not filtered, with one exception: the operator may block message types for a credential (the
+  What you send is not filtered, with two exceptions the operator sets per credential: blocked message types (the
   Home Assistant preset blocks creating or deleting tokens, users and auth providers, signed paths and the
-  supervisor API). A blocked message is refused ("that message is blocked for this credential") and never reaches
-  the server; such a credential accepts only strict JSON frames. Do not try to work around a block (other
+  supervisor API), refused with "that message is blocked for this credential"; and an allow list (a read-only
+  credential may send get_states, get_config, ping and the like without asking). With an allow list, any other
+  type is HELD for the human: `ws send` (or the pipe line) prints that it is waiting, the human sees the whole
+  message, and may send it once or always allow that type for the credential; denied exits 4, expired 5, and the
+  session stays open meanwhile (one held message at a time, at most 8 KB; after a denial that type is refused for
+  the rest of the session, so do not send it again: ask the human). A refused or denied message
+  never reaches the server; such a credential accepts only strict JSON frames with a plain `type`. Do not try to
+  work around a block (other
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the
   human approved, so send only what the task needs, and never use it to create new credentials or tokens on the
   server. Frames you receive have the credential masked; binary frames are not shown (a note with
@@ -514,7 +520,9 @@ After -- every word is one argument, joined with shell quoting, so `-- ls -l /va
 `-- echo 'a b'` passes one argument. A pipe, redirect or variable needs a shell: `-- sh -c 'a | b'`, or put
 the lines in a file and use --script (sent byte for byte to `sh -s` or `bash -s` on standard input; at most
 32 KiB of text; the human sees the whole script and its SHA-256). A script or a command with shell syntax
-is never treated as plain read-only: expect a human or the risk check to decide.
+is never treated as plain read-only: expect a human or the risk check to decide, unless the human made a rule
+for that exact script (pinned to its SHA-256 and interpreter): then it runs without a tap, and any edit to the
+script, even one character, asks again. Keep a script you run often unchanged.
 --user defaults to your local $USER (pass --user when the account on HOST differs; with no usable $USER it is
 required); --port defaults to 22. --timeout is seconds, 1 to 600 (default 60), after
 which the broker stops the command. A command is at most 4096 characters; control characters other than
@@ -535,7 +543,10 @@ approval; stdout/stderr of the command are masked. Exits with the command's code
 If the command runs a script file (bash deploy.sh, python3 sync.py, ./run.sh) its text
 (up to 32 KB, up to 3 files, text only) is sent with the request for the approver and
 the risk check; it is re-hashed just before running and, if it changed after approval,
-nothing runs and asb exits 6. Advisory and best effort.
+nothing runs and asb exits 6. Advisory and best effort. A human may pin an auto-approve rule
+to a script's SHA-256: that exact script then runs without a prompt, and an edited one asks again.
+When a script was sent, variables that would run other code (BASH_ENV, PYTHONPATH, NODE_OPTIONS,
+LD_PRELOAD and the like) are unset for the command; files it sources or imports are not pinned.
 example: asb grafana -- sh -c 'curl -s -H "Authorization: Bearer $GRAFANA_TOKEN" $URL'""",
     "store": """usage: asb store NAME --hosts H[,H] [--field F] [--item I] [--var V|--keys]   < value
 
@@ -1448,6 +1459,24 @@ def ws_rc(code, r):
     return EXIT_BROKER, msg
 
 
+def ws_wait_held(base, key, r):
+    """A message the broker held (202: its type is not on the credential's allow list): wait for the human's answer
+    like any request. Returns (0, send result) or (exit code, message)."""
+    print(f"asb: message type {_srv(str(r.get('type') or '?'))} is not on this credential's allow list; "
+          "waiting for the human to approve it...", file=sys.stderr)
+    deadline = time.time() + float(r.get("expires_in") or 0) + 15
+    while time.time() < deadline:
+        _, r2 = call(base, key, f"/v1/requests/{r.get('id')}?wait=25")
+        st = r2.get("status")
+        if st == "approved":
+            return 0, r2
+        if st == "released":            # sent; an earlier poll carried the result and its response was lost
+            return 0, {"status": "released"}
+        if st in ("denied", "expired", "failed"):
+            return status_exit(st), f"message {st}" + (f": {_srv(r2['error'])}" if r2.get("error") else "")
+    return EXIT_EXPIRED, "timed out waiting for approval"
+
+
 def ws_post(base, key, path, body, timeout=40):
     code, r = call(base, key, path, body, timeout)
     if code != 200:
@@ -1543,8 +1572,18 @@ def run_ws(argv):
         if len(text.encode("utf-8", "replace")) > WS_MAX_SEND:
             die("a frame is limited to 4 MB")
         base, key = config()
-        r = ws_post(base, key, "/v1/ws/send", {"session": sid, "text": text})
-        print(f"sent ({r.get('frames_left')} frames left, {r.get('expires_in')}s left)", file=sys.stderr)
+        code, r = call(base, key, "/v1/ws/send", {"session": sid, "text": text})
+        if code == 202:
+            rc, r = ws_wait_held(base, key, r)
+            if rc:
+                die(r, rc)
+        elif code != 200:
+            rc, msg = ws_rc(code, r)
+            die(msg, rc)
+        if "frames_left" in r:
+            print(f"sent ({r.get('frames_left')} frames left, {r.get('expires_in')}s left)", file=sys.stderr)
+        else:
+            print("sent (the broker had already reported it)", file=sys.stderr)
         return 0
     if sub == "recv":
         pos, fl = ws_flags(argv[1:], ("--wait", "--max"), ("--json",))
@@ -1623,6 +1662,14 @@ def ws_pipe(sid, linger, close_at_end):
                     return
                 code, r = call(base, key, "/v1/ws/send", {"session": sid, "text": line})
                 st["last"] = time.monotonic()
+                if code == 202:                     # held for the human: this line waits, the reader keeps reading
+                    rc, r = ws_wait_held(base, key, r)
+                    st["last"] = time.monotonic()
+                    if rc:
+                        st["rc"], st["msg"] = rc, r
+                        st["stop"] = True
+                        return
+                    continue
                 if code != 200:
                     st["rc"], st["msg"] = ws_rc(code, r)
                     st["stop"] = True
@@ -2918,6 +2965,21 @@ def changed_script(entries):
     return None
 
 
+# Variables that make an interpreter (or the dynamic loader) run code the reviewed script does not contain: unset
+# when a script was reported with its hash, so a rule pinned to that hash runs that text, not an injected hook.
+SCRIPT_HOOK_VARS = ("BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONINSPECT", "PYTHONUSERBASE",
+                    "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "PERLLIB", "RUBYOPT", "RUBYLIB",
+                    "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH")
+
+
+def script_env(base, scripts):
+    """(environment for the command, names removed): `base` without SCRIPT_HOOK_VARS when a script was reported."""
+    if not any(e.get("sha256") for e in scripts):
+        return dict(base), []
+    gone = sorted(k for k in base if k in SCRIPT_HOOK_VARS)
+    return {k: v for k, v in base.items() if k not in SCRIPT_HOOK_VARS}, gone
+
+
 def mask(text, values):
     for v in sorted(values, key=len, reverse=True):
         if len(v) >= 6:
@@ -3888,7 +3950,11 @@ def main(argv):
     if moved:
         # advisory: catches an edit between the request and the run, nothing more
         die(f"script {moved} changed after it was reviewed", EXIT_SCRIPT_CHANGED)
-    p = subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True)
+    base, gone = script_env(os.environ, scripts)
+    if gone:
+        print(f"asb: unset {', '.join(gone)} for the reviewed script (they could run code it does not contain)",
+              file=sys.stderr)
+    p = subprocess.run(cmd, env={**base, **env}, capture_output=True, text=True)
     sys.stdout.write(mask(p.stdout, env.values()))
     sys.stderr.write(mask(p.stderr, env.values()))
     return p.returncode

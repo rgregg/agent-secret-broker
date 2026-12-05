@@ -278,6 +278,24 @@ class Integrity(Files):
         self.assertFalse(os.path.exists(os.path.join(self.d, "ran.flag")))
         self.assertNotIn("supersecretvalue", p.stdout + p.stderr)
 
+    def test_interpreter_hooks_are_unset_for_a_reported_script_only(self):
+        hook = self.write("hook.sh", "touch hook.flag\n")
+        self.write("job.sh", "#!/bin/bash\necho \"pp=${PYTHONPATH:-none} keep=${KEEP_ME:-none}\"\n")
+        env = {"PATH": os.environ["PATH"], "HOME": self.d,              # only these hooks set (CI may set others)
+               "SECRET_BROKER_URL": f"http://127.0.0.1:{self.srv.server_address[1]}", "SECRET_BROKER_KEY": "k",
+               "BASH_ENV": hook, "PYTHONPATH": "/nowhere", "KEEP_ME": "yes"}
+        run = lambda *argv: subprocess.run([sys.executable, "-I", CLI, "svc", "--", *argv], env=env,
+                                           capture_output=True, text=True, timeout=30, cwd=self.d)
+        p = run("bash", "job.sh")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("pp=none keep=yes", p.stdout)
+        self.assertIn("asb: unset BASH_ENV, PYTHONPATH for the reviewed script", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "hook.flag")))   # the hook never ran
+        p = run("bash", "-c", "echo pp=$PYTHONPATH")                            # no script: nothing is unset
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("pp=/nowhere", p.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.d, "hook.flag")))    # control: the hook does run then
+
     def test_deleted_script_counts_as_changed(self):
         path = self.write("job.sh", "#!/bin/sh\ntouch ran.flag\n")
         FakeBroker.hook = lambda: os.unlink(path)
@@ -407,7 +425,7 @@ class BrokerScripts(test_e2e.Harness):
         page = urllib.request.urlopen(r, timeout=10).read().decode()
         self.assertIn("<details class=scripts><summary>Script contents (reported by the client)</summary>", page)
         self.assertIn("/srv/job.sh", page)
-        self.assertIn(SHA[:12], page)
+        self.assertIn(f"<code>{SHA}</code>", page)          # the whole hash: what a script_sha256 rule pins
         self.assertIn("curl -s https://api.example.com/status", page)
         self.assertIn("Script could not be read: binary", page)
         self.assertIn("Script is read from standard input and cannot be shown", page)

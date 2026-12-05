@@ -103,6 +103,18 @@ class NewCredential(Base):
         _, form, _ = self.get(f"/credential/{r['id']}")
         self.assertIn("No message types are blocked", form)
 
+    def test_a_proposed_allow_list_is_shown_and_stored(self):
+        ws = {"handshake": "home-assistant", "allow_send": ["get_states", "ping"]}
+        r = self.ask(ws=ws)
+        _, form, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("Message types sent without asking (2): <code>get_states</code> <code>ping</code>. Any other type "
+                      "waits for your approval.", form)
+        self.assertIn("Blocked message types", form)                    # the preset's default blocks still apply
+        self.assertNotIn("No message types are blocked", form)
+        self.submit(r["id"], allow_ws="1")
+        self.settle(r["id"])
+        self.assertEqual(self.broker.cfg["secrets"]["newapi"]["_ws"]["allow_send"], ["get_states", "ping"])
+
     def test_a_bad_setup_is_refused_before_anyone_is_asked(self):
         cases = {"ws has an option that is not known": {"bogus": 1},
                  "ws must be home-assistant or a JSON object": 7,
@@ -165,6 +177,22 @@ class ExistingCredential(Base):
         self.settle(r["id"])
         self.assertNotIn("ws", self.svc_meta())
         self.assertIsNone(self.broker.cfg["secrets"]["svc"]["_ws"])
+
+    def test_removing_or_growing_the_allow_list_is_flagged_as_a_widening(self):
+        self.set_svc_meta(ws={**HA, "allow_send": ["get_states", "ping"]})
+        r = self.ws_change(HA)                                        # the preset still blocks types; no list
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("No allow list: every message type that is not blocked is sent without asking", page)
+        self.assertIn("This REMOVES the allow list", page)
+        self.broker._finish(self.broker._by_id[r["id"]], "expired")
+        r = self.ws_change({**HA, "allow_send": ["get_states", "ping", "call_service"]})
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn("This ADDS 1 type(s) to the allow list: <code>call_service</code>", page)
+        self.broker._finish(self.broker._by_id[r["id"]], "expired")
+        r = self.ws_change({**HA, "allow_send": ["get_states"]})     # a narrowing: no warning
+        _, page, _ = self.get(f"/credential/{r['id']}")
+        self.assertNotIn("This REMOVES", page)
+        self.assertNotIn("This ADDS", page)
 
     def test_deny_changes_nothing(self):
         r = self.ws_change(HA)
