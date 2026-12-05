@@ -30,6 +30,9 @@ notarizes when the `MACOS_SIGNING_CERT`, `MACOS_SIGNING_CERT_PASSWORD`, `MACOS_N
 `ASBApprover-macos.zip` as an artifact (and to the release on `v*` tags). A build without the
 signing secrets is ad-hoc signed only: after downloading it, remove the quarantine flag
 (`xattr -dr com.apple.quarantine ASBApprover.app`) or Gatekeeper refuses to open it.
+Before uploading, CI unpacks the zip and runs `tools/check_app_bundle.py` on the app, which fails the build
+unless it carries its icons: `CFBundleIconFile`/`CFBundleIconName`, `AppIcon.icns`, and `Assets.car` with
+`AppIcon` and the `MenuBarIcon` template image.
 
 ## Configure the broker
 
@@ -68,6 +71,47 @@ silenced by a Focus, you still count as present, so the phone push waits for the
 
 The broker URL must be `https://`, except for a broker on this Mac (`http://127.0.0.1`,
 `http://[::1]` or `http://localhost`).
+
+### No icon?
+
+The app is a menu bar app (`LSUIElement`), so it never has a Dock icon. If the lock is missing from
+the menu bar, check System Settings > Menu Bar, and on a notched MacBook quit a few other menu bar
+apps: items that do not fit hide behind the notch.
+
+Banners are posted by the app itself (`UNUserNotificationCenter`, no helper and no attachments), and
+releases are Developer ID signed, notarized and stapled, and CI checks they carry their icons. So a
+banner whose icon is a blank box means macOS is holding a stale registration for the bundle id
+`io.github.rgregg.asb-approver`, usually from an older or ad-hoc build, or from a copy that ran from
+Downloads (App Translocation runs it from a temporary path that later disappears). To reset it:
+
+1. Quit ASB Approver. Delete every copy except `/Applications/ASBApprover.app`:
+   `mdfind "kMDItemCFBundleIdentifier == 'io.github.rgregg.asb-approver'"` lists them (Xcode builds
+   under `DerivedData` and `macos/ASBApprover/build` included).
+2. Check the copy you keep: `codesign -dv /Applications/ASBApprover.app 2>&1 | grep -E 'Authority|TeamIdentifier'`
+   shows a Developer ID authority, and `xattr /Applications/ASBApprover.app` shows no
+   `com.apple.quarantine` (if it does, open it once from Finder so Gatekeeper clears it).
+3. Unregister stale paths and register the app again:
+
+       LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+       $LSREG -dump | grep -E '^path:.*ASBApprover\.app'      # every path LaunchServices knows
+       $LSREG -u "<each path that is not /Applications/ASBApprover.app>"
+       $LSREG -f -R -trusted /Applications/ASBApprover.app
+
+4. Clear the icon caches and restart (the notification service keeps the icon it first saw until then):
+
+       sudo rm -rf /Library/Caches/com.apple.iconservices.store
+       sudo find /private/var/folders \( -name com.apple.dock.iconcache -o -name com.apple.iconservices \) -prune -exec rm -rf {} +
+       sudo shutdown -r now
+
+5. Still blank after the restart: drop the app's notification registration so it registers afresh.
+   This forgets its notification permission, so the app asks again on next launch:
+
+       DB=~/Library/Group\ Containers/group.com.apple.usernoted/db2/db
+       cp "$DB" ~/usernoted-db-backup
+       sqlite3 "$DB" "DELETE FROM app WHERE identifier = 'io.github.rgregg.asb-approver'"
+       killall usernoted NotificationCenter
+
+   then open the app and allow notifications.
 
 ## Updates
 
