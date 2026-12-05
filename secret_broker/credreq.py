@@ -110,13 +110,37 @@ def ws_html(ws):
             else "Custom setup")
     body = "" if preset else f"<pre class=crws>{e(json.dumps(ws, indent=2, sort_keys=True))}</pre>"
     from . import crededitor        # here, not at the top: crededitor -> wssessions -> sessions -> credreq
-    blocked = crededitor.ws_blocked(ws)
+    blocked, allowed = crededitor.ws_blocked(ws), crededitor.ws_allowed(ws)
+    if allowed is not None:
+        body += (f"<div>Message types sent without asking ({len(allowed)}): "
+                 + (" ".join(f"<code>{_esc(a)}</code>" for a in allowed) or "none")
+                 + ". Any other type waits for your approval.</div>")
+    else:
+        body += "<div>No allow list: every message type that is not blocked is sent without asking.</div>"
     if blocked:
         body += (f"<div>Blocked message types ({len(blocked)}): "
                  + " ".join(f"<code>{_esc(b)}</code>" for b in blocked) + "</div>")
-    else:
+    elif allowed is None:
         body += "<div class=crerr>No message types are blocked: a session may send anything.</div>"
     return f"<b>{head}</b>{body}"
+
+
+def ws_allow_widen_html(before, after):
+    """A warning when a setup change drops the allow list or adds types to it (a widening the human could miss when
+    it shows only as a line that is no longer there), else ""."""
+    from . import crededitor
+    old = crededitor.ws_allowed(before) if before is not None else None
+    new = crededitor.ws_allowed(after) if after is not None else None
+    if old is None or after is None:
+        return ""
+    if new is None:
+        return ("<div class=crerr>This REMOVES the allow list: every message type that is not blocked would be sent "
+                "without asking.</div>")
+    added = [t for t in new if t not in old]
+    if added:
+        return (f"<div class=crerr>This ADDS {len(added)} type(s) to the allow list: "
+                + " ".join(f"<code>{_esc(t)}</code>" for t in added) + ".</div>")
+    return ""
 
 
 def validate_purpose(raw):
@@ -189,6 +213,7 @@ def describe_html(req):
         return (f"<b>WebSocket setup change</b> for the existing credential {credlinks.link(req.names[0])}<br>"
                 f"Purpose, as the agent put it (unverified):<div class=crpurpose>{_esc(sp['purpose'])}</div>{flag}"
                 f"<div>Now: {ws_html(sp['ws_before'])}</div><div>Proposed: {ws_html(sp['ws'])}</div>"
+                f"{ws_allow_widen_html(sp['ws_before'], sp['ws'])}"
                 f"Stays as it is: the value, allowed hosts ({e(', '.join(sp['hosts']))}) and approval policy.",
                 WS_WARNING)
     if sp.get("replace"):

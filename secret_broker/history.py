@@ -12,6 +12,8 @@ import threading
 import urllib.parse
 from collections import OrderedDict
 
+from . import sessionrules
+
 OUTCOMES = ("pending", "approved", "auto-approved", "denied", "expired", "failed")
 _FINAL = ("approved", "denied", "expired", "failed")
 
@@ -44,7 +46,9 @@ _EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "de
             "unused", "shortened", "revoked_by", "suppressed",
             # remote commands: where, size and hash of a script, and the outcome as counts and a fixed label; never output
             "host", "port", "interpreter", "script_len", "script_digest", "exit_code", "stdout_bytes",
-            "stderr_bytes", "truncated", "label")
+            "stderr_bytes", "truncated", "label",
+            # held WebSocket messages: the type, size and a hash prefix; never the message
+            "message_type", "message_bytes", "message_sha256")
 _WORD_RE = re.compile(r"^[a-z_]{1,32}$")
 
 
@@ -201,6 +205,9 @@ class History:
                 row["summary_model"] = rec["summary_model"]
         if ev == "requested" and row["mode"] == "session":
             row["session_kind"] = rec.get("kind") if rec.get("kind") in ("ws", "http") else "http"
+        if ev == "requested" and row["mode"] == "ws_message":     # the type only (a plain name); never the message
+            mt = rec.get("message_type")
+            row["message_type"] = mt if isinstance(mt, str) and sessionrules._WS_TYPE.fullmatch(mt) else None
         if ev == "escalated":
             row["escalated"] = True
         elif ev == "delivered":

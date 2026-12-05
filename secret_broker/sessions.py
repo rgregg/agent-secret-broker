@@ -1156,6 +1156,7 @@ class SessionsMixin:
         if actor is not None:
             fields["revoked_by"] = actor
         if getattr(s, "kind", "http") == "ws":
+            self._ws_held_ended(s)              # a message still waiting for the human is settled: not sent
             fields.pop("unused", None)
             self.log("ws_session_closed", reason=reason, **fields, **self._ws_end_fields(s), **extra)
         elif reason == "ended":
@@ -1300,6 +1301,8 @@ class SessionsMixin:
                 return False
             req.status = "deciding"
             req.spec["final"] = limits
+        if mode == "ws_session" and rule.get("allow_send") is not None:
+            req.ws_pin = tuple(rule["allow_send"])  # the session's list can never grow past the rule's
         asked = (req.spec["ttl_s"], req.spec["max_calls"])
         fields = dict(rule_name=rule["name"], ttl_s=limits[0], max_calls=limits[1], shortened=limits != asked)
         if rule["source"] == "ui":

@@ -1397,6 +1397,12 @@ class Wss(WsBase):
 
 # ------------------------------------------------------------------------------- the real asb
 class Cli(ts.CliBase, WsBase):
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        cfg["_vault"]["Haping"] = {"token": TOKEN}
+        cfg["secrets"]["haping"] = {"vars": {"HAPING_TOKEN": {"item": "Haping", "field": "token"}},
+                                    "allowed_hosts": ["127.0.0.1"], "ws": {"handshake": "home-assistant", "allow_send": ["ping"]}}
+
     def wcli_open(self, *extra, cred="ha", url=None, human=None):
         rc, out, err = self.run_cli("ws", cred, url or self.wurl(), *extra, human=human or self.human_approves())
         self.assertEqual(rc, 0, err)
@@ -1489,6 +1495,54 @@ class Cli(ts.CliBase, WsBase):
         self.run_cli("ws", "send", sid, "ECHO:a\nb\r\nz")     # (a last character that starts no spelling of the secret is not held back)
         rc, out, err = self.run_cli("ws", "recv", sid, "--wait", "5")
         self.assertEqual(out, "a b  z\n")
+
+    def test_a_held_message_waits_for_the_human_in_send_and_in_the_pipe(self):
+        sid, _ = self.wcli_open(cred="haping")
+        deny = lambda rid: self.post("/decide", {"id": rid, "decision": "deny"})
+        rc, out, err = self.run_cli("ws", "send", sid, '{"id":1,"type":"get_states"}', human=self.human_approves())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("get_states is not on this credential's allow list; waiting for the human", err)
+        self.assertIn("frames left", err)
+        rc, out, err = self.run_cli("ws", "send", sid, '{"id":2,"type":"get_states"}', human=deny)
+        self.assertEqual(rc, 4, err)
+        self.assertEqual(self.run_cli("ws", "send", sid, '{"id":3,"type":"ping"}')[0], 0)     # listed: no wait
+
+        def later(decide):                    # the pipe's stdin is written only once run_cli waits, so decide from a thread
+            def go():
+                end = time.time() + 20
+                while time.time() < end and not self.broker.pending():
+                    time.sleep(0.05)
+                for r in self.broker.pending():
+                    decide(r.id)
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            return t
+        t = later(self.human_approves())
+        rc, out, err = self.run_cli("ws", sid, "--linger", "1",
+                                    stdin='{"id":4,"type":"ping"}\n{"id":5,"type":"get_config"}\n{"id":6,"type":"ping"}\n')
+        t.join()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([json.loads(json.loads(l)["echo"])["id"] for l in out.splitlines()][-3:], [4, 5, 6])
+        t = later(deny)
+        rc, out, err = self.run_cli("ws", sid, "--linger", "1", stdin='{"id":7,"type":"get_config"}\n')
+        t.join()
+        self.assertEqual(rc, 4, err)
+        sent = [json.loads(d)["id"] for op, d in self.stub.received if op == wsproto.OP_TEXT]
+        self.assertNotIn(2, sent)
+        self.assertNotIn(7, sent)
+
+    def test_a_held_message_whose_result_was_already_taken_reads_as_sent(self):
+        sid, _ = self.wcli_open(cred="haping")
+        real = self.broker.take_result
+
+        def lost(req, peer=None):              # the poll that carried the result lost its response
+            out = real(req, peer)
+            return {"status": "released"} if req.mode == "ws_message" and out["status"] == "approved" else out
+        with mock.patch.object(self.broker, "take_result", lost):
+            rc, out, err = self.run_cli("ws", "send", sid, '{"id":1,"type":"get_states"}', human=self.human_approves())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sent (the broker had already reported it)", err)
+        self.assertEqual([json.loads(d)["id"] for op, d in self.stub.received if op == wsproto.OP_TEXT], [1])
 
     def test_denied_open_is_exit_4_and_an_unconfigured_credential_exit_3(self):
         rc, out, err = self.run_cli("ws", "ha", self.wurl(), human=lambda rid: self.post("/decide", {"id": rid, "decision": "deny"}))
@@ -1662,6 +1716,379 @@ class DenySend(WsBase):
         self.assertIn("create NEW credentials", page)
         self.assertIn("outlives this session", page)
         self.assertIn("Message types blocked by the operator: 10", page)
+
+
+HA_READS = ["get_states", "get_config", "get_services", "config/entity_registry/list",
+            "config/device_registry/list", "config/area_registry/list", "render_template", "ping"]
+
+
+class AllowSend(WsBase):
+    """`ws.allow_send`: a listed message type is sent at once; any other plain type is HELD and becomes its own
+    approval (mode `ws_message`: Send once, Always = add the type to the stored list, or Deny) while the session stays
+    open; a frame that is not one strict-JSON object with a plain `type` is refused, fail closed; the deny list is a
+    hard block that a hold or the allow list never overrides."""
+
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        cfg["_vault"]["Haread"] = {"token": TOKEN}
+        cfg["secrets"]["haread"] = {"vars": {"HAREAD_TOKEN": {"item": "Haread", "field": "token"}},
+                                    "allowed_hosts": ["127.0.0.1"],
+                                    "ws": {"handshake": "home-assistant", "allow_send": HA_READS}}
+        cfg["_vault"]["Haonly"] = {"token": TOKEN}
+        cfg["secrets"]["haonly"] = {"vars": {"HAONLY_TOKEN": {"item": "Haonly", "field": "token"}},
+                                    "allowed_hosts": ["127.0.0.1"],
+                                    "ws": {"handshake": "home-assistant", "deny_send": [], "allow_send": HA_READS}}
+
+    def addcred(self, name, ws):
+        _, ent = self.broker._entry(name.title(), {"name": name, "vars": {"HA_TOKEN": {}}, "allowed_hosts": ["127.0.0.1"],
+                                                   "ws": ws})
+        self.assertNotIn("error", ent)                       # premise: the setting loaded
+        self.broker.cfg["secrets"][name] = {**ent, "vars": {"HA_TOKEN": {"item": "Ha", "field": "token"}}}
+        return name
+
+    def texts(self, n):
+        """The types of the first n text frames the server got (close frames ignored)."""
+        return [json.loads(d)["type"] for op, d in self.stub.wait_frames(n) if op == wsproto.OP_TEXT]
+
+    def stored_allow(self, name="haread"):
+        return self.disk()["secrets"][name]["ws"].get("allow_send")
+
+    def hold(self, sid, frame_='{"id": 20, "type": "call_service", "domain": "light", "service": "turn_on"}'):
+        code, text = self.wsend(sid, frame_)
+        self.assertEqual(code, 202, text)
+        r = json.loads(text)
+        self.assertEqual((r["status"], r["type"]), ("pending", json.loads(frame_)["type"]))
+        return r["id"]
+
+    def decide(self, rid, decision):
+        status, _, hdr = self.post("/decide", {"id": rid, "decision": decision})
+        self.assertEqual(status, 303, hdr)
+        self.broker._by_id[rid].done.wait(10)
+        return self.result(rid)
+
+    def test_listed_types_go_at_once_and_another_type_waits_for_the_human(self):
+        sid = self.wopen(cred="haread")
+        for i, t in enumerate(HA_READS):
+            self.assertEqual(self.wsend(sid, json.dumps({"id": i + 1, "type": t}))[0], 200, t)
+        rid = self.hold(sid)
+        req = self.broker._by_id[rid]
+        self.assertEqual((req.mode, req.names, req.status), ("ws_message", ["haread"], "pending"))
+        self.assertEqual(self.texts(len(HA_READS)), HA_READS)             # the held frame has not gone
+        self.assertEqual(len(self.notifier.sent), 2)                       # the session card, then this one
+        code, text = self.wsend(sid, '{"id": 21, "type": "subscribe_events"}')
+        self.assertEqual((code, json.loads(text)["code"]), (409, "session_refused"))   # one held message at a time
+        self.assertEqual(self.wsend(sid, '{"id": 22, "type": "ping"}')[0], 200)        # listed types still go
+        res = self.decide(rid, "deny")
+        self.assertEqual(res["status"], "denied")
+        self.wask(cred="haread")                                           # a denied message starts no cooldown
+        self.assertEqual(self.texts(len(HA_READS) + 1)[-1], "ping")
+        self.assertNotIn("call_service", [json.loads(d).get("type") for op, d in self.stub.received if op == wsproto.OP_TEXT])
+
+    def test_send_once_sends_exactly_that_frame_once(self):
+        sid = self.wopen(cred="haread")
+        frame_ = '{"id": 7, "type": "call_service", "domain": "light", "service": "turn_on"}'
+        rid = self.hold(sid, frame_)
+        res = self.decide(rid, "approve")
+        self.assertEqual((res["status"], res["sent"], res["type"]), ("approved", True, "call_service"), res)
+        self.assertEqual([d for op, d in self.stub.wait_frames(1) if op == wsproto.OP_TEXT], [frame_.encode()])
+        self.assertEqual(self.stored_allow(), HA_READS)                   # once: the list is unchanged
+        self.hold(sid, '{"id": 8, "type": "call_service"}')               # so the next one asks again
+        self.assertEqual(self.sess().frames_out, 1)
+
+    def test_always_adds_the_type_to_the_stored_list_and_the_session_keeps_working(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid, '{"id": 7, "type": "subscribe_events"}')
+        res = self.decide(rid, "approve_always")
+        self.assertEqual(res["status"], "approved", res)
+        self.assertEqual(self.broker._by_id[rid].always, "applied")
+        self.assertEqual(self.stored_allow(), HA_READS + ["subscribe_events"])    # in the vault, not the config
+        self.assertEqual(self.wsend(sid, '{"id": 8, "type": "subscribe_events"}')[0], 200)  # same session: no prompt
+        self.assertEqual(self.texts(2), ["subscribe_events", "subscribe_events"])
+        ev = self.events("ws_allow_changed")[-1]
+        self.assertEqual((ev["secret"], ev["op"], ev["types"], ev["request"]), ("haread", "add", ["subscribe_events"], rid))
+        self.assertIn("ws_changed", self.events("credential_changed")[-1]["widened"])
+
+    def test_a_ws_session_rule_pinned_to_the_list_stops_matching_once_always_grew_it(self):
+        from secret_broker import autorules
+        rule = autorules.parse([{"name": "ha reads", "mode": "ws_session", "secret": "haread", "host": "127.0.0.1",
+                                 "scheme": "ws", "port": self.stub.port, "path_prefix": "/api/websocket",
+                                 "max_ttl_s": 600, "max_frames": 100, "allow_send": HA_READS}])
+        client = {"id": "c-0a0b0c0d", "name": "box", "legacy": False}
+        first = self.wask(cred="haread")["id"]
+        before = self.broker._by_id[first].spec
+        self.assertIsNotNone(autorules.find(rule, "ws_session", ["haread"], before, client))      # control
+        self.broker._by_id[first].status = "expired"          # out of the way (a denial would start a cooldown)
+        sid = self.wopen(cred="haread")
+        self.decide(self.hold(sid), "approve_always")
+        after = self.broker._by_id[self.wask(cred="haread")["id"]].spec
+        self.assertIn("call_service", after["allow_send"])
+        self.assertIsNone(autorules.find(rule, "ws_session", ["haread"], after, client))   # a human sees it once
+
+    def test_the_deny_list_is_a_hard_block_that_is_never_held(self):
+        name = self.addcred("hamixed", {"handshake": "home-assistant", "allow_send": ["get_states", "auth/sign_path"]})
+        sid = self.wopen(cred=name)
+        for frame_ in ('{"id": 1, "type": "auth/sign_path", "path": "/x"}',            # listed, and denied
+                       '{"id": 2, "type": "auth/long_lived_access_token", "client_name": "x"}'):    # unlisted, and denied
+            code, text = self.wsend(sid, frame_)
+            self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"), frame_)
+        self.assertEqual({e["reason_class"] for e in self.events("ws_session_refused")}, {"denied_type"})
+        self.assertEqual([r for r in self.broker._by_id.values() if r.mode == "ws_message"], [])
+        self.assertEqual(self.wsend(sid, '{"id": 3, "type": "get_states"}')[0], 200)     # positive control
+
+    def test_it_fails_closed_on_anything_the_servers_parser_might_read_differently(self):
+        sid = self.wopen(cred="haonly")                       # no deny list: the allow list alone must refuse these
+        evil = ["not json at all", "", '﻿{"type": "get_states"}', '{"type": "get_states", "type": "call_service"}',
+                '{"type": "call_service", "type": "get_states"}', '{"type": "get_states", "id": NaN}', '{"type": "get_states", "id": 1e999}',
+                '{"type": "get_states", "x": ' + "[" * 20 + "]" * 20 + '}', '{"type": "get_states", "x": "\\ud800"}',
+                '{"type": "get_states"} trailing', '{"type": "get_states"}{"type": "call_service"}']
+        untyped = ['{"id": 25}', '{"id": 26, "type": 5}', '{"id": 27, "type": ["get_states"]}',
+                   '[{"id": 28, "type": "get_states"}]', '"get_states"', '7', '{"type": "get states"}',
+                   '{"type": "get_stätes"}', '{"type": ""}']
+        for frame_ in evil + untyped:
+            code, text = self.wsend(sid, frame_)
+            self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"), frame_[:60])
+            self.assertNotIn("call_service", text)            # fixed text: nothing the agent sent is echoed
+        self.assertEqual(self.stub.received, [])
+        self.assertEqual({e["reason_class"] for e in self.events("ws_session_refused")}, {"not_json", "untyped"})
+        self.assertEqual([r for r in self.broker._by_id.values() if r.mode == "ws_message"], [])   # none was held
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "get_states"}')[0], 200)    # positive control
+
+    def test_the_card_shows_the_whole_message_and_its_hash_and_the_log_never_the_message(self):
+        sid = self.wopen(cred="haread")
+        pad = "harmless read of the living room lights state " * 9            # well past the old 400-character cut
+        frame_ = ('{"id": 9, "type": "call_service", "note": "' + pad + '", "domain": "lock", "service": "unlock", '
+                  '"target": {"entity_id": "lock.front_door"}, "password=HUNTER2CANARY": 1, '
+                  '"cmd": "' + "QUJD" * 20 + '", "rtl": "a\u202eb\u00e9"}')
+        self.assertGreater(len(frame_), 600)
+        rid = self.hold(sid, frame_)
+        page = self.get("/")[1]
+        self.assertIn("WebSocket message", page)
+        self.assertIn("<code>call_service</code>", page)
+        for shown in ("&quot;service&quot;: &quot;unlock&quot;", "&quot;entity_id&quot;: &quot;lock.front_door&quot;",
+                      "HUNTER2CANARY", "QUJD" * 20, "a\\u202eb\\u00e9"):
+            self.assertIn(shown, page)                                       # all of it, nothing scrubbed or cut
+        self.assertNotIn("\u202e", page)                                     # a direction mark is an escape, not a mark
+        self.assertIn("looks like a password, token or key", page)
+        sha = __import__("hashlib").sha256(frame_.encode()).hexdigest()
+        self.assertIn(sha, page)                                              # the full hash the send checks
+        self.assertNotIn("preview", self.broker._by_id[rid].spec)            # the frame is never in the spec
+        self.assertNotIn("unlock", json.dumps(self.broker._by_id[rid].spec))
+        self.assertIn("Send once", page)
+        self.assertIn("value=approve_always", page)
+        req = self.events("requested")[-1]
+        self.assertEqual((req["mode"], req["message_type"], req["message_bytes"]), ("ws_message", "call_service",
+                                                                                     len(frame_.encode())))
+        self.assertNotIn("unlock", self.audit_text())                          # the message is never logged
+        self.assertNotIn("unlock", "\n".join(n.text for n in self.notifier.notifications))   # nor notified
+        self.assertIn("call_service", self.notifier.notifications[-1].text)
+        self.assertEqual(self.broker._by_id[rid].spec["type"], "call_service")
+        self.assertEqual(self.decide(rid, "approve")["status"], "approved")
+        self.assertEqual([d for op, d in self.stub.wait_frames(1) if op == wsproto.OP_TEXT], [frame_.encode()])
+        self.assertIsNone(self.broker._by_id[rid].ws_shown)                  # forgotten once settled
+
+    def test_only_the_approval_page_can_send_a_held_message(self):
+        from secret_broker import approver_api
+        self.notifier.supports_actions = ("deny", "approve")                  # a transport with buttons
+        sid = self.wopen(cred="haread")
+        self.assertTrue(self.notifier.notifications[-1].actions)              # control: the session card has them
+        rid = self.hold(sid)
+        req = self.broker._by_id[rid]
+        n = self.notifier.notifications[-1]
+        self.assertEqual((n.actions, n.action_token), ([], None))             # no Approve button on any transport
+        self.assertIn("Open the approval page to read the whole message", n.text)
+        self.assertEqual(approver_api.offered_actions(self.broker, req), ["deny"])   # the app can only deny
+        self.assertEqual(req.status, "pending")
+
+    def test_a_message_too_large_to_read_or_carrying_the_credential_is_refused_not_held(self):
+        sid = self.wopen(cred="haread")
+        big = json.dumps({"id": 1, "type": "call_service", "x": "y" * W.HOLD_MAX_BYTES})
+        ok = json.dumps({"id": 1, "type": "call_service", "x": "y" * (W.HOLD_MAX_BYTES - 60)})
+        for frame_, why in ((big, "held_too_large"), ('{"id": 2, "type": "call_service", "n": "' + TOKEN + '"}',
+                                                       "held_unshowable"),
+                            ('{"id": 3, "type": "call_service", "n": "' + "".join(f"\\u{ord(c):04x}" for c in TOKEN)
+                             + '"}', "held_unshowable")):
+            code, text = self.wsend(sid, frame_)
+            self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"), why)
+            self.assertEqual(self.events("ws_session_refused")[-1]["reason_class"], why)
+        self.assertEqual([r for r in self.broker._by_id.values() if r.mode == "ws_message"], [])
+        self.assertLessEqual(len(ok.encode()), W.HOLD_MAX_BYTES)
+        self.hold(sid, ok)                                                     # control: just under the cap is held
+
+    def test_send_once_refuses_a_frame_that_is_not_the_one_shown(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid, '{"id": 1, "type": "call_service", "service": "turn_on"}')
+        self.broker._by_id[rid].ws_frame = '{"id": 1, "type": "call_service", "service": "unlock"}'
+        res = self.decide(rid, "approve")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("not the one that was shown", res["error"])
+        self.assertEqual([op for op, d in self.stub.received if op == wsproto.OP_TEXT], [])
+
+    def test_ending_the_session_settles_its_held_message(self):
+        for end in ("close", "expire", "revoke"):
+            sid = self.wopen(cred="haread")
+            rid = self.hold(sid)
+            req = self.broker._by_id[rid]
+            if end == "close":
+                self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+            elif end == "expire":
+                self.advance(self.sess().expires - self.broker.sessions_clock() + 1)
+                self.broker.sweep_sessions()
+            else:
+                s = self.sess()
+                with self.broker._sess_lock:
+                    self.broker._sess_end_locked(s, "revoked", self.broker.sessions_clock(), actor="alice")
+            self.assertTrue(req.done.wait(10), end)
+            self.assertEqual((req.status, req.error), ("failed", "message not sent: the session ended"), end)
+            self.assertIsNone(req.ws_frame)
+            self.assertIsNone(req.ws_session)
+            self.assertNotIn(rid, [r.id for r in self.broker.pending()])
+        self.assertEqual([op for op, d in self.stub.received if op == wsproto.OP_TEXT], [])
+
+    def test_two_held_messages_at_once_make_one_card(self):
+        sid = self.wopen(cred="haread")
+        real = self.broker._enqueue_request
+
+        def slow(*a, **kw):
+            time.sleep(0.3)                                    # widen the window between the check and the record
+            return real(*a, **kw)
+        out = []
+        with mock.patch.object(self.broker, "_enqueue_request", slow):
+            ts_ = [threading.Thread(target=lambda i=i: out.append(self.wsend(sid, json.dumps(
+                {"id": i, "type": "call_service"}))[0])) for i in range(2)]
+            for t in ts_:
+                t.start()
+            for t in ts_:
+                t.join()
+        self.assertEqual(sorted(out), [202, 409])
+        self.assertEqual(len([r for r in self.broker._by_id.values() if r.mode == "ws_message"]), 1)
+
+    def test_a_denied_type_is_refused_for_the_rest_of_the_session(self):
+        sid = self.wopen(cred="haread")
+        before = self.sess().free_refusals
+        rid = self.hold(sid, '{"id": 1, "type": "call_service"}')
+        self.assertEqual(self.decide(rid, "deny")["status"], "denied")
+        self.assertEqual(self.sess().free_refusals, before + 1)               # a denial counts against the budget
+        code, text = self.wsend(sid, '{"id": 2, "type": "call_service"}')
+        self.assertEqual((code, json.loads(text)["code"]), (403, "session_refused"))
+        self.assertIn("denied this message type", json.loads(text)["error"])
+        self.assertEqual(self.events("ws_session_refused")[-1]["reason_class"], "held_denied")
+        self.assertEqual(len([r for r in self.broker._by_id.values() if r.mode == "ws_message"]), 1)   # no new card
+        self.hold(sid, '{"id": 3, "type": "subscribe_events"}')               # another type still asks
+
+    def test_a_sent_message_reads_as_approved_however_often_it_is_polled(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid)
+        self.decide(rid, "approve")
+        for _ in range(3):
+            r = self.result(rid)
+            self.assertEqual((r["status"], r["sent"]), ("approved", True), r)
+        self.assertEqual(len([e for e in self.events("delivered") if e.get("mode") == "ws_message"]), 1)  # audited once
+
+    def test_a_held_message_keeps_the_session_from_idling_out(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid)
+        self.advance(self.sess().caps["idle_s"] + 5)
+        self.broker.sweep_sessions()
+        self.assertFalse(self.sess().dead)                                     # waiting for the human is not idle
+        self.decide(rid, "approve")
+        self.advance(self.sess().caps["idle_s"] + 5)
+        self.broker.sweep_sessions()
+        self.assertEqual(self.broker._sess, {})                                # once answered, the idle timer runs
+
+    def test_a_message_approved_after_its_session_ended_is_not_sent(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid)
+        self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+        res = self.decide(rid, "approve")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertIn("message not sent", res["error"])
+        self.assertEqual([op for op, d in self.stub.received if op == wsproto.OP_TEXT], [])
+
+    def test_a_message_approved_after_the_credential_was_narrowed_is_not_sent(self):
+        sid = self.wopen(cred="haread")
+        rid = self.hold(sid)
+        self.broker.cfg["secrets"]["haread"]["allowed_hosts"] = ["other.example.com"]     # the host is no longer allowed
+        res = self.decide(rid, "approve")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertEqual([op for op, d in self.stub.received if op == wsproto.OP_TEXT], [])
+
+    def test_editing_the_list_applies_to_the_open_session_and_removing_it_ends_the_session(self):
+        sid = self.wopen(cred="haread")
+        res = self.broker.ws_allow_change("haread", "remove", ["ping"], "alice")
+        self.assertEqual(res["status"], "saved", res)                          # a narrowing needs no tick
+        self.hold(sid, '{"id": 1, "type": "ping"}')                            # held at once, same session
+        res = self.broker.ws_allow_change("haread", "clear", [], "alice")
+        self.assertEqual(res["status"], "refused")                             # removing the list widens: tick
+        res = self.broker.ws_allow_change("haread", "clear", [], "alice", confirm=True)
+        self.assertEqual(res["status"], "saved", res)
+        self.assertIsNone(self.stored_allow())
+        code, text = self.wsend(sid, '{"id": 2, "type": "get_states"}')
+        self.assertEqual((code, json.loads(text)["code"]), (410, "session_expired"))    # bound to having a list
+
+    def test_the_policies_page_lists_adds_and_removes_types(self):
+        page = self.get("/credentials/haread?tab=policies")[1]
+        self.assertIn("WebSocket message types (8)", page)
+        for t in HA_READS:
+            self.assertIn(f"<code>{t}</code>", page)
+        csrf = self.broker.csrf_token("alice")
+        status, body, _ = self.post("/policies/ws_allow", {"secret": "haread", "op": "add", "types": "call_service\nx/y",
+                                                            "csrf": csrf})
+        self.assertEqual(status, 400, body)                                    # no tick: nothing added
+        self.assertEqual(self.stored_allow(), HA_READS)
+        status, body, _ = self.post("/policies/ws_allow", {"secret": "haread", "op": "add", "types": "call_service\nx/y",
+                                                            "confirm": "1", "csrf": csrf})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.stored_allow(), HA_READS + ["call_service", "x/y"])
+        status, body, _ = self.post("/policies/ws_allow", {"secret": "haread", "op": "remove", "types": "get_states",
+                                                            "csrf": csrf})
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("get_states", self.stored_allow())
+        status, body, _ = self.post("/policies/ws_allow", {"secret": "haread", "op": "add", "types": "bad type",
+                                                            "confirm": "1", "csrf": csrf})
+        self.assertEqual(status, 400, body)
+        status, _, _ = self.post("/policies/ws_allow", {"secret": "haread", "op": "add", "types": "z", "confirm": "1",
+                                                        "csrf": "wrong"}, csrf=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn("z", self.stored_allow())
+
+    def test_a_credential_without_a_list_can_start_an_empty_one(self):
+        page = self.get("/credentials/ha?tab=policies")[1]
+        self.assertIn("Start an allow list", page)
+        res = self.broker.ws_allow_change("ha", "start", [], "alice")
+        self.assertEqual(res["status"], "saved", res)                          # narrows: no tick
+        self.assertEqual(self.disk()["secrets"]["ha"]["ws"]["allow_send"], [])
+        sid = self.wopen()
+        self.hold(sid, '{"id": 1, "type": "get_states"}')                     # every message now asks
+
+    def test_without_an_allow_list_any_unblocked_type_goes(self):
+        sid = self.wopen()                                    # credential "ha": no allow list, nothing blocked
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "call_service"}')[0], 200)
+        self.assertEqual(self.wsend(sid, "not json")[0], 200)
+
+    def test_config_parse(self):
+        out = W.parse_cred_config({"handshake": "home-assistant", "allow_send": HA_READS + ["ping"]}, ["T"])
+        self.assertEqual(out["allow_send"], HA_READS)        # duplicates dropped, order kept
+        self.assertEqual(out["deny_send"], W.PRESET_DENY["home-assistant"])   # the preset's blocks stay
+        self.assertNotIn("allow_send", W.parse_cred_config({"handshake": "home-assistant"}, ["T"]))
+        self.assertEqual(W.parse_cred_config({"allow_send": []}, ["T"])["allow_send"], [])     # every message asks
+        for bad in ("get_states", [1], [""], ["a b"], ["get_stätes"], ["x​"], ['"q"'],
+                    [str(i) for i in range(51)], ["x" * 129], {"get_states": 1}, None):
+            with self.assertRaises(ValueError, msg=repr(bad)[:40]):
+                W.parse_cred_config({"allow_send": bad}, ["T"])
+
+    def test_the_session_card_lists_the_allowed_types(self):
+        r = self.wask(cred="haread")
+        page = self.get("/")[1]
+        self.assertIn("Message types sent without asking (the allow list, set by the operator):", page)
+        self.assertIn("Any other type waits for your approval", page)
+        for t in ("get_states", "config/entity_registry/list", "render_template"):
+            self.assertIn(f"<code>{t}</code>", page)
+        self.assertEqual(self.broker._by_id[r["id"]].spec["allow_send"], sorted(HA_READS))
+
+    def test_a_card_without_an_allow_list_says_so(self):
+        r = self.wask()
+        self.assertIn("Message types the agent may send: any not blocked below", self.get("/")[1])
+        self.assertIsNone(self.broker._by_id[r["id"]].spec["allow_send"])
 
 
 class Masking(WsBase):

@@ -319,6 +319,46 @@ fn script_digest(path: &str) -> Option<String> {
     Some(hex(&hash.finalize()))
 }
 
+/// Variables that make an interpreter (or the dynamic loader) run code the reviewed script does not contain: unset
+/// when a script was reported with its hash, so a rule pinned to that hash runs that text, not an injected hook.
+const SCRIPT_HOOK_VARS: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONINSPECT",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+];
+
+/// The SCRIPT_HOOK_VARS set in this environment, sorted, when a script was reported with its hash; else none.
+fn script_hooks_to_unset(entries: &[Value]) -> Vec<String> {
+    if !entries
+        .iter()
+        .any(|e| e["sha256"].as_str().is_some_and(|h| !h.is_empty()))
+    {
+        return Vec::new();
+    }
+    let mut gone: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| SCRIPT_HOOK_VARS.contains(&k.as_str()))
+        .collect();
+    gone.sort();
+    gone
+}
+
 /// The path of the first reported script whose content differs now, else `None`.
 fn changed_script(entries: &[Value]) -> Option<String> {
     entries.iter().find_map(|e| {
@@ -390,7 +430,18 @@ pub fn run(argv: &[String]) -> R {
             SCRIPT_CHANGED,
         ));
     }
-    let child = Command::new(&cmd[0])
+    let gone = script_hooks_to_unset(&scripts);
+    if !gone.is_empty() {
+        eprintln!(
+            "asb: unset {} for the reviewed script (they could run code it does not contain)",
+            gone.join(", ")
+        );
+    }
+    let mut command = Command::new(&cmd[0]);
+    for k in &gone {
+        command.env_remove(k);
+    }
+    let child = command
         .args(&cmd[1..])
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::inherit())

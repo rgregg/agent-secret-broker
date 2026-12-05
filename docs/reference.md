@@ -39,7 +39,8 @@ How the broker works, in detail. For installing and configuring it see
     than env. It removes control characters other than newline and tab and
     scrubs obvious secrets (`secret_broker/scripts.py`) before storing the entries
     on the request. The card and the `/a/<nonce>` page show a collapsed
-    **Script contents (reported by the client)** section: path, size, short hash,
+    **Script contents (reported by the client)** section: path, size, the whole SHA-256
+    (what an auto-approve rule's `script_sha256` pins),
     a notice when only the start is shown, and the text in a scrollable monospace
     box, all HTML-escaped; unreadable and stdin entries show as plain notes. Script
     text is never put in a notification (push, Telegram, ticker, Home Assistant) or in
@@ -767,8 +768,11 @@ Policies tab, and no route on the agent-facing port. Agents cannot reach it, and
   [WebSocket sessions](#websocket-sessions-the-broker-holds-the-connection)): **Off** (no `ws` key),
   **Home Assistant** (`{"handshake": "home-assistant"}`) or, only when the stored setting is something else,
   **Custom**, which keeps it as it is (change a custom setup in Advanced). Choosing the mode a credential already
-  has keeps its stored setting, tweaks included (`deny_send`, `origin`). The card lists the message types a
-  session may not send (the stored `deny_send`, else the preset's default) and says so when none are. It is
+  has keeps its stored setting, tweaks included (`allow_send`, `deny_send`, `origin`). The card lists the message
+  types a session may send when `allow_send` is set, and those it may not send (the stored `deny_send`, else the
+  preset's default), and says so when neither list limits anything. Removing or widening `allow_send` is a widening change;
+narrowing it (a subset of the old list) is not. The Policies tab edits the list one type at a time
+([Held messages](#held-messages-a-type-not-on-the-allow-list)). It is
   disabled for a credential with no allowed hosts or an SSH key, where the loader rejects `ws`. **Advanced** shows the whole metadata as JSON; if you change it, it replaces the form's fields.
 - **Save, Review, Close.** The edit page has a bar that stays on screen with **Save**, **Review changes** and
   **Close** (back to the list; it asks first if the form has unsaved changes). **Save** posts the form to
@@ -2260,7 +2264,9 @@ guess, and the message names the field, such as `auto_approve[2].host`):
 | `methods` | http | Upper-case methods, default `["GET", "HEAD"]`. |
 | `path_prefix` | http | Default `/`. Matches that path and what is below it (`/v1` matches `/v1/x`, not `/v10`). Compared on the raw path: a path with any `%` escape, `;`, backslash or `.`/`..` segment never matches. A request with a method-override header (`X-HTTP-Method-Override` and friends) or a `_method=` parameter, or a GET/HEAD with a body, never matches either; the same goes for the path-rewrite headers (`X-Original-URL`, `X-Rewrite-URL`, ...) and a query or body parameter (or JSON key) named `method`, `_method`, `x.method`, `x[method]`, `http_method`, `method_override` or `http_verb` (frameworks read these as the HTTP method; only the name counts, so `payment_method=card` or a value containing the word is fine), and a multipart body. A query or body that needs more than one decoding pass, uses JSON or unicode escapes, or is not plain ASCII, and any `Content-Encoding`/`Transfer-Encoding` header, also never match (the broker cannot show it is free of an override). These are best-effort: no list of tricks is complete, so keep an http rule to the narrowest host, methods and path the job needs (reads where you can). |
 | `argv` | env | The exact command as a list of words. A script whose text the broker could not read never matches. |
-| `host`, `port`, `account`, `argv` | exec | The server (a name from the key's `ssh_hosts.allowed_hosts`), its port (default 22), the login name, and the words every matching command starts with. `secret` only (not `secrets`). Only a plain command matches (never a script or shell syntax). See [Remote commands](#remote-commands-request-mode-exec). |
+| `script_sha256` | env | Optional: one SHA-256 (64 hex digits, as the card shows it or `sha256sum FILE` prints it) or a list of up to 10. The rule then matches only when **every** script file the command runs was sent whole and its text hashes, as the broker checks it, to one of these. See [Pinning a script](#pinning-a-script-script_sha256). |
+| `host`, `port`, `account`, `argv` | exec | The server (a name from the key's `ssh_hosts.allowed_hosts`), its port (default 22), the login name, and the words every matching command starts with. `secret` only (not `secrets`). A command rule matches only a plain command (never a script or shell syntax). See [Remote commands](#remote-commands-request-mode-exec). |
+| `script_sha256`, `interpreter` | exec | Instead of `argv` (exactly one of the two): the rule matches only an `asb exec --script` whose exact text has one of these SHA-256s (as the card shows it), run by `interpreter` (`sh`, the default, or `bash`). Never a command. |
 
 What a rule will not do:
 
@@ -2276,6 +2282,38 @@ What a rule will not do:
 
 A rule is stronger than `approval: allow` because it ignores the risk ceiling, so keep each one as narrow as the
 job needs.
+
+### Pinning a script: `script_sha256`
+
+An `env` rule's `argv` says which command runs, not what the script it runs contains: `["sh", "deploy.sh"]` would
+approve whatever `deploy.sh` holds tomorrow. `script_sha256` pins the text:
+
+    {"name": "nightly report", "mode": "env", "secret": "reports", "argv": ["sh", "/srv/report.sh"],
+     "script_sha256": "<the 64 hex digits the card shows>"},
+    {"name": "disk check", "mode": "exec", "secret": "agent-ssh", "host": "nas.example.com", "account": "ryan",
+     "script_sha256": "<the 64 hex digits the card shows>", "interpreter": "sh"}
+
+- **env.** The client sends each script's text with the SHA-256 of the file's bytes. The broker hashes the text it
+  received itself and calls the entry verified only when it was not cut off (32 KB) and its UTF-8 bytes have the
+  reported size and that hash (`scripts.hash_verified`; a file that is not valid UTF-8 is never verified). The rule
+  matches only when the command runs at least one script file and **every** entry for **every** script file it runs is
+  verified with a pinned hash; code on standard input, an inline `-c` with no script file, a second entry for the same
+  path with other text, or a script with no entry never match. The client re-hashes the files just before running them
+  and exits 6 if one changed (as for any env approval). When it reported a script, the client also unsets the
+  variables that make an interpreter or the loader run code the file does not contain (`BASH_ENV`, `ENV`,
+  `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `NODE_OPTIONS`, `NODE_PATH`,
+  `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
+  `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`) and says so on stderr. Files the script sources or imports (a sibling
+  module, a `source`d file) are **not** pinned, and there is a moment between the re-hash and the interpreter opening
+  the file.
+- **exec.** The hash is of exactly the bytes the broker will send to `<interpreter> -s` (computed by the broker, shown
+  on the card). A one-character edit, a trailing newline, another interpreter, another host, port or account, or a
+  command instead of a script: no match.
+- **What it trusts.** For exec, nothing from the client: the broker sends the text it hashed. For env, the client still
+  decides what it runs (as for every env request): a modified client could send the pinned text and run another file.
+  The pin stops an honest agent from running an edited script unattended, not a hostile client; keep env rules to
+  clients you trust and narrow `clients` to them.
+- **Updating a script** means a new hash. List the old and new hash while you roll it out (up to 10), then drop the old one.
 
 ### Rules on a credential's Policies page
 
@@ -2297,8 +2335,8 @@ restart and no redeploy. They differ from configuration rules in four ways:
        "methods": ["GET", "POST"], "path_prefix": "/api/v1", "clients": ["c-1a2b3c4d"],
        "by": "ryan", "at": "2026-11-18T16:00:00Z", "expires_at": null}
 
-  (`env` rules have `argv` instead of `host`, `methods` and `path_prefix`; `scheme` appears only when it is not
-  `https`.) At most 50 per credential, names unique within a credential. An expired rule never matches, even before
+  (`env` rules have `argv`, and optionally `script_sha256`, instead of `host`, `methods` and `path_prefix`; an
+  `exec` rule has `argv` or `script_sha256` with `interpreter`; `scheme` appears only when it is not `https`.) At most 50 per credential, names unique within a credential. An expired rule never matches, even before
   it is dropped; it is dropped by a 60 s sweep (until then it is just ignored) and audited once. If the vault write that drops it
   fails, the rule stays stored but still never matches, and `auto_rule_change_failed` is audited once.
 - **"Any client" means any enrolled client**, never the legacy shared key, exactly as for configuration rules
@@ -2306,9 +2344,10 @@ restart and no redeploy. They differ from configuration rules in four ways:
   simply stops matching; the table shows the client as "(revoked)" until the rule is revoked or expires.
 
 **The form** (`POST /policies/auto_rules/add`, fields `secret`, `name`, `mode` (`http`, `env`, `http_session` or
-`ws_session`), `host`, `scheme`, `methods` (repeated), `path_prefix`, `argv` (one word per line), for an HTTP session
+`ws_session`), `host`, `scheme`, `methods` (repeated), `path_prefix`, `argv` (one word per line), `script_sha256`
+(env and exec; for exec instead of `argv`) and `interpreter` (exec, `sh` or `bash`), for an HTTP session
 `shosts` (one `host[:port]` per line) and `smethods` (repeated), for a WebSocket session `whost`, `wscheme`, `wport`,
-`wpath`, `wquery` and `max_frames`, for both sessions `ttl_min` (minutes) and, for HTTP, `max_calls`, then `client`
+`wpath`, `wquery`, `max_frames` and `wallow` (optional, one message type per line: the rule's `allow_send`), for both sessions `ttl_min` (minutes) and, for HTTP, `max_calls`, then `client`
 (`*` or a client id), `expires` (`never`, `30` or `90`), `confirm`) needs the confirmation tick: matching requests are
 then released with no approval, at any risk level and whatever the credential's `approval` says (for a session kind the
 tick says that a matching session opens with no approval and keeps running, unattended, until its time or call limit).
@@ -2363,6 +2402,7 @@ changes once it is open: the same masking, header allowlists, scope checks, caps
 | `path_prefix` | ws_session | Required (`/` for any path). The manifest's path must be plain (no `%` escape, `;`, backslash or dot segment) and at or below it. A http session manifest carries no path, so an `http_session` rule has no `path_prefix` (it could not be verified); path-bounded unattended work is what plans are for. |
 | `allow_query` | ws_session | Default `false`: a manifest whose url has a query string does not match. |
 | `max_ttl_s`, `max_calls` / `max_frames` | both | **Required**, never defaulted: 30 to 86400 seconds; 1 to 10000 calls (HTTP) or 1 to 100000 frames (WebSocket). |
+| `allow_send` | ws_session | Optional list of message types (up to 50). The rule then matches only while the credential's own `ws.allow_send` is set and lies inside this list, so the rule approves only sessions that send nothing else without asking (any other type is held for a human). Widen or remove the credential's list and the rule stops matching, so the next session asks a human once (removing the list also ends open sessions; added types apply to open sessions at once). This is what makes a `ws_session` rule reasonable for a credential like Home Assistant: pair it with a read-only allow list (see [WebSocket sessions](#websocket-sessions-the-broker-holds-the-connection)). |
 
 **Matching is a subset test, in one function** (`sessionrules.within`; the config parser, the stored-rule parser and the
 Policies form share the one parser). The request matches only if every host and port it asks for, every method, and for
@@ -2410,7 +2450,9 @@ rule ignores the risk rating by design: it bounds the window instead (hosts, met
 on the credential's Policies page like any stored rule.
 
 **What this does not cover.** The rule does not pin the credential's WebSocket sign-in or blocked message types: those
-are the operator's settings on the credential and apply to every session however it was approved. There is no rate
+are the operator's settings on the credential and apply to every session however it was approved. It pins the allowed
+message types only when it has `allow_send` (a message of another type is then held for a human, never sent by the
+rule); without it, the rule matches whatever the credential allows. There is no rate
 limit beyond the existing per-client caps on open and pending sessions, so a rule lets an agent open a fresh session
 when the last one ends; revoke the rule (or give it an expiry) to stop that, and revoke open sessions on the Clients
 tab. `session_close` is not an approval: the owning client can always close its own session, which only shortens a window.
@@ -2926,7 +2968,7 @@ only the human's decision on the approval page applies it.
   if the credential's `ws` is still what the page showed as "now", and fails the request otherwise. `asb`
   prints `ws updated: NAME`.
 - Like every credential request: always high, never auto-approved, decided only on the approval page. A
-  setup that blocks no message types is shown in red. The audit log records only whether a setup was
+  setup that blocks no message types and has no `allow_send` is shown in red; one with `allow_send` lists the allowed types. The audit log records only whether a setup was
   proposed (`ws_proposed`), the change's direction (`ws_change`: `on`/`off`) and whether the new credential
   got it (`credential_provided.ws`), never the setup's text.
 
@@ -3176,6 +3218,9 @@ many words as the command needs to be specific). A script, or a command with she
 approves another; a rule for port 22 never approves port 2222. They live in the same two places as http rules:
 in the configuration (`auto_approve`, `secret` names one key, `secrets` is not allowed) and, for one key, on its **Policies** page
 (stored in the key's `auto_rules`, with the confirmation tick and an optional expiry; an SSH key holds only `exec` rules).
+A rule can instead pin one script: `script_sha256` (and `interpreter`, `sh` by default or `bash`) in place of `argv`
+approves only an `asb exec --script` whose exact text has that SHA-256, as the card shows it (see
+[Pinning a script](#pinning-a-script-script_sha256)); it never matches a command, and a command rule never matches a script.
 A malformed stored rule makes the credential invalid, naming the field. Rule words must be plain ASCII (no hidden or
 look-alike characters). Requests that were approved by a rule count against `max_pending_per_client` until they finish running.
 At start-up the broker ends any ssh-agent a crashed run left behind and removes its directory (`exec/x-*`).
@@ -3670,9 +3715,10 @@ site, with a notification button or in the approver app; a button or app Approve
 only the approval site can shorten them. The card names the credential,
 `scheme://host:port`, how the credential signs in, the time limit (fixed from approval, never extended) and the caps; the
 approver may shorten the time and frame cap, never lengthen them. The agent supplies no purpose text (it is refused); the
-path and query it chose are shown escaped and labelled unverified, and are not in the notification. Session-level approval
-only: **what the agent sends once approved is not filtered** (no message-type allowlist). The session is the unit of
-approval; an optional per-credential allowlist could be added later without changing the protocol.
+path and query it chose are shown escaped and labelled unverified, and are not in the notification. The session is the
+unit of approval: **what the agent sends once approved is filtered only by the credential's own lists**, `ws.allow_send`
+(these message types go without asking; any other waits for the human, see [Held messages](#held-messages-a-type-not-on-the-allow-list))
+and `ws.deny_send` (never these), both set by the operator and listed on the card.
 
 **Setup (never agent input without the human).** The Credentials tab's WebSocket card sets it (see
 [Editing credentials](#editing-credentials-the-credentials-tab)); an agent can only propose one for the human to
@@ -3687,7 +3733,9 @@ the certificate and name are verified, with SNI set to the original host name.
       "query":   {"access_token": "{{VAR}}"},            // optional: added to the upgrade URL query, URL-encoded
       "headers": {"Authorization": "Bearer {{VAR}}"},    // optional: Authorization, Sec-WebSocket-Protocol, Origin only
       "origin": "https://app.example.com",               // optional: no Origin is sent unless configured
-      "subprotocols": ["graphql-ws"]                     // optional: offered, at most one may be chosen by the server
+      "subprotocols": ["graphql-ws"],                    // optional: offered, at most one may be chosen by the server
+      "allow_send": ["get_states", "ping"],              // optional: types sent without asking; others wait for the human
+      "deny_send": ["auth/sign_path"]                    // optional: types never sent (a preset has its own default)
     }
 
 * **Steps** are an ordered list (at most 8) evaluated in the broker. `{"send": Y}` sends one text frame: Y is a JSON
@@ -3782,8 +3830,8 @@ made-up id, an HTTP session id and a revoked client all get the same `404 sessio
 
 **Audit.** `ws_session_requested`, `ws_session_opened` (client, `host:port`, ttl, caps, `tls`, whether a handshake ran, a fixed-vocabulary
 `signin` summary), `ws_session_refused` (coalesced like `session_refused`; reason class such as `frames_cap`, `bytes_cap`,
-`frame_size`, `rate`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
-ws_error; `frames_in/out`, `bytes_in/out`, `messages_in`, `close_reason`, `host`). **Counts and byte totals only, never frame
+`frame_size`, `rate`, `denied_type`, `not_json`, `untyped`, `held_waiting`, `held_too_late`, `held_too_large`, `held_unshowable`, `held_denied`, `open_connection`, `open_handshake_refused`), `ws_session_closed` (`reason`: closed, expired, revoked, idle, peer_closed,
+ws_error; `frames_in/out`, `bytes_in/out`, `messages_in`, `close_reason`, `host`), `ws_allow_changed` (`op`, the `types`, `allowed_n`, `user`, `channel`, `request`) and, for a held message, `requested` with mode `ws_message` (`message_type`, `message_bytes`, `message_sha256` prefix). **Counts and byte totals only, never frame
 contents.** Only the first 8 characters of the id are logged. The agent's audit view shows its own ws events through the
 same deny-by-default whitelist.
 
@@ -3795,12 +3843,78 @@ credential with `ws.deny_send` (a list of exact JSON `type` values; matching out
 non-JSON frames are refused too, so a credential with `deny_send` set accepts JSON frames only); the `home-assistant` preset blocks the known credential and user-management commands by default (`auth/long_lived_access_token`, `auth/sign_path`,
 `auth/delete_refresh_token`, `config/auth/create|update|delete`, `config/auth_provider/homeassistant/create|admin_change_password|delete`, `supervisor/api`)
 and `"deny_send": []` clears that. The list is a guardrail, not a complete list. This is a
-blocklist for known dangerous commands, not a filter: everything else is relayed. It fails closed: with a deny list set, a frame must parse as strict JSON
+blocklist for known dangerous commands, not a filter: everything else is relayed. For a credential that should only read,
+set **`ws.allow_send`** instead (or as well): a list of up to 50 exact `type` values (it may be empty: then every
+message asks). A frame must be one strict-JSON object (no top-level array) whose `type` is plain text; anything else is
+refused before it reaches the server ("this credential accepts one JSON object with a plain `type` per frame", audited
+`ws_session_refused` with reason `not_json` or `untyped`). A listed type is sent; a denied type is refused as below,
+whether or not it is listed; any other type is **held** for the human (see
+[Held messages](#held-messages-a-type-not-on-the-allow-list)). A read-only Home
+Assistant session, for example, is `"allow_send": ["get_states", "get_config", "get_services",
+"config/area_registry/list", "config/device_registry/list", "config/entity_registry/list", "render_template", "ping"]`.
+The card, the Credentials tab, the Policies tab and a proposed setup list the allowed types. The list's entries are read
+on every send, so adding or removing a type applies to open sessions at once; adding or removing the whole list ends
+open sessions (whether a list exists is part of the session's binding). It fails closed: with a deny list set, a frame must parse as strict JSON
 (no duplicate keys, no NaN/Infinity, nesting at most 16, no lone surrogate, no BOM), the `type` of the object (or of each object in a top-level array)
 must be text and not denied, and no denied name may appear anywhere in the frame (raw or decoded, any case), so a parser difference with the server cannot
 smuggle one through. A prompt-injected agent can spend the
 session but cannot extend it, reach another host, read the configured token from a frame, or turn a refusal into a prompt. A hostile server can send frames up to the caps, pause the reader only by flow control,
 and hold a slow frame for 30 s; it cannot make the broker dial elsewhere (no redirects, one pinned connection).
+
+### Held messages: a type not on the allow list
+
+On a credential with `ws.allow_send`, a frame whose `type` is on neither list is not refused: the broker holds it and
+asks the human, as a request of mode `ws_message` (risk medium, never auto-approved by any policy or rule). `/v1/ws/send`
+answers `202 {"status": "pending", "id", "type", "expires_in"}`; `asb ws send` and the line pipe print
+`asb: message type X is not on this credential's allow list; waiting for the human to approve it...` on stderr and wait
+(exit 4 denied, 5 expired). The session stays open while it waits (a held message does not count as idle), but only one
+message may be held per session: another unlisted type meanwhile is refused (`409`, reason `held_waiting`; the slot is
+taken under the session's lock, so two sends at once make one card). The wait is capped by the session's remaining
+time; with under 15 s left the message is refused (`held_too_late`). Also refused instead of held: a frame over 8 KB
+(`held_too_large`: the human must be able to read all of it), a frame the card cannot show as it would be sent because
+it carries the credential, raw or escaped (`held_unshowable`), and, after the human denied a type, any later message of
+that type on the same session (`held_denied`, for the rest of the session; the denial and each such refusal count
+against the session's refusal budget).
+
+The card shows the message type, server and session, the frame's size and full SHA-256, the current allow list and the
+**whole message**: the object the server will parse (strict JSON, so no duplicate keys), pretty-printed, every
+non-ASCII and control character as a `\uXXXX` escape, nothing cut or scrubbed, in a scrolling box (with a warning
+when part of it looks like a password, token or key). It is shown only on the approval page, never in a notification,
+the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Because
+only that page shows the message, only that page can send it: its notifications carry no buttons and the approver app
+offers only Deny (and a link to the page). The human can:
+
+- **Send once**: the held frame is sent as is; the broker checks its SHA-256 against the one the card showed before
+  sending, and the next such frame asks again.
+- **Always allow this type**: adds the type to the credential's stored `ws.allow_send` (vault metadata, the same
+  list the Policies tab edits) and sends the frame, so the type passes without asking from then on, in this
+  session and every later one. Audited `ws_allow_changed` with `channel` and `request`. Offered only when the list
+  has room and the broker can write credential metadata.
+- **Deny**: nothing is sent; the agent's command exits 4. Denying a held message does not put the credential in the
+  deny cooldown (the session is already approved), but that type is refused on that session from then on.
+
+An approved message is sent only if the session is still open and still within the credential's current setup when
+the human decides; otherwise it fails ("message not sent: ..."). The audit log records the session, host,
+`message_type`, `message_bytes` and the first 16 hex characters of `message_sha256`, never the frame.
+
+When a session ends (closed, expired, revoked, idle or ended by the server) while a message waits, its card is settled
+at once as failed ("message not sent: the session ended") and the frame is dropped; whatever way a held message ends,
+the broker forgets its frame. The agent's poll of a sent message answers `approved` with the same counts every time
+(a lost response is not a failure), and both clients also read an older broker's `released` as sent.
+
+A `ws_session` rule with `allow_send` still pins the list as before: once a type is added (by Always or on the
+Policies tab) the credential's list is no longer inside the rule's, so the rule stops matching and the next session
+asks a human, who sees the widened list once. A session such a rule opened is bound to the rule's list for its whole
+life: it sends without asking only the types on both the rule's list and the credential's current one, so a type
+added later is held in that session (its card says so) and a type removed later is held too.
+
+**Editing the list on the Policies tab.** A credential with a `ws` setup gets a **WebSocket message types** section on its
+Policies page: the current list with a **Remove** button per type, a box to add types (one per line, confirm tick
+required), **Remove the list** (confirm tick; every message then goes without asking and open sessions end) and,
+for a credential without one, **Start an allow list** (empty: every message asks). It posts to `/policies/ws_allow`
+(CSRF-protected) and saves through the same path as the Credentials tab (`credential_changed`, plus
+`ws_allow_changed` with `op` `add`, `remove`, `start` or `clear`). Removing a type or starting a list narrows and needs
+no widening tick; adding types or removing the list is widening.
 
 ## Vault session lifetime
 

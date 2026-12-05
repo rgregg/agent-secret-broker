@@ -32,7 +32,7 @@ SUMMARY_MAX = 500
 TEXT_MAX = 2000             # target lines, risk reasons
 MAX_REASONS = 10
 MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forgotten at once)
-BROWSER_ONLY = ("guidance", "credential", "plan", "sudo")
+BROWSER_ONLY = ("guidance", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "always", "rule_scope", "device"})
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
@@ -302,7 +302,8 @@ def request_view(broker, req):
         "actions": actions,
         "browser_url": broker._approve_url(req),
         # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
-        "always_scope": broker.session_always_scope(req) if req.mode == "session" and "always" in actions else None,
+        "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
+                         else None),
     }
 
 
