@@ -46,9 +46,10 @@ push notification or the dashboard.
   per-credential handshake set by the operator), so the token never reaches the agent; one always-high approval,
   fixed deadline, frame and byte caps ([docs](docs/reference.md#websocket-sessions-the-broker-holds-the-connection)).
   A `ws_session` rule can approve a session for one server and path with capped time and frames.
-- **Approve from a Mac.** An optional menu bar app (macOS 14+) signs in through your OpenID Connect provider,
-  shows pending requests and posts banners ([docs](docs/reference.md#approver-app-api-approver_api)).
-  Do not run agents on a Mac where you approve.
+- **Approve from a Mac or a Linux desktop.** Optional approver apps sign in through your OpenID Connect provider,
+  show pending requests and post banners with Approve and Deny: a menu bar app (macOS 14+) and a GNOME tray app
+  (Ubuntu 24.04+, updated through apt) ([docs](docs/reference.md#approver-app-api-approver_api)).
+  Do not run agents on a computer where you approve.
 - **Every use is approved or explicitly allow-listed**, rated by a risk model, and
   written to a hash-chained audit log.
 
@@ -56,8 +57,8 @@ push notification or the dashboard.
 
 1. **Run the broker** (Docker, a vault account, an SSO proxy): [docs/setup.md](docs/setup.md).
 2. **Install the CLI** on the agent's machine and enroll it with the broker:
-   [docs/install.md](docs/install.md) (Homebrew or the release archive; also the optional root helper and macOS
-   approver app).
+   [docs/install.md](docs/install.md) (Homebrew or the release archive; also the optional root helper and the macOS
+   and Linux approver apps).
 3. **Tell the agent about it**: `asb agent-setup` writes a short, marked block into the
    instruction files of Claude Code, Codex and Copilot
    ([docs/cli.md](docs/cli.md#teaching-an-agent-to-use-it)). The CLI documents itself: `asb guide`.

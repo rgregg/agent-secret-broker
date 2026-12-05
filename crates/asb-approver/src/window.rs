@@ -1,0 +1,660 @@
+//! The window (the Mac popover's equivalent): sign-in, or the pending list with each request's buttons.
+//!
+//! Every string that comes from a request is attacker-influenced and goes into a plain `gtk::Label` (markup
+//! off, the default): never Pango markup or a link.
+
+use crate::app::App;
+use crate::desktop;
+use adw::prelude::*;
+use asb_approver_core::session::Phase;
+use asb_approver_core::{text, update, Decision, PendingRequest};
+use gtk::{glib, pango};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+const CSS: &str = "
+.risk { border-radius: 999px; padding: 0 7px; font-size: 0.75em; font-weight: bold; color: white; }
+.risk-low { background-color: @success_bg_color; }
+.risk-medium { background-color: @warning_bg_color; color: @warning_fg_color; }
+.risk-high { background-color: @error_bg_color; }
+.risk-other { background-color: alpha(currentColor, 0.45); }
+.notice { padding: 6px 12px; background-color: alpha(currentColor, 0.06); }
+.warning-box { padding: 8px 10px; border-radius: 6px; background-color: alpha(@warning_bg_color, 0.18); }
+.details { font-family: monospace; font-size: 0.85em; padding: 6px; border-radius: 4px; background-color: alpha(currentColor, 0.06); }
+.request { padding: 10px 12px; }
+.request.focused { background-color: alpha(@accent_bg_color, 0.10); }
+.request-summary label { font-weight: normal; }
+.request-summary label.heading, .request-summary label.risk { font-weight: bold; }
+";
+
+pub fn install_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+pub struct Ui {
+    pub window: adw::ApplicationWindow,
+    title: adw::WindowTitle,
+    notices: gtk::Box,
+    stack: gtk::Stack,
+    // sign-in page
+    heading: gtk::Label,
+    url_entry: gtk::Entry,
+    sign_in_error: gtk::Label,
+    sign_in_button: gtk::Button,
+    spinner: gtk::Spinner,
+    waiting: gtk::Box,
+    // list page
+    list_stack: gtk::Stack,
+    rows: gtk::Box,
+    // footer
+    autostart: gtk::CheckButton,
+    sign_out: gtk::Button,
+    version: gtk::Label,
+    updating: Rc<Cell<bool>>,
+    /// What the rows were last built from. Rows are rebuilt only when it changes, so an open "For…" menu is not
+    /// torn down by an unrelated refresh; the age labels are updated in place.
+    rendered: RefCell<Option<RowsKey>>,
+    ages: RefCell<Vec<(gtk::Label, String, f64)>>,
+}
+
+#[derive(PartialEq)]
+struct RowsKey {
+    requests: Vec<PendingRequest>,
+    expanded: Vec<String>,
+    busy: Vec<String>,
+    focused: Option<String>,
+}
+
+fn label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .build()
+}
+
+fn caption(text: &str) -> gtk::Label {
+    let l = label(text);
+    l.add_css_class("caption");
+    l.add_css_class("dim-label");
+    l
+}
+
+fn clear(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+impl Ui {
+    pub fn build(app: &App) -> Ui {
+        let updating = Rc::new(Cell::new(false));
+        let window = adw::ApplicationWindow::builder()
+            .application(&app.app)
+            .title("ASB Approver")
+            .default_width(460)
+            .default_height(620)
+            .hide_on_close(true)
+            .build();
+        let title = adw::WindowTitle::new("ASB Approver", "");
+        let header = adw::HeaderBar::builder().title_widget(&title).build();
+
+        // Sign-in page.
+        let heading = gtk::Label::builder().xalign(0.0).build();
+        heading.add_css_class("title-3");
+        let warning = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        warning.add_css_class("warning-box");
+        warning.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        let wl = label(text::WARNING);
+        wl.set_hexpand(true);
+        warning.append(&wl);
+        let url_entry = gtk::Entry::builder()
+            .placeholder_text("https://broker.example:8800")
+            .text(app.settings.borrow().broker_url_text.as_str())
+            .input_purpose(gtk::InputPurpose::Url)
+            .activates_default(true)
+            .build();
+        let sign_in_error = label("");
+        sign_in_error.add_css_class("error");
+        let sign_in_button = gtk::Button::with_label("Sign in");
+        sign_in_button.add_css_class("suggested-action");
+        let spinner = gtk::Spinner::new();
+        let waiting = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let wait_label = label(
+            "Finish signing in in your web browser. The browser hands the answer back to this app.",
+        );
+        wait_label.set_hexpand(true);
+        let cancel = gtk::Button::with_label("Cancel");
+        waiting.append(&wait_label);
+        waiting.append(&cancel);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        buttons.append(&spinner);
+        buttons.append(&sign_in_button);
+        let url_label = caption("Broker client URL (the one agents use)");
+        let sign_in_page = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
+        for w in [
+            heading.upcast_ref::<gtk::Widget>(),
+            warning.upcast_ref(),
+            url_label.upcast_ref(),
+            url_entry.upcast_ref(),
+            sign_in_error.upcast_ref(),
+            buttons.upcast_ref(),
+            waiting.upcast_ref(),
+        ] {
+            sign_in_page.append(w);
+        }
+        {
+            let (a, e) = (app.clone(), url_entry.clone());
+            sign_in_button.connect_clicked(move |_| a.begin_sign_in(&e.text()));
+            let (a, e) = (app.clone(), url_entry.clone());
+            url_entry.connect_activate(move |_| a.begin_sign_in(&e.text()));
+            let a = app.clone();
+            cancel.connect_clicked(move |_| a.cancel_sign_in());
+        }
+
+        // List page.
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&rows)
+            .build();
+        let empty = adw::StatusPage::builder()
+            .icon_name("asb-approver-symbolic")
+            .title("Nothing is waiting for you")
+            .vexpand(true)
+            .build();
+        let list_stack = gtk::Stack::new();
+        list_stack.add_named(&scroller, Some("rows"));
+        list_stack.add_named(&empty, Some("empty"));
+
+        let stack = gtk::Stack::new();
+        stack.set_vexpand(true);
+        let sign_in_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&sign_in_page)
+            .build();
+        stack.add_named(&sign_in_scroller, Some("signin"));
+        stack.add_named(&list_stack, Some("list"));
+
+        // Footer.
+        let autostart = gtk::CheckButton::with_label("Start at login");
+        {
+            let (a, u) = (app.clone(), updating.clone());
+            autostart.connect_toggled(move |b| {
+                if !u.get() {
+                    a.set_autostart(b.is_active());
+                }
+            });
+        }
+        let sign_out = gtk::Button::with_label("Sign out");
+        {
+            let a = app.clone();
+            sign_out.connect_clicked(move |_| a.sign_out());
+        }
+        let updates = gtk::Button::with_label("Check for updates");
+        {
+            let a = app.clone();
+            updates.connect_clicked(move |_| a.check_updates(true));
+        }
+        let quit = gtk::Button::with_label("Quit");
+        {
+            let a = app.clone();
+            quit.connect_clicked(move |_| a.quit());
+        }
+        let footer_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        footer_row.append(&autostart);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        footer_row.append(&spacer);
+        footer_row.append(&sign_out);
+        footer_row.append(&quit);
+        let version = caption("");
+        let version_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        version.set_hexpand(true);
+        version_row.append(&version);
+        version_row.append(&updates);
+        let footer = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        footer.append(&footer_row);
+        footer.append(&version_row);
+
+        let notices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&notices);
+        content.append(&stack);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&footer);
+
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&header);
+        view.set_content(Some(&content));
+        window.set_content(Some(&view));
+        window.set_default_widget(Some(&sign_in_button));
+        {
+            let a = app.clone();
+            window.connect_hide(move |_| a.session.borrow_mut().focused = None);
+        }
+
+        Ui {
+            window,
+            title,
+            notices,
+            stack,
+            heading,
+            url_entry,
+            sign_in_error,
+            sign_in_button,
+            spinner,
+            waiting,
+            list_stack,
+            rows,
+            autostart,
+            sign_out,
+            version,
+            updating,
+            rendered: RefCell::new(None),
+            ages: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Redraws everything from the app's state.
+    pub fn update(&self, app: &App) {
+        self.updating.set(true);
+        let s = app.session.borrow();
+        let signed_out = s.phase == Phase::SignedOut;
+        self.title
+            .set_subtitle(&if !signed_out && !s.requests.is_empty() {
+                format!("{} pending", s.requests.len())
+            } else {
+                String::new()
+            });
+
+        // Notices.
+        clear(&self.notices);
+        let mut notices: Vec<(&str, String)> = Vec::new();
+        if let Some(v) = &app.update.borrow().available {
+            notices.push((
+                "software-update-available-symbolic",
+                format!("ASB Approver {v} is available. Install it with Software Updater, or: sudo apt update && sudo apt upgrade"),
+            ));
+        }
+        if let Some(m) = &app.update.borrow().message {
+            notices.push(("dialog-information-symbolic", m.clone()));
+        }
+        if !signed_out {
+            if s.phase == Phase::Unreachable {
+                notices.push((
+                    "network-offline-symbolic",
+                    "Can't reach the broker. Retrying…".into(),
+                ));
+            }
+            let n = &app.notifications;
+            if !n.available() {
+                notices.push((
+                    "dialog-warning-symbolic",
+                    "This isn't a GNOME session, so the app can't tell whether you're here: your phone gets each push at once.".into(),
+                ));
+            } else if !n.app_banners_allowed() {
+                notices.push((
+                    "notifications-disabled-symbolic",
+                    "Notifications are off for ASB Approver; turn them on in Settings > Notifications to get banners.".into(),
+                ));
+            } else if n.do_not_disturb() {
+                notices.push((
+                    "notifications-disabled-symbolic",
+                    "Do Not Disturb is on: you count as away, so your phone gets each push at once.".into(),
+                ));
+            }
+            if let Some(e) = &s.decide_error {
+                notices.push(("dialog-warning-symbolic", e.clone()));
+            }
+        }
+        if let Some(e) = app.autostart_error.borrow().as_ref() {
+            notices.push(("dialog-warning-symbolic", e.clone()));
+        }
+        if !app.tray_host.get() {
+            notices.push((
+                "dialog-information-symbolic",
+                "No tray icon: turn on the Ubuntu AppIndicators extension to get one. Closing this window keeps the app \
+                 running; open it again from the app grid."
+                    .into(),
+            ));
+        }
+        for (icon, t) in notices {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("notice");
+            row.append(&gtk::Image::from_icon_name(icon));
+            let l = label(&t);
+            l.set_hexpand(true);
+            row.append(&l);
+            self.notices.append(&row);
+        }
+
+        // Pages.
+        if signed_out {
+            self.stack.set_visible_child_name("signin");
+            self.heading.set_label(if s.needs_sign_in_again {
+                "Sign in again"
+            } else {
+                "Sign in to your broker"
+            });
+            let err = app.sign_in_error.borrow().clone().unwrap_or_default();
+            self.sign_in_error.set_label(&err);
+            self.sign_in_error.set_visible(!err.is_empty());
+            let busy = app.signing_in.get();
+            self.spinner
+                .set_spinning(busy && !app.waiting_for_browser.get());
+            self.spinner
+                .set_visible(busy && !app.waiting_for_browser.get());
+            self.sign_in_button
+                .set_label(if busy { "Signing in…" } else { "Sign in" });
+            self.sign_in_button.set_sensitive(!busy);
+            self.url_entry.set_sensitive(!busy);
+            self.waiting.set_visible(app.waiting_for_browser.get());
+        } else {
+            self.stack.set_visible_child_name("list");
+            let sorted = |set: &std::collections::HashSet<String>| {
+                let mut v: Vec<String> = set.iter().cloned().collect();
+                v.sort();
+                v
+            };
+            let key = RowsKey {
+                requests: s.requests.clone(),
+                expanded: sorted(&s.expanded),
+                busy: sorted(&s.busy),
+                focused: s.focused.clone(),
+            };
+            let now = glib::real_time() as f64 / 1e6;
+            if self.rendered.borrow().as_ref() != Some(&key) {
+                self.build_rows(app, &key, now);
+                *self.rendered.borrow_mut() = Some(key);
+            } else {
+                for (label, client, created) in self.ages.borrow().iter() {
+                    label.set_label(&format!("from {client} · {}", text::age(*created, now)));
+                }
+            }
+        }
+        if signed_out {
+            *self.rendered.borrow_mut() = None;
+        }
+
+        // Footer.
+        self.autostart.set_active(desktop::autostart_enabled());
+        self.sign_out.set_visible(!signed_out);
+        self.version
+            .set_label(&format!("Version {}", update::current_version()));
+        self.updating.set(false);
+    }
+
+    fn build_rows(&self, app: &App, key: &RowsKey, now: f64) {
+        clear(&self.rows);
+        self.ages.borrow_mut().clear();
+        if key.requests.is_empty() {
+            self.list_stack.set_visible_child_name("empty");
+            return;
+        }
+        self.list_stack.set_visible_child_name("rows");
+        let mut focus_target: Option<gtk::Widget> = None;
+        for (i, r) in key.requests.iter().enumerate() {
+            if i > 0 {
+                self.rows
+                    .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let focused = key.focused.as_deref() == Some(r.id.as_str());
+            let (row, first_button, age) = request_row(
+                app,
+                &self.window,
+                r,
+                key.expanded.contains(&r.id),
+                key.busy.contains(&r.id),
+                focused,
+                now,
+            );
+            if focused {
+                focus_target = first_button;
+            }
+            self.ages
+                .borrow_mut()
+                .push((age, text::client_name(r), r.created));
+            self.rows.append(&row);
+        }
+        if let Some(w) = focus_target {
+            // Scroll the banner's request into view once laid out.
+            glib::idle_add_local_once(move || {
+                w.grab_focus();
+            });
+        }
+    }
+}
+
+/// One pending request. Collapsed: credential names, client, age, risk badge and summary. Expanded: also the
+/// target, the risk reasons, the masked details and the mode. Returns the row, its first button and its age label.
+fn request_row(
+    app: &App,
+    window: &adw::ApplicationWindow,
+    r: &PendingRequest,
+    expanded: bool,
+    busy: bool,
+    focused: bool,
+    now: f64,
+) -> (gtk::Widget, Option<gtk::Widget>, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    row.add_css_class("request");
+    if focused {
+        row.add_css_class("focused");
+    }
+
+    // Summary (a flat button that expands the row).
+    let summary_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let arrow = gtk::Image::from_icon_name(if expanded {
+        "pan-down-symbolic"
+    } else {
+        "pan-end-symbolic"
+    });
+    arrow.set_valign(gtk::Align::Start);
+    arrow.set_margin_top(3);
+    summary_box.append(&arrow);
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    col.set_hexpand(true);
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let title = label(&text::credential_line(r));
+    title.add_css_class("heading");
+    title.set_hexpand(true);
+    if !expanded {
+        title.set_wrap(false);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+    }
+    title_row.append(&title);
+    if let Some(level) = r
+        .risk
+        .as_ref()
+        .and_then(|k| k.level.as_deref())
+        .filter(|l| !l.is_empty())
+    {
+        let badge = gtk::Label::new(Some(&level.to_uppercase()));
+        badge.add_css_class("risk");
+        badge.add_css_class(match level.to_ascii_lowercase().as_str() {
+            "low" => "risk-low",
+            "medium" => "risk-medium",
+            "high" | "critical" => "risk-high",
+            _ => "risk-other",
+        });
+        badge.set_valign(gtk::Align::Center);
+        title_row.append(&badge);
+    }
+    col.append(&title_row);
+    let sub = caption(&format!(
+        "from {} · {}",
+        text::client_name(r),
+        text::age(r.created, now)
+    ));
+    sub.set_wrap(false);
+    sub.set_ellipsize(pango::EllipsizeMode::End);
+    col.append(&sub);
+    if !r.notified {
+        let assessing = caption("Assessing…");
+        assessing.add_css_class("italic");
+        col.append(&assessing);
+    }
+    if let Some(summary) = r.summary.as_deref().filter(|s| !s.is_empty()) {
+        let l = label(summary);
+        if !expanded {
+            l.set_lines(2);
+            l.set_ellipsize(pango::EllipsizeMode::End);
+        }
+        col.append(&l);
+        if r.summary_source.as_deref() == Some("model") {
+            col.append(&caption("Summary written by a model; not verified."));
+        }
+    }
+    summary_box.append(&col);
+    let toggle = gtk::Button::builder().child(&summary_box).build();
+    toggle.add_css_class("flat");
+    toggle.add_css_class("request-summary");
+    {
+        let (a, id) = (app.clone(), r.id.clone());
+        toggle.connect_clicked(move |_| a.toggle_expanded(&id));
+    }
+    row.append(&toggle);
+
+    if expanded {
+        let more = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        more.set_margin_start(26);
+        if let Some(target) = r.target.as_deref().filter(|t| !t.is_empty()) {
+            let l = label(target);
+            l.add_css_class("monospace");
+            l.add_css_class("caption");
+            l.set_selectable(true);
+            more.append(&l);
+        }
+        if let Some(reasons) = r
+            .risk
+            .as_ref()
+            .map(|k| &k.reasons)
+            .filter(|v| !v.is_empty())
+        {
+            more.append(&caption(&format!("Why: {}", reasons.join("; "))));
+        }
+        if let Some(details) = &r.details {
+            let l = label(text::render_details(details).trim_end());
+            l.add_css_class("details");
+            l.set_selectable(true);
+            more.append(&l);
+        }
+        more.append(&caption(&format!("Mode: {}", r.mode)));
+        row.append(&more);
+    }
+
+    // Buttons for exactly the request's `actions`, plus "Open in browser".
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.set_margin_start(26);
+    bar.set_sensitive(!busy);
+    let mut first: Option<gtk::Widget> = None;
+    let mut push = |w: gtk::Widget| {
+        if first.is_none() {
+            first = Some(w.clone());
+        }
+        bar.append(&w);
+    };
+    let decide_button = |label: &str, d: Decision| {
+        let b = gtk::Button::with_label(label);
+        let (a, id) = (app.clone(), r.id.clone());
+        b.connect_clicked(move |_| a.decide(&id, d));
+        b
+    };
+    if r.actions.contains(&Decision::Deny) {
+        let b = decide_button("Deny", Decision::Deny);
+        b.add_css_class("destructive-action");
+        push(b.upcast());
+    }
+    if r.actions.contains(&Decision::Approve) {
+        let b = decide_button("Approve", Decision::Approve);
+        b.add_css_class("suggested-action");
+        push(b.upcast());
+    }
+    let grants = text::grant_minutes(&r.actions);
+    if !grants.is_empty() {
+        let popover = gtk::Popover::new();
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        for m in grants {
+            let b = gtk::Button::with_label(&text::duration_label(m));
+            b.add_css_class("flat");
+            let (a, id, p) = (app.clone(), r.id.clone(), popover.clone());
+            b.connect_clicked(move |_| {
+                p.popdown();
+                a.decide(&id, Decision::Grant(m));
+            });
+            list.append(&b);
+        }
+        popover.set_child(Some(&list));
+        let mb = gtk::MenuButton::builder()
+            .label("For…")
+            .popover(&popover)
+            .build();
+        push(mb.upcast());
+    }
+    for (d, label) in [
+        (Decision::Always, "Always…"),
+        (Decision::AlwaysScript, "Always (script)…"),
+    ] {
+        if r.actions.contains(&d) {
+            let b = gtk::Button::with_label(label);
+            let (a, req, w) = (app.clone(), r.clone(), window.clone());
+            b.connect_clicked(move |_| confirm_always(&a, &w, &req, d));
+            push(b.upcast());
+        }
+    }
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    bar.append(&spacer);
+    if r.browser_url.is_some() {
+        let b = gtk::Button::with_label("Open in browser");
+        b.add_css_class("flat");
+        let (a, req) = (app.clone(), r.clone());
+        b.connect_clicked(move |_| a.open_in_browser(&req));
+        bar.append(&b);
+    }
+    row.append(&bar);
+    (row.upcast(), first, sub)
+}
+
+/// "Always…" asks first.
+fn confirm_always(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, d: Decision) {
+    let dialog = adw::AlertDialog::new(Some("Always approve?"), Some(&text::always_message(r, d)));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("always", "Always approve");
+    dialog.set_response_appearance("always", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let (a, id) = (app.clone(), r.id.clone());
+    dialog.connect_response(None, move |_, response| {
+        if response == "always" {
+            a.decide(&id, d);
+        }
+    });
+    dialog.present(Some(window));
+}

@@ -1,7 +1,8 @@
 name: macos
 
 # The macOS approver app (macos/). Runs when that code or this workflow changes, and on every tag push
-# (GitHub does not evaluate path filters for tags), so v* tags attach the app to the release.
+# (GitHub does not evaluate path filters for tags). On v* tags its ASBApprover-macos artifact (zip, checksum,
+# appcast) is what the ci workflow's release job attaches to the release; this workflow writes nothing.
 on:
   push:
     paths:
@@ -159,30 +160,3 @@ jobs:
       - name: remove the temporary keychain
         if: always() && env.KEYCHAIN != ''
         run: security delete-keychain "$KEYCHAIN" || true
-
-  # A pushed v* tag attaches the app zip to the GitHub release (created here if the ci workflow has
-  # not created it yet). Path filters are not evaluated for tag pushes, so every tag runs this
-  # workflow. Only this job can write to the repository, and it sees no signing secrets.
-  app-release:
-    name: attach the app to the release
-    needs: app
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ASBApprover-macos
-          path: dist
-      - name: upload to the release
-        run: |
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --title "$TAG" --generate-notes \
-                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/$GH_REPO/blob/$TAG/docs/install.md)." \
-            || gh release view "$TAG" >/dev/null      # the ci workflow created it meanwhile
-          gh release upload "$TAG" dist/ASBApprover-macos.zip dist/ASBApprover-macos.zip.sha256 dist/appcast.xml --clobber

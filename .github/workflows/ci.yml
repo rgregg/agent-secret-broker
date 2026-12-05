@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # The Linux approver app (crates/asb-approver) is a workspace member and links GTK 4 and libadwaita.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - uses: actions/cache@v6
         with:
@@ -190,20 +192,30 @@ jobs:
           test "${{ needs.remote-exec-e2e.result }}" = "success" || { echo "remote-exec-e2e: ${{ needs.remote-exec-e2e.result }}"; exit 1; }
           test "${{ needs.rust-cli-parity.result }}" = "success" || { echo "rust-cli-parity: ${{ needs.rust-cli-parity.result }}"; exit 1; }
 
-  # A pushed v* tag publishes the binaries as a GitHub release (archives + checksums + the rendered Homebrew formula).
-  # With the HOMEBREW_TAP_TOKEN secret set (a token that can push to rgregg/homebrew-tap) it also updates the tap, so
-  # `brew install rgregg/tap/asb` and `brew upgrade asb` follow each release.
+  # A pushed v* tag publishes the GitHub release, and this is the only job that writes to it. It waits for the macos
+  # and linux workflows' runs for the same tag, takes their artifacts (the Mac app and its appcast; the .debs and the
+  # signed apt repository), creates the release as a draft, uploads everything, downloads the apt files back and
+  # checks them (tools/check_apt_repo.sh), and only then publishes it as the latest release. So
+  # releases/latest/download/ never points at a release that is missing the apt index or the appcast, or whose
+  # files disagree. If either app workflow fails, nothing is published: re-run its failed jobs, then re-run this
+  # job. With the HOMEBREW_TAP_TOKEN secret set (a token that can push to rgregg/homebrew-tap) it then updates the
+  # tap, so `brew install rgregg/tap/asb` and `brew upgrade asb` follow each release.
   release:
     name: release
     needs: [test, cli-binaries]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      # Must match linux.yml and docs/install.md.
+      APT_KEY_FINGERPRINT: 824DB81B5C318063C36D3D6E589D4E4EA9364444
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -213,13 +225,47 @@ jobs:
           merge-multiple: true
       - name: render the Homebrew formula
         run: python3 tools/render_homebrew_formula.py "$TAG" dist > dist/asb.rb
-      - name: publish the release
+      - name: wait for the macos and linux workflows, and take their artifacts
+        run: |
+          wait_for() {   # workflow file, artifact name
+            local wf="$1" art="$2" id="" status="" conclusion=""
+            for _ in $(seq 1 200); do      # up to ~100 minutes
+              row="$(gh run list --workflow "$wf" --commit "$GITHUB_SHA" --event push --limit 20 \
+                --json databaseId,status,conclusion,headBranch \
+                --jq "[.[] | select(.headBranch == \"$TAG\")] | first | \"\(.databaseId) \(.status) \(.conclusion)\"" \
+                2>/dev/null || true)"
+              read -r id status conclusion <<< "$row" || true
+              if [ -n "$id" ] && [ "$id" != "null" ] && [ "$status" = "completed" ]; then break; fi
+              sleep 30
+            done
+            [ "$status" = "completed" ] || { echo "$wf did not finish for $TAG"; exit 1; }
+            [ "$conclusion" = "success" ] || { echo "$wf failed for $TAG (run $id): re-run its failed jobs, then this job"; exit 1; }
+            gh run download "$id" --name "$art" --dir dist
+          }
+          wait_for macos.yml ASBApprover-macos
+          wait_for linux.yml ASBApprover-linux-repo
+          ls -l dist
+      - name: check the apt repository
+        run: tools/check_apt_repo.sh dist
+      - name: upload to a draft release
         run: |
           gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --title "$TAG" --generate-notes \
-                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/${{ github.repository }}/blob/$TAG/docs/install.md)." \
-            || gh release view "$TAG" >/dev/null      # the macos workflow created it meanwhile
-          gh release upload "$TAG" dist/* --clobber
+            || gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes \
+                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/$GH_REPO/blob/$TAG/docs/install.md)."
+          # The signed index last, so even an interrupted upload never pairs a new InRelease with old packages.
+          gh release upload "$TAG" --clobber $(ls dist/* | grep -vE '/(InRelease|Release|Release\.gpg)$')
+          gh release upload "$TAG" --clobber dist/Release dist/Release.gpg dist/InRelease
+      - name: check what the release holds, then publish it
+        run: |
+          mkdir -p "$RUNNER_TEMP/got"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/got" --clobber \
+            -p '*.deb' -p 'Packages*' -p 'Release*' -p 'InRelease' -p 'asb-approver-archive-keyring.*' \
+            -p 'ASBApprover-macos.zip' -p 'appcast.xml'
+          tools/check_apt_repo.sh "$RUNNER_TEMP/got"
+          for f in ASBApprover-macos.zip appcast.xml; do
+            cmp -s "dist/$f" "$RUNNER_TEMP/got/$f" || { echo "$f on the release differs from the build"; exit 1; }
+          done
+          gh release edit "$TAG" --draft=false --latest
       - name: update the Homebrew tap
         if: env.TAP_TOKEN != ''
         run: |
