@@ -18,12 +18,31 @@ fn is_status_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// " (reason)" for a failed entry when the broker says why (a class in plain words), else "".
+pub(crate) fn why(res: &Value, k: &str, name: &Value) -> String {
+    if k != "failed" {
+        return String::new();
+    }
+    match res
+        .get("reasons")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get(&py_str(name)))
+    {
+        Some(w) if crate::pyfmt::truthy(w) => format!(" ({})", srv(&py_str(w), 80)),
+        _ => String::new(),
+    }
+}
+
 fn print_rules(res: &Value) {
     for k in ["applied", "denied", "failed"] {
         let labels: Vec<String> = res
             .get(k)
             .and_then(Value::as_array)
-            .map(|a| a.iter().map(|v| srv(&py_str(v), 160)).collect())
+            .map(|a| {
+                a.iter()
+                    .map(|v| srv(&py_str(v), 160) + &why(res, k, v))
+                    .collect()
+            })
             .unwrap_or_default();
         for label in &labels {
             println!("{k}: {label}");

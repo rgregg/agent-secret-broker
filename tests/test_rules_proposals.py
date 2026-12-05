@@ -19,7 +19,7 @@ import test_guidance_proposals as gp  # noqa: E402  (module import only: no test
 import test_e2e as t  # noqa: E402
 from test_client_rules import ClientMixin  # noqa: E402
 
-from secret_broker import autorules, execmode, rulesprop  # noqa: E402
+from secret_broker import audit_api, autorules, execmode, rulesprop  # noqa: E402
 from secret_broker.backends import BackendError  # noqa: E402
 from secret_broker.broker import Broker  # noqa: E402
 from secret_broker.notify import FakeNotifier  # noqa: E402
@@ -433,6 +433,7 @@ class Apply(Base):
         req = self.settle(rid)
         self.assertEqual(self.result(rid)["rules"]["failed"], ["rule alpha: alpha reads"])
         self.assertEqual(req.gclasses, {"rule alpha: alpha reads": "duplicate_name"})
+        self.assertEqual(self.result(rid)["rules"]["reasons"], {"rule alpha: alpha reads": "a rule with that name exists"})
         self.assertEqual(sorted(r["name"] for r in self.stored()), ["alpha reads", "other"])
 
     def test_vault_write_failure_fails_the_credentials_rules(self):
@@ -568,6 +569,96 @@ class Readonly(Base):
         st.add(["qm list"], "alice", 30, "p", now=0)
         self.assertEqual(st.entries(now=29 * 86400), ["qm list"])
         self.assertEqual(st.entries(now=31 * 86400), [])
+
+
+RATE = "Too many requests. Slow down, vault.example.internal item 0f3a"
+
+
+class RateLimited(Base):
+    """A vault that rate-limits metadata writes (HTTP 429 from Vaultwarden): rule writes are spaced like guidance
+    writes and retried with backoff, and a rule that still fails says why."""
+
+    def limit(self, k, only=None):
+        """set_meta raises a rate-limit error for the first k calls (of `only` item when given)."""
+        real, left = self.broker.backend.set_meta, [k]
+        self.calls, self.cfg_locked = [], []
+
+        def set_meta(item, meta):
+            self.calls.append((item, self.now))
+            if (only is None or item == only) and left[0] > 0:
+                left[0] -= 1
+                raise BackendError(RATE)
+            return real(item, meta)
+        self.broker.backend.set_meta = set_meta
+        sleep = self.broker._sleep
+
+        def watch(d):
+            self.cfg_locked.append(self.broker._cfg_lock.locked())
+            sleep(d)
+        self.broker._sleep = watch
+
+    def go(self, rules):
+        rid = self.one(rules=rules)
+        self.rdecide(rid, apply_all="1")
+        self.settle(rid)
+        return rid
+
+    def test_a_rate_limited_write_is_retried_and_the_rules_apply(self):
+        self.limit(2, only="Alpha")
+        rid = self.go([rule(), rule(name="alpha logs", path_prefix="/api/logbook")])
+        res = self.result(rid)["rules"]
+        self.assertEqual(res, {"applied": ["rule alpha: alpha reads", "rule alpha: alpha logs"], "denied": [],
+                               "failed": []})
+        self.assertEqual(sorted(r["name"] for r in self.stored()), ["alpha logs", "alpha reads"])
+        self.assertEqual([d for d in self.sleeps if d >= 5], [5, 15])
+        self.assertEqual([(e["credential"], e["error_class"], e["attempt"]) for e in self.events("auto_rule_change_retry")],
+                         [("alpha", "rate_limited", 1), ("alpha", "rate_limited", 2)])
+        self.assertEqual(self.events("auto_rule_change_failed"), [])
+        self.assertNotIn(True, self.cfg_locked)              # never waits holding the cfg lock
+        self.assertIn("auto_rule_change_retry", audit_api.HIDDEN)
+
+    def test_still_rate_limited_after_the_retries_fails_with_the_reason(self):
+        self.limit(99, only="Alpha")
+        rid = self.go([rule(), rule(name="beta reads", secret="beta")])
+        self.assertEqual(len([c for c in self.calls if c[0] == "Alpha"]), 4)     # 1 try + 3 retries
+        got = self.result(rid)
+        self.assertEqual(got["rules"], {"applied": ["rule beta: beta reads"], "denied": [],
+                                        "failed": ["rule alpha: alpha reads"],
+                                        "reasons": {"rule alpha: alpha reads": "rate limited"}})
+        self.assertNotIn("vault.example.internal", json.dumps(got))
+        f = self.events("auto_rule_change_failed")
+        self.assertEqual([(x["credential"], x["error_class"], x["attempts"]) for x in f], [("alpha", "rate_limited", 4)])
+        self.assertEqual(self.events("rules_proposal_result")[-1]["failed_classes"], ["rate_limited"])
+        body = self.get(f"/request/{rid}")[1]
+        self.assertIn("<code>rule alpha: alpha reads</code>, failed: rate limited", body)
+        self.assertIn("<code>rule beta: beta reads</code>, applied", body)
+        self.assertNotIn("Too many requests", body)
+
+    def test_a_permanent_error_is_not_retried(self):
+        self.limit(0)
+        self.broker.backend.set_meta = mock.Mock(side_effect=BackendError("item is invalid"))
+        rid = self.go([rule()])
+        self.assertEqual(self.broker.backend.set_meta.call_count, 1)
+        self.assertEqual(self.events("auto_rule_change_retry"), [])
+        self.assertEqual(self.result(rid)["rules"]["reasons"], {"rule alpha: alpha reads": "invalid"})
+
+    def test_writes_for_each_credential_are_spaced(self):
+        self.limit(0)
+        self.go([rule(), rule(name="beta reads", secret="beta")])
+        times = [t for _, t in self.calls]
+        self.assertEqual(len(times), 2)
+        self.assertGreaterEqual(times[1] - times[0], 1.5)
+
+    def test_asb_prints_why_an_entry_failed(self):
+        self.limit(99, only="Alpha")
+        path = os.path.join(os.path.dirname(self.audit), "rules.json")
+        with open(path, "w") as f:
+            json.dump({"rules": [rule(), rule(name="beta reads", secret="beta")]}, f)
+        rc, out, err = Cli.cli_run(self, ["rules", "propose", "--file", path],
+                                   human=lambda rid: self.rdecide(rid, apply_all="1"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("applied: rule beta: beta reads\n", out)
+        self.assertIn("failed: rule alpha: alpha reads (rate limited)\n", out)
 
 
 class Status(Base):

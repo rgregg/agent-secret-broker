@@ -75,7 +75,7 @@ class Apply(g.Base):
         self.fail_first(99, only="Beta")
         rid = self.go()
         self.assertEqual(self.result(rid)["guidance"], {"applied": ["alpha", "gamma"], "denied": [],
-                                                        "failed": ["beta"]})
+                                                        "failed": ["beta"], "reasons": {"beta": "rate limited"}})
         self.assertEqual(len([c for c in self.calls if c[0] == "Beta"]), 4)      # 1 try + 3 retries
         f = self.events("guidance_change_failed")
         self.assertEqual(len(f), 1)
@@ -175,9 +175,11 @@ class Apply(g.Base):
         self.assertNotIn("Too many requests", body)
         res = self.events("guidance_proposal_result")[-1]
         self.assertEqual((res["failed_names"], res["failed_classes"]), (["beta"], ["rate_limited"]))
-        # not for the agent: result is names only, the audit API hides every guidance event
-        self.assertEqual(set(self.result(rid)["guidance"]), {"applied", "denied", "failed"})
+        # the agent gets the reason in plain words per failed name, never the vault's text; the audit API
+        # still hides every guidance event
+        self.assertEqual(self.result(rid)["guidance"]["reasons"], {"beta": "rate limited"})
         self.assertNotIn("rate_limited", json.dumps(self.result(rid)))
+        self.assertNotIn("Too many requests", json.dumps(self.result(rid)))
         for ev in ("guidance_change_failed", "guidance_change_retry", "guidance_proposal_result",
                    "guidance_retry_requested", "guidance_retry_refused"):
             self.assertIn(ev, audit_api.HIDDEN)
@@ -266,7 +268,7 @@ class Retry(g.Base):
         self.retry(rid)
         self.wait_retry(rid)
         self.assertEqual(self.result(rid)["guidance"], {"applied": ["alpha", "beta"], "denied": [],
-                                                        "failed": ["gamma"]})
+                                                        "failed": ["gamma"], "reasons": {"gamma": "rate limited"}})
         self.assertEqual(self.broker.retry_count(rid), 1)
         self.assertIn("Retry failed (1)", self.get(f"/request/{rid}")[1])
         self.assertIn("failed: rate limited", self.get(f"/request/{rid}")[1])
@@ -333,9 +335,10 @@ class Retry(g.Base):
         self.gate.set()
         self.wait_retry(rid)
 
-    def test_agent_poll_never_sees_classes_after_retry(self):
+    def test_agent_poll_sees_reasons_in_words_never_classes(self):
         rid = self.failed_proposal()
-        self.assertEqual(set(self.result(rid)["guidance"]), {"applied", "denied", "failed"})
+        self.assertEqual(set(self.result(rid)["guidance"]), {"applied", "denied", "failed", "reasons"})
+        self.assertEqual(set(self.result(rid)["guidance"]["reasons"].values()), {"rate limited"})
         self.assertEqual(self.result(rid)["status"], "approved")
 
 
@@ -388,6 +391,9 @@ class StatusCli(unittest.TestCase):
         FakeBroker.shapes = {
             "applied0001": {"status": "approved", "error": None,
                             "guidance": {"applied": ["alpha", "beta"], "denied": ["gamma"], "failed": ["delta"]}},
+            "reasons0001": {"status": "approved", "error": None,
+                            "guidance": {"applied": ["alpha"], "denied": [], "failed": ["delta", "omega"],
+                                         "reasons": {"delta": "rate limited", "omega": "x" * 60}}},
             "allfailed01": {"status": "approved", "error": None,
                             "guidance": {"applied": [], "denied": [], "failed": ["alpha"]}},
             "denied0001": {"status": "denied", "error": None,
@@ -414,6 +420,9 @@ class StatusCli(unittest.TestCase):
     def test_shapes(self):
         self.assertEqual(self.status("applied0001"),
                          (0, ["applied: alpha, beta", "denied: gamma", "failed: delta"]))
+        # why each entry failed, as the broker's words; a token-like run from a misbehaving broker is masked
+        self.assertEqual(self.status("reasons0001"),
+                         (0, ["applied: alpha", "denied: -", "failed: delta (rate limited), omega (***)"]))
         self.assertEqual(self.status("allfailed01"), (3, ["applied: -", "denied: -", "failed: alpha"]))
         self.assertEqual(self.status("denied0001"), (4, ["applied: -", "denied: alpha", "failed: -"]))
         self.assertEqual(self.status("expired001"), (5, ["applied: -", "denied: alpha", "failed: -"]))
