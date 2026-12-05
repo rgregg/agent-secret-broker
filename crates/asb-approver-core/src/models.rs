@@ -1,0 +1,320 @@
+//! The broker's approver API, as `secret_broker/approver_api.py` emits it (snake_case JSON).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproverConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub api_version: i64,
+}
+
+/// A decision the app may offer and send. On the wire (a request's `actions` and `banner_actions`) these are
+/// the action ids `approve`, `deny`, `grant:<minutes>`, `always` and `always_script`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Decision {
+    Approve,
+    Deny,
+    Grant(u32),
+    Always,
+    AlwaysScript,
+}
+
+impl Decision {
+    /// Parses an action id; `None` for anything this version does not know.
+    pub fn from_action_id(id: &str) -> Option<Decision> {
+        match id {
+            "approve" => Some(Decision::Approve),
+            "deny" => Some(Decision::Deny),
+            "always" => Some(Decision::Always),
+            "always_script" => Some(Decision::AlwaysScript),
+            _ => {
+                let rest = id.strip_prefix("grant:")?;
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let minutes: u32 = rest.parse().ok()?;
+                (minutes > 0).then_some(Decision::Grant(minutes))
+            }
+        }
+    }
+
+    /// The wire action id.
+    pub fn action_id(&self) -> String {
+        match self {
+            Decision::Approve => "approve".into(),
+            Decision::Deny => "deny".into(),
+            Decision::Grant(m) => format!("grant:{m}"),
+            Decision::Always => "always".into(),
+            Decision::AlwaysScript => "always_script".into(),
+        }
+    }
+}
+
+/// `POST /v1/approver/decide` outcome. Other statuses are errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecideResult {
+    /// 200.
+    Ok,
+    /// 410: decided elsewhere (phone, dashboard) or expired.
+    AlreadyDecided,
+    /// 404: unknown id.
+    NotFound,
+    /// 400: malformed, or an action that request does not offer.
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Client {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Risk {
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// One pending request as `request_view` builds it. Every text field is attacker-influenced: the broker
+/// strips control characters and caps lengths, and the app shows it as plain text only (never markup).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingRequest {
+    pub id: String,
+    pub mode: String,
+    /// Unix seconds.
+    pub created: f64,
+    /// Unix seconds.
+    pub expires: f64,
+    pub credentials: Vec<String>,
+    pub client: Client,
+    pub summary: Option<String>,
+    /// `"model"`, `"deterministic"` or `None`.
+    pub summary_source: Option<String>,
+    pub risk: Option<Risk>,
+    /// What the dashboard shows: method and URL, host, or argv.
+    pub target: Option<String>,
+    /// The masked request-details view, free-form.
+    pub details: Option<Value>,
+    /// True once a human is really being asked (the moment to post a banner).
+    pub notified: bool,
+    /// The actions the banner offers (unknown ids are dropped).
+    pub banner_actions: Vec<Decision>,
+    /// The decisions the app may offer, in the broker's order (unknown ids are dropped).
+    pub actions: Vec<Decision>,
+    pub browser_url: Option<String>,
+    /// For a session offering Always: what the stored rule lets later sessions open (plain text).
+    pub always_scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRequest {
+    id: String,
+    mode: String,
+    created: f64,
+    expires: f64,
+    #[serde(default)]
+    credentials: Option<Vec<String>>,
+    #[serde(default)]
+    client: Option<Client>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    summary_source: Option<String>,
+    #[serde(default)]
+    risk: Option<Risk>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    details: Option<Value>,
+    #[serde(default)]
+    notified: Option<bool>,
+    #[serde(default)]
+    banner_actions: Option<Vec<String>>,
+    #[serde(default)]
+    actions: Option<Vec<String>>,
+    #[serde(default)]
+    browser_url: Option<String>,
+    #[serde(default)]
+    always_scope: Option<String>,
+}
+
+fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
+    // An action id a newer broker adds is skipped, not a decoding failure.
+    ids.unwrap_or_default()
+        .iter()
+        .filter_map(|s| Decision::from_action_id(s))
+        .collect()
+}
+
+impl<'de> Deserialize<'de> for PendingRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let r = RawRequest::deserialize(d)?;
+        Ok(PendingRequest {
+            id: r.id,
+            mode: r.mode,
+            created: r.created,
+            expires: r.expires,
+            credentials: r.credentials.unwrap_or_default(),
+            client: r.client.unwrap_or_default(),
+            summary: r.summary,
+            summary_source: r.summary_source,
+            risk: r.risk,
+            target: r.target,
+            details: r.details.filter(|v| !v.is_null()),
+            notified: r.notified.unwrap_or(false),
+            banner_actions: lossy(r.banner_actions),
+            actions: lossy(r.actions),
+            browser_url: r.browser_url,
+            always_scope: r.always_scope,
+        })
+    }
+}
+
+impl PendingRequest {
+    /// A request for tests and previews.
+    pub fn sample(id: &str) -> PendingRequest {
+        PendingRequest {
+            id: id.into(),
+            mode: "http".into(),
+            created: 0.0,
+            expires: 0.0,
+            credentials: vec!["github".into()],
+            client: Client {
+                name: Some("agent".into()),
+                id: None,
+            },
+            summary: None,
+            summary_source: None,
+            risk: None,
+            target: None,
+            details: None,
+            notified: true,
+            banner_actions: vec![Decision::Approve, Decision::Deny],
+            actions: vec![Decision::Approve, Decision::Deny],
+            browser_url: None,
+            always_scope: None,
+        }
+    }
+}
+
+/// `GET /v1/approver/pending`: `{"version": n, "requests": [...]}`, oldest first.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PendingPage {
+    pub version: i64,
+    pub requests: Vec<PendingRequest>,
+    /// The response's `Retry-After` (seconds), when the broker asked the app to pause before polling again
+    /// (the long-poll waiter cap). Not part of the JSON body.
+    #[serde(skip)]
+    pub retry_after: Option<f64>,
+}
+
+/// The OIDC tokens the app holds (stored as this JSON in the Secret Service item, like the Mac's Keychain item).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// When the access token expires, Unix seconds (from `expires_in`), if the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+}
+
+/// The provider endpoints the app uses, from `<issuer>/.well-known/openid-configuration`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcEndpoints {
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_session_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_ids_round_trip() {
+        for id in [
+            "approve",
+            "deny",
+            "always",
+            "always_script",
+            "grant:15",
+            "grant:1440",
+        ] {
+            assert_eq!(Decision::from_action_id(id).unwrap().action_id(), id);
+        }
+        for bad in [
+            "",
+            "grant:",
+            "grant:0",
+            "grant:-5",
+            "grant:1.5",
+            "grant:+5",
+            "grant: 5",
+            "Approve",
+            "nope",
+        ] {
+            assert_eq!(Decision::from_action_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn decodes_a_full_request_and_drops_unknown_actions() {
+        let json = r#"{"version": 7, "requests": [{
+            "id": "r1", "mode": "http", "created": 1700000000.5, "expires": 1700000300,
+            "credentials": ["github"], "client": {"name": "laptop", "id": "c1"},
+            "summary": "**bold**", "summary_source": "model",
+            "risk": {"level": "low", "reasons": ["read only"]}, "target": "GET https://api.github.com/user",
+            "details": {"headers_total": 3}, "notified": true,
+            "banner_actions": ["approve", "deny", "future_thing"],
+            "actions": ["deny", "approve", "grant:60", "always", "later"],
+            "browser_url": "https://approve.example/r/r1", "always_scope": null
+        }]}"#;
+        let page: PendingPage = serde_json::from_str(json).unwrap();
+        assert_eq!(page.version, 7);
+        let r = &page.requests[0];
+        assert_eq!(r.summary.as_deref(), Some("**bold**"));
+        assert_eq!(r.banner_actions, vec![Decision::Approve, Decision::Deny]);
+        assert_eq!(
+            r.actions,
+            vec![
+                Decision::Deny,
+                Decision::Approve,
+                Decision::Grant(60),
+                Decision::Always
+            ]
+        );
+        // free-form keys are kept as the broker sent them (the Swift decoder camel-cases them)
+        assert_eq!(r.details.as_ref().unwrap()["headers_total"], 3);
+        assert_eq!(r.risk.as_ref().unwrap().reasons, vec!["read only"]);
+    }
+
+    #[test]
+    fn decodes_a_minimal_request_with_defaults() {
+        let json = r#"{"version": 1, "requests": [{"id": "x", "mode": "plan", "created": 1, "expires": 2}]}"#;
+        let page: PendingPage = serde_json::from_str(json).unwrap();
+        let r = &page.requests[0];
+        assert!(r.credentials.is_empty() && r.actions.is_empty() && r.banner_actions.is_empty());
+        assert!(!r.notified);
+        assert_eq!(r.client, Client::default());
+        assert_eq!(r.details, None);
+    }
+
+    #[test]
+    fn a_page_without_requests_does_not_decode() {
+        assert!(serde_json::from_str::<PendingPage>(r#"{"version": 1}"#).is_err());
+    }
+}

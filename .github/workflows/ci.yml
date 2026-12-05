@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # The Linux approver app (crates/asb-approver) is a workspace member and links GTK 4 and libadwaita.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - uses: actions/cache@v6
         with:

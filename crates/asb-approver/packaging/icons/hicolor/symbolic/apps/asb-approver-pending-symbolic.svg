@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The tray icon while requests are waiting: the padlock with a dot at the top right. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="210 188 604 604">
+  <path fill="#000000" d="M320 470 V385 A192 192 0 0 1 704 385 V470 H620 V385 A108 108 0 0 0 404 385 V470 Z"/>
+  <path fill="#000000" fill-rule="evenodd" d="M340 446 H684 A70 70 0 0 1 754 516 V722 A70 70 0 0 1 684 792 H340 A70 70 0 0 1 270 722 V516 A70 70 0 0 1 340 446 Z M372.4 639.6 L483 750.2 L657.6 575.6 A39 39 0 0 0 602.4 520.4 L483 639.8 L427.6 584.4 A39 39 0 0 0 372.4 639.6 Z"/>
+  <circle fill="#000000" cx="744" cy="258" r="70"/>
+</svg>

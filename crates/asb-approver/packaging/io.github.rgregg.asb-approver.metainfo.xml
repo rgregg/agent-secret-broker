@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rgregg.asb-approver</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ASB Approver</name>
+  <summary>Approve or deny the agent secret broker's requests</summary>
+  <description>
+    <p>
+      A tray app for GNOME that shows the agent secret broker's pending requests, posts a notification with
+      Approve and Deny when one needs you, and lets you decide. It signs you in through your OpenID Connect
+      provider and keeps the tokens in your keyring.
+    </p>
+    <p>
+      Anything running as you can use it to approve requests: don't run agents on a computer where you approve.
+    </p>
+  </description>
+  <developer id="io.github.rgregg">
+    <name>Ryan Gregg</name>
+  </developer>
+  <url type="homepage">https://github.com/rgregg/agent-secret-broker</url>
+  <url type="bugtracker">https://github.com/rgregg/agent-secret-broker/issues</url>
+  <launchable type="desktop-id">io.github.rgregg.asb-approver.desktop</launchable>
+  <provides>
+    <binary>asb-approver</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>Utility</category>
+  </categories>
+</component>

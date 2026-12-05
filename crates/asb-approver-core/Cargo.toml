@@ -1,0 +1,15 @@
+[package]
+name = "asb-approver-core"
+description = "The Linux approver app's logic, without GTK: approver API, OIDC sign-in, the long-poll feed and the app state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+url = "2.5"
+sha2 = "0.10"
+getrandom = "0.2"

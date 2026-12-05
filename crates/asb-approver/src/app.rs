@@ -1,0 +1,871 @@
+//! The app: one `App` on the GTK main thread. Network work runs on worker threads and comes back as `Msg`s;
+//! the rules live in `asb_approver_core::session::Session`, and this file carries out its effects
+//! (notifications, decisions, the window) and wires up the desktop (tray, presence, sleep, updates).
+
+use crate::desktop::{self, SavedBroker};
+use crate::secret::SecretStore;
+use crate::tray::{self, TrayAction};
+use crate::window::Ui;
+use adw::prelude::*;
+use asb_approver_core::api::ApiClient;
+use asb_approver_core::feed::{FeedEvent, PendingFeed};
+use asb_approver_core::http::{Transport, UreqTransport};
+use asb_approver_core::oidc::{self, OidcClient};
+use asb_approver_core::pkce::{random_url_safe, Pkce};
+use asb_approver_core::presence::{BeatSender, Gate, IDLE_LIMIT};
+use asb_approver_core::session::{Effect, Phase, Session};
+use asb_approver_core::{text, update, DecideResult, Decision, Error, PendingRequest};
+use async_channel::Sender;
+use gtk::{gio, glib};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The repository whose releases are checked for updates (a fork sets its own at build time).
+const UPDATE_REPO: &str = match option_env!("ASB_UPDATE_REPO") {
+    Some(r) => r,
+    None => "rgregg/agent-secret-broker",
+};
+
+/// Messages from worker threads (and the tray) to the main thread.
+pub enum Msg {
+    Feed(u64, FeedEvent),
+    Decided {
+        gen: u64,
+        id: String,
+        from_window: bool,
+        result: Result<DecideResult, Error>,
+    },
+    SessionLoaded {
+        gen: u64,
+        saved: SavedBroker,
+        oidc: Arc<OidcClient>,
+    },
+    SignInPrepared {
+        attempt: u64,
+        result: Result<SavedBroker, String>,
+    },
+    SignInDone {
+        attempt: u64,
+        result: Result<(SavedBroker, Arc<OidcClient>), String>,
+    },
+    UpdateChecked {
+        manual: bool,
+        result: Result<String, Error>,
+    },
+    Tray(TrayAction),
+    TrayHost(bool),
+}
+
+/// The signed-in session's moving parts.
+struct Live {
+    oidc: Arc<OidcClient>,
+    feed: PendingFeed,
+    beats: Option<BeatSender>,
+    gate: Gate,
+}
+
+struct PendingSignIn {
+    attempt: u64,
+    saved: SavedBroker,
+    pkce: Pkce,
+    state: String,
+}
+
+#[derive(Default)]
+pub struct UpdateState {
+    /// A newer release's version.
+    pub available: Option<String>,
+    /// The answer to "Check for Updates" (up to date, failed, development build).
+    pub message: Option<String>,
+}
+
+pub struct Inner {
+    pub app: adw::Application,
+    tx: Sender<Msg>,
+    transport: Arc<UreqTransport>,
+    store: Arc<SecretStore>,
+    pub device: String,
+    pub session: RefCell<Session>,
+    live: RefCell<Option<Live>>,
+    /// Counts sessions; messages from an older one are dropped.
+    gen: Cell<u64>,
+    pub settings: RefCell<desktop::Settings>,
+    pub signing_in: Cell<bool>,
+    pub waiting_for_browser: Cell<bool>,
+    pub sign_in_error: RefCell<Option<String>>,
+    pending: RefCell<Option<PendingSignIn>>,
+    attempt: Cell<u64>,
+    ui: RefCell<Option<Ui>>,
+    /// Banners this run posted and has not withdrawn.
+    shown: RefCell<HashSet<String>>,
+    tray: RefCell<Option<tray::Handle>>,
+    pub tray_host: Cell<bool>,
+    pub autostart_error: RefCell<Option<String>>,
+    pub update: RefCell<UpdateState>,
+    pub notifications: desktop::NotificationSettings,
+    session_bus: Option<gio::DBusConnection>,
+    subscriptions: RefCell<Vec<gio::SignalSubscription>>,
+    hold: RefCell<Option<gio::ApplicationHoldGuard>>,
+    start_hidden: Cell<bool>,
+    presence_busy: Cell<bool>,
+}
+
+#[derive(Clone)]
+pub struct App(Rc<Inner>);
+
+impl std::ops::Deref for App {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+fn spawn_worker(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("asb-worker".into())
+        .spawn(f)
+        .expect("spawn a worker thread");
+}
+
+/// Hooks the app up: called once, before `run`.
+pub fn setup(application: &adw::Application, start_hidden: bool) {
+    let cell: Rc<RefCell<Option<App>>> = Rc::new(RefCell::new(None));
+    let c = cell.clone();
+    application.connect_startup(move |a| {
+        let app = App::new(a, start_hidden);
+        app.startup();
+        *c.borrow_mut() = Some(app);
+    });
+    let c = cell.clone();
+    application.connect_activate(move |_| {
+        if let Some(app) = c.borrow().as_ref() {
+            if app.start_hidden.replace(false) {
+                return; // started at login: stay in the tray
+            }
+            app.present();
+        }
+    });
+    let c = cell;
+    application.connect_open(move |_, files, _| {
+        if let Some(app) = c.borrow().as_ref() {
+            app.start_hidden.set(false);
+            for f in files {
+                let uri = f.uri();
+                if oidc::is_callback(&uri) {
+                    app.callback(&uri);
+                }
+            }
+        }
+    });
+    // Quitting leaves banners on screen (as on macOS): a button pressed on one later starts the app over D-Bus,
+    // and the action is checked against the first page before anything is sent.
+}
+
+impl App {
+    fn new(application: &adw::Application, start_hidden: bool) -> App {
+        let (tx, rx) = async_channel::unbounded();
+        let inner = Inner {
+            app: application.clone(),
+            tx,
+            transport: Arc::new(UreqTransport::new()),
+            store: Arc::new(SecretStore::default()),
+            device: desktop::device_label(),
+            session: RefCell::new(Session::new()),
+            live: RefCell::new(None),
+            gen: Cell::new(0),
+            settings: RefCell::new(desktop::Settings::load()),
+            signing_in: Cell::new(false),
+            waiting_for_browser: Cell::new(false),
+            sign_in_error: RefCell::new(None),
+            pending: RefCell::new(None),
+            attempt: Cell::new(0),
+            ui: RefCell::new(None),
+            shown: RefCell::new(HashSet::new()),
+            tray: RefCell::new(None),
+            tray_host: Cell::new(false),
+            autostart_error: RefCell::new(None),
+            update: RefCell::new(UpdateState::default()),
+            notifications: desktop::NotificationSettings::new(),
+            session_bus: gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok(),
+            subscriptions: RefCell::new(Vec::new()),
+            hold: RefCell::new(None),
+            start_hidden: Cell::new(start_hidden),
+            presence_busy: Cell::new(false),
+        };
+        let app = App(Rc::new(inner));
+        let a = app.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(m) = rx.recv().await {
+                a.handle_msg(m);
+            }
+        });
+        app
+    }
+
+    fn startup(&self) {
+        // Keep running with the window closed: the tray and the banners are the app.
+        *self.hold.borrow_mut() = Some(self.app.hold());
+        crate::window::install_css();
+        self.install_actions();
+
+        let a = self.clone();
+        self.notifications.connect_changed(move || {
+            a.presence_tick();
+            a.refresh();
+        });
+        if let Some(bus) = &self.session_bus {
+            let a = self.clone();
+            self.subscriptions
+                .borrow_mut()
+                .push(desktop::on_lock_changed(bus, move |_| a.presence_tick()));
+        }
+        if let Ok(system) = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
+            let a = self.clone();
+            self.subscriptions
+                .borrow_mut()
+                .push(desktop::on_sleep(&system, move |sleeping| {
+                    a.on_sleep(sleeping)
+                }));
+        }
+
+        *self.ui.borrow_mut() = Some(Ui::build(self));
+        *self.tray.borrow_mut() = tray::spawn(tray::Tray {
+            tx: self.tx.clone(),
+            pending: 0,
+            signed_in: false,
+            autostart: desktop::autostart_enabled(),
+            update: None,
+        });
+
+        let a = self.clone();
+        glib::timeout_add_seconds_local(
+            asb_approver_core::presence::INTERVAL.as_secs() as u32,
+            move || {
+                a.presence_tick();
+                glib::ControlFlow::Continue
+            },
+        );
+        // Request ages ("3 min ago") in an open window.
+        let a = self.clone();
+        glib::timeout_add_seconds_local(30, move || {
+            if a.window_visible() {
+                a.refresh();
+            }
+            glib::ControlFlow::Continue
+        });
+        if !update::is_dev(update::current_version()) {
+            let a = self.clone();
+            glib::timeout_add_seconds_local_once(60, move || a.check_updates(false));
+            let a = self.clone();
+            glib::timeout_add_seconds_local(24 * 3600, move || {
+                a.check_updates(false);
+                glib::ControlFlow::Continue
+            });
+        }
+        self.launch();
+    }
+
+    fn install_actions(&self) {
+        let decide =
+            gio::SimpleAction::new("banner-decide", Some(glib::VariantTy::new("(ss)").unwrap()));
+        let a = self.clone();
+        decide.connect_activate(move |_, param| {
+            let Some((id, action)) = param.and_then(|p| p.get::<(String, String)>()) else {
+                return;
+            };
+            // Only the two buttons a banner can carry; anything else is ignored.
+            if let Some(d @ (Decision::Approve | Decision::Deny)) =
+                Decision::from_action_id(&action)
+            {
+                let fx = a.session.borrow_mut().decide_from_banner(&id, d);
+                a.apply(fx);
+            }
+        });
+        self.app.add_action(&decide);
+
+        let focus = gio::SimpleAction::new("focus", Some(glib::VariantTy::STRING));
+        let a = self.clone();
+        focus.connect_activate(move |_, param| {
+            let Some(id) = param.and_then(|p| p.get::<String>()) else {
+                return;
+            };
+            let fx = a.session.borrow_mut().focus(&id);
+            a.apply(fx);
+        });
+        self.app.add_action(&focus);
+
+        let show = gio::SimpleAction::new("show", None);
+        let a = self.clone();
+        show.connect_activate(move |_, _| a.present());
+        self.app.add_action(&show);
+    }
+
+    // ---- Launch and sign-in ----
+
+    /// A stored session is loaded from the keyring on a worker; banner actions queue until its first page.
+    fn launch(&self) {
+        let saved = self.settings.borrow().saved.clone();
+        let Some(saved) = saved else {
+            let fx = self.session.borrow_mut().no_session();
+            self.apply(fx);
+            return;
+        };
+        self.session.borrow_mut().installed();
+        let gen = self.next_gen();
+        let (tx, store, transport) = (self.tx.clone(), self.store.clone(), self.transport.clone());
+        spawn_worker(move || {
+            let oidc = Arc::new(OidcClient::new(
+                saved.config.clone(),
+                saved.endpoints.clone(),
+                store,
+                transport,
+                oidc::system_clock(),
+            ));
+            let _ = tx.send_blocking(Msg::SessionLoaded { gen, saved, oidc });
+        });
+        self.refresh();
+    }
+
+    fn next_gen(&self) -> u64 {
+        self.gen.set(self.gen.get() + 1);
+        self.gen.get()
+    }
+
+    /// Builds the feed and presence for a session and starts them.
+    fn install(&self, saved: &SavedBroker, oidc: Arc<OidcClient>) {
+        let gen = self.next_gen();
+        let api = Arc::new(ApiClient::new(
+            &saved.broker_url,
+            oidc.clone(),
+            self.transport.clone(),
+        ));
+        let tx = self.tx.clone();
+        let feed = PendingFeed::new(
+            api.clone(),
+            25,
+            Arc::new(move |e| {
+                let _ = tx.send_blocking(Msg::Feed(gen, e));
+            }),
+        );
+        let device = self.device.clone();
+        let beats = BeatSender::new(move |active| {
+            // Best effort: a lapsed beat only means the phone may get a push.
+            let _ = api.presence(active, &device);
+        });
+        {
+            let mut s = self.session.borrow_mut();
+            s.installed();
+            s.signed_in();
+        }
+        feed.start();
+        *self.live.borrow_mut() = Some(Live {
+            oidc,
+            feed,
+            beats: Some(beats),
+            gate: Gate::default(),
+        });
+        self.presence_tick();
+    }
+
+    pub fn begin_sign_in(&self, typed: &str) {
+        if self.signing_in.get() {
+            return;
+        }
+        *self.sign_in_error.borrow_mut() = None;
+        let url = match text::parse_broker_url(typed) {
+            Ok(u) => u,
+            Err(p) => {
+                *self.sign_in_error.borrow_mut() = Some(text::broker_url_problem_text(p).into());
+                self.refresh();
+                return;
+            }
+        };
+        {
+            let mut s = self.settings.borrow_mut();
+            s.broker_url_text = typed.trim().to_string();
+            s.store();
+        }
+        self.signing_in.set(true);
+        let attempt = self.attempt.get() + 1;
+        self.attempt.set(attempt);
+        let (tx, store, transport) = (self.tx.clone(), self.store.clone(), self.transport.clone());
+        spawn_worker(move || {
+            let result = (|| {
+                store.check()?;
+                let config = ApiClient::fetch_config(&url, transport.as_ref())
+                    .map_err(|e| text::describe_config_error(&e))?;
+                let endpoints = oidc::discover(&config.issuer, transport.as_ref())
+                    .map_err(|e| text::describe(&e))?;
+                Ok(SavedBroker {
+                    broker_url: url,
+                    config,
+                    endpoints,
+                })
+            })();
+            let _ = tx.send_blocking(Msg::SignInPrepared { attempt, result });
+        });
+        self.refresh();
+    }
+
+    pub fn cancel_sign_in(&self) {
+        *self.pending.borrow_mut() = None;
+        self.attempt.set(self.attempt.get() + 1);
+        self.signing_in.set(false);
+        self.waiting_for_browser.set(false);
+        self.refresh();
+    }
+
+    fn sign_in_prepared(&self, attempt: u64, result: Result<SavedBroker, String>) {
+        if attempt != self.attempt.get() || !self.signing_in.get() {
+            return;
+        }
+        let saved = match result {
+            Ok(s) => s,
+            Err(e) => {
+                self.signing_in.set(false);
+                *self.sign_in_error.borrow_mut() = Some(e);
+                self.refresh();
+                return;
+            }
+        };
+        let pkce = Pkce::generate();
+        let state = random_url_safe(32);
+        let url = oidc::authorize_url(&saved.config, &saved.endpoints, &state, &pkce);
+        *self.pending.borrow_mut() = Some(PendingSignIn {
+            attempt,
+            saved,
+            pkce,
+            state,
+        });
+        self.waiting_for_browser.set(true);
+        let a = self.clone();
+        gtk::UriLauncher::new(&url).launch(
+            self.window().as_ref(),
+            gio::Cancellable::NONE,
+            move |r| {
+                if r.is_err() && a.attempt.get() == attempt {
+                    *a.sign_in_error.borrow_mut() =
+                        Some("Couldn't open your web browser to sign in.".into());
+                    a.cancel_sign_in();
+                }
+            },
+        );
+        self.refresh();
+    }
+
+    /// The browser handed back `asb-approver://callback?...`.
+    fn callback(&self, uri: &str) {
+        let Some(p) = self.pending.borrow_mut().take() else {
+            return; // not a sign-in this app run started
+        };
+        self.waiting_for_browser.set(false);
+        self.present();
+        let code = match oidc::authorization_code(uri, &p.state) {
+            Ok(c) => c,
+            Err(e) => {
+                self.signing_in.set(false);
+                *self.sign_in_error.borrow_mut() = Some(text::describe(&e));
+                self.refresh();
+                return;
+            }
+        };
+        // Only now end the previous session: a cancelled sign-in leaves it alone. Its tokens are cleared on the
+        // same worker, before the new ones are stored.
+        let old = self.end_live(false);
+        let fx = self.session.borrow_mut().sign_out();
+        self.apply(fx);
+        let (tx, store, transport) = (self.tx.clone(), self.store.clone(), self.transport.clone());
+        let attempt = p.attempt;
+        spawn_worker(move || {
+            if let Some(o) = old {
+                o.sign_out();
+            }
+            let oidc = OidcClient::new(
+                p.saved.config.clone(),
+                p.saved.endpoints.clone(),
+                store,
+                transport,
+                oidc::system_clock(),
+            );
+            let result = oidc
+                .exchange(&code, &p.pkce)
+                .map(|_| (p.saved, Arc::new(oidc)))
+                .map_err(|e| text::describe(&e));
+            let _ = tx.send_blocking(Msg::SignInDone { attempt, result });
+        });
+        self.refresh();
+    }
+
+    pub fn sign_out(&self) {
+        let was_in = self.session.borrow().phase != Phase::SignedOut;
+        if let Some(o) = self.end_live(was_in) {
+            spawn_worker(move || o.sign_out());
+        }
+        let fx = self.session.borrow_mut().sign_out();
+        self.apply(fx);
+    }
+
+    /// Stops the session's feed and presence (sending `active: false` first when asked) and returns its OIDC
+    /// client, so the caller can forget its tokens.
+    fn end_live(&self, send_inactive: bool) -> Option<Arc<OidcClient>> {
+        self.next_gen();
+        let mut live = self.live.borrow_mut().take()?;
+        live.feed.stop();
+        if let Some(b) = live.beats.take() {
+            if send_inactive {
+                b.enqueue(false); // after any beat in flight; then the sender's thread ends
+            } else {
+                b.clear();
+            }
+        }
+        Some(live.oidc)
+    }
+
+    // ---- Messages and effects ----
+
+    fn handle_msg(&self, m: Msg) {
+        match m {
+            Msg::Feed(gen, e) => {
+                if gen == self.gen.get() {
+                    let fx = self.session.borrow_mut().handle(e);
+                    self.apply(fx);
+                }
+            }
+            Msg::Decided {
+                gen,
+                id,
+                from_window,
+                result,
+            } => {
+                if gen == self.gen.get() {
+                    let fx = self
+                        .session
+                        .borrow_mut()
+                        .decision_done(&id, from_window, result);
+                    self.apply(fx);
+                }
+            }
+            Msg::SessionLoaded { gen, saved, oidc } => {
+                if gen != self.gen.get() {
+                    return; // a sign-in started meanwhile
+                }
+                if oidc.is_signed_in() {
+                    self.install(&saved, oidc);
+                    self.refresh();
+                } else {
+                    let fx = self.session.borrow_mut().no_session();
+                    self.apply(fx);
+                }
+            }
+            Msg::SignInPrepared { attempt, result } => self.sign_in_prepared(attempt, result),
+            Msg::SignInDone { attempt, result } => {
+                if attempt != self.attempt.get() {
+                    return;
+                }
+                self.signing_in.set(false);
+                match result {
+                    Ok((saved, oidc)) => {
+                        {
+                            let mut s = self.settings.borrow_mut();
+                            s.saved = Some(saved.clone());
+                            s.store();
+                        }
+                        *self.sign_in_error.borrow_mut() = None;
+                        self.install(&saved, oidc);
+                    }
+                    Err(e) => *self.sign_in_error.borrow_mut() = Some(e),
+                }
+                self.refresh();
+            }
+            Msg::UpdateChecked { manual, result } => self.update_checked(manual, result),
+            Msg::Tray(action) => match action {
+                TrayAction::Open => self.present(),
+                TrayAction::ToggleAutostart => self.set_autostart(!desktop::autostart_enabled()),
+                TrayAction::CheckForUpdates => {
+                    if self.update.borrow().available.is_some() {
+                        self.present();
+                    } else {
+                        self.check_updates(true);
+                    }
+                }
+                TrayAction::Quit => self.quit(),
+            },
+            Msg::TrayHost(online) => {
+                self.tray_host.set(online);
+                self.refresh();
+            }
+        }
+    }
+
+    pub fn apply(&self, fx: Vec<Effect>) {
+        for e in fx {
+            match e {
+                Effect::Post(r) => self.post(&r),
+                Effect::Withdraw(ids) => {
+                    for id in ids {
+                        self.app.withdraw_notification(&id);
+                        self.shown.borrow_mut().remove(&id);
+                    }
+                }
+                Effect::WithdrawAll => self.withdraw_all(),
+                Effect::Send {
+                    id,
+                    decision,
+                    from_window,
+                } => self.send(id, decision, from_window),
+                Effect::StopFeed => {
+                    // The session is over (it already forgot its tokens): stop polling and presence.
+                    if let Some(mut live) = self.live.borrow_mut().take() {
+                        live.feed.stop();
+                        if let Some(b) = live.beats.take() {
+                            b.clear();
+                        }
+                    }
+                }
+                Effect::CloseWindow => {
+                    if let Some(w) = self.window() {
+                        w.set_visible(false);
+                    }
+                }
+                Effect::PresentWindow => self.present(),
+            }
+        }
+        self.refresh();
+    }
+
+    fn send(&self, id: String, decision: Decision, from_window: bool) {
+        let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
+            return;
+        };
+        let (gen, tx, device) = (self.gen.get(), self.tx.clone(), self.device.clone());
+        spawn_worker(move || {
+            let result = feed.decide(&id, decision, &device);
+            let _ = tx.send_blocking(Msg::Decided {
+                gen,
+                id,
+                from_window,
+                result,
+            });
+        });
+    }
+
+    pub fn decide(&self, id: &str, d: Decision) {
+        let fx = self.session.borrow_mut().decide_from_window(id, d);
+        self.apply(fx);
+    }
+
+    pub fn toggle_expanded(&self, id: &str) {
+        self.session.borrow_mut().toggle_expanded(id);
+        self.refresh();
+    }
+
+    // ---- Notifications ----
+
+    /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", and the request's banner
+    /// buttons (at most Approve and Deny). Clicking it opens the window on the request.
+    fn post(&self, r: &PendingRequest) {
+        let n = gio::Notification::new(&text::banner_title(r));
+        n.set_body(Some(&text::banner_body(r)));
+        n.set_priority(gio::NotificationPriority::High);
+        n.set_default_action_and_target_value("app.focus", Some(&r.id.to_variant()));
+        for d in text::banner_buttons(r) {
+            let label = if d == Decision::Approve {
+                "Approve"
+            } else {
+                "Deny"
+            };
+            n.add_button_with_target_value(
+                label,
+                "app.banner-decide",
+                Some(&(r.id.clone(), d.action_id()).to_variant()),
+            );
+        }
+        self.app.send_notification(Some(&r.id), &n);
+        self.shown.borrow_mut().insert(r.id.clone());
+    }
+
+    fn withdraw_all(&self) {
+        for id in self.shown.borrow_mut().drain() {
+            self.app.withdraw_notification(&id);
+        }
+    }
+
+    // ---- Presence ----
+
+    /// Present means: this app's banners pop up (allowed in Settings, Do Not Disturb off), the screen is not
+    /// locked, and there was keyboard or mouse input in the last 2 minutes. Anything unreadable means away.
+    pub fn presence_tick(&self) {
+        if self.live.borrow().is_none()
+            || self.session.borrow().phase == Phase::SignedOut
+            || self.presence_busy.get()
+        {
+            return;
+        }
+        let allowed = self.notifications.available()
+            && self.notifications.app_banners_allowed()
+            && !self.notifications.do_not_disturb();
+        let bus = self.session_bus.clone();
+        self.presence_busy.set(true);
+        let a = self.clone();
+        glib::spawn_future_local(async move {
+            let active = match (allowed, &bus) {
+                (true, Some(bus)) => {
+                    let locked = desktop::screen_locked(bus).await;
+                    let idle = desktop::idle_ms(bus).await;
+                    locked == Some(false)
+                        && idle.is_some_and(|ms| ms < IDLE_LIMIT.as_millis() as u64)
+                }
+                _ => false,
+            };
+            a.presence_busy.set(false);
+            if a.session.borrow().phase == Phase::SignedOut {
+                return;
+            }
+            if let Some(live) = a.live.borrow_mut().as_mut() {
+                if let (Some(beat), Some(b)) = (live.gate.tick(active), live.beats.as_ref()) {
+                    b.enqueue(beat);
+                }
+            }
+        });
+    }
+
+    fn on_sleep(&self, sleeping: bool) {
+        let live = self.live.borrow();
+        let Some(l) = live.as_ref() else { return };
+        if sleeping {
+            l.feed.stop();
+        } else if self.session.borrow().phase != Phase::SignedOut {
+            // Resume at once rather than waiting out a backoff from the dead connection.
+            l.feed.start();
+        }
+    }
+
+    // ---- Updates ----
+
+    pub fn check_updates(&self, manual: bool) {
+        let current = update::current_version();
+        if update::is_dev(current) {
+            if manual {
+                self.update.borrow_mut().message =
+                    Some("This is a development build: it doesn't check for updates.".into());
+                self.present();
+            }
+            return;
+        }
+        let (tx, transport) = (self.tx.clone(), self.transport.clone());
+        spawn_worker(move || {
+            let result = update::latest_tag(UPDATE_REPO, transport.as_ref() as &dyn Transport);
+            let _ = tx.send_blocking(Msg::UpdateChecked { manual, result });
+        });
+    }
+
+    fn update_checked(&self, manual: bool, result: Result<String, Error>) {
+        let current = update::current_version();
+        match result {
+            Ok(tag) if update::is_newer(&tag, current) => {
+                let version = tag.trim_start_matches('v').to_string();
+                {
+                    let mut u = self.update.borrow_mut();
+                    u.available = Some(version.clone());
+                    u.message = None;
+                }
+                let announce =
+                    self.settings.borrow().announced_version.as_deref() != Some(version.as_str());
+                if announce {
+                    let n = gio::Notification::new(&format!("ASB Approver {version} is available"));
+                    n.set_body(Some(
+                        "Install it with Software Updater, or: sudo apt update && sudo apt upgrade",
+                    ));
+                    n.set_default_action("app.show");
+                    self.app.send_notification(Some("update"), &n);
+                    let mut s = self.settings.borrow_mut();
+                    s.announced_version = Some(version);
+                    s.store();
+                }
+                if manual {
+                    self.present();
+                }
+            }
+            Ok(_) => {
+                let mut u = self.update.borrow_mut();
+                u.available = None;
+                if manual {
+                    u.message = Some(format!("ASB Approver {current} is up to date."));
+                }
+            }
+            Err(e) => {
+                if manual {
+                    self.update.borrow_mut().message = Some(format!(
+                        "Couldn't check for updates: {}",
+                        text::describe(&e)
+                    ));
+                }
+            }
+        }
+        if manual {
+            self.present();
+        }
+        self.refresh();
+    }
+
+    // ---- Window, tray, settings ----
+
+    pub fn set_autostart(&self, on: bool) {
+        *self.autostart_error.borrow_mut() = desktop::set_autostart(on).err();
+        self.refresh();
+    }
+
+    pub fn window(&self) -> Option<adw::ApplicationWindow> {
+        self.ui.borrow().as_ref().map(|u| u.window.clone())
+    }
+
+    fn window_visible(&self) -> bool {
+        self.window().is_some_and(|w| w.is_visible())
+    }
+
+    pub fn present(&self) {
+        self.refresh();
+        if let Some(w) = self.window() {
+            w.present();
+        }
+    }
+
+    pub fn quit(&self) {
+        self.hold.borrow_mut().take();
+        self.app.quit();
+    }
+
+    pub fn open_in_browser(&self, r: &PendingRequest) {
+        let Some(url) = r.browser_url.as_deref() else {
+            return;
+        };
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return;
+        }
+        gtk::UriLauncher::new(url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
+    }
+
+    /// Redraws the window and the tray from the current state.
+    pub fn refresh(&self) {
+        if let Some(ui) = self.ui.borrow().as_ref() {
+            ui.update(self);
+        }
+        let (pending, signed_in) = {
+            let s = self.session.borrow();
+            (s.requests.len(), s.phase != Phase::SignedOut)
+        };
+        let autostart = desktop::autostart_enabled();
+        let update = self.update.borrow().available.clone();
+        if let Some(t) = self.tray.borrow().as_ref() {
+            t.update(move |tray| {
+                tray.pending = if signed_in { pending } else { 0 };
+                tray.signed_in = signed_in;
+                tray.autostart = autostart;
+                tray.update = update;
+            });
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ASB Approver
+Comment=Approve or deny the agent secret broker's requests
+Exec=asb-approver %u
+Icon=io.github.rgregg.asb-approver
+Terminal=false
+Categories=Utility;
+Keywords=secret;broker;approve;agent;
+StartupNotify=true
+DBusActivatable=true
+X-GNOME-UsesNotifications=true
+MimeType=x-scheme-handler/asb-approver;

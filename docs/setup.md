@@ -207,13 +207,17 @@ or reload button, the header shows a small refresh button in this mode.
   manifest `scope` and `start_url` are `/`; a login on another origin leaves that scope, which is
   normal for SSO.
 
-### Optional: approve from a Mac
+### Optional: approve from a Mac or a Linux desktop
 
 The macOS approver app is a menu bar app that signs in through your OpenID Connect identity provider
 and shows pending requests with banners and Approve/Deny buttons. Anything running as you on the Mac where the approver app is signed in can act as the app and approve requests. Set `allowed_user` and an `approver_api` block
 (see "Approver app API" in the [reference](reference.md#approver-app-api-approver_api)), and read its Security notes first.
 Each release has the signed app as `ASBApprover-macos.zip`; installing it: [install.md](install.md#4-asbapprover-the-macos-approver-app-optional).
 The identity-provider client it needs, building it yourself, and a checklist to try it: [macos/ASBApprover/README.md](../macos/ASBApprover/README.md).
+
+The Linux approver app does the same as a GNOME tray app (Ubuntu 24.04 or later), with the same broker config and
+identity-provider client. Each release is also an apt repository for it; installing it:
+[install.md](install.md#5-asb-approver-for-linux-optional). Its guide: [crates/asb-approver/README.md](../crates/asb-approver/README.md).
 
 ## 6. Start it and check
 

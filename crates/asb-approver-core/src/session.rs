@@ -1,0 +1,512 @@
+//! The app's state and its rules, as a reducer: feed events, button presses and banner actions go in, the
+//! state changes, and the effects the UI must carry out come out. A port of the decision logic of the Mac
+//! app's `AppModel`, kept free of GTK so it can be tested.
+
+use crate::error::Error;
+use crate::feed::FeedEvent;
+use crate::models::{DecideResult, Decision, PendingRequest};
+use crate::text;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// No session (first run, signed out, or a refresh that failed: "Sign in again").
+    SignedOut,
+    /// The feed is answering.
+    Ready,
+    /// The broker could not be reached; the feed keeps retrying with backoff.
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // a handful per event; boxing buys nothing
+pub enum Effect {
+    /// Show a banner for this request (its id is the notification id).
+    Post(PendingRequest),
+    /// Remove these banners.
+    Withdraw(Vec<String>),
+    /// Remove every banner this app posted.
+    WithdrawAll,
+    /// Send this decision (then report back with `decision_done`).
+    Send {
+        id: String,
+        decision: Decision,
+        from_window: bool,
+    },
+    /// The session is gone: stop the feed and presence.
+    StopFeed,
+    /// A window decision settled the last request: close the window.
+    CloseWindow,
+    /// Show the window (a banner was clicked).
+    PresentWindow,
+}
+
+#[derive(Debug)]
+pub struct Session {
+    pub phase: Phase,
+    /// Pending requests, oldest first, as the broker sent them.
+    pub requests: Vec<PendingRequest>,
+    /// The session existed and could not be refreshed.
+    pub needs_sign_in_again: bool,
+    /// The last decision that did not go through (shown at the top of the list).
+    pub decide_error: Option<String>,
+    /// Rows shown expanded.
+    pub expanded: HashSet<String>,
+    /// A banner was clicked: the window scrolls to this row.
+    pub focused: Option<String>,
+    /// Requests with a decision in flight (their buttons are disabled).
+    pub busy: HashSet<String>,
+    /// Whether the app has decided at launch if there is a session.
+    launched: bool,
+    /// A feed exists (signed in, or a stored session is loading).
+    has_feed: bool,
+    /// False until the current feed delivers its first page. Banner actions that arrive before then (the app
+    /// started by a banner button, or any launch race) wait in `queued` and are checked against that page.
+    received_first_page: bool,
+    queued: Vec<(String, Decision)>,
+    /// Banners this run posted and has not removed.
+    posted: HashSet<String>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session::new()
+    }
+}
+
+impl Session {
+    pub fn new() -> Session {
+        Session {
+            phase: Phase::SignedOut,
+            requests: Vec::new(),
+            needs_sign_in_again: false,
+            decide_error: None,
+            expanded: HashSet::new(),
+            focused: None,
+            busy: HashSet::new(),
+            launched: false,
+            has_feed: false,
+            received_first_page: false,
+            queued: Vec::new(),
+            posted: HashSet::new(),
+        }
+    }
+
+    /// A feed was built for a stored or new session; its first page has not come yet.
+    pub fn installed(&mut self) {
+        self.launched = true;
+        self.has_feed = true;
+        self.received_first_page = false;
+    }
+
+    /// The stored session (or a new sign-in) is usable: the feed starts.
+    pub fn signed_in(&mut self) {
+        self.phase = Phase::Ready;
+        self.needs_sign_in_again = false;
+        self.decide_error = None;
+    }
+
+    /// Launch found no session: nothing can decide queued banner actions.
+    pub fn no_session(&mut self) -> Vec<Effect> {
+        self.launched = true;
+        self.has_feed = false;
+        self.phase = Phase::SignedOut;
+        self.drop_queued()
+    }
+
+    /// Sign-out (or the start of a new sign-in replacing the old session): clears the list and banners.
+    pub fn end_session(&mut self) -> Vec<Effect> {
+        self.has_feed = false;
+        let mut fx = self.drop_queued();
+        self.requests.clear();
+        self.expanded.clear();
+        self.busy.clear();
+        self.focused = None;
+        self.posted.clear();
+        fx.push(Effect::StopFeed);
+        fx.push(Effect::WithdrawAll);
+        fx
+    }
+
+    pub fn sign_out(&mut self) -> Vec<Effect> {
+        let fx = self.end_session();
+        self.needs_sign_in_again = false;
+        self.phase = Phase::SignedOut;
+        fx
+    }
+
+    pub fn handle(&mut self, event: FeedEvent) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match event {
+            FeedEvent::Page(page) => {
+                if self.phase == Phase::SignedOut {
+                    return fx;
+                }
+                let ids: HashSet<String> = page.requests.iter().map(|r| r.id.clone()).collect();
+                self.requests = page.requests;
+                self.expanded.retain(|id| ids.contains(id));
+                self.busy.retain(|id| ids.contains(id));
+                self.phase = Phase::Ready;
+                // Banners for rows that left, or posted for rows that vanished meanwhile.
+                let mut stale: Vec<String> = self
+                    .posted
+                    .iter()
+                    .filter(|id| !ids.contains(*id))
+                    .cloned()
+                    .collect();
+                stale.sort();
+                fx.extend(self.withdraw(stale));
+                if !self.received_first_page {
+                    self.received_first_page = true;
+                    let queued = std::mem::take(&mut self.queued);
+                    for (id, d) in queued {
+                        fx.extend(self.decide_from_banner(&id, d));
+                    }
+                }
+            }
+            FeedEvent::NewlyNotified(list) => {
+                if self.phase == Phase::SignedOut {
+                    return fx;
+                }
+                for r in list {
+                    self.posted.insert(r.id.clone());
+                    fx.push(Effect::Post(r));
+                }
+            }
+            FeedEvent::Unreachable => {
+                if self.phase != Phase::SignedOut {
+                    self.phase = Phase::Unreachable;
+                }
+            }
+            FeedEvent::SignInRequired => {
+                fx.push(Effect::StopFeed);
+                self.needs_sign_in_again = true;
+                self.phase = Phase::SignedOut;
+                self.requests.clear();
+                self.expanded.clear();
+                self.busy.clear();
+                fx.extend(self.drop_queued());
+                // The stopped feed delivers no page: later banner actions find no row and are dropped.
+                self.received_first_page = true;
+                self.posted.clear();
+                fx.push(Effect::WithdrawAll);
+            }
+        }
+        fx
+    }
+
+    /// A button in the window. Only decisions the request offers are sent.
+    pub fn decide_from_window(&mut self, id: &str, d: Decision) -> Vec<Effect> {
+        match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if r.actions.contains(&d) => self.send(id, d, true),
+            _ => vec![],
+        }
+    }
+
+    /// A banner button. The banner offered only the request's `banner_actions`. Before the first page the list
+    /// is not known yet, so the action is queued (never sent unchecked).
+    pub fn decide_from_banner(&mut self, id: &str, d: Decision) -> Vec<Effect> {
+        if self.launched && !self.has_feed {
+            return self.withdraw(vec![id.to_string()]); // signed out: no page will come
+        }
+        if !self.received_first_page {
+            self.queued.push((id.to_string(), d));
+            return vec![];
+        }
+        match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if r.banner_actions.contains(&d) && r.actions.contains(&d) => {
+                self.send(id, d, false)
+            }
+            // Not shown any more (decided elsewhere, expired): drop the stale banner.
+            _ => self.withdraw(vec![id.to_string()]),
+        }
+    }
+
+    fn send(&mut self, id: &str, d: Decision, from_window: bool) -> Vec<Effect> {
+        if !self.has_feed || self.busy.contains(id) {
+            return vec![];
+        }
+        self.busy.insert(id.to_string());
+        self.decide_error = None;
+        vec![Effect::Send {
+            id: id.to_string(),
+            decision: d,
+            from_window,
+        }]
+    }
+
+    /// The answer to an `Effect::Send`.
+    pub fn decision_done(
+        &mut self,
+        id: &str,
+        from_window: bool,
+        result: Result<DecideResult, Error>,
+    ) -> Vec<Effect> {
+        self.busy.remove(id);
+        match result {
+            Ok(DecideResult::Ok | DecideResult::AlreadyDecided | DecideResult::NotFound) => {
+                // Settled either way; the feed already dropped the row. No error for 410.
+                let mut fx = self.withdraw(vec![id.to_string()]);
+                // That was the last one: close the window. The feed's page without this row may not have
+                // reached `requests` yet, so it is ignored here. Another decision in flight keeps it open.
+                if from_window
+                    && self.busy.is_empty()
+                    && self.decide_error.is_none()
+                    && self.requests.iter().all(|r| r.id == id)
+                {
+                    fx.push(Effect::CloseWindow);
+                }
+                fx
+            }
+            Ok(DecideResult::Refused) => {
+                self.decide_error =
+                    Some("The broker refused that decision (it no longer offers it).".into());
+                vec![]
+            }
+            Err(Error::SignInRequired) => self.handle(FeedEvent::SignInRequired),
+            Err(e) => {
+                self.decide_error = Some(format!(
+                    "The decision may not have reached the broker: {}",
+                    text::describe(&e)
+                ));
+                vec![]
+            }
+        }
+    }
+
+    pub fn toggle_expanded(&mut self, id: &str) {
+        if !self.expanded.remove(id) {
+            self.expanded.insert(id.to_string());
+        }
+    }
+
+    /// A banner was clicked: open the window on that request.
+    pub fn focus(&mut self, id: &str) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        if self.requests.iter().any(|r| r.id == id) {
+            self.expanded.insert(id.to_string());
+            self.focused = Some(id.to_string());
+        } else {
+            fx.extend(self.withdraw(vec![id.to_string()]));
+        }
+        fx.push(Effect::PresentWindow);
+        fx
+    }
+
+    fn drop_queued(&mut self) -> Vec<Effect> {
+        let ids: Vec<String> = std::mem::take(&mut self.queued)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        self.withdraw(ids)
+    }
+
+    fn withdraw(&mut self, ids: Vec<String>) -> Vec<Effect> {
+        if ids.is_empty() {
+            return vec![];
+        }
+        for id in &ids {
+            self.posted.remove(id);
+        }
+        vec![Effect::Withdraw(ids)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PendingPage;
+
+    fn page(ids: &[&str]) -> FeedEvent {
+        FeedEvent::Page(PendingPage {
+            version: 1,
+            requests: ids.iter().map(|i| PendingRequest::sample(i)).collect(),
+            retry_after: None,
+        })
+    }
+
+    fn ready() -> Session {
+        let mut s = Session::new();
+        s.installed();
+        s.signed_in();
+        s
+    }
+
+    fn send(id: &str, d: Decision, w: bool) -> Effect {
+        Effect::Send {
+            id: id.into(),
+            decision: d,
+            from_window: w,
+        }
+    }
+
+    #[test]
+    fn banner_actions_before_the_first_page_are_queued_then_checked() {
+        let mut s = ready();
+        assert_eq!(s.decide_from_banner("a", Decision::Approve), vec![]);
+        assert_eq!(s.decide_from_banner("gone", Decision::Deny), vec![]);
+        let fx = s.handle(page(&["a"]));
+        assert_eq!(
+            fx,
+            vec![
+                send("a", Decision::Approve, false),
+                Effect::Withdraw(vec!["gone".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_banner_action_the_request_does_not_offer_is_dropped() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.requests[0].banner_actions = vec![Decision::Deny];
+        assert_eq!(
+            s.decide_from_banner("a", Decision::Approve),
+            vec![Effect::Withdraw(vec!["a".into()])]
+        );
+        assert_eq!(
+            s.decide_from_banner("a", Decision::Deny),
+            vec![send("a", Decision::Deny, false)]
+        );
+        // busy: a second press sends nothing
+        assert_eq!(s.decide_from_banner("a", Decision::Deny), vec![]);
+    }
+
+    #[test]
+    fn without_a_session_banner_actions_only_remove_the_banner() {
+        let mut s = Session::new();
+        s.decide_from_banner("q", Decision::Approve);
+        assert_eq!(s.no_session(), vec![Effect::Withdraw(vec!["q".into()])]);
+        assert_eq!(
+            s.decide_from_banner("a", Decision::Approve),
+            vec![Effect::Withdraw(vec!["a".into()])]
+        );
+    }
+
+    #[test]
+    fn window_decisions_need_an_offered_action() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        assert_eq!(s.decide_from_window("a", Decision::Always), vec![]);
+        assert_eq!(s.decide_from_window("zzz", Decision::Approve), vec![]);
+        assert_eq!(
+            s.decide_from_window("a", Decision::Approve),
+            vec![send("a", Decision::Approve, true)]
+        );
+        assert!(s.busy.contains("a"));
+    }
+
+    #[test]
+    fn settling_the_last_request_from_the_window_closes_it() {
+        let mut s = ready();
+        s.handle(page(&["a", "b"]));
+        s.decide_from_window("a", Decision::Approve);
+        // b is still listed: stays open
+        assert_eq!(
+            s.decision_done("a", true, Ok(DecideResult::Ok)),
+            vec![Effect::Withdraw(vec!["a".into()])]
+        );
+        s.handle(page(&["b"]));
+        s.decide_from_window("b", Decision::Deny);
+        assert_eq!(
+            s.decision_done("b", true, Ok(DecideResult::AlreadyDecided)),
+            vec![Effect::Withdraw(vec!["b".into()]), Effect::CloseWindow]
+        );
+    }
+
+    #[test]
+    fn refused_and_failed_decisions_show_an_error() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.decide_from_window("a", Decision::Approve);
+        assert_eq!(
+            s.decision_done("a", true, Ok(DecideResult::Refused)),
+            vec![]
+        );
+        assert!(s.decide_error.as_deref().unwrap().contains("refused"));
+        s.decide_from_window("a", Decision::Approve);
+        assert_eq!(s.decide_error, None);
+        s.decision_done("a", true, Err(Error::Network));
+        assert_eq!(
+            s.decide_error.as_deref(),
+            Some("The decision may not have reached the broker: Can't reach the server.")
+        );
+        assert!(s.busy.is_empty());
+    }
+
+    #[test]
+    fn sign_in_required_clears_everything() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("a")]));
+        let fx = s.handle(FeedEvent::SignInRequired);
+        assert_eq!(fx, vec![Effect::StopFeed, Effect::WithdrawAll]);
+        assert_eq!(s.phase, Phase::SignedOut);
+        assert!(s.needs_sign_in_again && s.requests.is_empty());
+        // pages from a feed still winding down are ignored
+        assert_eq!(s.handle(page(&["a"])), vec![]);
+        assert!(s.requests.is_empty());
+        // a decision failing with sign-in required does the same
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.decide_from_window("a", Decision::Deny);
+        assert!(s
+            .decision_done("a", true, Err(Error::SignInRequired))
+            .contains(&Effect::StopFeed));
+    }
+
+    #[test]
+    fn banners_of_rows_that_left_are_withdrawn() {
+        let mut s = ready();
+        s.handle(page(&["a", "b"]));
+        let fx = s.handle(FeedEvent::NewlyNotified(vec![
+            PendingRequest::sample("a"),
+            PendingRequest::sample("b"),
+        ]));
+        assert_eq!(fx.len(), 2);
+        assert_eq!(
+            s.handle(page(&["b"])),
+            vec![Effect::Withdraw(vec!["a".into()])]
+        );
+        assert_eq!(s.handle(page(&["b"])), vec![]);
+    }
+
+    #[test]
+    fn unreachable_and_back() {
+        let mut s = ready();
+        s.handle(FeedEvent::Unreachable);
+        assert_eq!(s.phase, Phase::Unreachable);
+        s.handle(page(&[]));
+        assert_eq!(s.phase, Phase::Ready);
+        let mut out = Session::new();
+        out.handle(FeedEvent::Unreachable);
+        assert_eq!(out.phase, Phase::SignedOut);
+    }
+
+    #[test]
+    fn focus_expands_or_withdraws() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        assert_eq!(s.focus("a"), vec![Effect::PresentWindow]);
+        assert!(s.expanded.contains("a") && s.focused.as_deref() == Some("a"));
+        assert_eq!(
+            s.focus("x"),
+            vec![Effect::Withdraw(vec!["x".into()]), Effect::PresentWindow]
+        );
+        s.toggle_expanded("a");
+        assert!(!s.expanded.contains("a"));
+    }
+
+    #[test]
+    fn sign_out_stops_and_clears() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        assert_eq!(s.sign_out(), vec![Effect::StopFeed, Effect::WithdrawAll]);
+        assert_eq!(s.phase, Phase::SignedOut);
+        assert!(!s.needs_sign_in_again);
+        assert_eq!(
+            s.decide_from_banner("a", Decision::Approve),
+            vec![Effect::Withdraw(vec!["a".into()])]
+        );
+    }
+}

@@ -1458,9 +1458,10 @@ data; check the event in Developer Tools before relying on it.
 
 ### Approver app API (`approver_api`)
 
-An optional API on the client listener for the macOS approver app (a menu bar app, macOS 14 or
-later). The app signs you in through your OpenID Connect identity provider, shows pending requests,
-posts a banner when a request needs a human, and lets you approve or deny. Without `approver_api`
+An optional API on the client listener for the approver apps: the macOS menu bar app (macOS 14 or
+later) and the Linux tray app (GNOME, Ubuntu 24.04 or later). Both sign you in through your OpenID Connect
+identity provider with the same client, show pending requests, post a banner when a request needs a human,
+and let you approve or deny. Without `approver_api`
 every `/v1/approver/*` path answers 404 and nothing else changes. Config:
 
     "allowed_user": "you",                        // required: the one person who may approve
@@ -1496,7 +1497,7 @@ every `/v1/approver/*` path answers 404 and nothing else changes. Config:
 
 #### Security
 
-Anything running as you on the Mac where the approver app is signed in can act as the app and approve requests. Do not run agents on a Mac where you approve. ASB exists so an agent cannot approve its own requests; an approver app on the agent's machine undoes that.
+Anything running as you on the computer where an approver app is signed in can act as the app and approve requests. On Linux it can also read the app's tokens from the keyring (the Secret Service has no per-app access control). Do not run agents on a computer where you approve. ASB exists so an agent cannot approve its own requests; an approver app on the agent's machine undoes that.
 
 - Port 8800 (the client listener) now carries approvals as well as agent calls. The agent client
   key is refused on `/v1/approver/*`, but a stolen approver token works from anywhere that can reach
@@ -1521,6 +1522,9 @@ Anything running as you on the Mac where the approver app is signed in can act a
   `macos/ASBApprover/README.md`). An update is installed only when its zip is signed with the
   `SPARKLE_ED_PRIVATE_KEY` key and the app carries the same Developer ID team, so whoever holds both
   that key and the signing certificate can replace your approver. Guard them together.
+- The Linux app updates through apt from a repository each release publishes, signed with the
+  `APT_SIGNING_KEY` key (see `crates/asb-approver/README.md`). Whoever holds that key can replace your
+  approver there; guard it like the macOS keys. The app itself only says that an update exists.
 - To cut the app off: revoke its sessions (refresh tokens) at the identity provider, or remove
   `approver_api` and restart. Access tokens already issued work until they expire, normally minutes.
 - The app's banner shows only the same title and text line as a Web Push notification, never the

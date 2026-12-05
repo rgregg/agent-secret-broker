@@ -1,0 +1,54 @@
+[package]
+name = "asb-approver"
+description = "ASB Approver for Linux: approve or deny agent secret broker requests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "asb-approver"
+path = "src/main.rs"
+
+[dependencies]
+asb-approver-core = { path = "../asb-approver-core" }
+serde.workspace = true
+serde_json.workspace = true
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+# the tray icon (StatusNotifierItem over D-Bus; GNOME shows it through the AppIndicator extension)
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+# the Secret Service (gnome-keyring), for the tokens
+oo7 = { version = "0.5", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "2"
+async-channel = "2"
+
+# `cargo deb -p asb-approver` (CI sets the version from the tag). Depends are computed from the binary.
+[package.metadata.deb]
+name = "asb-approver"
+maintainer = "agent-secret-broker <https://github.com/rgregg/agent-secret-broker>"
+copyright = "Ryan Gregg"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+A tray app for GNOME (Ubuntu 24.04 or later) that shows the agent secret broker's pending requests, posts a \
+notification with Approve and Deny when one needs you, and lets you decide. It signs you in through your \
+OpenID Connect provider and keeps the tokens in your keyring (Secret Service). Anything running as you can \
+use it to approve requests: don't run agents on a computer where you approve."""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+recommends = "gnome-keyring, gnome-shell-extension-appindicator"
+assets = [
+    ["target/release/asb-approver", "usr/bin/", "755"],
+    ["packaging/io.github.rgregg.asb-approver.desktop", "usr/share/applications/", "644"],
+    ["packaging/io.github.rgregg.asb-approver.service", "usr/share/dbus-1/services/", "644"],
+    ["packaging/io.github.rgregg.asb-approver.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["packaging/icons/hicolor/16x16/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["packaging/icons/hicolor/32x32/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["packaging/icons/hicolor/64x64/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["packaging/icons/hicolor/128x128/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["packaging/icons/hicolor/256x256/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["packaging/icons/hicolor/512x512/apps/io.github.rgregg.asb-approver.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["packaging/icons/hicolor/symbolic/apps/asb-approver-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/", "644"],
+    ["packaging/icons/hicolor/symbolic/apps/asb-approver-pending-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/", "644"],
+]

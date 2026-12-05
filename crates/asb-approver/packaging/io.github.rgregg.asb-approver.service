@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.rgregg.asb-approver
+Exec=/usr/bin/asb-approver --gapplication-service

@@ -1,0 +1,145 @@
+name: linux
+
+# The Linux approver app (crates/asb-approver, crates/asb-approver-core). Runs when that code, the lockfile or this
+# workflow changes, and on every tag push (GitHub does not evaluate path filters for tags), so v* tags attach the
+# .debs and the signed apt repository to the release.
+on:
+  push:
+    paths:
+      - "crates/asb-approver/**"
+      - "crates/asb-approver-core/**"
+      - "Cargo.lock"
+      - "tools/make_apt_repo.sh"
+      - ".github/workflows/linux.yml"
+  pull_request:
+    paths:
+      - "crates/asb-approver/**"
+      - "crates/asb-approver-core/**"
+      - "Cargo.lock"
+      - "tools/make_apt_repo.sh"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # One native build per architecture on Ubuntu 24.04 (the oldest Ubuntu the app supports: GTK 4.14, libadwaita
+  # 1.5), so the .deb's computed dependencies match what 24.04 ships. Tests, a .deb, and checks on that .deb.
+  app:
+    name: ASB Approver (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: install GTK and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev desktop-file-utils appstream
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-deb
+            target
+          key: cargo-linux-app-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-deb3.8.0
+      # A v* tag builds that version; anything else is a development build (the app then never checks for updates).
+      - name: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+            echo "ASB_APP_VERSION=$V" >> "$GITHUB_ENV"
+            echo "DEB_VERSION=$V" >> "$GITHUB_ENV"
+          else
+            echo "ASB_APP_VERSION=0.0.0-dev" >> "$GITHUB_ENV"
+            echo "DEB_VERSION=0.0.0~dev+${GITHUB_SHA::8}" >> "$GITHUB_ENV"
+          fi
+      - run: cargo test --locked -p asb-approver-core -p asb-approver
+      - run: command -v cargo-deb || cargo install cargo-deb --locked --version 3.8.0
+      - run: cargo deb --locked -p asb-approver --deb-version "$DEB_VERSION" --output dist/
+      - name: check the package
+        run: |
+          DEB="$(ls dist/*.deb)"
+          dpkg-deb -I "$DEB"
+          dpkg-deb -c "$DEB" | awk '{print $6}' | sed 's|^\./|/|' > contents.txt
+          for f in /usr/bin/asb-approver \
+                   /usr/share/applications/io.github.rgregg.asb-approver.desktop \
+                   /usr/share/dbus-1/services/io.github.rgregg.asb-approver.service \
+                   /usr/share/metainfo/io.github.rgregg.asb-approver.metainfo.xml \
+                   /usr/share/icons/hicolor/256x256/apps/io.github.rgregg.asb-approver.png \
+                   /usr/share/icons/hicolor/symbolic/apps/asb-approver-symbolic.svg \
+                   /usr/share/icons/hicolor/symbolic/apps/asb-approver-pending-symbolic.svg; do
+            grep -qx "$f" contents.txt || { echo "missing from the package: $f"; exit 1; }
+          done
+          test "$(dpkg-deb -f "$DEB" Architecture)" = "${{ matrix.arch }}"
+          dpkg-deb -f "$DEB" Depends | grep -q 'libadwaita-1-0' || { echo "Depends does not name libadwaita"; exit 1; }
+          desktop-file-validate crates/asb-approver/packaging/io.github.rgregg.asb-approver.desktop
+          appstreamcli validate --no-net crates/asb-approver/packaging/io.github.rgregg.asb-approver.metainfo.xml
+          mkdir -p "$RUNNER_TEMP/x" && dpkg-deb -x "$DEB" "$RUNNER_TEMP/x"
+          test "$("$RUNNER_TEMP/x/usr/bin/asb-approver" --version)" = "asb-approver $ASB_APP_VERSION"
+          cd dist && sha256sum "$(basename "$DEB")" > "$(basename "$DEB").sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ASBApprover-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # v* tags: sign the apt repository index over both .debs. This job holds APT_SIGNING_KEY and cannot write to the
+  # repository; a release fails without the key, as the macOS one does without its Sparkle key.
+  apt-repo:
+    name: sign the apt repository
+    needs: app
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ASBApprover-linux-*
+          path: dist
+          merge-multiple: true
+      - name: write and sign the index
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          test -n "$APT_SIGNING_KEY" || { echo "a release needs the APT_SIGNING_KEY secret (crates/asb-approver/README.md)"; exit 1; }
+          tools/make_apt_repo.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ASBApprover-linux-repo
+          path: dist/
+          if-no-files-found: error
+
+  # Attaches the .debs and the repository files to the GitHub release (created here if the other workflows have not
+  # created it yet). Only this job can write to the repository, and it sees no signing secret.
+  app-release:
+    name: attach the Linux app to the release
+    needs: apt-repo
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ASBApprover-linux-repo
+          path: dist
+      - name: upload to the release
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --generate-notes \
+                 --notes "**Installing:** what each file is and how to install it: [docs/install.md](https://github.com/$GH_REPO/blob/$TAG/docs/install.md)." \
+            || gh release view "$TAG" >/dev/null      # another workflow created it meanwhile
+          gh release upload "$TAG" dist/* --clobber

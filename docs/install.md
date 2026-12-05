@@ -9,10 +9,11 @@ install them on different machines, and you may not need all of them:
 | **`asb`**, the command line | Every machine where an agent runs | `asb-<platform>.tar.gz` (+ `.sha256`), `asb.rb` | Yes |
 | **`asb-root-exec`**, the root helper | Linux machines where an agent may run commands as root (`asb sudo`) | `asb-root-exec-linux-<arch>.tar.gz` (+ `.sha256`) | Optional |
 | **ASBApprover**, the macOS menu bar app | The Mac where *you* approve (not one where agents run) | `ASBApprover-macos.zip` (+ `.sha256`), `appcast.xml` | Optional |
+| **ASB Approver for Linux**, the GNOME tray app | The Ubuntu desktop where *you* approve (not one where agents run) | `asb-approver_<version>_<arch>.deb` (+ `.sha256`), and the apt repository: `Packages`, `Packages.gz`, `Release`, `InRelease`, `Release.gpg`, `asb-approver-archive-keyring.asc`/`.gpg` | Optional |
 
 `<platform>` is `linux-amd64`, `linux-arm64`, `macos-arm64` (Apple silicon) or `macos-amd64` (Intel). `asb.rb` is
-the Homebrew formula (also published to the `rgregg/tap` tap) and `appcast.xml` is the app's update feed; you
-don't download either by hand.
+the Homebrew formula (also published to the `rgregg/tap` tap), `appcast.xml` is the Mac app's update feed, and the
+apt repository files are what `apt` reads for the Linux app; you don't download any of them by hand.
 
 Install the broker first: every other piece needs its URL.
 
@@ -112,14 +113,47 @@ the broker needs an `approver_api` block and your identity provider needs a clie
 zip and installs it. It only installs a zip signed with the project's update key and built by the same
 Developer ID team. You never reinstall by hand.
 
+## 5. ASB Approver for Linux (optional)
+
+A tray app for GNOME on Ubuntu 24.04 or later (amd64 or arm64), for the desktop where you approve. It shows pending
+requests, posts notifications with Approve and Deny, and keeps its sign-in in your keyring. Don't run agents on
+that computer: anything running as you there can act as the app and read its token from the keyring.
+
+Each release is also an apt repository, so add it once and updates arrive with your other packages (Software
+Updater, or `sudo apt upgrade`):
+
+    sudo install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://github.com/rgregg/agent-secret-broker/releases/latest/download/asb-approver-archive-keyring.asc \
+      | sudo tee /etc/apt/keyrings/asb-approver.asc > /dev/null
+    gpg --show-keys /etc/apt/keyrings/asb-approver.asc      # compare the fingerprint with the one the project publishes
+    sudo tee /etc/apt/sources.list.d/asb-approver.sources > /dev/null <<'EOF'
+    Types: deb
+    URIs: https://github.com/rgregg/agent-secret-broker/releases/latest/download/
+    Suites: ./
+    Signed-By: /etc/apt/keyrings/asb-approver.asc
+    EOF
+    sudo apt update && sudo apt install asb-approver
+
+apt installs only what that key signed. To let unattended-upgrades install it too, add
+`"origin=asb-approver";` to `Unattended-Upgrade::Origins-Pattern` in `/etc/apt/apt.conf.d/50unattended-upgrades`.
+Without the repository, download `asb-approver_<version>_<arch>.deb` and its `.sha256`, check it with
+`sha256sum -c`, and `sudo apt install ./asb-approver_<version>_<arch>.deb`; you then upgrade by hand.
+
+The tray icon needs the Ubuntu AppIndicators extension, which stock Ubuntu turns on. The broker and identity
+provider setup is the same as for the Mac app; the app's guide is
+[crates/asb-approver/README.md](../crates/asb-approver/README.md).
+
 ## Which versions go together
 
 Install every piece from the same release where you can, and upgrade them together with the broker. The broker
 tells an `asb` that is older than it expects, and the **Clients** tab marks each client running an outdated
-`asb`. The app updates itself. The root helper doesn't, so reinstall it when you upgrade.
+`asb`. The Mac app updates itself, and the Linux app updates through apt. The root helper doesn't, so reinstall it
+when you upgrade.
 
 ## Building from source instead
 
 - **Broker:** `docker build` in the repository root ([setup.md](setup.md)).
 - **`asb` and the helper:** `cargo build --release --locked -p asb-cli` / `-p asb-root-exec` (Rust 1.88 or newer).
-- **The app:** XcodeGen and Xcode ([macos/ASBApprover/README.md](../macos/ASBApprover/README.md)).
+- **The Mac app:** XcodeGen and Xcode ([macos/ASBApprover/README.md](../macos/ASBApprover/README.md)).
+- **The Linux app:** `cargo deb -p asb-approver` with the GTK 4 and libadwaita development packages
+  ([crates/asb-approver/README.md](../crates/asb-approver/README.md)).

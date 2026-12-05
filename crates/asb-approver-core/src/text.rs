@@ -1,0 +1,434 @@
+//! Everything the app says, and the small parsers behind the sign-in form. Strings from a request are
+//! attacker-influenced: the UI shows them as plain text only, and banner text never includes the summary,
+//! target or details.
+
+use crate::error::Error;
+use crate::models::{Decision, PendingRequest};
+use serde_json::Value;
+
+/// Shown on the sign-in screen (docs/reference.md, "Approver app API", Security).
+pub const WARNING: &str = "Anything running as you on this computer can use this app to approve requests, and can \
+read its sign-in token from your keyring (the Secret Service). Don't run agents on a computer where you approve.";
+
+pub fn credential_line(r: &PendingRequest) -> String {
+    if r.credentials.is_empty() {
+        r.mode.clone()
+    } else {
+        r.credentials.join(", ")
+    }
+}
+
+pub fn client_name(r: &PendingRequest) -> String {
+    r.client
+        .name
+        .clone()
+        .or_else(|| r.client.id.clone())
+        .unwrap_or_else(|| "an unknown client".into())
+}
+
+/// Banner title: "Secret request [RISK]" (approximates the Web Push title; the broker sends no push text).
+pub fn banner_title(r: &PendingRequest) -> String {
+    match r
+        .risk
+        .as_ref()
+        .and_then(|k| k.level.as_deref())
+        .filter(|l| !l.is_empty())
+    {
+        Some(level) => format!("Secret request [{}]", level.to_uppercase()),
+        None => "Secret request".into(),
+    }
+}
+
+/// Banner body: "<credentials> from <client>". Never the summary, target or details.
+pub fn banner_body(r: &PendingRequest) -> String {
+    format!("{} from {}", credential_line(r), client_name(r))
+}
+
+/// The banner's buttons: Approve and Deny, only Deny, or none, from the request's `banner_actions`.
+pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
+    let a = &r.banner_actions;
+    if a.contains(&Decision::Approve) && a.contains(&Decision::Deny) {
+        vec![Decision::Approve, Decision::Deny]
+    } else if a.contains(&Decision::Deny) {
+        vec![Decision::Deny]
+    } else {
+        vec![]
+    }
+}
+
+pub fn grant_minutes(actions: &[Decision]) -> Vec<u32> {
+    actions
+        .iter()
+        .filter_map(|d| match d {
+            Decision::Grant(m) => Some(*m),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn duration_label(minutes: u32) -> String {
+    let plural = |n: u32, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    if minutes.is_multiple_of(1440) {
+        plural(minutes / 1440, "day", "days")
+    } else if minutes.is_multiple_of(60) {
+        plural(minutes / 60, "hour", "hours")
+    } else {
+        plural(minutes, "minute", "minutes")
+    }
+}
+
+pub fn always_message(r: &PendingRequest, d: Decision) -> String {
+    let what = credential_line(r);
+    let who = client_name(r);
+    if d == Decision::AlwaysScript {
+        return format!("Approve {what} for {who} now, and every later request from this script, without asking?");
+    }
+    if r.mode == "session" {
+        // The broker stores a session rule bounded by this request and says exactly what it covers.
+        let scope = r
+            .always_scope
+            .clone()
+            .unwrap_or_else(|| "sessions on the same hosts and methods".into());
+        return format!(
+            "Approve this session ({what}) for {who} now, and open later {scope}, up to these limits, without asking?"
+        );
+    }
+    format!("Approve {what} for {who} now, and every later matching request, without asking?")
+}
+
+/// "3 min ago" style age of a request.
+pub fn age(created: f64, now: f64) -> String {
+    let s = (now - created).max(0.0) as u64;
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86399 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86400),
+    }
+}
+
+pub const DETAILS_MAX: usize = 4000;
+
+/// The masked `details` object as indented plain text (keys sorted, header pairs on one line).
+pub fn render_details(v: &Value) -> String {
+    let mut out = String::new();
+    write_value(v, 0, &mut out);
+    if out.chars().count() > DETAILS_MAX {
+        out = out.chars().take(DETAILS_MAX).collect::<String>() + "\n…";
+    }
+    out
+}
+
+fn is_scalar(v: &Value) -> bool {
+    !matches!(v, Value::Object(_) | Value::Array(_))
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => i.to_string(),
+            (None, Some(f)) if f.fract() == 0.0 && f.abs() < 1e15 => (f as i64).to_string(),
+            _ => n.to_string(),
+        },
+        Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn write_value(v: &Value, indent: usize, out: &mut String) {
+    let pad = "  ".repeat(indent);
+    match v {
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            for k in keys {
+                let val = &o[k];
+                if is_scalar(val) {
+                    out.push_str(&format!("{pad}{k}: {}\n", scalar(val)));
+                } else {
+                    out.push_str(&format!("{pad}{k}:\n"));
+                    write_value(val, indent + 1, out);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for item in a {
+                if is_scalar(item) {
+                    out.push_str(&format!("{pad}- {}\n", scalar(item)));
+                } else if let Value::Array(inner) = item.clone() {
+                    if inner.iter().all(is_scalar) {
+                        let joined: Vec<String> = inner.iter().map(scalar).collect();
+                        out.push_str(&format!("{pad}- {}\n", joined.join(": "))); // header pairs
+                        continue;
+                    }
+                    out.push_str(&format!("{pad}-\n"));
+                    write_value(item, indent + 1, out);
+                } else {
+                    out.push_str(&format!("{pad}-\n"));
+                    write_value(item, indent + 1, out);
+                }
+            }
+        }
+        _ => out.push_str(&format!("{pad}{}\n", scalar(v))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerUrlProblem {
+    /// Empty, unparsable, no host, or a scheme other than http/https.
+    Invalid,
+    /// `http://` to a host that is not this computer: the bearer token would cross the network in clear.
+    InsecureHttp,
+}
+
+/// `https://` is assumed when no scheme is typed. `http://` is accepted only for a loopback host
+/// (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token.
+pub fn parse_broker_url(text: &str) -> Result<String, BrokerUrlProblem> {
+    let mut s = text.trim().to_string();
+    if s.is_empty() {
+        return Err(BrokerUrlProblem::Invalid);
+    }
+    if !s.contains("://") {
+        s = format!("https://{s}");
+    }
+    let u = url::Url::parse(&s).map_err(|_| BrokerUrlProblem::Invalid)?;
+    let host = u
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or(BrokerUrlProblem::Invalid)?;
+    match u.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => return Err(BrokerUrlProblem::InsecureHttp),
+        _ => return Err(BrokerUrlProblem::Invalid),
+    }
+    Ok(u.as_str().to_string())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "127.0.0.1" || h == "::1" || h == "[::1]" || h == "localhost"
+}
+
+pub fn broker_url_problem_text(p: BrokerUrlProblem) -> &'static str {
+    match p {
+        BrokerUrlProblem::InsecureHttp => {
+            "Use https:// for the broker. Plain http:// is allowed only for this computer (127.0.0.1, ::1 or \
+             localhost), because every call carries your sign-in token."
+        }
+        BrokerUrlProblem::Invalid => "Enter the broker's client URL, for example https://broker.example:8800.",
+    }
+}
+
+/// `notify.DEVICE_RE`: 1-64 of `A-Za-z0-9_.:-`. Other characters become `-`.
+pub fn device_label(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    for c in mapped.chars() {
+        if !(c == '-' && out.ends_with('-')) {
+            out.push(c);
+        }
+    }
+    let out: String = out.trim_matches('-').chars().take(64).collect();
+    if out.is_empty() {
+        "linux".into()
+    } else {
+        out
+    }
+}
+
+/// The first sign-in step, `GET /v1/approver/config`, explained in terms of what to fix. A broker from before
+/// the approver API asks for an agent client key on every path (401); a site behind a sign-in proxy (the
+/// approval site) redirects to a login page.
+pub fn describe_config_error(e: &Error) -> String {
+    match e {
+        Error::Http(401 | 403) => "This broker is too old for the app, or this is not its client URL. Update the \
+                                   broker to a version with the approver API, then add approver_api to its config."
+            .into(),
+        Error::InvalidResponse => "That address did not answer like the broker's client API. Use the client URL \
+                                   (the one agents use, port 8800), not the approval site behind your sign-in proxy."
+            .into(),
+        e => describe(e),
+    }
+}
+
+/// A fixed, short message for the user. Never includes response bodies.
+pub fn describe(e: &Error) -> String {
+    match e {
+        Error::Http(404) => {
+            "This broker has no approver API. Add approver_api to its config and restart it.".into()
+        }
+        Error::Http(s) => format!("The broker answered HTTP {s}."),
+        Error::RateLimited { .. } => {
+            "The broker is rate-limiting this app. Try again in a minute.".into()
+        }
+        Error::Unavailable { .. } => {
+            "The broker can't reach its identity provider right now. Try again shortly.".into()
+        }
+        Error::InvalidResponse => "The broker's answer was not what this app expects.".into(),
+        Error::Network => "Can't reach the server.".into(),
+        Error::SignInRequired => "Sign in again.".into(),
+        Error::DiscoveryFailed => {
+            "The identity provider's discovery document is missing or invalid.".into()
+        }
+        Error::StateMismatch => "The sign-in answer did not match this sign-in. Try again.".into(),
+        Error::AuthorizationFailed(code) => {
+            let code: String = code.chars().take(64).collect();
+            format!("The identity provider refused the sign-in ({code}).")
+        }
+        Error::TokenRequestFailed(s) => {
+            format!("The identity provider's token endpoint answered HTTP {s}.")
+        }
+        Error::OidcInvalidResponse => {
+            "The identity provider's answer was not what this app expects.".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Risk;
+    use serde_json::json;
+
+    #[test]
+    fn banner_text() {
+        let mut r = PendingRequest::sample("x");
+        assert_eq!(banner_title(&r), "Secret request");
+        r.risk = Some(Risk {
+            level: Some("low".into()),
+            reasons: vec![],
+        });
+        assert_eq!(banner_title(&r), "Secret request [LOW]");
+        r.summary = Some("secret summary".into());
+        assert_eq!(banner_body(&r), "github from agent");
+        r.credentials.clear();
+        r.client.name = None;
+        assert_eq!(banner_body(&r), "http from an unknown client");
+    }
+
+    #[test]
+    fn banner_buttons_follow_banner_actions() {
+        let mut r = PendingRequest::sample("x");
+        r.banner_actions = vec![Decision::Deny, Decision::Approve, Decision::Always];
+        assert_eq!(banner_buttons(&r), vec![Decision::Approve, Decision::Deny]);
+        r.banner_actions = vec![Decision::Deny];
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        r.banner_actions = vec![Decision::Approve];
+        assert_eq!(banner_buttons(&r), vec![]);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration_label(1), "1 minute");
+        assert_eq!(duration_label(15), "15 minutes");
+        assert_eq!(duration_label(60), "1 hour");
+        assert_eq!(duration_label(480), "8 hours");
+        assert_eq!(duration_label(1440), "1 day");
+        assert_eq!(duration_label(2880), "2 days");
+        assert_eq!(duration_label(90), "90 minutes");
+    }
+
+    #[test]
+    fn always_messages() {
+        let mut r = PendingRequest::sample("x");
+        assert_eq!(
+            always_message(&r, Decision::Always),
+            "Approve github for agent now, and every later matching request, without asking?"
+        );
+        assert!(always_message(&r, Decision::AlwaysScript).contains("from this script"));
+        r.mode = "session".into();
+        assert!(always_message(&r, Decision::Always)
+            .contains("open later sessions on the same hosts and methods"));
+        r.always_scope = Some("sessions to wss://h/x".into());
+        assert!(always_message(&r, Decision::Always)
+            .contains("open later sessions to wss://h/x, up to"));
+    }
+
+    #[test]
+    fn details_rendering() {
+        let v = json!({"url": "https://x", "headers": [["Accept", "json"], ["X", 1]], "n": 2.0, "f": 1.5,
+                       "nested": {"b": true, "a": null}, "list": [1, {"k": "v"}]});
+        assert_eq!(
+            render_details(&v),
+            "f: 1.5\nheaders:\n  - Accept: json\n  - X: 1\nlist:\n  - 1\n  -\n    k: v\nn: 2\nnested:\n  a: null\n  b: true\nurl: https://x\n"
+        );
+        let long = json!({"s": "x".repeat(5000)});
+        assert!(render_details(&long).ends_with("\n…"));
+    }
+
+    #[test]
+    fn broker_urls() {
+        assert_eq!(
+            parse_broker_url(" broker.example:8800 "),
+            Ok("https://broker.example:8800/".into())
+        );
+        assert_eq!(
+            parse_broker_url("https://b.example/base/"),
+            Ok("https://b.example/base/".into())
+        );
+        assert_eq!(
+            parse_broker_url("http://127.0.0.1:8800"),
+            Ok("http://127.0.0.1:8800/".into())
+        );
+        assert_eq!(
+            parse_broker_url("http://[::1]:8800"),
+            Ok("http://[::1]:8800/".into())
+        );
+        assert_eq!(
+            parse_broker_url("http://localhost"),
+            Ok("http://localhost/".into())
+        );
+        assert_eq!(
+            parse_broker_url("http://broker.example"),
+            Err(BrokerUrlProblem::InsecureHttp)
+        );
+        assert_eq!(parse_broker_url(""), Err(BrokerUrlProblem::Invalid));
+        assert_eq!(parse_broker_url("ftp://x"), Err(BrokerUrlProblem::Invalid));
+        assert_eq!(parse_broker_url("https://"), Err(BrokerUrlProblem::Invalid));
+    }
+
+    #[test]
+    fn device_labels() {
+        assert_eq!(device_label("ryan's desktop"), "ryan-s-desktop");
+        assert_eq!(device_label("--a  b--"), "a-b");
+        assert_eq!(device_label("é"), "linux");
+        assert_eq!(device_label(&"x".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn ages() {
+        assert_eq!(age(100.0, 110.0), "just now");
+        assert_eq!(age(0.0, 125.0), "2 min ago");
+        assert_eq!(age(0.0, 7200.0), "2 h ago");
+        assert_eq!(age(0.0, 200000.0), "2 d ago");
+    }
+
+    #[test]
+    fn error_texts_never_echo_bodies() {
+        assert!(describe(&Error::AuthorizationFailed("x".repeat(100))).len() < 120);
+        assert!(describe_config_error(&Error::Http(401)).starts_with("This broker is too old"));
+        assert!(describe_config_error(&Error::InvalidResponse).contains("port 8800"));
+        assert_eq!(
+            describe_config_error(&Error::Network),
+            "Can't reach the server."
+        );
+    }
+}
