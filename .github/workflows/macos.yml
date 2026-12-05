@@ -125,6 +125,15 @@ jobs:
           ditto -c -k --keepParent "$APP" dist/ASBApprover-macos.zip
           (cd dist && shasum -a 256 ASBApprover-macos.zip > ASBApprover-macos.zip.sha256)
           echo "signed with Developer ID: $HAS_SIGNING; notarized: $HAS_NOTARY"
+      # What ships must carry its icons: Info.plist's icon keys, AppIcon.icns, and Assets.car with AppIcon and
+      # the MenuBarIcon template image. Checked on the app unpacked from the zip, so it is exactly what uploads.
+      - name: check the zipped app has its icons
+        run: |
+          CHECK="$RUNNER_TEMP/icon-check"
+          rm -rf "$CHECK" && mkdir -p "$CHECK"
+          ditto -x -k dist/ASBApprover-macos.zip "$CHECK"
+          assetutil --info "$CHECK/ASBApprover.app/Contents/Resources/Assets.car" || true
+          python3 tools/check_app_bundle.py "$CHECK/ASBApprover.app"
       # A release is what installed apps update to, so it must be complete: Developer ID signed, notarized,
       # carrying the update public key, and its zip signed with the matching Sparkle private key.
       - name: sign the update and write the appcast (v* tags)

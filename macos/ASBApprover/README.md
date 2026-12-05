@@ -30,6 +30,9 @@ notarizes when the `MACOS_SIGNING_CERT`, `MACOS_SIGNING_CERT_PASSWORD`, `MACOS_N
 `ASBApprover-macos.zip` as an artifact (and to the release on `v*` tags). A build without the
 signing secrets is ad-hoc signed only: after downloading it, remove the quarantine flag
 (`xattr -dr com.apple.quarantine ASBApprover.app`) or Gatekeeper refuses to open it.
+Before uploading, CI unpacks the zip and runs `tools/check_app_bundle.py` on the app, which fails the build
+unless it carries its icons: `CFBundleIconFile`/`CFBundleIconName`, `AppIcon.icns`, and `Assets.car` with
+`AppIcon` and the `MenuBarIcon` template image.
 
 ## Configure the broker
 
@@ -68,6 +71,23 @@ silenced by a Focus, you still count as present, so the phone push waits for the
 
 The broker URL must be `https://`, except for a broker on this Mac (`http://127.0.0.1`,
 `http://[::1]` or `http://localhost`).
+
+### No icon?
+
+The app is a menu bar app (`LSUIElement`), so it never has a Dock icon. If the lock is missing from
+the menu bar, check System Settings > Menu Bar (it lists apps allowed in the menu bar), and on a
+notched MacBook quit a few other menu bar apps: items that do not fit are hidden behind the camera
+notch. If Finder, Launchpad or the notification banners show a blank or generic icon, the bundle is
+fine (CI checks it) and macOS is showing a cached copy, usually from an older build with the same
+bundle id. Delete every other copy of `ASBApprover.app` (`mdfind "kMDItemCFBundleIdentifier ==
+'io.github.rgregg.asb-approver'"` lists them, including Xcode builds under `DerivedData` and
+`macos/ASBApprover/build`), then refresh the caches and log out and back in:
+
+    LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    $LSREG -f /Applications/ASBApprover.app
+    sudo rm -rf /Library/Caches/com.apple.iconservices.store
+    sudo find /private/var/folders -name com.apple.dock.iconcache -delete
+    killall Dock Finder NotificationCenter usernoted 2>/dev/null
 
 ## Updates
 
