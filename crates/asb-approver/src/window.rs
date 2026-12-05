@@ -9,7 +9,7 @@ use adw::prelude::*;
 use asb_approver_core::session::Phase;
 use asb_approver_core::{text, update, Decision, PendingRequest};
 use gtk::{glib, pango};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const CSS: &str = "
@@ -59,6 +59,18 @@ pub struct Ui {
     sign_out: gtk::Button,
     version: gtk::Label,
     updating: Rc<Cell<bool>>,
+    /// What the rows were last built from. Rows are rebuilt only when it changes, so an open "For…" menu is not
+    /// torn down by an unrelated refresh; the age labels are updated in place.
+    rendered: RefCell<Option<RowsKey>>,
+    ages: RefCell<Vec<(gtk::Label, String, f64)>>,
+}
+
+#[derive(PartialEq)]
+struct RowsKey {
+    requests: Vec<PendingRequest>,
+    expanded: Vec<String>,
+    busy: Vec<String>,
+    focused: Option<String>,
 }
 
 fn label(text: &str) -> gtk::Label {
@@ -264,6 +276,8 @@ impl Ui {
             sign_out,
             version,
             updating,
+            rendered: RefCell::new(None),
+            ages: RefCell::new(Vec::new()),
         }
     }
 
@@ -363,40 +377,29 @@ impl Ui {
             self.waiting.set_visible(app.waiting_for_browser.get());
         } else {
             self.stack.set_visible_child_name("list");
-            clear(&self.rows);
-            if s.requests.is_empty() {
-                self.list_stack.set_visible_child_name("empty");
+            let sorted = |set: &std::collections::HashSet<String>| {
+                let mut v: Vec<String> = set.iter().cloned().collect();
+                v.sort();
+                v
+            };
+            let key = RowsKey {
+                requests: s.requests.clone(),
+                expanded: sorted(&s.expanded),
+                busy: sorted(&s.busy),
+                focused: s.focused.clone(),
+            };
+            let now = glib::real_time() as f64 / 1e6;
+            if self.rendered.borrow().as_ref() != Some(&key) {
+                self.build_rows(app, &key, now);
+                *self.rendered.borrow_mut() = Some(key);
             } else {
-                self.list_stack.set_visible_child_name("rows");
-                let now = glib::real_time() as f64 / 1e6;
-                let mut focus_target: Option<gtk::Widget> = None;
-                for (i, r) in s.requests.iter().enumerate() {
-                    if i > 0 {
-                        self.rows
-                            .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-                    }
-                    let focused = s.focused.as_deref() == Some(r.id.as_str());
-                    let (row, first_button) = request_row(
-                        app,
-                        &self.window,
-                        r,
-                        s.expanded.contains(&r.id),
-                        s.busy.contains(&r.id),
-                        focused,
-                        now,
-                    );
-                    if focused {
-                        focus_target = first_button;
-                    }
-                    self.rows.append(&row);
-                }
-                if let Some(w) = focus_target {
-                    // Scroll the banner's request into view once laid out.
-                    glib::idle_add_local_once(move || {
-                        w.grab_focus();
-                    });
+                for (label, client, created) in self.ages.borrow().iter() {
+                    label.set_label(&format!("from {client} · {}", text::age(*created, now)));
                 }
             }
+        }
+        if signed_out {
+            *self.rendered.borrow_mut() = None;
         }
 
         // Footer.
@@ -406,10 +409,50 @@ impl Ui {
             .set_label(&format!("Version {}", update::current_version()));
         self.updating.set(false);
     }
+
+    fn build_rows(&self, app: &App, key: &RowsKey, now: f64) {
+        clear(&self.rows);
+        self.ages.borrow_mut().clear();
+        if key.requests.is_empty() {
+            self.list_stack.set_visible_child_name("empty");
+            return;
+        }
+        self.list_stack.set_visible_child_name("rows");
+        let mut focus_target: Option<gtk::Widget> = None;
+        for (i, r) in key.requests.iter().enumerate() {
+            if i > 0 {
+                self.rows
+                    .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let focused = key.focused.as_deref() == Some(r.id.as_str());
+            let (row, first_button, age) = request_row(
+                app,
+                &self.window,
+                r,
+                key.expanded.contains(&r.id),
+                key.busy.contains(&r.id),
+                focused,
+                now,
+            );
+            if focused {
+                focus_target = first_button;
+            }
+            self.ages
+                .borrow_mut()
+                .push((age, text::client_name(r), r.created));
+            self.rows.append(&row);
+        }
+        if let Some(w) = focus_target {
+            // Scroll the banner's request into view once laid out.
+            glib::idle_add_local_once(move || {
+                w.grab_focus();
+            });
+        }
+    }
 }
 
 /// One pending request. Collapsed: credential names, client, age, risk badge and summary. Expanded: also the
-/// target, the risk reasons, the masked details and the mode. Returns the row and its first button.
+/// target, the risk reasons, the masked details and the mode. Returns the row, its first button and its age label.
 fn request_row(
     app: &App,
     window: &adw::ApplicationWindow,
@@ -418,7 +461,7 @@ fn request_row(
     busy: bool,
     focused: bool,
     now: f64,
-) -> (gtk::Widget, Option<gtk::Widget>) {
+) -> (gtk::Widget, Option<gtk::Widget>, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 8);
     row.add_css_class("request");
     if focused {
@@ -596,7 +639,7 @@ fn request_row(
         bar.append(&b);
     }
     row.append(&bar);
-    (row.upcast(), first)
+    (row.upcast(), first, sub)
 }
 
 /// "Always…" asks first.
