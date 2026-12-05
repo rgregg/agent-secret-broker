@@ -177,7 +177,7 @@ class Runners(Base):
                 self.bad("changes or deletes things", exec_readonly=[e])
 
     def test_open_verbs_are_refused(self):
-        for e in ("systemctl", "systemctl restart", "zfs", "zfs destroy", "qm stop", "ip addr", "kubectl delete",
+        for e in ("systemctl", "systemctl restart", "zfs", "zfs destroy", "qm stop", "ip addr",
                   "terraform state", "ceph health", "zpool history"):
             with self.subTest(e):
                 self.bad("end the entry with a read-only verb", exec_readonly=[e])
@@ -190,7 +190,8 @@ class Runners(Base):
             with self.subTest(e):
                 self.bad("the broker does not know", exec_readonly=[e])
         self.bad("makes the program act", exec_readonly=["zpool status --fix"])
-        for e in ("ss -K", "sensors -s", "file -C", "ip addr show -b"):          # short acting flags
+        for e in ("ss -K", "ss -Kt", "sensors -s", "file -C", "ip addr show -b", "ip addr show -ba",
+                  "lsblk --o", "lsblk --del", "zpool status -force", "zpool status -forc"):          # short, bundled or abbreviated
             with self.subTest(e):
                 self.bad("makes the program act", exec_readonly=[e])
         for e in ("ethtool", "arp", "nvidia-smi", "nerdctl ps", "crictl ps", "docker-compose ps"):
@@ -201,10 +202,14 @@ class Runners(Base):
         for argv in (["docker"], ["qm"], ["kubectl"], ["ip"], ["docker", "-H", "x"], ["pct"]):
             with self.subTest(argv):
                 self.bad("needs its subcommand right after it", rules=[{**EXEC, "argv": argv}])
-        for argv in (["ip", "netns"], ["ip", "net"], ["ip", "netn"], ["docker", "compose"],
+        for argv in (["ip", "netns"], ["ip", "vrf"], ["ip", "net"], ["ip", "netn"], ["docker", "compose"],
                      ["docker", "compose", "exec"], ["docker", "service"], ["kubectl", "apply"]):
             with self.subTest(argv):
                 self.bad("so anything could follow it", rules=[{**EXEC, "argv": argv}])
+        for argv in (["ip", "xfrm"], ["ip", "a"], ["docker", "image"], ["docker", "context"], ["kubectl", "edit"],
+                     ["kubectl", "delete"], ["podman", "unshare"], ["qm", "agent"]):
+            with self.subTest(argv):                                       # an allow list, not a deny list
+                self.bad("is not a subcommand the broker knows", rules=[{**EXEC, "argv": argv}])
         for argv in (["nerdctl", "ps"], ["docker-compose", "ps"], ["crictl", "ps"], ["systemd-nspawn"]):
             with self.subTest(argv):                                       # container runners are runners
                 self.bad("runs other programs", rules=[{**EXEC, "argv": argv}])

@@ -94,6 +94,26 @@ READ_VERBS = frozenset({
     "list", "ls", "status", "show", "get", "info", "version", "ps", "images", "df", "top", "stats",
     "describe", "display", "summary", "list-units", "list-unit-files", "list-timers", "is-active", "is-enabled",
     "is-failed", "uptime"})
+# For a program that has subcommands which run commands, the subcommands that do not: the word right after the
+# program must be one of these, exactly (an allow list: new or abbreviated subcommands are refused).
+_SAFE_SUBS = {
+    "docker": ("ps", "images", "logs", "inspect", "stats", "top", "version", "info", "events", "port", "diff",
+               "restart", "stop", "pull", "volume", "network", "compose"),
+    "podman": ("ps", "images", "logs", "inspect", "stats", "top", "version", "info", "events", "port", "diff",
+               "restart", "stop", "pull", "volume", "network", "compose"),
+    "kubectl": ("get", "describe", "logs", "top", "version", "cluster-info", "api-resources", "api-versions",
+                "explain", "events", "rollout"),
+    "pct": ("list", "status", "config", "pending", "listsnapshot", "df", "cpusets", "start", "stop", "shutdown",
+            "reboot"),
+    "qm": ("list", "status", "config", "pending", "listsnapshot", "showcmd", "start", "stop", "shutdown", "reboot",
+           "reset", "suspend", "resume"),
+    "lxc": ("list", "info", "start", "stop", "restart"), "incus": ("list", "info", "start", "stop", "restart"),
+    "virsh": ("list", "dominfo", "domstate", "start", "shutdown", "reboot", "net-list", "pool-list", "vol-list",
+              "nodeinfo", "version"),
+    "machinectl": ("list", "status", "show", "start", "poweroff", "reboot", "list-images"),
+    "ip": ("addr", "address", "link", "route", "neigh", "neighbor", "neighbour", "rule", "maddr", "maddress",
+           "mroute", "tunnel", "tuntap", "monitor"),
+}
 # Subcommands that run a command inside a container, guest or namespace: anything could follow them.
 _RUNNER_SUBS = {"docker": ("exec", "run", "compose", "container", "start", "attach", "cp", "debug", "create", "service",
                            "stack", "build", "buildx", "builder", "plugin"),
@@ -101,7 +121,7 @@ _RUNNER_SUBS = {"docker": ("exec", "run", "compose", "container", "start", "atta
                            "kube", "play", "pod"),
                 "kubectl": ("exec", "run", "debug", "attach", "cp", "apply", "create", "replace", "patch", "plugin"), "pct": ("exec", "enter", "push"),
                 "qm": ("guest", "terminal", "monitor"), "lxc": ("exec",), "incus": ("exec",), "virsh": ("console",),
-                "machinectl": ("shell", "login"), "ip": ("netns",)}
+                "machinectl": ("shell", "login"), "ip": ("netns", "vrf")}
 
 
 def _program_of(word):
@@ -133,6 +153,9 @@ def runner_problem(words):
         hit = lw in subs or (not lw.startswith("-") and any(sub.startswith(lw) for sub in subs))
         if hit and not (compose_read and w == "compose"):
             return f"{prog} {w} runs commands inside a guest, container or namespace, so anything could follow it"
+    if words[1] not in _SAFE_SUBS[prog]:
+        return (f"{prog} {words[1]} is not a subcommand the broker knows cannot run other commands; it accepts "
+                f"{', '.join(_SAFE_SUBS[prog])}")
     return None
 
 
@@ -152,11 +175,7 @@ def readonly_problem(entry):
     if prog not in MULTI_VERB and prog not in _KNOWN_READERS:
         return (f"the broker does not know {prog} to be read-only; a proposal can add only programs it knows (the "
                 "operator can still add others to exec.readonly in the config)")
-    acting = _ACTING_FLAGS.get(prog, ())
-    bad = sorted(f for f in flags if f.split("=")[0] in acting or f.lstrip("-").split("=")[0] in (
-        "exec", "execdir", "ok", "okdir", "delete", "fprint", "fprintf", "fls", "remove", "force", "write",
-        "output", "in-place", "eval", "command", "script", "file", "repair", "fix", "apply", "yes", "purge", "prune",
-        "reset", "set", "kill", "batch", "compile"))
+    bad = sorted(f for f in flags if _acting_flag(prog, f))
     if bad:
         return f"the flag {bad[0]} makes the program act, not read"
     return None
@@ -343,8 +362,26 @@ def rule_notes(rule, sc):
 
 
 # single-purpose programs known to only read (anything else gets a strong warning on the card)
-# Short flags that make an otherwise read-only program act (the long names are refused for every program).
-_ACTING_FLAGS = {"ss": ("-K",), "sensors": ("-s",), "file": ("-C",), "ping": ("-f",), "ip": ("-b", "-force")}
+# Flag names that make a program act, for every program. A long flag is refused when it is any abbreviation of one
+# (getopt_long and iproute2 accept unique prefixes: `--del` is `--delete`, `-ba` is ip's `-batch`).
+_ACTING_LONG = ("exec", "execdir", "ok", "okdir", "delete", "fprint", "fprintf", "fls", "remove", "force", "write",
+                "output", "in-place", "eval", "command", "script", "file", "repair", "fix", "apply", "yes", "purge",
+                "prune", "reset", "set", "kill", "batch", "compile")
+# Short options that make an otherwise read-only program act, refused alone or bundled (`ss -Kt`).
+_ACTING_SHORT = {"ss": "K", "sensors": "s", "file": "C", "ping": "f", "ip": "b"}
+
+
+def _acting_flag(prog, flag):
+    """Whether an exec.readonly flag (as listed, `-x`, `-xyz` or `--long`) could make `prog` act."""
+    name = flag.split("=")[0]
+    if name.startswith("--"):
+        word = name[2:]
+        return bool(word) and any(a.startswith(word) for a in _ACTING_LONG)
+    letters = name[1:]
+    if any(c in _ACTING_SHORT.get(prog, "") for c in letters):
+        return True
+    # a single-dash word (`-exec`, ip's `-force`): a long name, also abbreviated
+    return len(letters) > 1 and any(a.startswith(letters) for a in _ACTING_LONG)
 # (Not here: programs that change things with plain words, such as `date MMDDhhmm`, `hostname NAME`, `route add`,
 # `ifconfig eth0 down` and `pvesubscription set`, or with short flags, such as `ethtool -s`, `arp -d` and
 # `nvidia-smi -r`.) A proposal may add only these or a MULTI_VERB read verb.
