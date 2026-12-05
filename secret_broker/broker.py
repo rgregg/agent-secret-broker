@@ -2583,49 +2583,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 for x in group:
                     fail(x, "backend" if sc is not None else "invalid")
                 continue
-            created = []
-            with self._cfg_lock:
-                sc = self.cfg["secrets"][cred]
-                existing = list(sc.get("auto_rules") or [])
-                taken = {r["id"] for r in existing}
-                names = {r["name"].lower() for r in existing}
-                new = []
-                for x in group:
-                    if x["name"].lower() in names:
-                        fail(x, "duplicate_name")
-                        continue
-                    if len(existing) + len(new) >= autorules_mod.MAX_STORED:
-                        fail(x, "cap")
-                        continue
-                    rid = secrets.token_hex(4)
-                    while rid in taken:
-                        rid = secrets.token_hex(4)
-                    taken.add(rid)
-                    d = days(x)
-                    raw = {**x["raw"], "id": rid, "by": str(actor)[:120] or "unknown", "at": sshrules_mod.iso(now),
-                           "expires_at": sshrules_mod.iso(now + d * 86400) if d else None}
-                    try:
-                        [rule] = autorules_mod.parse_stored([raw], cred, ssh=bool(sc.get("ssh")))
-                    except ValueError:
-                        fail(x, "invalid")
-                        continue
-                    if rulesprop_mod.session_hosts_problem(rule, sc):     # the credential's hosts may have changed
-                        fail(x, "invalid")
-                        continue
-                    if not all(self.clients.is_active(c) for c in rule["clients"]):
-                        fail(x, "invalid")
-                        continue
-                    names.add(x["name"].lower())
-                    new.append((x, rule))
-                if new:
-                    try:
-                        self._persist_auto_rules(cred, existing + [r for _, r in new], actor)
-                        created = new
-                    except (OSError, ValueError, KeyError, BackendError) as ex:
-                        self.log("auto_rule_change_failed", op="create", credential=cred,
-                                 error_class=backend_base.error_class(ex), **extra)
-                        for x, _ in new:
-                            fail(x, "backend")
+            created, refused = self._apply_rule_group(cred, group, days, actor, now, extra)
+            for x, cls in refused:
+                fail(x, cls)
             for x, rule in created:
                 applied.append(x["label"])
                 self.log("auto_rule_created", credential=cred, rule_id=rule["id"], rule_name=rule["name"],
@@ -2636,6 +2596,81 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         req.gclasses = classes
         order = {e["label"]: i for i, e in enumerate(ents)}
         return {"applied": sorted(applied, key=order.get), "denied": denied, "failed": sorted(failed, key=order.get)}
+
+    def _rule_group_attempt(self, cred, group, days, actor, now):
+        """One try at writing `group` into the credential's stored auto_rules, under _cfg_lock. Duplicate names,
+        the cap and each rule's validity are checked afresh on every try. -> (created, refused, error class or
+        None): created is [(entry, rule)] once the write succeeded, refused is [(entry, class)]."""
+        refused = []
+        with self._cfg_lock:
+            sc = self.cfg["secrets"].get(cred)
+            if sc is None:
+                return [], [(x, "invalid") for x in group], None
+            existing = list(sc.get("auto_rules") or [])
+            taken = {r["id"] for r in existing}
+            names = {r["name"].lower() for r in existing}
+            new = []
+            for x in group:
+                if x["name"].lower() in names:
+                    refused.append((x, "duplicate_name"))
+                    continue
+                if len(existing) + len(new) >= autorules_mod.MAX_STORED:
+                    refused.append((x, "cap"))
+                    continue
+                rid = secrets.token_hex(4)
+                while rid in taken:
+                    rid = secrets.token_hex(4)
+                taken.add(rid)
+                d = days(x)
+                raw = {**x["raw"], "id": rid, "by": str(actor)[:120] or "unknown", "at": sshrules_mod.iso(now),
+                       "expires_at": sshrules_mod.iso(now + d * 86400) if d else None}
+                try:
+                    [rule] = autorules_mod.parse_stored([raw], cred, ssh=bool(sc.get("ssh")))
+                except ValueError:
+                    refused.append((x, "invalid"))
+                    continue
+                if rulesprop_mod.session_hosts_problem(rule, sc):     # the credential's hosts may have changed
+                    refused.append((x, "invalid"))
+                    continue
+                if not all(self.clients.is_active(c) for c in rule["clients"]):
+                    refused.append((x, "invalid"))
+                    continue
+                names.add(x["name"].lower())
+                new.append((x, rule))
+            if not new:
+                return [], refused, None
+            try:
+                self._persist_auto_rules(cred, existing + [r for _, r in new], actor)
+            except (OSError, ValueError, KeyError, BackendError) as ex:
+                cls = proposals_mod.classify(ex)
+                return [], refused + [(x, cls) for x, _ in new], cls
+            return new, refused, None
+
+    def _apply_rule_group(self, cred, group, days, actor, now, extra):
+        """Write one credential's ticked rules (one vault write). Like guidance entries, the write is serialized
+        across proposals with a minimum spacing, and a transient error (rate limit, backend unavailable,
+        conflict) is retried with backoff and jitter, never holding the cfg or decision lock while waiting.
+        -> (created [(entry, rule)], refused [(entry, class)])."""
+        delays = proposals_mod.RETRY_DELAYS
+        for attempt in range(len(delays) + 1):
+            with self._gwrite_lock:
+                self._space_write()
+                try:
+                    created, refused, cls = self._rule_group_attempt(cred, group, days, actor, now)
+                finally:
+                    self._gwrite_last = self._mono()
+            if cls is None:
+                return created, refused
+            if cls not in proposals_mod.TRANSIENT or attempt == len(delays):
+                self.log("auto_rule_change_failed", op="create", credential=cred, error_class=cls,
+                         attempts=attempt + 1, **extra)
+                return created, refused
+            j = proposals_mod.RETRY_JITTER
+            delay = delays[attempt] * (1 + self._jitter(-j, j))
+            self.log("auto_rule_change_retry", op="create", credential=cred, error_class=cls, attempt=attempt + 1,
+                     delay_s=round(delay, 1), proposal=extra.get("proposal"))
+            self._sleep(delay)
+        return [], [(x, "other") for x in group]       # not reached
 
     def _rules_settled(self, req, status):
         """A policy proposal ended (any way): drop the content and record the outcome (labels and counts)."""
@@ -5665,6 +5700,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 out = {"status": st, "error": req.error}
                 if st != "pending" and req.result is not None:
                     out[req.mode] = {k: list(v) for k, v in req.result.items()}
+                    # why each failed entry failed, as a class in plain words (never the vault's error text)
+                    if req.result.get("failed"):
+                        out[req.mode]["reasons"] = proposals_mod.reasons(req.result["failed"], req.gclasses)
             return out
         if req.mode == "ws_message":
             # what was sent (counts, never the frame): repeatable, so a lost response cannot read as a failure
@@ -7470,8 +7508,13 @@ def _detail_html(r, evs, retained=""):
             if res.get("rules_expiry"):
                 add("Expiry chosen", f"at most {res['rules_expiry']} days")
         outc = {n: k for k in ("applied", "denied", "failed") for n in (res.get(k + "_names") or [])}
-        add("Entries", "<br>".join(f"<code>{e(str(n))}</code>" + (f", {e(outc[n])}" if n in outc else "")
-                                   for n in prop.get("entry_names") or []), True)
+        # a failure shows its class in plain words (never the vault's own error text)
+        fwhy = proposals_mod.reasons(res.get("failed_names") or [],
+                                     dict(zip(res.get("failed_names") or [], res.get("failed_classes") or [])))
+        add("Entries", "<br>".join(
+            f"<code>{e(str(n))}</code>"
+            + (f", {e('failed: ' + fwhy[n] if outc[n] == 'failed' else outc[n])}" if n in outc else "")
+            for n in prop.get("entry_names") or []), True)
     else:
         if r.get("ssh_headline"):
             add("Connection", f"<strong>{e(r['ssh_headline'])}</strong>", True)

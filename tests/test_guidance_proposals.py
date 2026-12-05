@@ -745,7 +745,7 @@ class Apply(Base):
         self.assertEqual(self.guid("gamma"), "G1")
         self.assertEqual(self.guid("beta"), "BETA-CURRENT")
         self.assertEqual(self.result(rid)["guidance"], {"applied": ["alpha", "gamma"], "denied": [],
-                                                        "failed": ["beta"]})
+                                                        "failed": ["beta"], "reasons": {"beta": "other error"}})
         self.assertEqual(len(self.events("guidance_changed")), 2)
         self.assertEqual(len(self.events("guidance_change_failed")), 1)
 

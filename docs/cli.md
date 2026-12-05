@@ -255,7 +255,12 @@ expiry. `propose` waits and prints one line per entry:
     applied: rule ha: ha states
     applied: exec.readonly: qm list
     denied: guidance ha
-    failed: -
+    failed: rule sonarr: sonarr queue (rate limited)
+
+A failed entry ends with why, in a few fixed words: `rate limited`, `backend unavailable` or `conflict` (the vault
+was busy: the broker already retried, so propose those entries again later), `a rule with that name exists`,
+`limit reached`, `invalid` (the credential, its hosts or a client changed), `the vault cannot store rules` or
+`other error`. The vault's own error text is never shown.
 
 Exit codes as for guidance: 0 if at least one entry was applied, 4 denied, 5 expired, 3 broker problem or nothing
 applied, 2 usage. Details: [reference.md](reference.md#policy-proposals-rules-read-only-commands-and-guidance).
@@ -270,11 +275,12 @@ Risk guidance tells the classifier how to rate a credential's requests and can l
 so an agent cannot set it; it can only **propose** it. `propose` sends 1 to 25 entries (text up
 to 2000 characters, empty text proposes removing the guidance; the whole request is limited to
 100 KB), prints `asb: proposal ID sent`, waits ("waiting for approval... review
-each entry on the approval page") and then prints the outcome, names only:
+each entry on the approval page") and then prints the outcome, names only, with the reason after a
+failed name:
 
     applied: komodo
     denied: grafana
-    failed: -
+    failed: ha (rate limited)
 
 Exit codes: 0 if at least one entry was applied, 4 if you denied it, 5 if it expired (about an
 hour), 3 if the broker is unreachable, refused it (unknown name, proposals disabled) or applied

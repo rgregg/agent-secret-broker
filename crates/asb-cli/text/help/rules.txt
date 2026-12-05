@@ -16,7 +16,8 @@ the next one. Up to 150 entries; the
 broker checks every rule before the human sees it and refuses the whole proposal naming the
 field. The human sees each entry's full scope and risk notes, ticks the ones to apply (or all),
 and may shorten the expiry. Waits for the decision (about an hour), then prints one
-"applied: ...", "denied: ..." or "failed: ..." line per entry. Exit 0 if at least one entry
+"applied: ...", "denied: ..." or "failed: ..." line per entry; a failed entry ends with why,
+e.g. "(rate limited)": propose those again later. Exit 0 if at least one entry
 was applied, 4 denied, 5 expired, 3 broker problem, 2 usage. `status ID` prints the same for
 a proposal you already sent; "pending" while the human has not decided.
 example: asb rules propose --file ./rules.json

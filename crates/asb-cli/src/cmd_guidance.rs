@@ -89,7 +89,12 @@ fn print_guidance(res: &Value) {
         let names = res
             .get(k)
             .and_then(Value::as_array)
-            .map(|a| a.iter().map(py_str).collect::<Vec<_>>().join(", "))
+            .map(|a| {
+                a.iter()
+                    .map(|n| py_str(n) + &crate::cmd_rules::why(res, k, n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
             .unwrap_or_default();
         println!(
             "{k}: {}",

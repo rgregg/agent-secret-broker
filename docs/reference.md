@@ -2372,7 +2372,8 @@ active. Nothing typed into the form is echoed into a message, event or log line.
 | `auto_rule_revoked` | `credential`, `rule_id`, `rule_name`, `created_by`, `revoked_by`, `user`, `peer`, `client_ip`, `channel` |
 | `auto_rule_expired` | `credential`, `rule_id`, `rule_name`, `expires_at`, `created_by` |
 | `auto_rule_refused` | `reason`, `credential`, `user`, `peer`, `client_ip`, `channel` |
-| `auto_rule_change_failed` | `op` (`create`, `revoke`, `expire`), `credential`, `error_class`; `rule_id` for `revoke` and `expire`; `user`, `peer`, `client_ip` for `create` and `revoke` (`channel` too for `create`) |
+| `auto_rule_change_failed` | `op` (`create`, `revoke`, `expire`), `credential`, `error_class`; `rule_id` for `revoke` and `expire`; `user`, `peer`, `client_ip` for `create` and `revoke` (`channel` too for `create`; from a proposal also `proposal` and `attempts`) |
+| `auto_rule_change_retry` | a proposal's rule write hit a transient vault error and will be retried: `op` (`create`), `credential`, `error_class`, `attempt`, `delay_s`, `proposal` |
 | `auto_rule_used` | the request `id`, `source` (`config` or `ui`), `rule_name`, and for a stored rule `rule_id` |
 | `auto_rules_state_corrupt`, `auto_rules_state_write_failed` | `warning`, `error` (as for the SSH rule counters) |
 
@@ -2713,8 +2714,9 @@ Request (client API, agent key): `POST /v1/requests` with
   is the minimum gap between vault writes while applying entries (see "Applying entries"
   below). `GET /v1/status` shows only `features.guidance_proposals` (a bool).
 - Result: `GET /v1/requests/<id>` returns `{"status": "approved"|"denied"|"expired"|
-  "failed", "error", "guidance": {"applied": [names], "denied": [names], "failed": [names]}}`.
-  Names only. Unlike other modes the result is not consumed by the first read, so
+  "failed", "error", "guidance": {"applied": [names], "denied": [names], "failed": [names]}}`,
+  plus `"reasons": {name: words}` when something failed (the failure class in the words below,
+  never the vault's text). Names only. Unlike other modes the result is not consumed by the first read, so
   `asb guidance status` can repeat it. Nothing about current guidance is ever returned,
   and there is no client command or endpoint that reads it.
 
@@ -2735,7 +2737,9 @@ ticked entries one after another used to fail the later ones. Now:
   connections, 409); the vault's words are never kept or shown.
 - Approver only: the history pop-over (the settled result) lists each entry as `applied`,
   `denied (not ticked)` or `failed: rate limited | backend unavailable | conflict | invalid |
-  other error`. The agent result stays names only (`applied`, `denied`, `failed`).
+  other error`. The agent result gives the same words under `reasons` for each failed name, and
+  `asb` prints them after the name (`failed: ha (rate limited)`); the audit API still hides these
+  events from the agent.
 - **Retry failed (N)**: on a settled proposal with failed entries the pop-over shows a button
   (`POST /request/retry`, form fields `id` and `csrf`; same SSO, CSRF, Origin and trusted-peer
   guards as `/decide`; only the dashboard or link channels, never push or HA). It re-applies
@@ -2928,19 +2932,26 @@ selected** applies the ticked entries; the rest are denied. **Deny all** and exp
 the approver, so they are live at once and show on the credential's Policies page, where each can be revoked; like
 every stored rule they never match the legacy shared key. A rule whose name the credential already has fails
 (`duplicate_name`), as does one past the 50-rule cap or on a backend that cannot store metadata; the others still
-apply. A session rule is checked again against the credential's allowed hosts at that moment. Read-only entries go
+apply. A session rule is checked again against the credential's allowed hosts at that moment. Each credential's
+write goes through the same spacing (`write_spacing_s`) and transient-error retry (5 s, 15 s, 45 s with jitter,
+`auto_rule_change_retry` per wait) as guidance entries, so a rate-limited vault (Vaultwarden answers a burst of
+writes with HTTP 429) delays the rules rather than failing them; the name and cap checks run again on every try,
+and no lock is held while waiting. Read-only entries go
 into `exec_readonly.json` (a corrupt file is moved aside as `exec_readonly.json.corrupt-<time>`, logged as
 `exec_readonly_load_failed` and named in a banner on the SSH keys' Policies pages; none of its entries apply, so
 nothing is rated low by mistake). Guidance goes through the guidance path (vault first,
 retried when the vault is busy). The agent's result lists entry labels only (`rule ha: ha states`,
-`exec.readonly: qm list`, `guidance ha`) under `applied`, `denied` and `failed`; `asb` prints one line per entry and
-exits 0 if at least one entry was applied, 4 denied, 5 expired.
+`exec.readonly: qm list`, `guidance ha`) under `applied`, `denied` and `failed`, and, when something failed,
+`reasons` (`{label: words}`: `rate limited`, `backend unavailable`, `conflict`, `a rule with that name exists`,
+`limit reached`, `invalid`, `the vault cannot store rules` or `other error`; never the vault's text). `asb` prints one
+line per entry, a failed one followed by its reason (`failed: rule ha: ha states (rate limited)`), and exits 0 if at
+least one entry was applied, 4 denied, 5 expired.
 
 **Audit.** `rules_proposed` (counts per kind and the entry labels), one `auto_rule_created` per rule (`channel:
 proposal`, `proposal`: the request id), `exec_readonly_added`, `guidance_changed` per guidance entry, and
 `rules_proposal_result` (labels per outcome, failure classes, the chosen expiry). Notes and guidance text are never
 logged. All of these are hidden from the agent's audit view; the history pop-over shows the counts and each entry's
-outcome. Removing a stored read-only entry logs `exec_readonly_removed`.
+outcome, a failed one with its reason (`failed: rate limited`). Removing a stored read-only entry logs `exec_readonly_removed`.
 
 **What stays in the configuration.** Everything a proposal can carry is per-credential policy or the read-only list,
 which the broker can store itself. The other settings stay in `BROKER_CONFIG` on purpose: `legacy_client_key`,

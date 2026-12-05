@@ -36,7 +36,15 @@ RETRY_JITTER = 0.25             # each delay is scaled by 1 +/- this fraction
 CLASSES = ("rate_limited", "backend_unavailable", "conflict", "invalid", "other")
 TRANSIENT = frozenset({"rate_limited", "backend_unavailable", "conflict"})
 CLASS_LABEL = {"rate_limited": "rate limited", "backend_unavailable": "backend unavailable",
-               "conflict": "conflict", "invalid": "invalid", "other": "other error"}
+               "conflict": "conflict", "invalid": "invalid", "other": "other error",
+               # policy proposals only
+               "duplicate_name": "a rule with that name exists", "cap": "limit reached",
+               "backend": "the vault cannot store rules"}
+
+
+def reasons(failed, classes):
+    """{label: words} for each failed entry: the class in plain words, never error text."""
+    return {n: CLASS_LABEL.get((classes or {}).get(n), "other error") for n in failed}
 INLINE_OPEN = 5                 # entries shown expanded; more are collapsed
 WARNING = ("This text tells the risk classifier how to rate requests made with these credentials. "
            "It can lower ratings. Review each one.")
@@ -83,7 +91,7 @@ def entry_status(name, res, classes):
     if name in res.get("applied", ()):
         return "applied"
     if name in res.get("failed", ()):
-        return "failed: " + CLASS_LABEL.get((classes or {}).get(name), "other error")
+        return "failed: " + reasons([name], classes)[name]
     return "denied (not ticked)"
 
 
