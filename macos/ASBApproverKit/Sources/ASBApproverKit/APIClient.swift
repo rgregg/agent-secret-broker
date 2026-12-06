@@ -178,6 +178,9 @@ public actor APIClient {
     }
 
     static func send(_ req: URLRequest, session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        // A stopped feed's loop may resume here after its session was invalidated; starting a task on
+        // an invalidated session raises an Objective-C exception, so a cancelled caller stops first.
+        try Task.checkCancellation()
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw APIError.invalidResponse }
         return (data, http)
