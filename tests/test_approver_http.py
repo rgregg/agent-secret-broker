@@ -233,6 +233,72 @@ class Routes(Base):
         self.assertEqual(len(self.events("approver_rate_limited")), 2)      # first drop per bucket
 
 
+class Link(Base):
+    """`/approver/link` on the approval site: tells the signed-in approver's app where the client API is."""
+    api_url = "https://secrets-api.example.com"
+    STATE = "s" * 43
+
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        if self.api_url:
+            cfg["approver_api"]["api_url"] = self.api_url
+
+    def link(self, query, user="alice"):
+        class NoFollow(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        r = urllib.request.Request(self.abase + "/approver/link" + query, headers={"X-authentik-username": user})
+        try:
+            resp = urllib.request.build_opener(NoFollow).open(r, timeout=10)
+            return resp.status, resp.headers, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read().decode()
+
+    def test_redirects_back_to_the_app_with_the_api_url(self):
+        code, hdrs, _ = self.link("?state=" + self.STATE)
+        self.assertEqual(code, 303)
+        self.assertEqual(hdrs.get("Location"), "asb-approver://link?state=" + self.STATE
+                         + "&api_url=https%3A%2F%2Fsecrets-api.example.com")
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertEqual([e["status"] for e in self.events("approver_link")], [303])
+
+    def test_only_for_the_approver(self):
+        code, hdrs, body = self.link("?state=" + self.STATE, user="mallory")
+        self.assertEqual(code, 403)
+        self.assertIsNone(hdrs.get("Location"))
+        self.assertNotIn("secrets-api", body)
+        self.assertEqual(self.events("approver_link"), [])
+
+    def test_bad_state_is_400(self):
+        for q in ("", "?state=", "?state=short", "?state=" + "a" * 129, "?state=bad%20chars" + "x" * 20,
+                  "?state=" + self.STATE + "&state=" + self.STATE):
+            code, hdrs, body = self.link(q)
+            self.assertEqual(code, 400, q)
+            self.assertIsNone(hdrs.get("Location"), q)
+            self.assertNotIn("secrets-api", body, q)
+
+
+class LinkWithoutApiUrl(Link):
+    api_url = None
+
+    def test_redirects_back_to_the_app_with_the_api_url(self):
+        code, hdrs, body = self.link("?state=" + self.STATE)
+        self.assertEqual(code, 404)
+        self.assertIsNone(hdrs.get("Location"))
+        self.assertIn("approver_api.api_url", body)
+
+
+class LinkWithoutApproverApi(Link):
+    configured = False
+    api_url = None
+
+    def test_redirects_back_to_the_app_with_the_api_url(self):
+        code, hdrs, body = self.link("?state=" + self.STATE)
+        self.assertEqual(code, 404)
+        self.assertIsNone(hdrs.get("Location"))
+        self.assertIn("no approver API", body)
+
+
 class Unavailable(Base):
     issuer_down = True
 

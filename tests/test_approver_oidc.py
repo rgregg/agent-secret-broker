@@ -138,6 +138,22 @@ class ParseConfigTests(unittest.TestCase):
             self.assertIn(field, str(cm.exception))
         with self.assertRaises(ValueError):
             oidc.parse_config([], "ryan")
+    def test_api_url(self):
+        base = {"issuer": ISSUER, "client_id": CLIENT}
+        self.assertIsNone(oidc.parse_config(base, "ryan")["api_url"])
+        for given, kept in (("https://secrets-api.example.com", "https://secrets-api.example.com"),
+                            ("https://secrets-api.example.com:8800/", "https://secrets-api.example.com:8800"),
+                            ("https://example.com/asb/", "https://example.com/asb"),
+                            ("http://127.0.0.1:8800", "http://127.0.0.1:8800"),
+                            ("http://localhost:8800", "http://localhost:8800"),
+                            ("http://[::1]:8800", "http://[::1]:8800")):
+            self.assertEqual(oidc.parse_config({**base, "api_url": given}, "ryan")["api_url"], kept, given)
+        for bad in ("http://secrets-api.example.com", "ftp://x.example", "https://", "secrets-api.example.com",
+                    "https://x.example/?a=1", "https://x.example/#f", "https://u:p@x.example",
+                    "https://x.example:99999", "https://x .example", "", 3):
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                oidc.parse_config({**base, "api_url": bad}, "ryan")
+            self.assertIn("approver_api.api_url", str(cm.exception))
 
 
 class ConfigRulesTests(unittest.TestCase):

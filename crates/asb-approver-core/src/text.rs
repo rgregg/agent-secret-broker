@@ -224,7 +224,7 @@ pub fn broker_url_problem_text(p: BrokerUrlProblem) -> &'static str {
             "Use https:// for the broker. Plain http:// is allowed only for this computer (127.0.0.1, ::1 or \
              localhost), because every call carries your sign-in token."
         }
-        BrokerUrlProblem::Invalid => "Enter the broker's client URL, for example https://broker.example:8800.",
+        BrokerUrlProblem::Invalid => "Enter the broker's address, for example https://broker.example.",
     }
 }
 
@@ -262,8 +262,8 @@ pub fn describe_config_error(e: &Error) -> String {
         Error::Http(401 | 403) => "This broker is too old for the app, or this is not its client URL. Update the \
                                    broker to a version with the approver API, then add approver_api to its config."
             .into(),
-        Error::InvalidResponse => "That address did not answer like the broker's client API. Use the client URL \
-                                   (the one agents use, port 8800), not the approval site behind your sign-in proxy."
+        Error::InvalidResponse => "That address did not answer like the broker's client API. Enter the approval \
+                                   site's address or the client URL (the one agents use)."
             .into(),
         e => describe(e),
     }
@@ -298,6 +298,11 @@ pub fn describe(e: &Error) -> String {
         }
         Error::OidcInvalidResponse => {
             "The identity provider's answer was not what this app expects.".into()
+        }
+        Error::LinkInvalid => {
+            "The approval site did not give a usable client API URL. Enter the client URL (the one \
+                               agents use) instead."
+                .into()
         }
     }
 }
@@ -425,7 +430,8 @@ mod tests {
     fn error_texts_never_echo_bodies() {
         assert!(describe(&Error::AuthorizationFailed("x".repeat(100))).len() < 120);
         assert!(describe_config_error(&Error::Http(401)).starts_with("This broker is too old"));
-        assert!(describe_config_error(&Error::InvalidResponse).contains("port 8800"));
+        assert!(describe_config_error(&Error::InvalidResponse).contains("approval site"));
+        assert!(describe(&Error::LinkInvalid).contains("client URL"));
         assert_eq!(
             describe_config_error(&Error::Network),
             "Can't reach the server."

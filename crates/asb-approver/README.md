@@ -36,10 +36,12 @@ needs nothing new.
 
 ## Use
 
-1. Open **ASB Approver**. Enter the broker's client URL, the one agents use (for example
-   `https://broker.example:8800`), and choose **Sign in**. Your web browser opens at the provider. After you sign in,
-   the browser hands `asb-approver://callback` back to the app (it may ask first). The window then lists pending
-   requests, or says "Nothing is waiting for you".
+1. Open **ASB Approver**. Enter the broker's address and choose **Sign in**. The address can be the approval site
+   you open in a browser (for example `https://broker.example.com`) or the client URL agents use (for example
+   `https://asb-api.example.com`). Your web browser opens at the provider. After you sign in, the browser hands
+   `asb-approver://callback` back to the app (it may ask first). The window then lists pending requests, or says
+   "Nothing is waiting for you". With the approval site's address, the browser first opens that site to look up
+   the client URL (see [Finding the client API](#finding-the-client-api)); the URL field then shows it.
 2. Optional: tick **Start at login**, in the window or in the tray menu. It writes
    `~/.config/autostart/io.github.rgregg.asb-approver.desktop`, which starts the app in the tray without its
    window.
@@ -53,6 +55,21 @@ Where things are kept:
 
 The broker URL must be `https://`, except for a broker on this computer (`http://127.0.0.1`, `http://[::1]` or
 `http://localhost`).
+
+### Finding the client API
+
+The app talks to the client API (the URL agents use), but the address people know is usually the approval site.
+**Sign in** tries the address you typed as the client API first (`GET /v1/approver/config`). If it answers like a
+web page instead (a redirect to a sign-in proxy, or HTML), the app opens `<address>/approver/link?state=<random>`
+in your browser. That page is on the approval site, behind the same sign-in proxy and identity check as every
+approval page, so only you get an answer. It sends the browser back to
+`asb-approver://link?state=<same>&api_url=<approver_api.api_url>`. The app accepts that only with the state it
+generated, and only an `https://` URL (or `http://` to this computer). The URL must then answer as the client API
+itself, and the app signs in there as usual. Nothing on the approval site is opened up for this.
+
+For it to work, the broker config needs `approver_api.api_url` (the client URL agents use; see the Mac app's
+[Configure the broker](../../macos/ASBApprover/README.md#configure-the-broker)). Without it the page says so, and
+you type the client URL instead.
 
 ### Tray icon
 
@@ -149,7 +166,9 @@ Run these on Ubuntu 24.04 or later, GNOME, Wayland, against a broker with `appro
 the app builds and its logic passes its tests.
 
 1. **Sign in.** First run shows the warning above and the URL field. Sign-in opens the browser, which hands back
-   to the app. The window then lists pending requests, and the tray icon appears.
+   to the app. The window then lists pending requests, and the tray icon appears. Sign out and sign in again with
+   the approval site's address: the browser opens the approval site, then the provider, and the URL field ends up
+   showing the client URL.
 2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A notification "Secret request
    [LOW]" / "<credential> from <client>" appears with Approve and Deny. Approve it: the agent gets its response
    and the row leaves the window.

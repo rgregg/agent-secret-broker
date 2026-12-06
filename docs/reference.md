@@ -1472,7 +1472,8 @@ every `/v1/approver/*` path answers 404 and nothing else changes. Config:
       "username_claim": "preferred_username",     // optional, default shown
       "required_group": "asb-approvers",          // optional: must be in the token's `groups`
       "scopes": ["openid", "profile", "offline_access"],   // optional, default shown
-      "actions": {"approve_max_risk": "medium"}   // optional: the app banners' action policy
+      "actions": {"approve_max_risk": "medium"},  // optional: the app banners' action policy
+      "api_url": "https://asb-api.example.com"    // optional: the client URL, for apps given the approval site
     }
 
 - `issuer` and `client_id` are required; `issuer` must be an `https://` URL. Unknown keys are
@@ -1485,6 +1486,10 @@ every `/v1/approver/*` path answers 404 and nothing else changes. Config:
   Also restrict the provider application to your own account (or set `required_group`), so other
   accounts cannot get a token for this client at all.
 - `scopes` are what the app asks the provider for (served by `/v1/approver/config`).
+- `api_url` is the URL the apps reach the client listener at (the `url` agents use). It lets you type the
+  approval site's address in an app: the app finds the client API through the approval site (see "Finding the
+  client API" below). It must be `https://` (or `http://` to a loopback host), with no query, fragment or user
+  info; a trailing `/` is dropped. Without it, `/approver/link` says it is missing and you type the client URL.
   `offline_access` lets the app refresh its token without signing you in again.
 - `actions` has the same shape as the `actions` object of a `notify` entry. For the app's banners
   it replaces `notify_actions` (like a per-entry `actions` object does for its transport), so it can
@@ -1571,6 +1576,27 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
 
+#### Finding the client API
+
+The apps need the client API, but people know the approval site's address. So an app first tries the typed
+address as the client API (`GET /v1/approver/config`). Any JSON answer is the client API (its errors are shown
+as such); a redirect or a non-JSON answer (a sign-in proxy's login page) means the approval site. The app then
+opens `GET <site>/approver/link?state=<state>` in the browser, on the **approval listener**:
+
+| Case | Answer |
+| --- | --- |
+| identity check fails (not a trusted proxy, or not `allowed_user`) | 403, as every approval page |
+| `state` missing, repeated, or not 16-128 of `A-Za-z0-9_-` | 400 page |
+| no `approver_api`, or no `approver_api.api_url` | 404 page saying which |
+| otherwise | 303 to `asb-approver://link?state=<state>&api_url=<api_url>` (`Cache-Control: no-store`) |
+
+Each answer logs `approver_link` with `status`, `peer` and `client_ip` (hidden from the agent audit API). The
+page needs no CSRF token: it changes nothing, and the client URL is not a secret. The app accepts the redirect
+only with the `state` it generated for this sign-in (an old tab, another program or a web page opening
+`asb-approver://link` cannot steer it), only an `https://` URL (or `http://` to the same computer), and only if
+that URL then answers `/v1/approver/config` as the client API itself. The sign-in proxy needs no change: the
+page is identity-checked like every other approval page.
+
 `pending`: `since` and `wait` are plain non-negative integers (400 otherwise). `wait` is capped at
 25 s. The call returns at once when `since` is not the broker's current version (a broker restart
 resets it, so an app that remembers an older, larger number does not hang) or when `wait` is 0 or
@@ -1643,6 +1669,7 @@ agent audit API:
   with that reason swallowed since the last line). At most one line per reason per 60 s; never the token.
 - `approver_rate_limited`: `peer`, `limit_per_min`.
 - `approver_api_discovery_failed`: startup discovery failed.
+- `approver_link`: the approval site's `/approver/link` page answered an app (`status`, `peer`, `client_ip`).
 - `notify_failed`: only the app received a request and the real transports failed.
 
 #### Example: Authentik
@@ -4509,7 +4536,7 @@ decision. Hidden on purpose:
   `approval_viewed`, `request_detail_viewed`, `approval_stale`, `approval_forbidden`,
   `csrf_refused`, `dashboard_viewed`, `history_viewed`, `push_subscribed`, `push_revoked`,
   `push_refused`, `push_test`, `ha_decide_dropped`, `approver_auth_refused`, `approver_rate_limited`,
-  `approver_api_discovery_failed`, `notify_failed`.
+  `approver_api_discovery_failed`, `approver_link`, `notify_failed`.
 - Server-identity policy: `ssh_hosts_changed`, `ssh_hosts_change_refused`, `ssh_hosts_change_failed`,
   `ssh_sign_refused` (a key's `ssh_hosts.allowed_hosts` is approval
   policy; the refusal itself is already returned to the client without the allowed list).

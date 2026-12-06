@@ -8923,6 +8923,13 @@ def approval_handler(broker):
             if self.path.split("?")[0].rstrip("/") == "/clients":
                 q = urllib.parse.parse_qs(u.query)
                 return self._clients_page(user, _CLIENT_NOTES.get((q.get("note") or [""])[0][:12], ""))
+            if u.path == approver_mod.LINK_PATH:
+                # the approver apps: "where is the client API?", answered only to the signed-in approver
+                status, location, message = approver_mod.link_answer(broker, u.query)
+                broker.log("approver_link", status=status, peer=self._ip, client_ip=self._fwd())
+                if location:
+                    return self._redirect(location)
+                return _page(self, status, f"<h1>ASB Approver</h1><p>{html.escape(message)}</p>")
             nonce = self._nonce()
             req = broker._by_nonce.get(nonce) if nonce else None
             broker.log("approval_viewed", user=self.headers.get(

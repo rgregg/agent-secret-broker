@@ -51,6 +51,7 @@ pub struct Ui {
     sign_in_button: gtk::Button,
     spinner: gtk::Spinner,
     waiting: gtk::Box,
+    wait_label: gtk::Label,
     // list page
     list_stack: gtk::Stack,
     rows: gtk::Box,
@@ -118,7 +119,7 @@ impl Ui {
         wl.set_hexpand(true);
         warning.append(&wl);
         let url_entry = gtk::Entry::builder()
-            .placeholder_text("https://broker.example:8800")
+            .placeholder_text("https://broker.example")
             .text(app.settings.borrow().broker_url_text.as_str())
             .input_purpose(gtk::InputPurpose::Url)
             .activates_default(true)
@@ -140,7 +141,9 @@ impl Ui {
         buttons.set_halign(gtk::Align::End);
         buttons.append(&spinner);
         buttons.append(&sign_in_button);
-        let url_label = caption("Broker client URL (the one agents use)");
+        let url_label = caption(
+            "Broker address: the approval site, or the client URL agents use. The app finds the client API itself.",
+        );
         let sign_in_page = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(10)
@@ -270,6 +273,7 @@ impl Ui {
             sign_in_button,
             spinner,
             waiting,
+            wait_label,
             list_stack,
             rows,
             autostart,
@@ -375,6 +379,19 @@ impl Ui {
             self.sign_in_button.set_sensitive(!busy);
             self.url_entry.set_sensitive(!busy);
             self.waiting.set_visible(app.waiting_for_browser.get());
+            self.wait_label.set_label(if app.linking.get() {
+                "Your browser opened the broker's approval site to find its client API. Sign in there if asked; \
+                 the browser then hands the address back to this app."
+            } else {
+                "Finish signing in in your web browser. The browser hands the answer back to this app."
+            });
+            if busy {
+                // The approval site may have handed back the client API URL: show where the app signs in.
+                let shown = app.settings.borrow().broker_url_text.clone();
+                if self.url_entry.text().as_str() != shown {
+                    self.url_entry.set_text(&shown);
+                }
+            }
         } else {
             self.stack.set_visible_child_name("list");
             let sorted = |set: &std::collections::HashSet<String>| {

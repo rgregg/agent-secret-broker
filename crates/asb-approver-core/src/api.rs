@@ -51,10 +51,15 @@ impl ApiClient {
             transport,
             &Request::new("GET", endpoint(base_url, "/v1/approver/config", &[])),
         )?;
+        Self::config_from(&resp)
+    }
+
+    /// The configuration from a `/v1/approver/config` answer, or the error its status means.
+    pub fn config_from(resp: &Response) -> Result<ApproverConfig, Error> {
         if !resp.ok() {
-            return Err(failure(&resp));
+            return Err(failure(resp));
         }
-        decode(&resp)
+        decode(resp)
     }
 
     /// `GET /v1/approver/pending?since=&wait=`. Answers at once when `since` is `None` or not the broker's

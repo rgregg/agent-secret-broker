@@ -29,6 +29,10 @@ pub enum Error {
     TokenRequestFailed(u16),
     /// A token response that is not what OAuth promises.
     OidcInvalidResponse,
+
+    // Finding the client API from the approval site (`link`).
+    /// The approval site's `asb-approver://link` answer carried no usable client API URL.
+    LinkInvalid,
 }
 
 impl Error {

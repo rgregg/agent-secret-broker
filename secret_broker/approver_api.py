@@ -377,6 +377,32 @@ _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
 _BAD = object()             # a body or query read that already answered / was invalid
 
 
+LINK_PATH = "/approver/link"            # on the approval site, behind the sign-in proxy
+LINK_URL = "asb-approver://link"         # where it sends the browser back to the app
+_LINK_STATE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+
+
+def link_answer(broker, query):
+    """`GET /approver/link?state=...` on the approval site -> (status, location or None, message or None).
+
+    The approver apps open this page when the address the user typed answers like the approval site rather than
+    the client API: it sits behind the same sign-in proxy and identity check as every page, so it tells only the
+    approver where the client API is. On success it sends the browser to
+    `asb-approver://link?state=<state>&api_url=<approver_api.api_url>`; the app accepts that only with the
+    `state` it generated itself. The URL is not a secret (agents use it), so the page needs no CSRF token."""
+    states = urllib.parse.parse_qs(query or "", keep_blank_values=True).get("state") or []
+    if len(states) != 1 or not _LINK_STATE.match(states[0]):
+        return 400, None, "This link does not come from the ASB Approver app. Start from Sign in in the app."
+    app = broker.approver
+    if app is None:
+        return 404, None, ("This broker has no approver API. Add approver_api to its config and restart it.")
+    api_url = app.cfg.get("api_url")
+    if not api_url:
+        return 404, None, ("This broker does not say where its client API is. Set approver_api.api_url in its config "
+                           "(the URL agents use) and restart it, or enter that URL in the app instead.")
+    return 303, LINK_URL + "?" + urllib.parse.urlencode({"state": states[0], "api_url": api_url}), None
+
+
 def _reply(h, code, obj, headers=None):
     raw = json.dumps(obj).encode()
     h.send_response(code)

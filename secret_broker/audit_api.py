@@ -167,7 +167,7 @@ HIDDEN = frozenset({
     "push_revoked", "push_refused",
     "push_test", "ha_decide_dropped", "telegram_decide_refused", "telegram_poll_error",
     # the approver app's API: its sign-in failures, limits and identity-provider state
-    "approver_auth_refused", "approver_rate_limited", "approver_api_discovery_failed",
+    "approver_auth_refused", "approver_rate_limited", "approver_api_discovery_failed", "approver_link",
     # a banner that reached no transport exists only when a human was asked
     "notify_failed",
     # server-identity policy (a key's allowed_hosts) is approval context

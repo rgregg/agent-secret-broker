@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// First run and "Sign in again": the broker's client URL, then the identity provider's sign-in
-/// in an `ASWebAuthenticationSession` (authorization code + PKCE).
+/// First run and "Sign in again": the broker's address (the approval site or the client URL; the
+/// app finds the client API from the approval site), then the identity provider's sign-in in an
+/// `ASWebAuthenticationSession` (authorization code + PKCE).
 struct SignInView: View {
     @Bindable var model: AppModel
 
@@ -26,10 +27,10 @@ struct SignInView: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Broker client URL")
+                Text("Broker address (the approval site, or the client URL agents use)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("https://broker.example:8800", text: $model.brokerURLText)
+                TextField("https://broker.example", text: $model.brokerURLText)
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
                     .onSubmit {

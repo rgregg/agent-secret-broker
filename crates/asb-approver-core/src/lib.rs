@@ -10,6 +10,7 @@ pub mod api;
 pub mod error;
 pub mod feed;
 pub mod http;
+pub mod link;
 pub mod models;
 pub mod oidc;
 pub mod pkce;
