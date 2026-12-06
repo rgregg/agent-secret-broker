@@ -120,11 +120,11 @@ impl ksni::Tray for Tray {
     }
 
     fn watcher_online(&self) {
-        self.send(Msg::TrayHost(true));
+        self.send(Msg::TrayHost(HostEvent::Online));
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.send(Msg::TrayHost(false));
+        self.send(Msg::TrayHost(HostEvent::Offline));
         true // keep the service: the host may come back (extension turned on, shell restarted)
     }
 }
@@ -140,9 +140,99 @@ impl Tray {
     }
 }
 
+/// Whether a tray host shows the icon, as far as the app can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayHost {
+    /// The tray service hasn't finished starting.
+    Starting,
+    /// The icon is registered with a StatusNotifierWatcher (on Ubuntu, the AppIndicators extension).
+    Shown,
+    /// No watcher to show it, or the tray service couldn't start.
+    Missing,
+}
+
+/// What happened to the tray, from `spawn` and ksni's callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEvent {
+    /// `spawn` returned a running service. ksni calls nothing when the first registration works (it calls
+    /// `watcher_online` only after a `watcher_offline`), so this is the only sign of a tray that was there at
+    /// start-up. A missing watcher is reported (`Offline`) before `spawn` returns.
+    Started,
+    /// `spawn` failed: no tray service at all.
+    Failed,
+    /// The watcher appeared (the extension was turned on, the shell restarted) and the icon was registered.
+    Online,
+    /// The watcher is gone, or wasn't there to register with.
+    Offline,
+}
+
+impl TrayHost {
+    pub fn next(self, event: HostEvent) -> Self {
+        match (self, event) {
+            (_, HostEvent::Online) => TrayHost::Shown,
+            (_, HostEvent::Offline | HostEvent::Failed) => TrayHost::Missing,
+            // An `Offline` (or `Online`) seen during start-up already decided it.
+            (TrayHost::Starting, HostEvent::Started) => TrayHost::Shown,
+            (s, HostEvent::Started) => s,
+        }
+    }
+
+    /// Whether the window should say there's no tray icon. Not while starting: that would flash.
+    pub fn missing(self) -> bool {
+        self == TrayHost::Missing
+    }
+}
+
 pub type Handle = ksni::blocking::Handle<Tray>;
 
-/// Starts the tray service. Without a tray host it waits for one (`watcher_online` reports it).
+/// Starts the tray service. Without a tray host it waits for one (`watcher_online` reports it). The caller
+/// reports the outcome as `HostEvent::Started` or `HostEvent::Failed`.
 pub fn spawn(tray: Tray) -> Option<Handle> {
     tray.assume_sni_available(true).spawn().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostEvent::*;
+    use super::TrayHost::{self, *};
+
+    fn run(events: &[super::HostEvent]) -> TrayHost {
+        events.iter().fold(Starting, |s, e| s.next(*e))
+    }
+
+    #[test]
+    fn no_warning_while_starting() {
+        assert!(!Starting.missing());
+    }
+
+    #[test]
+    fn a_first_registration_that_works_shows_the_icon() {
+        // Ubuntu with the AppIndicators extension on: ksni calls nothing, `spawn` returns Ok.
+        assert_eq!(run(&[Started]), Shown);
+        assert!(!run(&[Started]).missing());
+    }
+
+    #[test]
+    fn no_watcher_at_start_up_is_missing() {
+        // ksni reports `watcher_offline` before `spawn` returns, so `Started` arrives second.
+        assert_eq!(run(&[Offline, Started]), Missing);
+        assert!(run(&[Offline, Started]).missing());
+    }
+
+    #[test]
+    fn a_watcher_that_appears_later_shows_the_icon() {
+        assert_eq!(run(&[Offline, Started, Online]), Shown);
+        assert_eq!(run(&[Offline, Online, Started]), Shown);
+    }
+
+    #[test]
+    fn a_watcher_that_goes_away_is_missing() {
+        assert_eq!(run(&[Started, Offline]), Missing);
+        assert_eq!(run(&[Started, Offline, Online]), Shown);
+    }
+
+    #[test]
+    fn a_service_that_cannot_start_is_missing() {
+        assert_eq!(run(&[Failed]), Missing);
+    }
 }
