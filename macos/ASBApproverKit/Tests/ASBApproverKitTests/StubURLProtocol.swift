@@ -119,6 +119,15 @@ final class StubURLProtocol: URLProtocol {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
                 return
             }
+            // A redirect goes through the loading system like a real one, so the task's delegate
+            // decides whether it is followed. Refused, the 3xx is the answer.
+            if (300..<400).contains(r.status), let location = r.headers["Location"],
+               let target = URL(string: location, relativeTo: url)?.absoluteURL {
+                var next = request
+                next.url = target
+                client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: resp)
+                return
+            }
             if r.delay > 0 {
                 DispatchQueue.global().asyncAfter(deadline: .now() + r.delay) { [self] in
                     deliver(resp, r.body)

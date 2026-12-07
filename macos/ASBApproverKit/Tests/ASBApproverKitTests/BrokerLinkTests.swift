@@ -43,12 +43,49 @@ final class BrokerLinkTests: XCTestCase {
             .raw(200, html, headers: ["Content-Type": "text/html"]),
             .raw(403, html, headers: ["Content-Type": "text/html"]),
             .raw(404, Data()),
+            // bare JSON values that are not objects: a proxy's plain-text status, say
+            .raw(403, Data("403".utf8)),
+            .raw(404, Data("null".utf8)),
+            .raw(200, Data("true".utf8)),
         ]
         for answer in answers {
             let s = server { _ in answer }
             let got = try await BrokerLink.probe(baseURL: s.baseURL, session: s.session)
             XCTAssertEqual(got, .notAPI, "\(answer.status)")
         }
+    }
+
+    func testRedirectsAreNeverFollowed() async throws {
+        // The redirect target answers a perfectly good config: following it would take it for the API.
+        let body = try JSONSerialization.data(withJSONObject: config)
+        let s = server { rec in
+            rec.path == "/elsewhere/v1/approver/config" ? .raw(200, body)
+                : StubResponse(status: 302, headers: ["Location": "/elsewhere/v1/approver/config"])
+        }
+        let got = try await BrokerLink.probe(baseURL: s.baseURL, session: s.session)
+        XCTAssertEqual(got, .notAPI)
+        XCTAssertEqual(s.recorded(path: "/elsewhere/v1/approver/config").count, 0)
+        // fetchConfig (the looked-up URL, and every API call) does not follow one either.
+        do {
+            _ = try await APIClient.fetchConfig(baseURL: s.baseURL, session: s.session)
+            XCTFail("a redirect was taken for the config")
+        } catch {
+            XCTAssertEqual(error as? APIError, .invalidResponse)
+        }
+        XCTAssertEqual(s.recorded(path: "/elsewhere/v1/approver/config").count, 0)
+    }
+
+    func testTheNoRedirectDelegateRefusesEveryRedirect() {
+        let s = server { _ in .raw(200, Data()) }
+        let task = s.session.dataTask(with: s.url("/a"))
+        let resp = HTTPURLResponse(url: s.url("/a"), statusCode: 302, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Location": "https://elsewhere.test/"])!
+        let refused = Box(false)
+        NoRedirects.shared.urlSession(s.session, task: task, willPerformHTTPRedirection: resp,
+                                      newRequest: URLRequest(url: URL(string: "https://elsewhere.test/")!)) { next in
+            refused.update { $0 = (next == nil) }
+        }
+        XCTAssertTrue(refused.get)
     }
 
     func testJSONErrorsAreTheAPISpeaking() async {
@@ -87,6 +124,10 @@ final class BrokerLinkTests: XCTestCase {
         XCTAssertThrowsError(try BrokerLink.apiURL(from: twice, expectedState: "s1")) {
             XCTAssertEqual($0 as? LinkError, .stateMismatch)
         }
+        let valueless = URL(string: "asb-approver://link?state&state=s1&api_url=https%3A%2F%2Fa.example.test")!
+        XCTAssertThrowsError(try BrokerLink.apiURL(from: valueless, expectedState: "s1")) {
+            XCTAssertEqual($0 as? LinkError, .stateMismatch)
+        }
         let local = URL(string: "asb-approver://link?state=s1&api_url=http%3A%2F%2F127.0.0.1%3A8800")!
         XCTAssertEqual(try BrokerLink.apiURL(from: local, expectedState: "s1").absoluteString,
                        "http://127.0.0.1:8800")
@@ -99,7 +140,24 @@ final class BrokerLinkTests: XCTestCase {
                     "asb-approver://link?state=s1&api_url=http%3A%2F%2Fsecrets-api.example.test",
                     "asb-approver://link?state=s1&api_url=javascript%3Aalert(1)",
                     "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test&api_url=https%3A%2F%2Fb.example.test",
-                    "asb-approver://callback?state=s1&api_url=https%3A%2F%2Fa.example.test"] {
+                    "asb-approver://callback?state=s1&api_url=https%3A%2F%2Fa.example.test",
+                    // a valueless duplicate still counts
+                    "asb-approver://link?state=s1&api_url&api_url=https%3A%2F%2Fa.example.test",
+                    // user info, even empty, and what it can hide
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fbroker.example.test%40evil.example.test",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2F%40evil.example.test",
+                    "asb-approver://link?state=s1&api_url=http%3A%2F%2Fuser%3Apass%40127.0.0.1%3A8800",
+                    // a query or fragment, even empty
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%2F%3Fx%3D1",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%3F",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%23top",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%23",
+                    // a backslash, whitespace, non-ASCII, a scheme that is not spelled exactly
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%5Cb",
+                    "asb-approver://link?state=s1&api_url=%20https%3A%2F%2Fa.example.test",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%20",
+                    "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example.test%2F%E2%80%AE",
+                    "asb-approver://link?state=s1&api_url=HTTPS%3A%2F%2Fa.example.test"] {
             XCTAssertThrowsError(try BrokerLink.apiURL(from: URL(string: bad)!, expectedState: "s1"), bad) {
                 XCTAssertEqual($0 as? LinkError, .invalid, bad)
             }

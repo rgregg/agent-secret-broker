@@ -163,7 +163,8 @@ or HTML), the app opens `<address>/approver/link?state=<random>` in the sign-in 
 is on the approval site, behind the same sign-in proxy and identity check as every approval page,
 so only you get an answer. It sends the browser back to
 `asb-approver://link?state=<same>&api_url=<approver_api.api_url>`. The app accepts that only with
-the state it generated, and only an `https://` URL (or `http://` to this Mac). The URL must then
+the state it generated, and only an exact `https://` URL (or `http://` to this Mac) with no user
+info, query or fragment. The app never follows a redirect from the broker, as on Linux. The URL must then
 answer as the client API itself before the app signs in there.
 
 Nothing on the approval site is opened up for this: no unauthenticated path, and no change at the

@@ -54,7 +54,8 @@ Where things are kept:
 - without a working keyring, sign-in is refused, and the tokens are never written to a file.
 
 The broker URL must be `https://`, except for a broker on this computer (`http://127.0.0.1`, `http://[::1]` or
-`http://localhost`).
+`http://localhost`). A user name or password in it is refused; a query or fragment (an address pasted from the
+browser) is dropped. The app never follows a redirect from the broker (the Mac app doesn't either).
 
 ### Finding the client API
 

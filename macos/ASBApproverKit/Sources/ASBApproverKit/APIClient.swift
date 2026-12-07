@@ -162,6 +162,7 @@ public actor APIClient {
         }
         comps.path = basePath + path
         comps.queryItems = query.isEmpty ? nil : query
+        comps.fragment = nil
         var req = URLRequest(url: comps.url ?? baseURL)
         req.httpMethod = method
         req.timeoutInterval = timeout
@@ -181,7 +182,9 @@ public actor APIClient {
         // A stopped feed's loop may resume here after its session was invalidated; starting a task on
         // an invalidated session raises an Objective-C exception, so a cancelled caller stops first.
         try Task.checkCancellation()
-        let (data, resp) = try await session.data(for: req)
+        // Redirects are never followed, as on Linux (`UreqTransport`): the caller sees the 3xx. A
+        // redirect would send the request (and its token) somewhere the user never typed.
+        let (data, resp) = try await session.data(for: req, delegate: NoRedirects.shared)
         guard let http = resp as? HTTPURLResponse else { throw APIError.invalidResponse }
         return (data, http)
     }
@@ -204,7 +207,19 @@ public actor APIClient {
         switch resp.statusCode {
         case 429: return .rateLimited(retryAfter: retryAfter(resp) ?? 60)
         case 503: return .unavailable(retryAfter: retryAfter(resp) ?? 30)
+        // A redirect: a sign-in proxy's login page, not the client API (as Linux maps it).
+        case 300..<400: return .invalidResponse
         default: return .http(status: resp.statusCode)
         }
+    }
+}
+
+/// Refuses every HTTP redirect, so the 3xx itself is the answer (`APIClient.send`).
+final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let shared = NoRedirects()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

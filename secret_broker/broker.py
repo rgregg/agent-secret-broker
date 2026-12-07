@@ -8929,7 +8929,7 @@ def approval_handler(broker):
                 broker.log("approver_link", status=status, peer=self._ip, client_ip=self._fwd())
                 if location:
                     return self._redirect(location)
-                return _page(self, status, f"<h1>ASB Approver</h1><p>{html.escape(message)}</p>")
+                return _page(self, status, f"<h1>ASB Approver</h1><p>{html.escape(message)}</p>", user=user)
             nonce = self._nonce()
             req = broker._by_nonce.get(nonce) if nonce else None
             broker.log("approval_viewed", user=self.headers.get(

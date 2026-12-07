@@ -379,7 +379,7 @@ _BAD = object()             # a body or query read that already answered / was i
 
 LINK_PATH = "/approver/link"            # on the approval site, behind the sign-in proxy
 LINK_URL = "asb-approver://link"         # where it sends the browser back to the app
-_LINK_STATE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_LINK_STATE = re.compile(r"[A-Za-z0-9_-]{16,128}")      # fullmatch: `$` would also accept a trailing newline
 
 
 def link_answer(broker, query):
@@ -391,7 +391,7 @@ def link_answer(broker, query):
     `asb-approver://link?state=<state>&api_url=<approver_api.api_url>`; the app accepts that only with the
     `state` it generated itself. The URL is not a secret (agents use it), so the page needs no CSRF token."""
     states = urllib.parse.parse_qs(query or "", keep_blank_values=True).get("state") or []
-    if len(states) != 1 or not _LINK_STATE.match(states[0]):
+    if len(states) != 1 or not _LINK_STATE.fullmatch(states[0]):
         return 400, None, "This link does not come from the ASB Approver app. Start from Sign in in the app."
     app = broker.approver
     if app is None:

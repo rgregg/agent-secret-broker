@@ -138,6 +138,9 @@ final class AppModel {
         case .failure(.invalid):
             signInError = "Enter the broker's address, for example https://broker.example."
             return
+        case .failure(.userInfo):
+            signInError = "Leave the user name and password out of the broker's address."
+            return
         }
         isSigningIn = true
         defer { isSigningIn = false }
@@ -479,10 +482,14 @@ final class AppModel {
         case invalid
         /// `http://` to a host that is not this Mac: the bearer token would cross the network in clear.
         case insecureHTTP
+        /// A user name or password in the address (`https://user@host`): it hides the real host.
+        case userInfo
     }
 
     /// `https://` is assumed when no scheme is typed. `http://` is accepted only for a loopback
-    /// host (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token.
+    /// host (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token. User
+    /// info is refused; a query or fragment (an address pasted from the browser) is dropped. The same
+    /// rules as the Linux app's `parse_broker_url`.
     static func parseBrokerURL(_ text: String) -> Result<URL, BrokerURLProblem> {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return .failure(.invalid) }
@@ -496,7 +503,20 @@ final class AppModel {
         if scheme == "http" && !isLoopbackHost(host) {
             return .failure(.insecureHTTP)
         }
-        return .success(url)
+        // `@` anywhere in the authority, even with empty user info (`https://@host`).
+        let afterScheme = s.components(separatedBy: "://").dropFirst().joined(separator: "://")
+        let authority = afterScheme.split(omittingEmptySubsequences: false,
+                                          whereSeparator: { "/?#\\".contains($0) }).first ?? ""
+        if authority.contains("@") || url.user != nil || url.password != nil {
+            return .failure(.userInfo)
+        }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return .failure(.invalid)
+        }
+        comps.query = nil
+        comps.fragment = nil
+        guard let clean = comps.url else { return .failure(.invalid) }
+        return .success(clean)
     }
 
     /// `URL.host` gives an IPv6 literal without brackets on current macOS; both forms are accepted.

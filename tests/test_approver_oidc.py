@@ -150,7 +150,11 @@ class ParseConfigTests(unittest.TestCase):
             self.assertEqual(oidc.parse_config({**base, "api_url": given}, "ryan")["api_url"], kept, given)
         for bad in ("http://secrets-api.example.com", "ftp://x.example", "https://", "secrets-api.example.com",
                     "https://x.example/?a=1", "https://x.example/#f", "https://u:p@x.example",
-                    "https://x.example:99999", "https://x .example", "", 3):
+                    "https://x.example:99999", "https://x .example", "", 3,
+                    # empty user info, query or fragment; a backslash; non-ASCII; a scheme in capitals
+                    "https://@x.example", "https://:@x.example", "https://x.example?", "https://x.example/#",
+                    "https://x.example\\foo", "https://x.example/\\@evil.example", "https://x.example/\u202e",
+                    "HTTPS://x.example", " https://x.example"):
             with self.assertRaises(ValueError, msg=repr(bad)) as cm:
                 oidc.parse_config({**base, "api_url": bad}, "ryan")
             self.assertIn("approver_api.api_url", str(cm.exception))

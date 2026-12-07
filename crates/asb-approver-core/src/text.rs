@@ -187,10 +187,14 @@ pub enum BrokerUrlProblem {
     Invalid,
     /// `http://` to a host that is not this computer: the bearer token would cross the network in clear.
     InsecureHttp,
+    /// A user name or password in the address (`https://user@host`): it hides the real host and would be sent.
+    UserInfo,
 }
 
 /// `https://` is assumed when no scheme is typed. `http://` is accepted only for a loopback host
-/// (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token.
+/// (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token. User info is refused; a query
+/// or fragment (an address pasted from the browser, `https://broker.example/?view=all`) is dropped, so the paths the
+/// app appends always land on the broker.
 pub fn parse_broker_url(text: &str) -> Result<String, BrokerUrlProblem> {
     let mut s = text.trim().to_string();
     if s.is_empty() {
@@ -210,6 +214,18 @@ pub fn parse_broker_url(text: &str) -> Result<String, BrokerUrlProblem> {
         "http" => return Err(BrokerUrlProblem::InsecureHttp),
         _ => return Err(BrokerUrlProblem::Invalid),
     }
+    // `@` anywhere in the authority, even with empty user info (`https://@host`), which the parser drops silently.
+    let after_scheme = s.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') || !u.username().is_empty() || u.password().is_some() {
+        return Err(BrokerUrlProblem::UserInfo);
+    }
+    let mut u = u;
+    u.set_query(None);
+    u.set_fragment(None);
     Ok(u.as_str().to_string())
 }
 
@@ -225,6 +241,7 @@ pub fn broker_url_problem_text(p: BrokerUrlProblem) -> &'static str {
              localhost), because every call carries your sign-in token."
         }
         BrokerUrlProblem::Invalid => "Enter the broker's address, for example https://broker.example.",
+        BrokerUrlProblem::UserInfo => "Leave the user name and password out of the broker's address.",
     }
 }
 
@@ -408,6 +425,46 @@ mod tests {
         assert_eq!(parse_broker_url(""), Err(BrokerUrlProblem::Invalid));
         assert_eq!(parse_broker_url("ftp://x"), Err(BrokerUrlProblem::Invalid));
         assert_eq!(parse_broker_url("https://"), Err(BrokerUrlProblem::Invalid));
+    }
+
+    #[test]
+    fn broker_urls_refuse_user_info_and_drop_query_and_fragment() {
+        for bad in [
+            "https://user:pass@broker.example",
+            "https://broker.example@evil.example",
+            "https://@evil.example",
+            "https://:@evil.example",
+            "http://user@127.0.0.1:8800",
+            "broker.example@evil.example",
+        ] {
+            assert_eq!(
+                parse_broker_url(bad),
+                Err(BrokerUrlProblem::UserInfo),
+                "{bad}"
+            );
+        }
+        // `@` after the authority is a path character, not user info.
+        assert_eq!(
+            parse_broker_url("https://b.example/a@b"),
+            Ok("https://b.example/a@b".into())
+        );
+        for pasted in [
+            "https://broker.example/?view=all",
+            "https://broker.example/#top",
+            "https://broker.example/?",
+            "https://broker.example/#",
+            "https://broker.example?view=all#top",
+        ] {
+            assert_eq!(
+                parse_broker_url(pasted),
+                Ok("https://broker.example/".into()),
+                "{pasted}"
+            );
+        }
+        // Normalised output parses to itself (launch re-checks the saved URL this way).
+        let once = parse_broker_url("https://b.example/base/?q=1").unwrap();
+        assert_eq!(parse_broker_url(&once), Ok(once.clone()));
+        assert_eq!(once, "https://b.example/base/");
     }
 
     #[test]

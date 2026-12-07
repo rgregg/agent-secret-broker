@@ -31,17 +31,19 @@ public enum BrokerLink {
     public static let scheme = "asb-approver"
     public static let host = "link"
 
-    /// `GET <base>/v1/approver/config`, classified. Any JSON answer is the client API speaking (an
-    /// error status throws the same error `fetchConfig` does); a redirect or a body that is not
-    /// JSON is `.notAPI`. URLSession follows redirects, so a sign-in proxy usually shows up as its
-    /// HTML login page.
+    /// `GET <base>/v1/approver/config`, classified. A JSON object is the client API speaking (an
+    /// error status throws the same error `fetchConfig` does); a redirect, or a body that is not a
+    /// JSON object, is `.notAPI`. Redirects are never followed (`APIClient.send`), as on Linux: a
+    /// sign-in proxy shows up as its 302, and nothing at the redirect target is ever asked.
     public static func probe(baseURL: URL, session: URLSession = .shared) async throws -> ConfigProbe {
         let req = APIClient.makeRequest(baseURL: baseURL, method: "GET", path: "/v1/approver/config")
         let (data, resp) = try await APIClient.send(req, session: session)
         if (300..<400).contains(resp.statusCode) {
             return .notAPI
         }
-        guard (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
+        // The client listener answers JSON objects only; a bare `403` or `null` from something in
+        // between is not it.
+        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
             return .notAPI
         }
         guard (200..<300).contains(resp.statusCode) else { throw APIClient.failure(resp) }
@@ -59,8 +61,9 @@ public enum BrokerLink {
         url.scheme?.lowercased() == scheme && url.host == host
     }
 
-    /// The client API URL from the approval site's redirect, after checking `state`. The URL must
-    /// be https, or http only to this computer, like a typed one.
+    /// The client API URL from the approval site's redirect, after checking `state`. The URL must be
+    /// exactly a client API address (`isExactAPIURL`), the same rule as the broker's
+    /// `approver_api.api_url` check and the Linux app's.
     public static func apiURL(from callback: URL, expectedState: String) throws -> URL {
         guard isLink(callback),
               let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems else {
@@ -68,19 +71,31 @@ public enum BrokerLink {
         }
         // The state first: a link that is not the answer to our request must not be able to end or
         // steer the sign-in.
-        let states = items.filter { $0.name == "state" }.compactMap(\.value)
-        guard states.count == 1, states[0] == expectedState else { throw LinkError.stateMismatch }
-        let urls = items.filter { $0.name == "api_url" }.compactMap(\.value)
-        guard urls.count == 1, let url = URL(string: urls[0]), isUsableBrokerURL(url) else {
+        // Each name is counted before its value is read, so a valueless duplicate (`?state&state=x`)
+        // still counts as a second one.
+        let states = items.filter { $0.name == "state" }
+        guard states.count == 1, states[0].value == expectedState else { throw LinkError.stateMismatch }
+        let urls = items.filter { $0.name == "api_url" }
+        guard urls.count == 1, let raw = urls[0].value, isExactAPIURL(raw), let url = URL(string: raw),
+              isUsableBrokerURL(url) else {
             throw LinkError.invalid
         }
         return url
     }
 
+    /// An explicit `https://` or `http://`, printable ASCII only, and no `@`, `?`, `#` or backslash:
+    /// no user info, query or fragment, not even empty ones. Nothing is trimmed or completed, unlike
+    /// a typed address.
+    public static func isExactAPIURL(_ raw: String) -> Bool {
+        let banned: Set<UInt8> = [0x40, 0x3F, 0x23, 0x5C]     // @ ? # backslash
+        guard raw.hasPrefix("https://") || raw.hasPrefix("http://") else { return false }
+        return raw.utf8.allSatisfy { b in b >= 0x21 && b <= 0x7E && !banned.contains(b) }
+    }
+
     /// https://, or http:// only to a loopback host (every call carries the approver's token).
     public static func isUsableBrokerURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty,
-              url.user == nil, url.password == nil else { return false }
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return false }
         if scheme == "https" {
             return true
         }

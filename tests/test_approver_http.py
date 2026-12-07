@@ -270,12 +270,16 @@ class Link(Base):
         self.assertEqual(self.events("approver_link"), [])
 
     def test_bad_state_is_400(self):
-        for q in ("", "?state=", "?state=short", "?state=" + "a" * 129, "?state=bad%20chars" + "x" * 20,
-                  "?state=" + self.STATE + "&state=" + self.STATE):
+        bad = ("", "?state=", "?state=short", "?state=" + "a" * 129, "?state=bad%20chars" + "x" * 20,
+               "?state=" + self.STATE + "&state=" + self.STATE,
+               "?state=" + self.STATE + "%0a", "?state=" + self.STATE + "%0d%0a")     # `$` would take these
+        for q in bad:
             code, hdrs, body = self.link(q)
             self.assertEqual(code, 400, q)
             self.assertIsNone(hdrs.get("Location"), q)
             self.assertNotIn("secrets-api", body, q)
+            self.assertIn("alice", body, q)        # the page header names the signed-in user
+        self.assertEqual([e["status"] for e in self.events("approver_link")], [400] * len(bad))
 
 
 class LinkWithoutApiUrl(Link):
@@ -286,6 +290,7 @@ class LinkWithoutApiUrl(Link):
         self.assertEqual(code, 404)
         self.assertIsNone(hdrs.get("Location"))
         self.assertIn("approver_api.api_url", body)
+        self.assertEqual([e["status"] for e in self.events("approver_link")], [404])
 
 
 class LinkWithoutApproverApi(Link):
@@ -297,6 +302,7 @@ class LinkWithoutApproverApi(Link):
         self.assertEqual(code, 404)
         self.assertIsNone(hdrs.get("Location"))
         self.assertIn("no approver API", body)
+        self.assertEqual([e["status"] for e in self.events("approver_link")], [404])
 
 
 class Unavailable(Base):

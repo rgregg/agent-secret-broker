@@ -39,7 +39,11 @@ pub fn probe(base_url: &str, transport: &dyn Transport) -> Result<Probe, Error> 
     if (300..400).contains(&resp.status) {
         return Ok(Probe::NotApi);
     }
-    if serde_json::from_slice::<serde_json::Value>(&resp.body).is_err() {
+    // The client listener answers JSON objects only; a bare `403` or `null` from something in between is not it.
+    if !matches!(
+        serde_json::from_slice::<serde_json::Value>(&resp.body),
+        Ok(serde_json::Value::Object(_))
+    ) {
         return Ok(Probe::NotApi);
     }
     ApiClient::config_from(&resp).map(Probe::Api)
@@ -57,8 +61,10 @@ pub fn is_link(uri: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The client API URL from the approval site's redirect, after checking `state`. The URL must pass the same rule
-/// as a typed one (`text::parse_broker_url`: https, or http only to this computer).
+/// The client API URL from the approval site's redirect, after checking `state`. The URL must be exactly a client
+/// API address, the same rule as the broker's `approver_api.api_url` check and the Mac app's: an explicit
+/// `https://` (or `http://` to this computer), printable ASCII only, and no `@`, `?`, `#` or backslash, so no user
+/// info, query or fragment, not even empty ones. Nothing is trimmed or completed, unlike a typed address.
 pub fn api_url(uri: &str, expected_state: &str) -> Result<String, Error> {
     let u = url::Url::parse(uri).map_err(|_| Error::LinkInvalid)?;
     if u.scheme() != CALLBACK_SCHEME || u.host_str() != Some(LINK_HOST) {
@@ -77,10 +83,17 @@ pub fn api_url(uri: &str, expected_state: &str) -> Result<String, Error> {
         _ => return Err(Error::StateMismatch),
     }
     match values("api_url").as_slice() {
-        [a] if !a.contains("://") => Err(Error::LinkInvalid),
-        [a] => crate::text::parse_broker_url(a).map_err(|_| Error::LinkInvalid),
+        [a] if is_exact_api_url(a) => {
+            crate::text::parse_broker_url(a).map_err(|_| Error::LinkInvalid)
+        }
         _ => Err(Error::LinkInvalid),
     }
+}
+
+fn is_exact_api_url(a: &str) -> bool {
+    (a.starts_with("https://") || a.starts_with("http://"))
+        && a.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'@' | b'?' | b'#' | b'\\'))
 }
 
 #[cfg(test)]
@@ -128,6 +141,11 @@ mod tests {
             html(403),
             html(404),
             json(404, ""),
+            // bare JSON values that are not objects: a proxy's plain-text status, say
+            json(403, "403"),
+            json(404, "null"),
+            json(200, "true"),
+            json(502, "\"bad gateway\""),
         ] {
             let t = FakeTransport::new(move |_| answer.clone());
             assert_eq!(
@@ -181,6 +199,13 @@ mod tests {
         );
         assert_eq!(
             api_url(
+                "asb-approver://link?state&state=s1&api_url=https%3A%2F%2Fa.example",
+                "s1"
+            ),
+            Err(Error::StateMismatch)
+        );
+        assert_eq!(
+            api_url(
                 "asb-approver://link?state=s1&api_url=http%3A%2F%2F127.0.0.1%3A8800",
                 "s1"
             ),
@@ -198,6 +223,23 @@ mod tests {
             "asb-approver://link?state=s1&api_url=javascript%3Aalert(1)",
             "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example&api_url=https%3A%2F%2Fb.example",
             "asb-approver://callback?state=s1&api_url=https%3A%2F%2Fa.example",
+            // a valueless duplicate still counts
+            "asb-approver://link?state=s1&api_url&api_url=https%3A%2F%2Fa.example",
+            // user info, even empty, and what it can hide
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fbroker.example%40evil.example",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2F%40evil.example",
+            "asb-approver://link?state=s1&api_url=http%3A%2F%2Fuser%3Apass%40127.0.0.1%3A8800",
+            // a query or fragment, even empty
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%2F%3Fx%3D1",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%3F",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%23top",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%23",
+            // a backslash, whitespace, non-ASCII, a scheme that is not spelled exactly
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%5Cb",
+            "asb-approver://link?state=s1&api_url=%20https%3A%2F%2Fa.example",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%20",
+            "asb-approver://link?state=s1&api_url=https%3A%2F%2Fa.example%2F%E2%80%AE",
+            "asb-approver://link?state=s1&api_url=HTTPS%3A%2F%2Fa.example",
         ] {
             assert_eq!(api_url(bad, "s1"), Err(Error::LinkInvalid), "{bad}");
         }

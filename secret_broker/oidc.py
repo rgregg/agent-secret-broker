@@ -55,16 +55,22 @@ def _url_ok(url):
 
 def api_url_ok(url):
     """The client API URL handed to the approver apps (`approver_api.api_url`): what the apps accept themselves,
-    https:// always, http:// only to a loopback host. A path prefix is allowed; no query, fragment or user info."""
+    https:// always, http:// only to a loopback host. A path prefix is allowed; no query, fragment or user info.
+
+    The same rule as the apps' `link` check: printable ASCII only, and no `@`, `?`, `#` or backslash anywhere, so
+    an empty user info (`https://@host`), an empty query or fragment (`https://host?`) or a backslash (which
+    `urlsplit` and WHATWG parsers read differently) cannot slip through."""
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        return False
+    if any(not 0x21 <= ord(c) <= 0x7e or c in "@?#\\" for c in url):
+        return False
     try:
         u = urllib.parse.urlsplit(url)
         host = u.hostname
         u.port     # raises on a bad port
     except ValueError:
         return False
-    if not host or u.query or u.fragment or u.username or u.password:
-        return False
-    if any(c.isspace() or ord(c) < 0x21 or ord(c) == 0x7f for c in url):
+    if not host:
         return False
     if u.scheme == "https":
         return True

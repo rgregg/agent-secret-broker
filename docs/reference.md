@@ -1486,11 +1486,12 @@ every `/v1/approver/*` path answers 404 and nothing else changes. Config:
   Also restrict the provider application to your own account (or set `required_group`), so other
   accounts cannot get a token for this client at all.
 - `scopes` are what the app asks the provider for (served by `/v1/approver/config`).
+  `offline_access` lets the app refresh its token without signing you in again.
 - `api_url` is the URL the apps reach the client listener at (the `url` agents use). It lets you type the
   approval site's address in an app: the app finds the client API through the approval site (see "Finding the
   client API" below). It must be `https://` (or `http://` to a loopback host), with no query, fragment or user
-  info; a trailing `/` is dropped. Without it, `/approver/link` says it is missing and you type the client URL.
-  `offline_access` lets the app refresh its token without signing you in again.
+  info (none of `@ ? #` or `\`, printable ASCII only); a trailing `/` is dropped. Without it, `/approver/link`
+  says it is missing and you type the client URL.
 - `actions` has the same shape as the `actions` object of a `notify` entry. For the app's banners
   it replaces `notify_actions` (like a per-entry `actions` object does for its transport), so it can
   offer fewer or more banner buttons than other transports; it changes nothing else. The popover's

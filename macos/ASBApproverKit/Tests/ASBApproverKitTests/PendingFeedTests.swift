@@ -10,12 +10,8 @@ final class PendingFeedTests: XCTestCase {
         for f in feeds {
             await f.stop()
         }
+        // `stop()` returns once each loop has ended, so no request starts on a session closed below.
         collectors.forEach { $0.cancel() }
-        // Let stopped loops that were suspended mid-request see their cancellation before the
-        // sessions are invalidated (a task created on an invalidated session aborts the run).
-        if !feeds.isEmpty {
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
         servers.forEach { $0.close() }
         feeds = []
         collectors = []

@@ -346,7 +346,8 @@ impl App {
         let saved = self.settings.borrow().saved.clone();
         // settings.json is re-checked like typed input: an https (or loopback) broker and https endpoints.
         let saved = saved.filter(|s| {
-            text::parse_broker_url(&s.broker_url).is_ok()
+            // Exactly what parse_broker_url would produce: no user info, query or fragment slipped in by hand.
+            text::parse_broker_url(&s.broker_url).as_deref() == Ok(s.broker_url.as_str())
                 && oidc::is_https(&s.endpoints.authorization_endpoint)
                 && oidc::is_https(&s.endpoints.token_endpoint)
         });
@@ -504,12 +505,8 @@ impl App {
         };
         self.waiting_for_browser.set(false);
         self.linking.set(false);
-        {
-            // From now on the field shows (and the next sign-in starts from) the client API itself.
-            let mut s = self.settings.borrow_mut();
-            s.broker_url_text = api_url.trim_end_matches('/').to_string();
-            s.store();
-        }
+        // The field and settings.json keep the typed address until this URL has answered as the client API
+        // (`sign_in_prepared`) and the sign-in has finished (`SignInDone` stores the settings).
         self.present();
         let (tx, transport, attempt) = (self.tx.clone(), self.transport.clone(), p.attempt);
         spawn_worker(move || {
@@ -545,6 +542,10 @@ impl App {
                 return;
             }
         };
+        // The URL answered as the client API: from now on the field shows it (a looked-up one included), and the
+        // next sign-in starts there. It is written to settings.json only when the sign-in succeeds.
+        self.settings.borrow_mut().broker_url_text =
+            saved.broker_url.trim_end_matches('/').to_string();
         let pkce = Pkce::generate();
         let state = random_url_safe(32);
         let url = oidc::authorize_url(&saved.config, &saved.endpoints, &state, &pkce);

@@ -65,11 +65,14 @@ public actor PendingFeed {
         }
     }
 
-    /// Stops polling. `updates` stays open; `start()` resumes.
-    public func stop() {
+    /// Stops polling and returns once the loop has ended, so no request of it starts after this
+    /// (its session may be invalidated next). `updates` stays open; `start()` resumes.
+    public func stop() async {
         generation += 1
-        loop?.cancel()
+        let previous = loop
         loop = nil
+        previous?.cancel()
+        await previous?.value
     }
 
     public var isRunning: Bool { loop != nil }
