@@ -4,7 +4,7 @@
 
 use crate::desktop::{self, SavedBroker};
 use crate::secret::SecretStore;
-use crate::tray::{self, TrayAction};
+use crate::tray::{self, HostEvent, TrayAction, TrayHost};
 use crate::window::Ui;
 use adw::prelude::*;
 use asb_approver_core::api::ApiClient;
@@ -56,7 +56,7 @@ pub enum Msg {
         result: Result<String, Error>,
     },
     Tray(TrayAction),
-    TrayHost(bool),
+    TrayHost(HostEvent),
 }
 
 /// The signed-in session's moving parts.
@@ -102,7 +102,7 @@ pub struct Inner {
     /// Banners this run posted and has not withdrawn.
     shown: RefCell<HashSet<String>>,
     tray: RefCell<Option<tray::Handle>>,
-    pub tray_host: Cell<bool>,
+    pub tray_host: Cell<TrayHost>,
     pub autostart_error: RefCell<Option<String>>,
     pub update: RefCell<UpdateState>,
     pub notifications: desktop::NotificationSettings,
@@ -187,7 +187,7 @@ impl App {
             ui: RefCell::new(None),
             shown: RefCell::new(HashSet::new()),
             tray: RefCell::new(None),
-            tray_host: Cell::new(false),
+            tray_host: Cell::new(TrayHost::Starting),
             autostart_error: RefCell::new(None),
             update: RefCell::new(UpdateState::default()),
             notifications: desktop::NotificationSettings::new(),
@@ -235,13 +235,20 @@ impl App {
         }
 
         *self.ui.borrow_mut() = Some(Ui::build(self));
-        *self.tray.borrow_mut() = tray::spawn(tray::Tray {
+        let handle = tray::spawn(tray::Tray {
             tx: self.tx.clone(),
             pending: 0,
             signed_in: false,
             autostart: desktop::autostart_enabled(),
             update: None,
         });
+        // Through the channel, after any `Offline` ksni sent while starting.
+        let _ = self.tx.try_send(Msg::TrayHost(if handle.is_some() {
+            HostEvent::Started
+        } else {
+            HostEvent::Failed
+        }));
+        *self.tray.borrow_mut() = handle;
 
         let a = self.clone();
         glib::timeout_add_seconds_local(
@@ -617,8 +624,8 @@ impl App {
                 }
                 TrayAction::Quit => self.quit(),
             },
-            Msg::TrayHost(online) => {
-                self.tray_host.set(online);
+            Msg::TrayHost(event) => {
+                self.tray_host.set(self.tray_host.get().next(event));
                 self.refresh();
             }
         }

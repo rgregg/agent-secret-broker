@@ -336,7 +336,7 @@ impl Ui {
         if let Some(e) = app.autostart_error.borrow().as_ref() {
             notices.push(("dialog-warning-symbolic", e.clone()));
         }
-        if !app.tray_host.get() {
+        if app.tray_host.get().missing() {
             notices.push((
                 "dialog-information-symbolic",
                 "No tray icon: turn on the Ubuntu AppIndicators extension to get one. Closing this window keeps the app \
