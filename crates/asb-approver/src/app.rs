@@ -10,6 +10,7 @@ use adw::prelude::*;
 use asb_approver_core::api::ApiClient;
 use asb_approver_core::feed::{FeedEvent, PendingFeed};
 use asb_approver_core::http::{Transport, UreqTransport};
+use asb_approver_core::link::{self, Probe};
 use asb_approver_core::oidc::{self, OidcClient};
 use asb_approver_core::pkce::{random_url_safe, Pkce};
 use asb_approver_core::presence::{BeatSender, Gate, IDLE_LIMIT};
@@ -47,6 +48,11 @@ pub enum Msg {
         attempt: u64,
         result: Result<SavedBroker, String>,
     },
+    /// The typed address is not the client API: ask the approval site there where it is.
+    LinkNeeded {
+        attempt: u64,
+        site: String,
+    },
     SignInDone {
         attempt: u64,
         result: Result<(SavedBroker, Arc<OidcClient>), String>,
@@ -65,6 +71,12 @@ struct Live {
     feed: PendingFeed,
     beats: Option<BeatSender>,
     gate: Gate,
+}
+
+/// Waiting for the approval site to hand the client API URL back (`asb-approver://link?...`).
+struct PendingLink {
+    attempt: u64,
+    state: String,
 }
 
 struct PendingSignIn {
@@ -95,8 +107,11 @@ pub struct Inner {
     pub settings: RefCell<desktop::Settings>,
     pub signing_in: Cell<bool>,
     pub waiting_for_browser: Cell<bool>,
+    /// The browser is on the approval site's link page, not the identity provider.
+    pub linking: Cell<bool>,
     pub sign_in_error: RefCell<Option<String>>,
     pending: RefCell<Option<PendingSignIn>>,
+    pending_link: RefCell<Option<PendingLink>>,
     attempt: Cell<u64>,
     ui: RefCell<Option<Ui>>,
     /// Banners this run posted and has not withdrawn.
@@ -132,6 +147,20 @@ fn spawn_worker(f: impl FnOnce() + Send + 'static) {
         .expect("spawn a worker thread");
 }
 
+/// The identity provider's endpoints for a client API that answered `config`.
+fn prepare(
+    broker_url: String,
+    config: asb_approver_core::ApproverConfig,
+    transport: &dyn Transport,
+) -> Result<SavedBroker, String> {
+    let endpoints = oidc::discover(&config.issuer, transport).map_err(|e| text::describe(&e))?;
+    Ok(SavedBroker {
+        broker_url,
+        config,
+        endpoints,
+    })
+}
+
 /// Hooks the app up: called once, before `run`.
 pub fn setup(application: &adw::Application, start_hidden: bool) {
     let cell: Rc<RefCell<Option<App>>> = Rc::new(RefCell::new(None));
@@ -158,6 +187,8 @@ pub fn setup(application: &adw::Application, start_hidden: bool) {
                 let uri = f.uri();
                 if oidc::is_callback(&uri) {
                     app.callback(&uri);
+                } else if link::is_link(&uri) {
+                    app.link(&uri);
                 }
             }
         }
@@ -181,8 +212,10 @@ impl App {
             settings: RefCell::new(desktop::Settings::load()),
             signing_in: Cell::new(false),
             waiting_for_browser: Cell::new(false),
+            linking: Cell::new(false),
             sign_in_error: RefCell::new(None),
             pending: RefCell::new(None),
+            pending_link: RefCell::new(None),
             attempt: Cell::new(0),
             ui: RefCell::new(None),
             shown: RefCell::new(HashSet::new()),
@@ -320,7 +353,8 @@ impl App {
         let saved = self.settings.borrow().saved.clone();
         // settings.json is re-checked like typed input: an https (or loopback) broker and https endpoints.
         let saved = saved.filter(|s| {
-            text::parse_broker_url(&s.broker_url).is_ok()
+            // Exactly what parse_broker_url would produce: no user info, query or fragment slipped in by hand.
+            text::parse_broker_url(&s.broker_url).as_deref() == Ok(s.broker_url.as_str())
                 && oidc::is_https(&s.endpoints.authorization_endpoint)
                 && oidc::is_https(&s.endpoints.token_endpoint)
         });
@@ -409,18 +443,84 @@ impl App {
         self.attempt.set(attempt);
         let (tx, store, transport) = (self.tx.clone(), self.store.clone(), self.transport.clone());
         spawn_worker(move || {
-            let result = (|| {
-                store.check()?;
-                let config = ApiClient::fetch_config(&url, transport.as_ref())
-                    .map_err(|e| text::describe_config_error(&e))?;
-                let endpoints = oidc::discover(&config.issuer, transport.as_ref())
-                    .map_err(|e| text::describe(&e))?;
-                Ok(SavedBroker {
-                    broker_url: url,
-                    config,
-                    endpoints,
-                })
-            })();
+            // The typed address is tried as the client API first; anything that answers like the approval site
+            // instead (a sign-in proxy's redirect, an HTML page) is asked where the client API is.
+            let probed = store.check().and_then(|_| {
+                link::probe(&url, transport.as_ref()).map_err(|e| text::describe_config_error(&e))
+            });
+            let msg = match probed {
+                Ok(Probe::NotApi) => Msg::LinkNeeded { attempt, site: url },
+                Ok(Probe::Api(config)) => Msg::SignInPrepared {
+                    attempt,
+                    result: prepare(url, config, transport.as_ref()),
+                },
+                Err(e) => Msg::SignInPrepared {
+                    attempt,
+                    result: Err(e),
+                },
+            };
+            let _ = tx.send_blocking(msg);
+        });
+        self.refresh();
+    }
+
+    /// Opens the approval site's link page; the browser comes back with `asb-approver://link?...`.
+    fn link_needed(&self, attempt: u64, site: String) {
+        if attempt != self.attempt.get() || !self.signing_in.get() {
+            return;
+        }
+        let state = random_url_safe(32);
+        let url = link::link_url(&site, &state);
+        *self.pending_link.borrow_mut() = Some(PendingLink { attempt, state });
+        self.waiting_for_browser.set(true);
+        self.linking.set(true);
+        let a = self.clone();
+        gtk::UriLauncher::new(&url).launch(
+            self.window().as_ref(),
+            gio::Cancellable::NONE,
+            move |r| {
+                if r.is_err() && a.attempt.get() == attempt {
+                    *a.sign_in_error.borrow_mut() = Some(
+                        "Couldn't open your web browser to find the broker's client API.".into(),
+                    );
+                    a.cancel_sign_in();
+                }
+            },
+        );
+        self.refresh();
+    }
+
+    /// The approval site handed back `asb-approver://link?state=...&api_url=...`.
+    fn link(&self, uri: &str) {
+        let state = match self.pending_link.borrow().as_ref() {
+            Some(p) => p.state.clone(),
+            None => return, // not a lookup this app run started
+        };
+        let api_url = match link::api_url(uri, &state) {
+            Ok(u) => u,
+            // Not the answer to our request (an old browser tab, another program, a web page): wait on.
+            Err(Error::StateMismatch) => return,
+            Err(e) => {
+                *self.sign_in_error.borrow_mut() = Some(text::describe(&e));
+                self.cancel_sign_in();
+                self.present();
+                return;
+            }
+        };
+        let Some(p) = self.pending_link.borrow_mut().take() else {
+            return;
+        };
+        self.waiting_for_browser.set(false);
+        self.linking.set(false);
+        // The field and settings.json keep the typed address until this URL has answered as the client API
+        // (`sign_in_prepared`) and the sign-in has finished (`SignInDone` stores the settings).
+        self.present();
+        let (tx, transport, attempt) = (self.tx.clone(), self.transport.clone(), p.attempt);
+        spawn_worker(move || {
+            // The URL must answer as the client API itself: no second lookup.
+            let result = ApiClient::fetch_config(&api_url, transport.as_ref())
+                .map_err(|e| text::describe_config_error(&e))
+                .and_then(|config| prepare(api_url, config, transport.as_ref()));
             let _ = tx.send_blocking(Msg::SignInPrepared { attempt, result });
         });
         self.refresh();
@@ -428,6 +528,8 @@ impl App {
 
     pub fn cancel_sign_in(&self) {
         *self.pending.borrow_mut() = None;
+        *self.pending_link.borrow_mut() = None;
+        self.linking.set(false);
         self.attempt.set(self.attempt.get() + 1);
         self.signing_in.set(false);
         self.waiting_for_browser.set(false);
@@ -447,6 +549,10 @@ impl App {
                 return;
             }
         };
+        // The URL answered as the client API: from now on the field shows it (a looked-up one included), and the
+        // next sign-in starts there. It is written to settings.json only when the sign-in succeeds.
+        self.settings.borrow_mut().broker_url_text =
+            saved.broker_url.trim_end_matches('/').to_string();
         let pkce = Pkce::generate();
         let state = random_url_safe(32);
         let url = oidc::authorize_url(&saved.config, &saved.endpoints, &state, &pkce);
@@ -592,6 +698,7 @@ impl App {
                 }
             }
             Msg::SignInPrepared { attempt, result } => self.sign_in_prepared(attempt, result),
+            Msg::LinkNeeded { attempt, site } => self.link_needed(attempt, site),
             Msg::SignInDone { attempt, result } => {
                 if attempt != self.attempt.get() {
                     return;

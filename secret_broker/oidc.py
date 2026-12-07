@@ -15,6 +15,7 @@ import math
 import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from cryptography.exceptions import InvalidSignature
@@ -35,7 +36,7 @@ CLAIM_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 ALGS = ("RS256", "ES256")
 DEFAULT_SCOPES = ["openid", "profile", "offline_access"]
-_KEYS = ("issuer", "client_id", "audience", "username_claim", "required_group", "scopes", "actions")
+_KEYS = ("issuer", "client_id", "audience", "username_claim", "required_group", "scopes", "actions", "api_url")
 
 
 def _url_ok(url):
@@ -50,6 +51,30 @@ def _url_ok(url):
             host = host.rsplit(":", 1)[0] if ":" in host else host
         return host in _LOOPBACK_HOSTS
     return False
+
+
+def api_url_ok(url):
+    """The client API URL handed to the approver apps (`approver_api.api_url`): what the apps accept themselves,
+    https:// always, http:// only to a loopback host. A path prefix is allowed; no query, fragment or user info.
+
+    The same rule as the apps' `link` check: printable ASCII only, and no `@`, `?`, `#` or backslash anywhere, so
+    an empty user info (`https://@host`), an empty query or fragment (`https://host?`) or a backslash (which
+    `urlsplit` and WHATWG parsers read differently) cannot slip through."""
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        return False
+    if any(not 0x21 <= ord(c) <= 0x7e or c in "@?#\\" for c in url):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname
+        u.port     # raises on a bad port
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if u.scheme == "https":
+        return True
+    return u.scheme == "http" and host.lower() in ("127.0.0.1", "localhost", "::1")
 
 
 def parse_config(raw, allowed_user, field="approver_api"):
@@ -85,6 +110,10 @@ def parse_config(raw, allowed_user, field="approver_api"):
             or not all(isinstance(s, str) and s and " " not in s for s in scopes)):
         raise ValueError(f"{field}.scopes must be a list of scope names")
     actions = raw.get("actions")
+    api_url = text("api_url")
+    if api_url is not None and not api_url_ok(api_url):
+        raise ValueError(f"{field}.api_url must be the client API's https:// URL (http:// only to loopback), "
+                         "with no query or fragment")
     return {
         "issuer": issuer,
         "client_id": client_id,
@@ -94,6 +123,7 @@ def parse_config(raw, allowed_user, field="approver_api"):
         "scopes": list(scopes),
         "actions": None if actions is None else notify.parse_action_policy(actions, f"{field}.actions"),
         "allowed_user": allowed_user,
+        "api_url": None if api_url is None else api_url.rstrip("/"),
     }
 
 

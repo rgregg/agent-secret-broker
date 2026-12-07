@@ -127,7 +127,7 @@ final class AppModel {
 
     private func signIn() async {
         signInError = nil
-        let url: URL
+        var url: URL
         switch Self.parseBrokerURL(brokerURLText) {
         case .success(let parsed):
             url = parsed
@@ -136,15 +136,37 @@ final class AppModel {
                 + "(127.0.0.1, ::1 or localhost), because every call carries your sign-in token."
             return
         case .failure(.invalid):
-            signInError = "Enter the broker's client URL, for example https://broker.example:8800."
+            signInError = "Enter the broker's address, for example https://broker.example."
+            return
+        case .failure(.userInfo):
+            signInError = "Leave the user name and password out of the broker's address."
             return
         }
         isSigningIn = true
         defer { isSigningIn = false }
         let config: ApproverConfig
         do {
-            config = try await APIClient.fetchConfig(baseURL: url)
+            // The typed address is tried as the client API first; anything that answers like the
+            // approval site instead (a sign-in proxy's login page) is asked where the client API is.
+            switch try await BrokerLink.probe(baseURL: url) {
+            case .api(let c):
+                config = c
+            case .notAPI:
+                // The link page sits behind the approval site's sign-in, so only the approver learns
+                // the client API URL; the answer counts only with the state sent here.
+                let linkState = PKCE.randomURLSafe()
+                let answer = try await webAuth.authenticate(url: BrokerLink.linkURL(site: url, state: linkState),
+                                                            callbackScheme: Self.callbackScheme)
+                let apiURL = try BrokerLink.apiURL(from: answer, expectedState: linkState)
+                // It must answer as the client API itself: no second lookup.
+                config = try await APIClient.fetchConfig(baseURL: apiURL)
+                url = apiURL
+                brokerURLText = apiURL.absoluteString
+            }
         } catch {
+            if let e = error as? ASWebAuthenticationSessionError, e.code == .canceledLogin {
+                return
+            }
             signInError = Self.describeConfigError(error)
             return
         }
@@ -460,10 +482,14 @@ final class AppModel {
         case invalid
         /// `http://` to a host that is not this Mac: the bearer token would cross the network in clear.
         case insecureHTTP
+        /// A user name or password in the address (`https://user@host`): it hides the real host.
+        case userInfo
     }
 
     /// `https://` is assumed when no scheme is typed. `http://` is accepted only for a loopback
-    /// host (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token.
+    /// host (`127.0.0.1`, `::1`, `localhost`), since every call carries the approver's token. User
+    /// info is refused; a query or fragment (an address pasted from the browser) is dropped. The same
+    /// rules as the Linux app's `parse_broker_url`.
     static func parseBrokerURL(_ text: String) -> Result<URL, BrokerURLProblem> {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return .failure(.invalid) }
@@ -477,7 +503,20 @@ final class AppModel {
         if scheme == "http" && !isLoopbackHost(host) {
             return .failure(.insecureHTTP)
         }
-        return .success(url)
+        // `@` anywhere in the authority, even with empty user info (`https://@host`).
+        let afterScheme = s.components(separatedBy: "://").dropFirst().joined(separator: "://")
+        let authority = afterScheme.split(omittingEmptySubsequences: false,
+                                          whereSeparator: { "/?#\\".contains($0) }).first ?? ""
+        if authority.contains("@") || url.user != nil || url.password != nil {
+            return .failure(.userInfo)
+        }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return .failure(.invalid)
+        }
+        comps.query = nil
+        comps.fragment = nil
+        guard let clean = comps.url else { return .failure(.invalid) }
+        return .success(clean)
     }
 
     /// `URL.host` gives an IPv6 literal without brackets on current macOS; both forms are accepted.
@@ -510,8 +549,8 @@ final class AppModel {
                 return "This broker is too old for the app, or this is not its client URL. Update the "
                     + "broker to a version with the approver API, then add approver_api to its config."
             case .invalidResponse:
-                return "That address did not answer like the broker's client API. Use the client URL "
-                    + "(the one agents use, port 8800), not the approval site behind your sign-in proxy."
+                return "That address did not answer like the broker's client API. Enter the approval "
+                    + "site's address or the client URL (the one agents use)."
             default:
                 break
             }
@@ -549,6 +588,15 @@ final class AppModel {
                 return "The identity provider's token endpoint answered HTTP \(status)."
             case .invalidResponse:
                 return "The identity provider's answer was not what this app expects."
+            }
+        }
+        if let e = error as? LinkError {
+            switch e {
+            case .stateMismatch:
+                return "The approval site's answer did not match this sign-in. Try again."
+            case .invalid:
+                return "The approval site did not give a usable client API URL. Enter the client URL "
+                    + "(the one agents use) instead."
             }
         }
         if error is URLError {

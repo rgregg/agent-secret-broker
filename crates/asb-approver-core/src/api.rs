@@ -51,10 +51,15 @@ impl ApiClient {
             transport,
             &Request::new("GET", endpoint(base_url, "/v1/approver/config", &[])),
         )?;
+        Self::config_from(&resp)
+    }
+
+    /// The configuration from a `/v1/approver/config` answer, or the error its status means.
+    pub fn config_from(resp: &Response) -> Result<ApproverConfig, Error> {
         if !resp.ok() {
-            return Err(failure(&resp));
+            return Err(failure(resp));
         }
-        decode(&resp)
+        decode(resp)
     }
 
     /// `GET /v1/approver/pending?since=&wait=`. Answers at once when `since` is `None` or not the broker's
@@ -179,6 +184,8 @@ pub fn is_valid_device(s: &str) -> bool {
 
 /// `base` (trailing slashes dropped) + `path` + an escaped query.
 pub fn endpoint(base: &str, path: &str, query: &[(&str, String)]) -> String {
+    // A base with a query or fragment would swallow the path (`https://b/?x` + `/v1/...`): drop them.
+    let base = base.split(['?', '#']).next().unwrap_or(base);
     let mut s = base.trim_end_matches('/').to_string();
     s.push_str(path);
     for (i, (k, v)) in query.iter().enumerate() {
@@ -392,6 +399,29 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(t.requests()[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"active": true, "device": "pc"}));
+    }
+
+    #[test]
+    fn endpoint_ignores_a_query_or_fragment_on_the_base() {
+        for base in [
+            "https://b.example/?view=all",
+            "https://b.example/#top",
+            "https://b.example?",
+        ] {
+            assert_eq!(
+                endpoint(base, "/v1/approver/config", &[]),
+                "https://b.example/v1/approver/config",
+                "{base}"
+            );
+        }
+        assert_eq!(
+            endpoint(
+                "https://b.example/asb/",
+                "/approver/link",
+                &[("state", "s".into())]
+            ),
+            "https://b.example/asb/approver/link?state=s"
+        );
     }
 
     #[test]

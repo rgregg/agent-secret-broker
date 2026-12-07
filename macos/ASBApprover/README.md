@@ -44,19 +44,26 @@ unless it carries its icons: `CFBundleIconFile`/`CFBundleIconName`, `AppIcon.icn
        "allowed_user": "you",
        "approver_api": {
          "issuer": "https://idp.example.com/application/o/asb-approver/",
-         "client_id": "<client id>"
+         "client_id": "<client id>",
+         "api_url": "https://asb-api.example.com"
        }
 
-   `docs/reference.md` lists the optional keys (`audience`, `username_claim`, `required_group`,
-   `scopes`, `actions`).
+   `api_url` is the client URL agents use (in `~/.config/secret-broker/client.json` on an agent
+   machine). With it you can type the approval site's address in the app, which then finds the
+   client URL by itself (see [Finding the client API](#finding-the-client-api)). Without it, type
+   the client URL. `docs/reference.md` lists the other optional keys (`audience`,
+   `username_claim`, `required_group`, `scopes`, `actions`).
 3. Check it answers: `curl https://<broker client URL>/v1/approver/config` returns the issuer and
    client id.
 
 ## Use
 
-1. Open the app; a lock appears in the menu bar. Click it, enter the broker's client URL (the one
-   agents use, e.g. `https://broker.example:8800`) and choose **Sign in**. Sign in at your provider
-   in the window that opens.
+1. Open the app; a lock appears in the menu bar. Click it, enter the broker's address and choose
+   **Sign in**. The address can be the approval site you open in a browser (for example
+   `https://broker.example.com`) or the client URL agents use (for example
+   `https://asb-api.example.com`). Sign in at your provider in the window that opens. With the
+   approval site's address, the window first opens that site to look up the client URL (sign in
+   there if your proxy asks), then the provider; the URL field then shows the client URL.
 2. Allow notifications when macOS asks.
 3. Optional: tick **Start at login** (in the popover, or right-click the menu bar icon; that menu also has
    **Check for Updates…** and **Quit**).
@@ -147,6 +154,22 @@ A `v*` tag's build fails unless the app is Developer ID signed and notarized, ca
 the zip was signed with `SPARKLE_ED_PRIVATE_KEY`; the release then gets `appcast.xml` next to the zip.
 A fork that publishes its own builds sets its own `ASB_SPARKLE_PUBLIC_KEY` and `ASB_UPDATE_FEED_URL`.
 
+### Finding the client API
+
+The app talks to the client API (the URL agents use), but the address people know is usually the
+approval site. **Sign in** tries the address you typed as the client API first
+(`GET /v1/approver/config`). If it answers like a web page instead (a redirect to a sign-in proxy
+or HTML), the app opens `<address>/approver/link?state=<random>` in the sign-in window. That page
+is on the approval site, behind the same sign-in proxy and identity check as every approval page,
+so only you get an answer. It sends the browser back to
+`asb-approver://link?state=<same>&api_url=<approver_api.api_url>`. The app accepts that only with
+the state it generated, and only an exact `https://` URL (or `http://` to this Mac) with no user
+info, query or fragment. The app never follows a redirect from the broker, as on Linux. The URL must then
+answer as the client API itself before the app signs in there.
+
+Nothing on the approval site is opened up for this: no unauthenticated path, and no change at the
+sign-in proxy. If the broker has no `api_url`, the page says so; type the client URL instead.
+
 ## Manual verification
 
 Run these on a Mac against a broker with `approver_api` configured (the home-lab broker for the
@@ -155,6 +178,8 @@ author). CI only proves the app builds.
 1. **Sign in.** First run shows the warning text above verbatim and the URL field; sign-in opens
    the provider in a browser window and returns to the app; the popover then lists pending requests
    (or "Nothing is waiting for you").
+   Sign out and sign in again with the approval site's address: the window shows the approval site
+   first, then the provider, and the URL field ends up showing the client URL.
 2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner "Secret
    request [LOW]" / "<credential> from <client>" appears with Approve and Deny. Choose Approve on
    the banner: the agent gets its response and the row leaves the popover.

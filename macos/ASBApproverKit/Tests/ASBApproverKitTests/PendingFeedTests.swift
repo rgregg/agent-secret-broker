@@ -10,6 +10,7 @@ final class PendingFeedTests: XCTestCase {
         for f in feeds {
             await f.stop()
         }
+        // `stop()` returns once each loop has ended, so no request starts on a session closed below.
         collectors.forEach { $0.cancel() }
         servers.forEach { $0.close() }
         feeds = []

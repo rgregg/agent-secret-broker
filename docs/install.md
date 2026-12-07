@@ -109,6 +109,11 @@ Release builds are signed with Developer ID and notarized, so they open normally
 the broker needs an `approver_api` block and your identity provider needs a client for the app. Both are in
 [macos/ASBApprover/README.md](../macos/ASBApprover/README.md#configure-the-broker).
 
+To sign in, type the broker's address: the approval site you open in a browser, or the client URL agents use (the
+`url` in `~/.config/secret-broker/client.json`). With the approval site's address, the app looks up the client URL
+there, after you sign in to that site in the browser. That needs `approver_api.api_url` set to the client URL in
+the broker config; without it, type the client URL.
+
 **Updates install themselves.** Once a day the app reads the newest release's `appcast.xml`, downloads the new
 zip and installs it. It only installs a zip signed with the project's update key and built by the same
 Developer ID team. You never reinstall by hand.
@@ -146,7 +151,8 @@ Without the repository, download `asb-approver_<version>_<arch>.deb` and its `.s
 `sha256sum -c`, and `sudo apt install ./asb-approver_<version>_<arch>.deb`; you then upgrade by hand.
 
 The tray icon needs the Ubuntu AppIndicators extension, which stock Ubuntu turns on. The broker and identity
-provider setup is the same as for the Mac app; the app's guide is
+provider setup is the same as for the Mac app, and so is signing in: type the approval site's address (with
+`approver_api.api_url` set) or the client URL. The app's guide is
 [crates/asb-approver/README.md](../crates/asb-approver/README.md).
 
 ## Which versions go together
