@@ -248,8 +248,10 @@ class CliPlanDownload(tdr.BigMixin, tdr.plan_base.PBase):
         self.assertFalse(os.path.exists(out))
         self.assertEqual(leftovers(self.tmp), [])
         rid = self.events("http_download_ticket")[-1]["id"]
-        self.assertEqual([e["outcome"] for e in self.events("http_download_finished") if e["id"] == rid],
-                         ["refused"])
+        # the relay audits the outcome in its `finally`, after the refusal reached the client: asb may exit first
+        finished = lambda: [e["outcome"] for e in self.events("http_download_finished") if e["id"] == rid]  # noqa: E731
+        _fast.wait_until(finished, what="http_download_finished")
+        self.assertEqual(finished(), ["refused"])
 
     def test_plan_request_no_longer_matching_at_pickup_exits_8(self):
         pid = self.approve(self.manifest(rules=[self.read_rule(port=self.bport, path_prefix="/b", max_uses=2)]))
