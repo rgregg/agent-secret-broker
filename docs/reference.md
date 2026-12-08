@@ -18,6 +18,10 @@ How the broker works, in detail. For installing and configuring it see
 
 - **`http` (enforced).** The broker makes the call itself, only to the secret's
   `allowed_hosts`, never follows redirects, and masks the secret in the response.
+  A call with several credentials (`asb http a,b ...`) goes only to a host that
+  **every** one of them allows; the refusal names the credential(s) that do not
+  (`host H is not allowed for b (a call with several credentials needs every one
+  of them to allow the host; ...)`).
   `{{VAR}}` placeholders are substituted inside the broker in the URL, headers
   and body. The value never leaves the broker. A response over the 1,000,000-byte
   in-memory cap, or one that must arrive byte for byte, is streamed with `-o FILE`;
@@ -1771,6 +1775,13 @@ creating a new one does not unless `store.create` is `prompt` (below):
   the credential's hosts are still what they were when the agent asked. For a
   Login item the vault item's websites follow: removed hosts' URLs go, `https://HOST`
   is added for each new host, and URLs for other hosts are left alone.
+  The broker applies the change to what the vault holds at that moment and
+  reports it done only after reading the vault again and finding the new hosts
+  there; the client prints `updated: NAME may now be used against ...` only when
+  that answer shows every added host and none of the removed ones (otherwise it
+  exits 3). `asb audit` shows the change as `hosts_added` / `hosts_removed` on
+  the `requested` and `stored` events (their `field` is the variable's field,
+  for example `notes`: no value is written).
 - **Item types:** `--field password` creates a Login item and `--field notes`
   (the default) a Secure Note; any other name is a hidden custom field. In
   the item's metadata a var may omit `field` (or say `"auto"`): reads and updates then

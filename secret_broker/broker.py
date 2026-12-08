@@ -1230,6 +1230,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         meta = {**sc["_meta"], "approval": value,
                 "approval_changed": {"by": user, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
         self.backend.set_meta(sc["_item"], meta)
+        self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
 
     def set_approval(self, name, value, user, peer=None, client_ip=None, request_id=None):
@@ -1264,6 +1265,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             meta.pop("guidance", None)
         self.backend.set_meta(sc["_item"], meta)
+        self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
 
     def _guidance_attempt(self, name, text, user, peer, client_ip, audit_extra, catch=None):
@@ -1449,6 +1451,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             meta.pop("ssh_hosts", None)
         self.backend.set_meta(sc["_item"], meta)
+        self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
 
     def set_ssh_hosts(self, name, known_text, allowed_text, allow_forwarded, user, confirm_weaken=False,
@@ -3596,19 +3599,19 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         httpcheck.check_headers_template(spec["headers"], u, (self._proxy_secret_header,))
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError("bad url")
-        allowed = None
-        for n in names:
-            hosts = destguard.host_parts(self.cfg["secrets"][n].get("allowed_hosts") or [])
-            allowed = hosts if allowed is None else allowed & hosts
-        if u.hostname not in (allowed or set()):
-            raise PermissionError(f"host {httpcheck.clip(u.hostname, 100)} is not allowed for {','.join(names)}")
+        # every credential in the call must allow the host (a combined call sends all of them there); the
+        # refusal names the ones that do not, so the agent knows which credential's hosts to ask about
+        blocked = [n for n in names
+                   if u.hostname not in destguard.host_parts(self.cfg["secrets"][n].get("allowed_hosts") or [])]
+        if blocked or not names:
+            raise PermissionError(_host_refusal(u.hostname, blocked or names, len(names)))
         port = u.port or (443 if u.scheme == "https" else 80)
         entries = self._dest_entries(names)
         if not self.dest_guard.port_ok(entries, u.hostname, port):
             raise PermissionError("that port is not allowed for this host (a host:port entry in allowed_hosts "
                                   "allows only that port, and an IP address needs an explicit host:port entry)")
         if self.dest_guard.host_refused(u.hostname):
-            raise PermissionError(f"host {httpcheck.clip(u.hostname, 100)} is not allowed for {','.join(names)}")   # same as any other
+            raise PermissionError(_host_refusal(u.hostname, names, len(names)))   # same as any other
         if spec.get("body_b64") is not None:
             try:
                 base64.b64decode(spec["body_b64"], validate=True)
@@ -4856,6 +4859,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             meta.pop("standing", None)
         self.backend.set_meta(sc["_item"], meta)
+        self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
         if entries:
             sc["standing"] = [dict(e) for e in entries]
@@ -5193,7 +5197,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return {"stored": out}
 
     def _store_hosts(self, req):
-        """Apply an approved host change: the credential's metadata and, for a Login, its websites."""
+        """Apply an approved host change: the credential's metadata and, for a Login, its websites.
+
+        The change is made against what the VAULT holds now (not only the cached catalog), and it counts as done
+        only once a fresh read of the vault shows the new hosts: the agent is told "updated" only when the
+        credential really may now be used against them. The write also moves `_cfg_gen`, so a catalog refresh
+        that read the vault before this write cannot swap the old hosts back into memory afterwards."""
         sp = req.spec
         name, by = req.names[0], req.approver or "unknown"
         t0 = time.time()
@@ -5201,7 +5210,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             sc = self.cfg["secrets"].get(name)
             if sc is None or sorted(sc.get("allowed_hosts") or []) != sp["hosts_before"]:
                 raise BackendError("the credential's hosts changed since this was requested; ask again")
-            meta = {**sc["_meta"], "name": name, "allowed_hosts": sp["hosts_after"],
+            stored = self._vault_meta(sc["_item"])
+            base = stored if stored is not None else sc["_meta"]       # None: adopted, no broker metadata yet
+            if _host_list(base.get("allowed_hosts")) != sp["hosts_before"]:
+                raise BackendError("the credential's hosts changed since this was requested; ask again")
+            meta = {**base, "name": name, "allowed_hosts": sp["hosts_after"],
                     "hosts_changed": {"by": by, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
             _, entry = self._entry(sc["_item"], meta)        # refuse a result the catalog would not accept
             if self._backend_can("edit_item"):
@@ -5209,6 +5222,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                        remove_hosts=sp["remove_hosts"])
             else:
                 self.backend.set_meta(sc["_item"], meta)
+            self._cfg_gen += 1      # a refresh that read the vault before this write must not swap the old hosts in
+            after = self._vault_meta(sc["_item"])
+            if after is None or _host_list(after.get("allowed_hosts")) != sp["hosts_after"]:
+                self.log("hosts_change_not_kept", secret=name)
+                raise BackendError("the vault did not keep the host change")
             entry["approval_changed"] = sc.get("approval_changed")
             for k in ("approval_changed", "standing"):
                 if sc.get(k) is None:
@@ -5219,7 +5237,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.audit("stored", req, duration_ms=int((time.time() - t0) * 1000), hosts_added=sp["add_hosts"],
                    hosts_removed=sp["remove_hosts"], hosts=sp["hosts_after"])
         return {"stored": {"name": name, "op": "update", "item": sp["item"], "field": sp["field"],
-                           "hosts": sp["hosts_after"]}}
+                           "hosts": list(entry["allowed_hosts"])}}
+
+    def _vault_meta(self, item):
+        """The broker metadata the vault holds for `item` right now (a fresh catalog read), or None when the
+        item carries none (adopted with defaults) or is not there."""
+        for row in self.backend.catalog():
+            if row.get("item") == item and isinstance(row.get("meta"), dict):
+                return row["meta"]
+        return None
 
     @staticmethod
     def _credential_error(exc):
@@ -7099,6 +7125,21 @@ def _risk_html(req):
                 f"{html.escape(req.late_rating.upper())} (rated later). The request is still handled as "
                 f"{html.escape(req.risk['level'].upper())}.</small></p>")
     return out
+
+
+def _host_list(hosts):
+    """An allowed_hosts value as the host-change checks compare it: sorted, lower case."""
+    return sorted(h.lower() for h in hosts or [] if isinstance(h, str))
+
+
+def _host_refusal(host, blocked, count):
+    """The refusal of an http request whose host a credential does not allow: names the credential(s) that do
+    not allow it and, for a call with several, says that each one must."""
+    msg = f"host {httpcheck.clip(host, 100)} is not allowed for {','.join(blocked)}"
+    if count > 1:
+        msg += (" (a call with several credentials needs every one of them to allow the host; "
+                "`asb list` shows each one's hosts)")
+    return msg
 
 
 def _iso(t):
