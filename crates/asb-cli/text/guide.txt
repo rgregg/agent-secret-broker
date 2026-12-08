@@ -39,6 +39,8 @@ Which command? (decision rule)
                                                  asb session open ... then asb http ... --session ID
   A service that speaks WebSocket (e.g. Home Assistant's /api/websocket)   asb ws NAME URL (see below)
   A program that needs the secret itself (an official CLI, a library)   env mode: asb NAME -- command
+  A call that mints a new key or token (a management API)   asb http MGMT ... --store-as NEW=json:$.key --hosts H
+  Copy a secret into another system (a Komodo variable)     env mode, a script that prints only status (below)
   A command that needs root (the helper only runs what its admin allowed)  asb sudo -- command
   Use for any command you would otherwise ssh for: asb exec NAME HOST -- command (see "Remote commands" below).
   The broker runs it over SSH and returns the output; plain read-only commands can be approved without a human.
@@ -108,7 +110,7 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   work around a block (other
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the
   human approved, so send only what the task needs, and never use it to create new credentials or tokens on the
-  server. Frames you receive have the credential masked; binary frames are not shown (a note with
+  server (minting one has its own path: "Minting a credential" below). Frames you receive have the credential masked; binary frames are not shown (a note with
   the length goes to stderr). (Rust asb only: `recv --json` shows a binary frame as base64 in "b64", or as
   {"withheld": "credential"} when it carried the credential or part of it.) `recv` prints a note when the broker had to pause reading because you were
   slow to collect frames (nothing is dropped; collect more often). Newlines inside a received frame are
@@ -199,12 +201,41 @@ Giving this machine its own credential
   4 denied, 5 expired, 3 refused, 2 usage (an existing key needs --force and is backed up).
   If a command says "this client has been revoked", stop and tell the human.
 
+Minting a credential, and copying one into another system (the value never reaches you)
+  A management credential that creates keys (OpenRouter's POST /api/v1/keys, a provisioning API):
+    asb http openrouter-mgmt POST https://openrouter.ai/api/v1/keys -H 'Authorization: Bearer {{MGMT_VAR}}'
+        -H 'Content-Type: application/json' -d '{"name":"frigate"}'
+        --store-as openrouter-frigate=json:$.key --hosts openrouter.ai [--var OPENROUTER_FRIGATE_KEY]
+  (one command; MGMT_VAR is the variable `asb list` shows.) The card tells the human a NEW credential will be
+  created, its name and hosts; it is always a human decision (never a rule, policy or Always) and always high.
+  The broker takes the value at json:$.a.b[0] (or header:NAME) from a 2xx answer, stores it like `asb store`
+  (approval on every use), and returns the response with that value masked; asb prints "stored: NEW (variable V)
+  may be used against H". If nothing was stored (path not found, an error status, the name taken) asb says why
+  and exits 3, and the response headers and body are withheld: the key may exist on the server, so tell the
+  human. NEW must not exist yet. This is the way to create a credential or token on a server: never mint one
+  where you would see it (plain asb http, a ws session).
+  Fallback when --store-as cannot express it (the value must be reshaped, or the broker is too old for it):
+    asb openrouter-mgmt -- python3 -I mint.py
+  mint.py reads the management key from its environment, calls the API, passes the new value to
+  `asb store NEW --hosts H` on stdin (subprocess.run([...], input=value)), and prints only a status.
+  Copying a secret into another system when no host allows both credentials (`asb http a,b` needs every one of
+  them to allow the host, so it is refused and names the one that does not), e.g. a Home Assistant token into a
+  Komodo secret variable:
+    asb frigate-notifier-ha,komodo -- python3 -I copy_secret.py
+  copy_secret.py reads both values from its environment, sends the value to the target's API with the target's
+  credential, and prints only a status. The human sees the script on the card (keep it in a file, not stdin).
+  Rules for such scripts: a value is never printed, logged, put in an exception or error text, a command-line
+  argument or a file (not even a temporary one); print only status lines (an HTTP status, "stored NAME");
+  run the interpreter isolated (python3 -I; no rc files for a shell). Output is masked for the credentials you
+  named, but not for a value the script minted, so do not rely on masking.
+
 Storing and rotating (value ONLY on stdin, never as an argument)
   printf '%s' "$VALUE" | asb store NAME --hosts a.example.com[,b] [--field F] [--item I] [--var V]
   printf 'A=...\nB=...\n' | asb store NAME --hosts a.example.com --keys   (several values: variables A and B)
   printf '%s' "$VALUE" | asb update NAME [--var V]
   asb update NAME [--add-host H[,H]] [--remove-host H[,H]]     (change the allowed hosts)
   store creates a credential without a tap; update asks for approval, and a host change is always a human decision.
+  A value a call mints goes straight to the vault with asb http ... --store-as (see "Minting a credential").
 
 Checking the broker (after a deploy)
   asb status           version (git sha), uptime, catalog count/invalid/adopted, backend ok

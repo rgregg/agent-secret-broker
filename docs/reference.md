@@ -1782,6 +1782,33 @@ creating a new one does not unless `store.create` is `prompt` (below):
   exits 3). `asb audit` shows the change as `hosts_added` / `hosts_removed` on
   the `requested` and `stored` events (their `field` is the variable's field,
   for example `notes`: no value is written).
+- **`asb http MGMT METHOD URL ... --store-as NEW=json:$.a.b --hosts H[,H] [--var V]`
+  mints a credential.** For a management API that creates keys (OpenRouter's
+  `POST /api/v1/keys`, a provisioning endpoint), the broker makes the call with
+  MGMT, takes the value at `json:$.a.b[0]` (dotted keys and indexes, as
+  `--capture`) or `header:NAME` from a 2xx answer, and stores it as the new
+  credential NEW exactly as `asb store` would (same name, host, destination,
+  variable and vault-item checks, a Secure Note with the value in `notes`,
+  `approval: prompt`). The request body carries `"store_as": {"name", "from",
+  "hosts", "var"}`.
+  - It is always a human decision: no `auto_approve` rule, `approval: allow`
+    policy, timed grant or Always button releases it, and it is rated high. The
+    card says **CREATES A NEW CREDENTIAL**, with the name, where the value comes
+    from, its hosts, variable and vault item.
+  - The answer carries `stored: {name, op: "create", hosts, vars}` and the
+    response with the new value masked in the headers and body. When nothing is
+    stored (not a 2xx answer, the path or header is missing, the body is not
+    whole JSON text, the value is shorter than 8 bytes, the name was taken
+    meanwhile, a vault error), the answer carries `store_error` with the reason
+    and the response **headers and body are withheld** (`body_withheld: true`),
+    since they may hold the value where the agent did not point; the client exits 3.
+  - Not with `--session`, `--plan` or `-o`. The value is never logged or
+    audited: `requested` records `store_as` and `store_as_hosts`, `stored`
+    records `created` (the new name), `op`, item, field and size, and a failure
+    records `mint_not_stored` with the reason.
+  - Without this, an agent that needs to mint (or to copy a value into another
+    system when no single host allows both credentials) uses env mode with a
+    script that prints only a status; see `asb guide` ("Minting a credential").
 - **Item types:** `--field password` creates a Login item and `--field notes`
   (the default) a Secure Note; any other name is a hidden custom field. In
   the item's metadata a var may omit `field` (or say `"auto"`): reads and updates then
