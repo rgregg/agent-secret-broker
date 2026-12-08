@@ -1070,6 +1070,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             rec["risk"] = req.risk["level"]
         if req.mode == "http":
             rec["method"], rec["url"] = req.spec["method"], req.spec["url"]
+            if req.spec.get("store_as"):        # the new credential's name and hosts; never its value
+                rec["store_as"], rec["store_as_hosts"] = req.spec["store_as"]["name"], req.spec["store_as"]["hosts"]
             if req.spec.get("download"):
                 rec["download"] = True
             if req.session is not None:
@@ -1180,7 +1182,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         request's method class (reads only, or any method). Duplicates are not
         refused here; `_always_create` treats them as a no-op.
         """
-        if req.mode == "store":
+        if req.mode == "store" or (req.mode == "http" and req.spec.get("store_as")):
             return False, "storing a credential always needs a fresh approval"
         if self._internal_hit(req.names) is not None:
             return False, "this credential is internal"
@@ -2159,6 +2161,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                             raise ValueError(f"{seen[var]} and {n} both define {var}; request them separately")
                 if mode == "http":
                     self._validate_http(names, spec)
+                    if spec.get("store_as") is not None:
+                        self._validate_store_as(spec)
         except SshRefused as e:
             self.log("ssh_sign_refused", reason=e.reason, names=names, source=source, peer=peer,
                      **self._client_fields(client), **e.fields)
@@ -2317,6 +2321,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         cid = req.client["id"]
         ask_key = self._ssh_ask(req)
         never = self.client_never_auto(cid) or ask_key      # an `ask` key: a human, whatever any rule, grant or policy says
+        mint = mode == "http" and bool(spec.get("store_as"))  # creates a credential: a human, whatever any rule says
+        never = never or mint
         if not never and self._ssh_rule_claim(req):   # standing per-host rule: explicit policy, any risk limit
             return req
         if not never and self._rule_claim(req):   # `auto_approve` rule in the config: same standing, any risk
@@ -2325,6 +2331,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if never and auto:
             self.audit("escalated", req, auto_max="none",
                        reason=("this key is set to ask for every ssh signature" if ask_key
+                               else "the call stores a new credential (--store-as)" if mint
                                else "this client is set to never auto-approve"))
             auto = False
         auto_max = self.auto_max_for(cid)
@@ -3155,6 +3162,30 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             out[k] = {"field": field, "key": k}
         return out
 
+    def _validate_store_as(self, spec):
+        """`asb http ... --store-as NEW=json:$.path --hosts H`: the response's value becomes a NEW credential,
+        stored by the broker and never returned. The new credential passes every check `asb store` makes (name,
+        hosts and destinations, variable, vault item); the value is checked when it arrives."""
+        sa = spec["store_as"]
+        if spec.get("download") or spec.get("session") is not None or "plan" in spec:
+            raise ValueError("--store-as is a plain http call: not with --session, --plan or -o")
+        if not isinstance(sa, dict) or set(sa) - {"name", "from", "hosts", "var"}:
+            raise ValueError("store_as is {name, from, hosts, var}")
+        name, src = sa.get("name"), sa.get("from")
+        if not isinstance(name, str) or not _NAME_RE.match(name):
+            raise ValueError("secret name must be 1-41 chars of a-z 0-9 _ - ")
+        if not isinstance(src, str):
+            raise ValueError("store_as.from is json:$.a.b or header:NAME")
+        _, kind, arg = sessions_mod.parse_capture("V=" + src)
+        if kind not in ("json", "header"):
+            raise ValueError("store_as.from is json:$.a.b or header:NAME")
+        if name in self._internal_secrets()[0]:
+            raise ValueError(f"{name} already exists; use update")
+        probe = {"op": "create", "value": "x", "allowed_hosts": sa.get("hosts"), "var": sa.get("var")}
+        self._validate_store([name], probe)     # name free, hosts and destinations, variable, vault item
+        spec["store_as"] = {"name": name, "from": src, "kind": kind, "arg": arg, "hosts": probe["allowed_hosts"],
+                            "var": probe["var"], "item": probe["item"], "field": probe["field"]}
+
     def _validate_host_change(self, name, spec, add, rem):
         """An update that changes which hosts a credential may be used against, and nothing else. It never
         carries a value (rotate the value in a separate update), always needs a human, and is rated high:
@@ -3633,6 +3664,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """The one-line (ssh_sign: multi-line) target text of a request, as notifications show it."""
         if req.mode == "http":
             what = f"{req.spec['method']} {req.spec['url']}"
+            if req.spec.get("store_as"):
+                what += f" ({_store_as_text(req.spec['store_as'])})"
             return what + f" ({downloads_mod.MARK})" if req.spec.get("download") else what
         elif req.mode == "store":
             sp = req.spec
@@ -5415,7 +5448,48 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         over = out.pop("_over_budget", False)
         self.audit("http_executed", req, masked_over_budget=over, upstream_status=out["status"],
                    response_bytes=out["body_bytes"], duration_ms=int((time.time() - t0) * 1000))
+        if req.spec.get("store_as"):
+            return self._mint(req, out)
         return {"http": out}
+
+    def _mint(self, req, out):
+        """`--store-as`: take the named value from the response, store it as a NEW credential, and return the
+        response with that value masked. Fails closed: when no value is stored (not found, not a 2xx answer, a
+        name taken meanwhile, a vault error) the headers and body are withheld, because they may hold the new
+        value where the agent did not point. The value is never logged, audited or returned."""
+        sa = req.spec["store_as"]
+        value, why = _mint_value(sa, out)
+        stored = None
+        if value is not None:
+            sp = {"op": "create", "value": value, "allowed_hosts": list(sa["hosts"]), "var": sa["var"],
+                  "item": sa["item"], "field": sa["field"]}
+            t0 = time.time()
+            try:
+                self._validate_store([sa["name"]], sp)
+                self._create_item(sa["name"], sp, req.approver or "unknown")
+            except ValueError:
+                why = "the credential name or vault item is taken now"
+            except Exception as e:  # noqa: BLE001 -- a backend error's text could hold the value: class only
+                why = "the vault write failed"
+                self.log("mint_store_failed", secret=sa["name"], error=type(e).__name__)
+            else:
+                stored = {"name": sa["name"], "op": "create", "hosts": sp["allowed_hosts"], "vars": [sp["var"]]}
+                self.audit("stored", req, op="create", created=sa["name"], hosts=sp["allowed_hosts"],
+                           item=sp["item"], field=sp["field"], value_bytes=sp["value_bytes"],
+                           duration_ms=int((time.time() - t0) * 1000))
+        if stored is None or "body" not in out:
+            # nothing stored, or a binary body that cannot be masked: only the status goes back
+            out.pop("body_b64", None)
+            out.update(headers={}, body="", body_bytes=0, body_withheld=True)
+        else:
+            masker = masking.get_masker([value])
+            out["headers"] = {k: masker.mask(v) for k, v in out["headers"].items()}
+            out["body"] = masker.mask(out["body"])
+            out["body_bytes"] = len(out["body"].encode("utf-8"))
+        if stored is None:
+            self.audit("mint_not_stored", req, created=sa["name"], reason=why)
+            return {"http": out, "store_error": f"{sa['name']} was not created: {why}"}
+        return {"http": out, "stored": stored}
 
     def _download_ticket(self, req):
         """Release a plain http or session download: a single-use ticket instead of the upstream call. A session
@@ -7009,6 +7083,34 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
     h.wfile.write(raw)
 
 
+def _mint_value(sa, out):
+    """(value, None) for the value `--store-as` names in a response (`out` as _exchange returns it), or (None, why).
+    Only a 2xx answer, a whole text body for json:, and a value the vault and the masker can hold."""
+    if not 200 <= out["status"] < 300:
+        return None, f"the server answered {out['status']}"
+    if sa["kind"] == "header":
+        value = next((v for k, v in out["headers"].items() if k.lower() == sa["arg"]), None)
+    elif "body" not in out or out.get("truncated"):
+        return None, "the response body is not whole JSON text"
+    else:
+        try:
+            value = sessions_mod.json_value(json.loads(out["body"]), sa["arg"])
+        except ValueError:
+            return None, "the response body is not JSON"
+    if value is None:
+        return None, f"{sa['from']} is not in the response"
+    if not isinstance(value, str) or "\x00" in value or len(value.encode()) > MAX_STORE_VALUE:
+        return None, "the value cannot be stored"
+    if len(value.encode()) < masking.MIN_LEN:
+        return None, f"the value is shorter than {masking.MIN_LEN} bytes (too short to mask)"
+    return value, None
+
+
+def _store_as_text(sa):
+    """"then stores json:$.key as new credential NAME for a.com" (plain text, every part validated)."""
+    return f"then stores {sa['from']} as new credential {sa['name']} for {', '.join(sa['hosts'])}"
+
+
 def _host_change_text(sp):
     """": add a.com, b.com; remove c.com" for a host-change update (plain text, hosts are validated names)."""
     parts = [f"{verb} {', '.join(sp[key])}" for verb, key in (("add", "add_hosts"), ("remove", "remove_hosts"))
@@ -7020,6 +7122,16 @@ def _describe(req):
     """(what_html, note_html) for a request, escaped."""
     if req.mode == "http":
         dl = f"<br><b>{html.escape(downloads_mod.MARK)}</b>" if req.spec.get("download") else ""
+        sa = req.spec.get("store_as")
+        if sa:
+            dl += (f"<br><b>CREATES A NEW CREDENTIAL</b> {html.escape(sa['name'])} from the response "
+                   f"({html.escape(sa['from'])})<br>Usable only for: {html.escape(', '.join(sa['hosts']))}"
+                   f"<br>Variable: {html.escape(sa['var'])}; vault item: {html.escape(sa['item'])}")
+            return (f"{html.escape(details_mod._clean(req.spec['method']))} "
+                    f"{html.escape(details_mod._clean(req.spec['url']))}{dl}",
+                    "The broker will make this call itself, then store the value it names as a new credential. "
+                    "Neither the credential used nor the new value ever reaches the agent: the value is masked in "
+                    "the response, and the body is withheld if the value is not found.")
         return (f"{html.escape(details_mod._clean(req.spec['method']))} {html.escape(details_mod._clean(req.spec['url']))}{dl}",
                 "The broker will make this call itself; the secret never leaves it.")
     if req.mode == "store":
@@ -7846,6 +7958,10 @@ def client_handler(broker, client_key):
                         spec["capture"] = body.get("capture")
                     elif body.get("capture") is not None:
                         raise ValueError("--capture needs --session")
+                    if body.get("store_as") is not None:
+                        if "plan" in body or body.get("session") is not None or body.get("download"):
+                            raise ValueError("--store-as is a plain http call: not with --session, --plan or -o")
+                        spec["store_as"] = body["store_as"]
                 elif mode == "session":
                     spec = {k: body[k] for k in ("purpose", "hosts", "methods", "ttl_s", "max_calls", "kind", "url",
                                                  "max_frames") if k in body}

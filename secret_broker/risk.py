@@ -78,6 +78,9 @@ def assess(mode, names, spec, analyzer=None, guidance=None):
         # always approves it, so it is low whatever the model thinks
         return {"level": "low", "model": model_risk, **out,
                 "reasons": ["adds a new credential (it cannot read or change an existing one)"]}
+    if mode == "http" and isinstance(spec, dict) and spec.get("store_as"):
+        return {"level": "high", "model": model_risk, **out,
+                "reasons": ["mints a new credential from the response (--store-as); always high, a human decides"]}
     if mode == "store" and spec.get("hosts_after") is not None:
         return {"level": "high", "model": model_risk, **out,
                 "reasons": ["changes which hosts a credential may be sent to; always high, a human decides"]}

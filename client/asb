@@ -138,6 +138,8 @@ Which command? (decision rule)
                                                  asb session open ... then asb http ... --session ID
   A service that speaks WebSocket (e.g. Home Assistant's /api/websocket)   asb ws NAME URL (see below)
   A program that needs the secret itself (an official CLI, a library)   env mode: asb NAME -- command
+  A call that mints a new key or token (a management API)   asb http MGMT ... --store-as NEW=json:$.key --hosts H
+  Copy a secret into another system (a Komodo variable)     env mode, a script that prints only status (below)
   A command that needs root (the helper only runs what its admin allowed)  asb sudo -- command
   Use for any command you would otherwise ssh for: asb exec NAME HOST -- command (see "Remote commands" below).
   The broker runs it over SSH and returns the output; plain read-only commands can be approved without a human.
@@ -211,7 +213,7 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   work around a block (other
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the
   human approved, so send only what the task needs, and never use it to create new credentials or tokens on the
-  server. Frames you receive have the credential masked; binary frames are not shown (a note with
+  server (minting one has its own path: "Minting a credential" below). Frames you receive have the credential masked; binary frames are not shown (a note with
   the length goes to stderr). (Rust asb only: `recv --json` shows a binary frame as base64 in "b64", or as
   {"withheld": "credential"} when it carried the credential or part of it.) `recv` prints a note when the broker had to pause reading because you were
   slow to collect frames (nothing is dropped; collect more often). Newlines inside a received frame are
@@ -302,12 +304,41 @@ Giving this machine its own credential
   4 denied, 5 expired, 3 refused, 2 usage (an existing key needs --force and is backed up).
   If a command says "this client has been revoked", stop and tell the human.
 
+Minting a credential, and copying one into another system (the value never reaches you)
+  A management credential that creates keys (OpenRouter's POST /api/v1/keys, a provisioning API):
+    asb http openrouter-mgmt POST https://openrouter.ai/api/v1/keys -H 'Authorization: Bearer {{MGMT_VAR}}'
+        -H 'Content-Type: application/json' -d '{"name":"frigate"}'
+        --store-as openrouter-frigate=json:$.key --hosts openrouter.ai [--var OPENROUTER_FRIGATE_KEY]
+  (one command; MGMT_VAR is the variable `asb list` shows.) The card tells the human a NEW credential will be
+  created, its name and hosts; it is always a human decision (never a rule, policy or Always) and always high.
+  The broker takes the value at json:$.a.b[0] (or header:NAME) from a 2xx answer, stores it like `asb store`
+  (approval on every use), and returns the response with that value masked; asb prints "stored: NEW (variable V)
+  may be used against H". If nothing was stored (path not found, an error status, the name taken) asb says why
+  and exits 3, and the response headers and body are withheld: the key may exist on the server, so tell the
+  human. NEW must not exist yet. This is the way to create a credential or token on a server: never mint one
+  where you would see it (plain asb http, a ws session).
+  Fallback when --store-as cannot express it (the value must be reshaped, or the broker is too old for it):
+    asb openrouter-mgmt -- python3 -I mint.py
+  mint.py reads the management key from its environment, calls the API, passes the new value to
+  `asb store NEW --hosts H` on stdin (subprocess.run([...], input=value)), and prints only a status.
+  Copying a secret into another system when no host allows both credentials (`asb http a,b` needs every one of
+  them to allow the host, so it is refused and names the one that does not), e.g. a Home Assistant token into a
+  Komodo secret variable:
+    asb frigate-notifier-ha,komodo -- python3 -I copy_secret.py
+  copy_secret.py reads both values from its environment, sends the value to the target's API with the target's
+  credential, and prints only a status. The human sees the script on the card (keep it in a file, not stdin).
+  Rules for such scripts: a value is never printed, logged, put in an exception or error text, a command-line
+  argument or a file (not even a temporary one); print only status lines (an HTTP status, "stored NAME");
+  run the interpreter isolated (python3 -I; no rc files for a shell). Output is masked for the credentials you
+  named, but not for a value the script minted, so do not rely on masking.
+
 Storing and rotating (value ONLY on stdin, never as an argument)
   printf '%s' "$VALUE" | asb store NAME --hosts a.example.com[,b] [--field F] [--item I] [--var V]
   printf 'A=...\\nB=...\\n' | asb store NAME --hosts a.example.com --keys   (several values: variables A and B)
   printf '%s' "$VALUE" | asb update NAME [--var V]
   asb update NAME [--add-host H[,H]] [--remove-host H[,H]]     (change the allowed hosts)
   store creates a credential without a tap; update asks for approval, and a host change is always a human decision.
+  A value a call mints goes straight to the vault with asb http ... --store-as (see "Minting a credential").
 
 Checking the broker (after a deploy)
   asb status           version (git sha), uptime, catalog count/invalid/adopted, backend ok
@@ -449,6 +480,7 @@ example: asb audit --request AbC123
     "http": """usage: asb http NAME[,NAME] METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
                 [--session ID | $ASB_SESSION | --plan ID | $ASB_PLAN] [--capture NAME=header:X|cookie:N|json:$.a.b]...
                 [-o FILE | -o -]   (-o: Rust asb only)
+                [--store-as NEW=json:$.a.b|header:X --hosts H[,H] [--var V]]
 
 The broker makes the HTTP call itself and replaces {{VAR}} in the URL, headers and
 body with the credential. Waits for the human's approval (up to ~5 min).
@@ -470,6 +502,10 @@ server failed or timed out, access was revoked, the transfer was cut) FILE is le
 remains, and asb prints "asb: download aborted: <reason>" and exits 3. Exit 22 for an HTTP status of 400 or
 more (the body is still written), 2 for a usage error (FILE is a directory, or a json: capture is given).
 -o - writes to stdout instead (an abort can leave partial output there; still exit 3).
+--store-as NEW=json:$.a.b (or header:X) --hosts H: the call mints a credential (a management API creating a
+key); the broker stores that value from a 2xx answer as the NEW credential NEW, usable against H (variable V),
+and masks it in the response. Always a human decision. Prints "stored: NEW ..." on stderr; if nothing was
+stored it says why, withholds the response headers and body, and exits 3. Not with --session, --plan or -o.
 example: asb http grafana GET https://grafana.example.com/api/health \\
              -H 'Authorization: Bearer {{GRAFANA_TOKEN}}'""",
     "session": """usage: asb session open NAME --for "purpose" --host H [--host H2]... [--methods GET,HEAD,POST]
@@ -2997,7 +3033,7 @@ def mask(text, values):
 
 
 # -- agent-setup: instruction block for coding agents (local only) --------------
-AGENT_BLOCK_VERSION = 2
+AGENT_BLOCK_VERSION = 3
 AGENT_MARK = "asb:agent-setup"
 AGENT_BLOCK_BODY = """## Credentials (asb)
 
@@ -3009,6 +3045,9 @@ files or hunt for API keys, and never ask for a secret in chat.
 - No credential covers the service: run `asb request-credential`. The human enters the
   value; you never see it.
 - To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`).
+- Mint a key with `asb http MGMT ... --store-as NEW=json:$.key --hosts H` (stored unseen as NEW);
+  copy a secret into another system with `asb SRC,DEST -- python3 -I script.py` that prints only
+  a status. Never print, log or save a value (`asb guide`: "Minting a credential").
 - Every use asks the human to approve. A denial or timeout is final: stop and tell them
   what you needed.
 - If `asb` says an update is available, tell the human and ask first; do not update silently.
@@ -3890,6 +3929,7 @@ def main(argv):
         check_name(argv[1])
         names, method, url, rest = argv[1].split(","), argv[2], argv[3], argv[4:]
         headers, body, session, caps, plan = {}, {}, None, [], None
+        store_as, store_hosts, store_var = None, None, None
         while rest:
             if rest[0] == "--session" and len(rest) > 1:
                 session = rest[1]
@@ -3907,9 +3947,32 @@ def main(argv):
                 body, rest = read_body(rest[1]), rest[2:]
             elif rest[0] == "--plan" and len(rest) > 1:
                 plan, rest = rest[1], rest[2:]
+            elif rest[0] == "--store-as" and len(rest) > 1:
+                new, _, src = rest[1].partition("=")
+                if not src.startswith(("json:", "header:")):
+                    die("bad --store-as: use NEW_NAME=json:$.a.b[0] or NEW_NAME=header:X-Name")
+                check_name(new)
+                check_capture("V=" + src)
+                store_as, rest = {"name": new, "from": src}, rest[2:]
+            elif rest[0] in ("--hosts", "--var") and len(rest) > 1:
+                if rest[0] == "--hosts":
+                    store_hosts = [h for h in rest[1].split(",") if h]
+                else:
+                    store_var = rest[1]
+                rest = rest[2:]
             else:
                 die(f"unexpected argument {rest[0]!r}")
-        if plan is None and not session and os.environ.get("ASB_PLAN"):
+        if store_as is None and (store_hosts is not None or store_var is not None):
+            die("--hosts and --var go with --store-as (the new credential's hosts and variable)")
+        if store_as is not None:
+            if not store_hosts:
+                die("--store-as needs --hosts H[,H]: the hosts the new credential may be used against")
+            if session or plan or caps:
+                die("--store-as is a plain call: not with --session, --plan or --capture")
+            store_as["hosts"] = store_hosts
+            if store_var is not None:
+                store_as["var"] = store_var
+        if plan is None and not session and store_as is None and os.environ.get("ASB_PLAN"):
             plan = os.environ["ASB_PLAN"].strip()
         if plan and session:
             die("a call uses a session or a plan, not both (unset ASB_SESSION or ASB_PLAN)")
@@ -3920,7 +3983,7 @@ def main(argv):
             r = run_plan_http({"mode": "http", "names": names, "method": method.upper() if method.isascii() else method,
                                "url": url, "headers": headers, **body}, plan)
         else:
-            if plan is None and not session and os.environ.get("ASB_SESSION"):
+            if plan is None and not session and store_as is None and os.environ.get("ASB_SESSION"):
                 session = os.environ["ASB_SESSION"].strip()      # keeps the id out of the process list
                 if not SESSION_ID_RE.match(session):
                     die("ASB_SESSION is not a session id (the one `asb session open` printed)")
@@ -3931,6 +3994,8 @@ def main(argv):
                 if len(names) != 1:
                     die("a session uses exactly one credential")
                 payload["session"], payload["capture"] = session, caps
+            if store_as is not None:
+                payload["store_as"] = store_as
             full = obtain(payload, "calling inside the session...")
             r = full["http"]
             if full.get("session"):
@@ -3946,6 +4011,13 @@ def main(argv):
                   file=sys.stderr)
         else:
             sys.stdout.write(body)
+        if store_as is not None:
+            st = full.get("stored")
+            if not st:
+                die(f"{full.get('store_error') or 'the broker did not confirm that the new credential was stored'}"
+                    " (the response headers and body were withheld)", EXIT_BROKER)
+            print(f"stored: {st['name']} (variable {', '.join(st['vars'])}) may be used against "
+                  f"{', '.join(st['hosts'])}", file=sys.stderr)
         return 0 if r["status"] < 400 else EXIT_HTTP_ERROR
 
     if "--" not in argv:

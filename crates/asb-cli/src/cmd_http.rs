@@ -95,6 +95,23 @@ pub fn check_capture(text: &str) -> Result<String, crate::exit::Die> {
     Ok(text.to_string())
 }
 
+/// `--store-as NAME=json:$.a.b|header:X` -> (NAME, source), checked locally (the broker checks again).
+fn check_store_as(text: &str) -> Result<(String, String), crate::exit::Die> {
+    let bad = || {
+        die(
+            "bad --store-as: use NEW_NAME=json:$.a.b[0] or NEW_NAME=header:X-Name (the new credential's name, then where the value is in the response)",
+            USAGE,
+        )
+    };
+    let (name, src) = text.split_once('=').ok_or_else(bad)?;
+    if !(src.starts_with("json:") || src.starts_with("header:")) {
+        return Err(bad());
+    }
+    check_name(name, "NAME")?;
+    check_capture(&format!("V={src}")).map_err(|_| bad())?;
+    Ok((name.to_string(), src.to_string()))
+}
+
 fn env_nonempty(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
@@ -119,6 +136,11 @@ pub fn run(argv: &[String]) -> R {
     let (mut session, mut caps, mut plan): (Option<String>, Vec<String>, Option<String>) =
         (None, vec![], None);
     let mut out_file: Option<String> = None;
+    let (mut store_as, mut store_hosts, mut store_var): (
+        Option<(String, String)>,
+        Option<String>,
+        Option<String>,
+    ) = (None, None, None);
     while let Some(flag) = rest.first() {
         let arg = rest.get(1);
         match (flag.as_str(), arg) {
@@ -139,6 +161,9 @@ pub fn run(argv: &[String]) -> R {
             ("-d", Some(v)) => body = read_body(v)?,
             ("--plan", Some(v)) => plan = Some(v.clone()),
             ("-o", Some(v)) => out_file = Some(v.clone()),
+            ("--store-as", Some(v)) => store_as = Some(check_store_as(v)?),
+            ("--hosts", Some(v)) => store_hosts = Some(v.clone()),
+            ("--var", Some(v)) => store_var = Some(v.clone()),
             _ => return Err(die(format!("unexpected argument {}", repr(flag)), USAGE)),
         }
         rest = &rest[2..];
@@ -154,7 +179,42 @@ pub fn run(argv: &[String]) -> R {
             USAGE,
         ));
     }
-    if plan.is_none() && session.is_none() {
+    if store_as.is_none() && (store_hosts.is_some() || store_var.is_some()) {
+        return Err(die(
+            "--hosts and --var go with --store-as (the new credential's hosts and variable)",
+            USAGE,
+        ));
+    }
+    let store_as = match store_as {
+        None => None,
+        Some((name, src)) => {
+            let hosts: Vec<String> = store_hosts
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(String::from)
+                .collect();
+            if hosts.is_empty() {
+                return Err(die(
+                    "--store-as needs --hosts H[,H]: the hosts the new credential may be used against",
+                    USAGE,
+                ));
+            }
+            if out_file.is_some() || session.is_some() || plan.is_some() || !caps.is_empty() {
+                return Err(die(
+                    "--store-as is a plain call: not with -o, --session, --plan or --capture",
+                    USAGE,
+                ));
+            }
+            let mut sa = json!({"name": name, "from": src, "hosts": hosts});
+            if let Some(v) = &store_var {
+                sa["var"] = json!(v);
+            }
+            Some(sa)
+        }
+    };
+    if plan.is_none() && session.is_none() && store_as.is_none() {
         plan = env_nonempty("ASB_PLAN")
             .map(|p| strip(&p).to_string())
             .filter(|p| !p.is_empty())
@@ -184,6 +244,7 @@ pub fn run(argv: &[String]) -> R {
         None => None,
     };
 
+    let mut minted: Option<Result<String, String>> = None;
     let response = if let Some(plan) = plan {
         // a plan call: the method goes as typed in ASCII uppercase (the broker matches it exactly)
         let m = if method.is_ascii() {
@@ -205,7 +266,7 @@ pub fn run(argv: &[String]) -> R {
         }
         run_plan_http(payload, &plan)?
     } else {
-        if session.is_none() {
+        if session.is_none() && store_as.is_none() {
             if let Some(s) = env_nonempty("ASB_SESSION") {
                 let s = strip(&s).to_string(); // keeps the id out of the process list
                 if !is_session_id(&s) {
@@ -233,6 +294,9 @@ pub fn run(argv: &[String]) -> R {
             payload.insert("session".into(), Value::String(s.clone()));
             payload.insert("capture".into(), json!(caps));
         }
+        if let Some(sa) = &store_as {
+            payload.insert("store_as".into(), sa.clone());
+        }
         if let Some(target) = target {
             let client = crate::broker::client()?;
             let (id, answer) = obtain_request(&client, payload, "calling inside the session...")?;
@@ -241,6 +305,9 @@ pub fn run(argv: &[String]) -> R {
         let full = obtain(payload, "calling inside the session...")?;
         if let Some(si) = full.get("session").filter(|s| crate::pyfmt::truthy(s)) {
             eprintln!("{}", session_note(si));
+        }
+        if store_as.is_some() {
+            minted = Some(store_as_note(&full));
         }
         full["http"].clone()
     };
@@ -264,5 +331,37 @@ pub fn run(argv: &[String]) -> R {
             "asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body"
         );
     }
+    match minted {
+        Some(Ok(note)) => eprintln!("{note}"),
+        Some(Err(why)) => {
+            return Err(die(
+                format!("{why} (the response headers and body were withheld)"),
+                crate::exit::BROKER,
+            ))
+        }
+        None => {}
+    }
     Ok(if status < 400 { 0 } else { HTTP_ERROR })
+}
+
+/// What `--store-as` did: "stored: NAME (variable V) may be used against H" or the reason nothing was stored.
+fn store_as_note(full: &Value) -> Result<String, String> {
+    let st = &full["stored"];
+    if st.is_object() {
+        let list = |v: &Value| -> String {
+            v.as_array()
+                .map(|a| a.iter().map(py_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+        return Ok(format!(
+            "stored: {} (variable {}) may be used against {}",
+            py_str(&st["name"]),
+            list(&st["vars"]),
+            list(&st["hosts"])
+        ));
+    }
+    Err(full
+        .get("store_error")
+        .map(py_str)
+        .unwrap_or_else(|| "the broker did not confirm that the new credential was stored".into()))
 }

@@ -51,6 +51,7 @@ WHITELIST = {
                   "peer": ("peer", _S), "method": ("method", _S), "url": ("url", _S),
                   "download": ("download", _B), "argv": ("argv", _L), "op": ("op", _S), "field": ("field", _S),
                   "hosts_added": ("hosts_added", _L), "hosts_removed": ("hosts_removed", _L),
+                  "store_as": ("store_as", _S), "store_as_hosts": ("store_as_hosts", _L),
                   "ssh_kind": ("ssh_kind", _S), "fingerprint": ("ssh_fingerprint", _S),
                   "cred_kind": ("cred_kind", _S),
                   # env mode scripts the client reported: paths, hashes, sizes and marker
@@ -85,9 +86,11 @@ WHITELIST = {
     "http_download_started": {"upstream_status": ("upstream_status", _I), "content_length": ("content_length", _I)},
     "http_download_finished": {"outcome": ("outcome", _S), "bytes": ("bytes", _I), "duration_ms": ("duration_ms", _I)},
     "stored": {"names": ("names", _L), "op": ("op", _S), "field": ("field", _S),
-               "duration_ms": ("duration_ms", _I),
+               "duration_ms": ("duration_ms", _I), "created": ("created", _S),
                # a host change (`asb update --add-host/--remove-host`): which hosts, never a value
                "hosts_added": ("hosts_added", _L), "hosts_removed": ("hosts_removed", _L)},
+    # `asb http --store-as`: the response's value was not stored (the reason is fixed text; never a value)
+    "mint_not_stored": {"created": ("created", _S), "reason": ("reason", _S)},
     "ssh_signed": {"fingerprint": ("ssh_fingerprint", _S), "host_fp": ("host_fp", _S),
                    "host_name": ("host_name", _S), "claimed_dest": ("claimed_dest", _S)},
     "auth_failed": {"peer": ("peer", _S), "method": ("method", _S)},
@@ -148,6 +151,7 @@ HIDDEN = frozenset({
     "ssh_hosts_changed", "ssh_hosts_change_refused", "ssh_hosts_change_failed",
     # an approved host change the vault did not keep (the request itself fails, which the agent sees)
     "hosts_change_not_kept",
+    "mint_store_failed",
     # the Credentials-tab editor: who changed a credential's policy is approval context
     "credentials_viewed", "credential_changed", "credential_change_refused", "credential_change_failed",
     "credential_created", "credential_renamed", "credential_deleted", "credential_fingerprint_fetched",

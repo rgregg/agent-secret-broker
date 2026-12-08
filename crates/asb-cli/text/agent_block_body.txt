@@ -8,6 +8,9 @@ files or hunt for API keys, and never ask for a secret in chat.
 - No credential covers the service: run `asb request-credential`. The human enters the
   value; you never see it.
 - To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`).
+- Mint a key with `asb http MGMT ... --store-as NEW=json:$.key --hosts H` (stored unseen as NEW);
+  copy a secret into another system with `asb SRC,DEST -- python3 -I script.py` that prints only
+  a status. Never print, log or save a value (`asb guide`: "Minting a credential").
 - Every use asks the human to approve. A denial or timeout is final: stop and tell them
   what you needed.
 - If `asb` says an update is available, tell the human and ask first; do not update silently.
