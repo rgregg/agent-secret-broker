@@ -4785,7 +4785,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return False, "this credential is internal"
         if self._ssh_ask(req):
             return False, "this key asks for every ssh signature"
-        if req.mode not in grants_mod.ELIGIBLE_MODES:
+        if req.mode not in grants_mod.ELIGIBLE_MODES or (req.mode == "http" and req.spec.get("store_as")):
             return False, "storing a credential always needs a fresh approval"
         if self._script_not_visible(req.mode, req.spec):
             return False, "the script text is not visible, so env requests like this always prompt"
@@ -5484,8 +5484,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             masker = masking.get_masker([value])
             out["headers"] = {k: masker.mask(v) for k, v in out["headers"].items()}
-            out["body"] = masker.mask(out["body"])
-            out["body_bytes"] = len(out["body"].encode("utf-8"))
+            if out.get("truncated"):
+                # a body cut at the cap can end inside the value, where masking would miss the partial copy
+                out.update(body="", body_bytes=0, body_withheld=True)
+            else:
+                out["body"] = masker.mask(out["body"])
+                out["body_bytes"] = len(out["body"].encode("utf-8"))
         if stored is None:
             self.audit("mint_not_stored", req, created=sa["name"], reason=why)
             return {"http": out, "store_error": f"{sa['name']} was not created: {why}"}

@@ -36,6 +36,8 @@ class Mint(BaseHTTPRequestHandler):
         obj = {"data": {"name": "frigate", "hash": "h1"}, "key": MINTED} if self.path != "/elsewhere" \
             else {"result": {"secret": MINTED}}
         raw = json.dumps(obj).encode()
+        if self.path == "/big":         # over the response cap, with the key straddling the cut
+            raw = b"x" * (1_000_000 - 10) + MINTED.encode() + b"y" * 100
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("X-New-Key", MINTED)
@@ -119,6 +121,23 @@ class Stored(Base):
         self.assertEqual(done["stored"]["name"], "router-new")
         self.assertEqual(self.broker.backend.get("router-new", "notes"), MINTED)
         self.assertEqual(json.loads(done["http"]["body"])["key"], "***")
+
+    def test_a_cut_body_is_withheld_after_a_header_value_is_stored(self):
+        _, r = self.ask("/big", **{"from": "header:X-New-Key"})
+        raw = self.settle(r["id"])
+        done = json.loads(raw)
+        self.assertEqual(done["stored"]["name"], "router-new")
+        self.assertTrue(done["http"]["body_withheld"])
+        self.assertEqual(done["http"]["headers"]["X-New-Key"], "***")
+        self.assertNotIn(MINTED[:10], raw)
+
+    def test_no_timed_grant_is_offered(self):
+        self.decision = None
+        _, r = self.ask()
+        self.broker.grants_cfg["enabled"] = True
+        ok, why = self.broker.grant_eligibility(self.broker._by_id[r["id"]])
+        self.assertFalse(ok)
+        self.assertIn("storing a credential", why)
 
     def test_it_is_high_and_the_card_says_what_will_be_created(self):
         self.decision = None
