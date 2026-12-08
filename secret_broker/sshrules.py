@@ -337,6 +337,7 @@ class SshRulesMixin:
         else:
             meta.pop("ssh_rules", None)
         self.backend.set_meta(sc["_item"], meta)
+        self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
         if rules:
             sc["ssh_rules"] = [dict(r) for r in rules]

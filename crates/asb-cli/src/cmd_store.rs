@@ -80,6 +80,17 @@ pub fn store_or_update(argv: &[String]) -> R {
             .as_array()
             .map(|a| a.iter().map(py_str).collect())
             .unwrap_or_default();
+        // "updated" only when the broker's answer shows the change: every added host there, no removed one
+        let has = |h: &String| hosts.iter().any(|x| x.eq_ignore_ascii_case(h));
+        if hosts.is_empty() || !add.iter().all(&has) || remove.iter().any(&has) {
+            return Err(die(
+                format!(
+                    "the broker did not confirm the host change for {}; `asb list` shows its hosts now",
+                    argv[1]
+                ),
+                crate::exit::BROKER,
+            ));
+        }
         println!(
             "updated: {} may now be used against {}",
             py_str(&r["stored"]["name"]),

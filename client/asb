@@ -3744,6 +3744,11 @@ def main(argv):
                 die(HELP["update"])
             r = obtain({"mode": "store", "names": [name], "op": "update",
                         "add_hosts": change[0], "remove_hosts": change[1]})["stored"]
+            have = {h.lower() for h in r.get("hosts") or []}
+            if (not have or not all(h.lower() in have for h in change[0])
+                    or any(h.lower() in have for h in change[1])):
+                die(f"the broker did not confirm the host change for {name}; `asb list` shows its hosts now",
+                    EXIT_BROKER)
             print(f"updated: {r['name']} may now be used against {', '.join(r.get('hosts') or [])}")
             return 0
         if keys and f.get("var"):
