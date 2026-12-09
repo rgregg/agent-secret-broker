@@ -1,6 +1,12 @@
 //! The tray icon: a StatusNotifierItem on D-Bus. Ubuntu's GNOME shows it through the AppIndicator extension
 //! (on by default). Without a tray host the app still runs: notifications carry the buttons and the launcher
 //! opens the window. The tray runs on its own thread and talks to the app only through messages.
+//!
+//! Clicks: KDE Plasma calls `Activate` on a left click (we say `ItemIsMenu` is false), which opens the window.
+//! GNOME's AppIndicator extension ignores `ItemIsMenu`: a single left click always opens the menu (after the
+//! double-click interval), and only a double click calls `Activate`. No property changes that, so on GNOME the
+//! menu's first item is "Open ASB Approver". Either way the host hands over an XDG activation token with the
+//! click; without it Wayland won't raise or focus the window, so every tray action carries it to the app.
 
 use crate::app::Msg;
 use async_channel::Sender;
@@ -26,9 +32,26 @@ impl Tray {
     fn send(&self, m: Msg) {
         let _ = self.tx.send_blocking(m);
     }
+
+    /// Sends a click's action to the app, with the host's activation token for raising the window.
+    fn act(&self, action: TrayAction) {
+        self.send(Msg::Tray(action, activation_token()));
+    }
+}
+
+/// The XDG activation token for the click being handled, if the host sent one. GNOME sends it before the click;
+/// KDE may send it just after, so wait a moment once (ksni's advice).
+fn activation_token() -> Option<String> {
+    ksni::current_xdg_activation_token().or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        ksni::current_xdg_activation_token()
+    })
 }
 
 impl ksni::Tray for Tray {
+    /// Left click calls `activate` (KDE). GNOME ignores this and shows the menu; see the module docs.
+    const MENU_ON_ACTIVATE: bool = false;
+
     fn id(&self) -> String {
         "asb-approver".into()
     }
@@ -71,12 +94,19 @@ impl ksni::Tray for Tray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Msg::Tray(TrayAction::Open));
+        self.act(TrayAction::Open);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let mut items: Vec<ksni::MenuItem<Self>> = vec![
+            // First, so a left click on GNOME (which always opens this menu) is one more click from the window.
+            StandardItem {
+                label: "Open ASB Approver".into(),
+                activate: Box::new(|t: &mut Self| t.act(TrayAction::Open)),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: self.status_line(),
                 enabled: false,
@@ -84,16 +114,10 @@ impl ksni::Tray for Tray {
             }
             .into(),
             MenuItem::Separator,
-            StandardItem {
-                label: "Open ASB Approver".into(),
-                activate: Box::new(|t: &mut Self| t.send(Msg::Tray(TrayAction::Open))),
-                ..Default::default()
-            }
-            .into(),
             CheckmarkItem {
                 label: "Start at Login".into(),
                 checked: self.autostart,
-                activate: Box::new(|t: &mut Self| t.send(Msg::Tray(TrayAction::ToggleAutostart))),
+                activate: Box::new(|t: &mut Self| t.act(TrayAction::ToggleAutostart)),
                 ..Default::default()
             }
             .into(),
@@ -102,7 +126,7 @@ impl ksni::Tray for Tray {
                     Some(v) => format!("Update Available: {v}"),
                     None => "Check for Updates…".into(),
                 },
-                activate: Box::new(|t: &mut Self| t.send(Msg::Tray(TrayAction::CheckForUpdates))),
+                activate: Box::new(|t: &mut Self| t.act(TrayAction::CheckForUpdates)),
                 ..Default::default()
             }
             .into(),
@@ -111,7 +135,7 @@ impl ksni::Tray for Tray {
         items.push(
             StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(|t: &mut Self| t.send(Msg::Tray(TrayAction::Quit))),
+                activate: Box::new(|t: &mut Self| t.act(TrayAction::Quit)),
                 ..Default::default()
             }
             .into(),
@@ -234,5 +258,70 @@ mod tests {
     #[test]
     fn a_service_that_cannot_start_is_missing() {
         assert_eq!(run(&[Failed]), Missing);
+    }
+
+    mod clicks {
+        use super::super::{Tray, TrayAction};
+        use crate::app::Msg;
+        use ksni::menu::MenuItem;
+        use ksni::Tray as _;
+
+        fn tray() -> (Tray, async_channel::Receiver<Msg>) {
+            let (tx, rx) = async_channel::unbounded();
+            let tray = Tray {
+                tx,
+                pending: 2,
+                signed_in: true,
+                autostart: false,
+                update: None,
+            };
+            (tray, rx)
+        }
+
+        fn action(rx: &async_channel::Receiver<Msg>) -> (TrayAction, Option<String>) {
+            match rx.try_recv() {
+                Ok(Msg::Tray(a, token)) => (a, token),
+                _ => panic!("expected a tray action"),
+            }
+        }
+
+        #[test]
+        fn left_click_is_activate_not_the_menu() {
+            // KDE calls Activate on a left click only when the item isn't menu-only.
+            const { assert!(!<Tray as ksni::Tray>::MENU_ON_ACTIVATE) };
+        }
+
+        #[test]
+        fn activate_opens_the_window() {
+            let (mut t, rx) = tray();
+            t.activate(0, 0);
+            // Outside a D-Bus event there is no activation token.
+            assert_eq!(action(&rx), (TrayAction::Open, None));
+        }
+
+        #[test]
+        fn the_first_menu_item_opens_the_window() {
+            // GNOME opens the menu on a left click, so opening the window must be its first item.
+            let (mut t, rx) = tray();
+            let menu = t.menu();
+            let MenuItem::Standard(first) = &menu[0] else {
+                panic!("first item is {:?}", menu[0]);
+            };
+            assert_eq!(first.label, "Open ASB Approver");
+            assert!(first.enabled);
+            (first.activate)(&mut t);
+            assert_eq!(action(&rx), (TrayAction::Open, None));
+        }
+
+        #[test]
+        fn the_status_line_follows_and_is_not_clickable() {
+            let (t, _rx) = tray();
+            let menu = t.menu();
+            let MenuItem::Standard(status) = &menu[1] else {
+                panic!("second item is {:?}", menu[1]);
+            };
+            assert_eq!(status.label, "2 requests waiting");
+            assert!(!status.enabled);
+        }
     }
 }
