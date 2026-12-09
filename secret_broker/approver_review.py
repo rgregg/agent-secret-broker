@@ -67,6 +67,12 @@ def one_line(text):
     return "".join(ch if 32 <= ord(ch) < 127 else f"<U+{ord(ch):04X}>" for ch in str(text))
 
 
+def block(text):
+    """A multi-line text the agent wrote (a script, a held message, guidance), every line behind a `| ` gutter, so no
+    line of it can pass for one of the broker's own lines around it (a fake header, a fake end of the script)."""
+    return "\n".join("| " + ln for ln in shown(text).split("\n"))
+
+
 def _digest(rid, text, label, confirm):
     raw = json.dumps([rid, text, label, confirm], ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -86,7 +92,8 @@ def _held(why):
 
 class _Text(html.parser.HTMLParser):
     """A page fragment as plain text: tags dropped, entities decoded, block elements as line breaks, whitespace
-    collapsed as a browser does except inside <pre>. Form controls are dropped with their labels' boxes."""
+    collapsed as a browser does except inside <pre>, whose lines are kept behind a `| ` gutter (agent text there
+    cannot pass for the broker's own lines). Form controls are dropped with their labels' boxes."""
     BLOCK = {"p", "div", "br", "li", "ol", "ul", "pre", "h1", "h2", "h3", "h4", "details", "summary", "tr", "section"}
     SKIP = {"button", "select", "option", "script", "style", "textarea"}
 
@@ -103,6 +110,7 @@ class _Text(html.parser.HTMLParser):
             self.out.append("- ")
         if tag == "pre":
             self.pre += 1
+            self.out.append("\x04")         # its first line's gutter
 
     def handle_endtag(self, tag):
         if tag in self.SKIP:
@@ -120,7 +128,9 @@ class _Text(html.parser.HTMLParser):
 
     def text(self):
         lines = [ln.strip(" ") for ln in "".join(self.out).split("\n")]
-        return "\n".join(ln for ln in lines if ln).replace("\x03", "\n").replace("\x02", " ")
+        # <pre> text keeps its lines, each behind the `| ` gutter (see block)
+        return ("\n".join(ln for ln in lines if ln).replace("\x03", "\n\x04").replace("\x04", "| ")
+                .replace("\x02", " "))
 
 
 def page_text(fragment):
@@ -134,14 +144,14 @@ def page_text(fragment):
 # -- kinds -------------------------------------------------------------------------------------------------------
 def _sudo(broker, req):
     sp = req.spec
-    lines = [f"Run as {sp['user']} on {req.source}:", "", one_line(sudo_mod.command_text(sp)), ""]
+    lines = [f"Run as {sp['user']} on {one_line(req.source)}:", "", one_line(sudo_mod.command_text(sp)), ""]
     if sp.get("cwd"):
         lines.append(f"In directory: {one_line(sp['cwd'])}")
     if sp.get("invoker"):
-        lines.append(f"Asked by local user: {sp['invoker']} (unverified)")
+        lines.append(f"Asked by local user: {one_line(sp['invoker'])} (unverified)")
     lines += ["", sudo_mod.WARNING]
     return _ready(req, "\n".join(lines), "Run as root",
-                  confirm=f"Run this command as {sp['user']} on {req.source}?")
+                  confirm=f"Run this command as {sp['user']} on {one_line(req.source)}?")
 
 
 def _exec(broker, req):
@@ -175,11 +185,12 @@ def _exec(broker, req):
         lines.append("Approve once runs this command once and pins nothing.")
         lines.append("")
     lines.append(f"Run on {sp['host']} as {sp['user']} (port {sp['port']}, timeout {sp['timeout_s']}s) "
-                 f"for {req.source}:")
+                 f"for {one_line(req.source)}:")
     lines.append("")
     if "script" in sp:
         sc = sp["script"]
-        lines += [f"{sc['interpreter']} script, SHA-256 {exec_mod.script_sha256(sp)}:", "", sc["text"]]
+        lines += [f"{sc['interpreter']} script, SHA-256 {exec_mod.script_sha256(sp)}, every line after `| `:", "",
+                  block(sc["text"])]
     else:
         lines.append(one_line(exec_mod.remote_payload(sp)[0]))
     lines += ["", exec_mod.WARNING]
@@ -194,7 +205,7 @@ def _ws_message(broker, req):
     lines = [f"WebSocket message waiting on a session with credential {req.names[0]}",
              f"Server: {sp['host']} (session {sp['session']})",
              f"Message type: {sp['type']} ({sp['bytes']} bytes, SHA-256 {sp['sha256']})",
-             "The whole message, every field as the server will read it:", "", msg, ""]
+             "The whole message, every field as the server will read it (each line after `| `):", "", block(msg), ""]
     if exec_mod.scrub(msg) != msg:
         lines += ["It contains text that looks like a password, token or key, shown in full above.", ""]
     lines.append("Send once sends exactly this message, once. To also allow this type from now on, use the "
@@ -214,9 +225,10 @@ def _guidance_entry(broker, ent):
     if flags:
         lines.append(f"Flagged: {', '.join(flags)}. These phrases look like they lower a rating or steer the "
                      "classifier. Read the whole text.")
-    lines += ["Current guidance:", cur or "(none)", "", "Proposed guidance:", new or "(empty: removes the guidance)"]
+    lines += ["Current guidance:", block(cur) if cur else "(none)", "",
+              "Proposed guidance:", block(new) if new else "(empty: removes the guidance)"]
     if ent.get("note"):
-        lines += ["", "Agent's note (unverified): " + ent["note"]]
+        lines += ["", "Agent's note (unverified): " + one_line(ent["note"])]
     return "\n".join(lines)
 
 
@@ -253,7 +265,7 @@ def _rules(broker, req):
     n = len(ents)
     head = [f"Policy proposal: {rulesprop_mod.summary(ents)}", rulesprop_mod.WARNING]
     if req.spec.get("note"):
-        head.append("Agent's note (unverified): " + req.spec["note"])
+        head.append("Agent's note (unverified): " + one_line(req.spec["note"]))
     tail = (f"Apply all applies all {n} entr{'y' if n == 1 else 'ies'} with the expiry each proposes. To pick "
             "entries or shorten the expiry, use the approval page.")
     return _ready(req, "\n\n".join(head + blocks + [tail]), f"Apply all {n}")
@@ -263,7 +275,7 @@ def _plan(broker, req):
     sp = req.spec
     rules = sp["rules"]
     n = len(rules)
-    lines = [f"Plan requested by {req.client['name']} ({req.client['id']})",
+    lines = [f"Plan requested by {one_line(req.client['name'])} ({one_line(req.client['id'])})",
              f"Lasts at most {plans_mod._hm(sp['requested_s'])} from approval. If you approve, this client can do "
              "ONLY the following, with no further approval, until then.", ""]
     for i, r in enumerate(rules, 1):
@@ -282,9 +294,9 @@ def _plan(broker, req):
         hs = sp.get("surface", {}).get(c)
         if hs is not None:
             lines.append(f"Credential {c} is allowed to reach: {', '.join(hs) if hs else 'nothing'}.")
-    lines += ["", "Written by the agent, not verified, not used for any decision:", f"task: {sp['task']}"]
+    lines += ["", "Written by the agent, not verified, not used for any decision:", f"task: {one_line(sp['task'])}"]
     if sp.get("description"):
-        lines.append(f"description: {sp['description']}")
+        lines.append(f"description: {one_line(sp['description'])}")
     lines += [f"Manifest {sp['manifest_hash'][:8]}.", "",
               "No standing approval, Always or timed grant can cover a plan; approve only a plan you expected. "
               "To approve it for less time, use the approval page."]

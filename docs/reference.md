@@ -1640,7 +1640,9 @@ At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url
 
 - `review`: `{"text", "approve_label", "confirm", "digest"}` for a kind listed above while it can be approved.
   `text` is plain text with every character outside printable ASCII (tab, non-ASCII, invisible) as `<U+XXXX>`;
-  newlines are line breaks, except inside a command, where they are shown as `<U+000A>`. It is never clipped: a
+  newlines are line breaks, except inside a command or a one-line agent field (a note, a plan's task), where they
+  are shown as `<U+000A>`. Multi-line agent text (a script, a held message, guidance, a GraphQL document) is shown
+  with every line behind a `| ` gutter, so none of it can pass for the broker's own lines. It is never clipped: a
   review over 64 K characters is not sent, and `hold` sends you to the approval page instead. `approve_label` is
   the Approve button's text ("Run as root", "Approve once", "Send once", "Apply all 3", "Approve plan: 2 rules",
   "Apply this setup"). `confirm` is a question the app asks before approving, or null. `digest` is a SHA-256 over

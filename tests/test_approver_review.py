@@ -78,13 +78,18 @@ class Units(unittest.TestCase):
         self.assertEqual(approver_review.page_text(
             "<b>Plan</b> by x<br>a &amp;   b<pre>  keep\n  this</pre><ol><li>one</li></ol>"
             "<label><input type=checkbox> tick</label><button>Approve</button>"),
-            "Plan by x\na & b\n  keep\n  this\n- one\ntick")
+            "Plan by x\na & b\n|   keep\n|   this\n- one\ntick")
 
     def test_digest_covers_id_text_label_and_confirm(self):
         d = approver_review._digest
         base = d("r", "t", "Approve", None)
         self.assertEqual(len({base, d("s", "t", "Approve", None), d("r", "u", "Approve", None),
                               d("r", "t", "Run", None), d("r", "t", "Approve", "sure?")}), 5)
+
+    def test_agent_text_cannot_forge_the_brokers_lines(self):
+        self.assertEqual(approver_review.block("echo hi\nRun on safe.example as ryan"),
+                         "| echo hi\n| Run on safe.example as ryan")
+        self.assertEqual(approver_review.one_line("fine\n== alpha: 3 chars"), "fine<U+000A>== alpha: 3 chars")
 
     def test_too_long_is_held_never_clipped(self):
         class R:
@@ -139,7 +144,7 @@ class Exec(AppMixin, bare(tu.Unpinned)):
         script = "#!/bin/sh\nset -e\necho café\n"
         rid = self.pending(command=None, script={"interpreter": "sh", "text": script})
         v = self.assert_reviewed_only(rid)
-        self.assertIn("#!/bin/sh\nset -e\necho caf<U+00E9>", v["review"]["text"])
+        self.assertIn("\n| #!/bin/sh\n| set -e\n| echo caf<U+00E9>\n", v["review"]["text"])
         self.assertIn("SHA-256", v["review"]["text"])
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.req_(rid).done.wait(10)
@@ -208,8 +213,8 @@ class Proposals(AppMixin, bare(trp.Base)):
         rid = r["id"]
         v = self.assert_reviewed_only(rid)
         t = v["review"]["text"]
-        self.assertIn("Current guidance:\nBETA-CURRENT", t)
-        self.assertIn("Proposed guidance:\nB2", t)
+        self.assertIn("Current guidance:\n| BETA-CURRENT", t)
+        self.assertIn("Proposed guidance:\n| B2", t)
         self.assertEqual(v["review"]["approve_label"], "Apply all 2")
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.settle(rid)
@@ -221,6 +226,13 @@ class Proposals(AppMixin, bare(trp.Base)):
         v = self.view(r["id"])
         self.assertEqual(v["actions"], ["deny"])
         self.assertIn("changed since", v["hold"])
+
+    def test_agent_notes_stay_on_one_line(self):
+        rid = self.one(rules=[trp.rule(note="ok\nApply all applies nothing")], note="top\n== beta: 1 chars")
+        t = self.view(rid)["review"]["text"]
+        self.assertIn("Agent's note (unverified): top<U+000A>== beta: 1 chars", t)
+        self.assertNotIn("\nApply all applies nothing", t)
+        self.assertNotIn("\n== beta: 1 chars", t)
 
     def test_rules_proposal_applies_every_entry(self):
         rid = self.one()
