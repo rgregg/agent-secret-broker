@@ -548,6 +548,11 @@ fn request_row(
             col.append(&caption("Summary written by a model; not verified."));
         }
     }
+    if let Some(hold) = r.hold.as_deref().filter(|h| !h.is_empty()) {
+        let l = caption(hold);
+        l.add_css_class("warning");
+        col.append(&l);
+    }
     summary_box.append(&col);
     let toggle = gtk::Button::builder().child(&summary_box).build();
     toggle.add_css_class("flat");
@@ -582,6 +587,25 @@ fn request_row(
             l.set_selectable(true);
             more.append(&l);
         }
+        if let Some(review) = &r.review {
+            // The exact text the approval page shows; Approve is offered only while it is on screen.
+            let l = label(&review.text);
+            l.add_css_class("monospace");
+            l.add_css_class("review");
+            l.set_selectable(true);
+            l.set_margin_top(4);
+            l.set_margin_bottom(4);
+            l.set_margin_start(6);
+            l.set_margin_end(6);
+            let scroll = gtk::ScrolledWindow::builder()
+                .child(&l)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .max_content_height(360)
+                .build();
+            scroll.add_css_class("card");
+            more.append(&scroll);
+        }
         more.append(&caption(&format!("Mode: {}", r.mode)));
         row.append(&more);
     }
@@ -608,12 +632,41 @@ fn request_row(
         b.add_css_class("destructive-action");
         push(b.upcast());
     }
-    if r.actions.contains(&Decision::Approve) {
-        let b = decide_button("Approve", Decision::Approve);
+    if r.entry_url.is_some() {
+        // A value is typed on the approval page: the app can only open it there.
+        let b = gtk::Button::with_label(text::ENTER_VALUE);
         b.add_css_class("suggested-action");
+        let (a, req) = (app.clone(), r.clone());
+        b.connect_clicked(move |_| a.open_entry(&req));
         push(b.upcast());
     }
-    let grants = text::grant_minutes(&r.actions);
+    if r.actions.contains(&Decision::Approve) {
+        if r.review.is_some() && !expanded {
+            // Read first: this opens the review, which holds the Approve button.
+            let b = gtk::Button::with_label("Review…");
+            b.add_css_class("suggested-action");
+            let (a, id) = (app.clone(), r.id.clone());
+            b.connect_clicked(move |_| a.toggle_expanded(&id));
+            push(b.upcast());
+        } else if let Some(question) = r.review.as_ref().and_then(|v| v.confirm.clone()) {
+            let b = gtk::Button::with_label(&text::approve_label(r));
+            b.add_css_class("suggested-action");
+            let (a, req, w) = (app.clone(), r.clone(), window.clone());
+            b.connect_clicked(move |_| confirm_review(&a, &w, &req, &question));
+            push(b.upcast());
+        } else {
+            let b = decide_button(&text::approve_label(r), Decision::Approve);
+            b.add_css_class("suggested-action");
+            push(b.upcast());
+        }
+    }
+    // A request with a review offers nothing that approves until the review is on screen.
+    let reviewed_hidden = r.review.is_some() && !expanded;
+    let grants = if reviewed_hidden {
+        vec![]
+    } else {
+        text::grant_minutes(&r.actions)
+    };
     if !grants.is_empty() {
         let popover = gtk::Popover::new();
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -638,7 +691,7 @@ fn request_row(
         (Decision::Always, "Always…"),
         (Decision::AlwaysScript, "Always (script)…"),
     ] {
-        if r.actions.contains(&d) {
+        if r.actions.contains(&d) && !reviewed_hidden {
             let b = gtk::Button::with_label(label);
             let (a, req, w) = (app.clone(), r.clone(), window.clone());
             b.connect_clicked(move |_| confirm_always(&a, &w, &req, d));
@@ -657,6 +710,24 @@ fn request_row(
     }
     row.append(&bar);
     (row.upcast(), first, sub)
+}
+
+/// A review with a confirmation question asks it before approving.
+fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, question: &str) {
+    let label = text::approve_label(r);
+    let dialog = adw::AlertDialog::new(Some(&format!("{label}?")), Some(question));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("approve", &label);
+    dialog.set_response_appearance("approve", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let (a, id) = (app.clone(), r.id.clone());
+    dialog.connect_response(None, move |_, response| {
+        if response == "approve" {
+            a.decide_confirmed(&id, Decision::Approve);
+        }
+    });
+    dialog.present(Some(window));
 }
 
 /// "Always…" asks first.

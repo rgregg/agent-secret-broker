@@ -13,11 +13,19 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     static let approveDenyCategory = "ASB_APPROVE_DENY"
     static let denyCategory = "ASB_DENY"
     static let noneCategory = "ASB_NONE"
+    /// A request approved only after its review is read in the popover: Review… and Deny.
+    static let reviewCategory = "ASB_REVIEW"
+    /// A credential request whose value is typed on the approval page: Open to enter value and Deny.
+    static let enterValueCategory = "ASB_ENTER_VALUE"
+    static let reviewAction = "asb.review"
+    static let enterValueAction = "asb.enter_value"
 
     /// A banner button was pressed: (request id, decision).
     var onAction: ((String, Decision) -> Void)?
-    /// The banner itself was clicked: request id.
+    /// The banner itself was clicked, or its Review… button: request id.
     var onOpen: ((String) -> Void)?
+    /// The banner's Open to enter value button: request id.
+    var onEnterValue: ((String) -> Void)?
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
@@ -27,12 +35,19 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = self
         let approve = UNNotificationAction(identifier: Decision.approve.actionID, title: "Approve", options: [])
         let deny = UNNotificationAction(identifier: Decision.deny.actionID, title: "Deny", options: [.destructive])
+        let review = UNNotificationAction(identifier: Self.reviewAction, title: "Review…", options: [.foreground])
+        let enter = UNNotificationAction(identifier: Self.enterValueAction, title: "Open to enter value",
+                                         options: [.foreground])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.approveDenyCategory, actions: [approve, deny],
                                    intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.denyCategory, actions: [deny],
                                    intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.noneCategory, actions: [],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.reviewCategory, actions: [review, deny],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.enterValueCategory, actions: [enter, deny],
                                    intentIdentifiers: [], options: []),
         ])
     }
@@ -61,6 +76,12 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     // MARK: - Content
 
     static func category(for request: PendingRequest) -> String {
+        if request.entryUrl != nil {
+            return enterValueCategory
+        }
+        if request.review != nil, request.actions.contains(.approve) {
+            return reviewCategory
+        }
         let offered = request.bannerActions
         if offered.contains(.approve) && offered.contains(.deny) {
             return approveDenyCategory
@@ -154,6 +175,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
             onOpen?(id)
         case UNNotificationDismissActionIdentifier:
             break
+        case Self.reviewAction:
+            onOpen?(id)
+        case Self.enterValueAction:
+            onEnterValue?(id)
         default:
             // Only the two buttons the categories define; anything else is ignored.
             guard let decision = Decision(actionID: action), decision == .approve || decision == .deny else { return }

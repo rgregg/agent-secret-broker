@@ -84,12 +84,13 @@ public actor PendingFeed {
     /// elsewhere, 404 gone) the row is dropped at once and a `.page` without it is emitted, so the
     /// app removes the row and its banner without an error.
     @discardableResult
-    public func decide(id: String, _ decision: Decision, device: String) async throws -> DecideResult {
-        let result = try await api.decide(id: id, decision, device: device)
+    public func decide(id: String, _ decision: Decision, device: String,
+                       reviewed: Reviewed? = nil) async throws -> DecideResult {
+        let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed)
         switch result {
         case .ok, .alreadyDecided, .notFound:
             remove(id: id)
-        case .refused:
+        case .refused, .changed:
             break
         }
         return result

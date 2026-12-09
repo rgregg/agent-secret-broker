@@ -2,7 +2,7 @@
 
 use crate::api::ApiClient;
 use crate::error::Error;
-use crate::models::{DecideResult, Decision, PendingPage, PendingRequest};
+use crate::models::{DecideResult, Decision, PendingPage, PendingRequest, Reviewed};
 use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -129,9 +129,10 @@ impl PendingFeed {
         id: &str,
         decision: Decision,
         device: &str,
+        reviewed: Option<&Reviewed>,
     ) -> Result<DecideResult, Error> {
-        let result = self.shared.api.decide(id, decision, device)?;
-        if result != DecideResult::Refused {
+        let result = self.shared.api.decide(id, decision, device, reviewed)?;
+        if !matches!(result, DecideResult::Refused | DecideResult::Changed) {
             self.remove(id);
         }
         Ok(result)
@@ -375,9 +376,9 @@ mod tests {
             .collect();
         assert_eq!(kinds, vec!["page1", "page2", "new:a,b", "page3"]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[0].ends_with("/pending?wait=25"));
-        assert!(urls[1].ends_with("/pending?since=1&wait=25"));
-        assert!(urls[3].ends_with("/pending?since=2&wait=25"));
+        assert!(urls[0].ends_with("/pending?wait=25&api=2"));
+        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=2"));
+        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=2"));
     }
 
     #[test]
@@ -397,8 +398,8 @@ mod tests {
         assert!(matches!(events[1], FeedEvent::Page(_))); // recovery shows even though nothing changed
         assert_eq!(slept.lock().unwrap()[..3], [1.0, 60.0, 7.0]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[1].ends_with("wait=0") && urls[2].ends_with("wait=0"));
-        assert!(urls[3].ends_with("since=1&wait=25"));
+        assert!(urls[1].ends_with("wait=0&api=2") && urls[2].ends_with("wait=0&api=2"));
+        assert!(urls[3].ends_with("since=1&wait=25&api=2"));
     }
 
     #[test]
@@ -414,7 +415,7 @@ mod tests {
             feed_over(vec![json(200, &page(1, &[row("a", true), row("b", true)]))]);
         drain(&feed, &rx);
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc"),
+            feed.decide("a", Decision::Approve, "pc", None),
             Ok(DecideResult::Ok)
         );
         match rx.try_recv().unwrap() {

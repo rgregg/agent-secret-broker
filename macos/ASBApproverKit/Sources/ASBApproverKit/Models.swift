@@ -86,6 +86,49 @@ public enum DecideResult: Equatable, Sendable {
     case alreadyDecided // 410: decided elsewhere (phone, dashboard) or expired
     case notFound       // 404: unknown id
     case refused        // 400: malformed, or an action that request does not offer
+    case changed        // 409: the request's review changed (or it can no longer be approved here) since shown
+}
+
+/// What the app must show before it may approve a request the notifications cannot decide (API level 2):
+/// the exact text the approval page shows, plain text with every hidden character as `<U+XXXX>`. An
+/// approval echoes `digest`; when `confirm` is set the app asks that question first.
+public struct Review: Codable, Equatable, Sendable {
+    public var text: String
+    public var approveLabel: String
+    public var confirm: String?
+    public var digest: String
+
+    public init(text: String, approveLabel: String = "Approve", confirm: String? = nil, digest: String) {
+        self.text = text
+        self.approveLabel = approveLabel
+        self.confirm = confirm
+        self.digest = digest
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case text, approveLabel, confirm, digest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decode(String.self, forKey: .text)
+        let label = try c.decodeIfPresent(String.self, forKey: .approveLabel) ?? ""
+        approveLabel = label.isEmpty ? "Approve" : label
+        confirm = try c.decodeIfPresent(String.self, forKey: .confirm)
+        digest = try c.decode(String.self, forKey: .digest)
+    }
+}
+
+/// The review an approval was made after: sent with the decision.
+public struct Reviewed: Equatable, Sendable {
+    public var digest: String
+    /// The app asked the review's `confirm` question and the user said yes.
+    public var confirmed: Bool
+
+    public init(digest: String, confirmed: Bool) {
+        self.digest = digest
+        self.confirmed = confirmed
+    }
 }
 
 /// Any JSON value (for the free-form `details` view).
@@ -190,16 +233,23 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var browserUrl: URL?
     /// For a session offering Always: what the stored rule lets later sessions open (plain text), else nil.
     public var alwaysScope: String?
+    /// API level 2: what to show before Approve (requests only a page could decide before).
+    public var review: Review?
+    /// API level 2: why this request cannot be approved in the app right now (plain text), if it cannot.
+    public var hold: String?
+    /// API level 2: the approval page where the human types a value (a credential request).
+    public var entryUrl: URL?
 
     enum CodingKeys: String, CodingKey {
         case id, mode, created, expires, credentials, client, summary, summarySource, risk, target,
-             details, notified, bannerActions, actions, browserUrl, alwaysScope
+             details, notified, bannerActions, actions, browserUrl, alwaysScope, review, hold, entryUrl
     }
 
     public init(id: String, mode: String, created: Double, expires: Double, credentials: [String],
                 client: Client, summary: String? = nil, summarySource: String? = nil, risk: Risk? = nil,
                 target: String? = nil, details: JSONValue? = nil, notified: Bool = false,
-                bannerActions: [Decision] = [], actions: [Decision] = [.deny], browserUrl: URL? = nil) {
+                bannerActions: [Decision] = [], actions: [Decision] = [.deny], browserUrl: URL? = nil,
+                review: Review? = nil, hold: String? = nil, entryUrl: URL? = nil) {
         self.id = id
         self.mode = mode
         self.created = created
@@ -215,6 +265,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         self.bannerActions = bannerActions
         self.actions = actions
         self.browserUrl = browserUrl
+        self.review = review
+        self.hold = hold
+        self.entryUrl = entryUrl
     }
 
     public init(from decoder: Decoder) throws {
@@ -238,7 +291,19 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
             .compactMap(Decision.init(actionID:))
         browserUrl = try c.decodeIfPresent(URL.self, forKey: .browserUrl)
         alwaysScope = try c.decodeIfPresent(String.self, forKey: .alwaysScope)
+        review = try c.decodeIfPresent(Review.self, forKey: .review)
+        hold = try c.decodeIfPresent(String.self, forKey: .hold)
+        entryUrl = try c.decodeIfPresent(URL.self, forKey: .entryUrl)
     }
+
+    /// The review an approval of this request is sent with (nil for a deny, or a request without one).
+    public func reviewed(for decision: Decision, confirmed: Bool) -> Reviewed? {
+        guard decision != .deny, let r = review else { return nil }
+        return Reviewed(digest: r.digest, confirmed: confirmed && r.confirm != nil)
+    }
+
+    /// The text of the Approve button: the review's label (for example "Run as root"), else "Approve".
+    public var approveLabel: String { review?.approveLabel ?? "Approve" }
 
     public var createdDate: Date { Date(timeIntervalSince1970: created) }
     public var expiresDate: Date { Date(timeIntervalSince1970: expires) }

@@ -2,7 +2,7 @@
 
 use crate::error::Error;
 use crate::http::{Request, Response, Transport};
-use crate::models::{ApproverConfig, DecideResult, Decision, PendingPage};
+use crate::models::{ApproverConfig, DecideResult, Decision, PendingPage, Reviewed};
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +71,7 @@ impl ApiClient {
             query.push(("since", s.max(0).to_string()));
         }
         query.push(("wait", wait.to_string()));
+        query.push(("api", API_LEVEL.to_string()));
         let url = endpoint(&self.base_url, "/v1/approver/pending", &query);
         let resp = self.authorized(|token| {
             Request::new("GET", url.clone())
@@ -86,9 +87,16 @@ impl ApiClient {
     }
 
     /// `POST /v1/approver/decide`. `device` is sent only when it is a valid label; the broker refuses the
-    /// whole decision otherwise.
-    pub fn decide(&self, id: &str, d: Decision, device: &str) -> Result<DecideResult, Error> {
-        let body = serde_json::to_vec(&decide_body(id, d, device)).expect("a JSON object");
+    /// whole decision otherwise. `reviewed` is the review the user was shown (API level 2).
+    pub fn decide(
+        &self,
+        id: &str,
+        d: Decision,
+        device: &str,
+        reviewed: Option<&Reviewed>,
+    ) -> Result<DecideResult, Error> {
+        let body =
+            serde_json::to_vec(&decide_body(id, d, device, reviewed)).expect("a JSON object");
         let url = endpoint(&self.base_url, "/v1/approver/decide", &[]);
         let resp = self.authorized(|token| {
             Request::new("POST", url.clone())
@@ -100,6 +108,7 @@ impl ApiClient {
             410 => Ok(DecideResult::AlreadyDecided),
             404 => Ok(DecideResult::NotFound),
             400 => Ok(DecideResult::Refused),
+            409 => Ok(DecideResult::Changed),
             _ => Err(failure(&resp)),
         }
     }
@@ -146,7 +155,15 @@ fn send(transport: &dyn Transport, req: &Request) -> Result<Response, Error> {
     transport.send(req).map_err(|_| Error::Network)
 }
 
-pub fn decide_body(id: &str, d: Decision, device: &str) -> serde_json::Value {
+/// The approver API level this app speaks: 2 shows reviews (`PendingRequest::review`) and sends `reviewed`.
+pub const API_LEVEL: u32 = 2;
+
+pub fn decide_body(
+    id: &str,
+    d: Decision,
+    device: &str,
+    reviewed: Option<&Reviewed>,
+) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert("id".into(), id.into());
     match d {
@@ -171,6 +188,12 @@ pub fn decide_body(id: &str, d: Decision, device: &str) -> serde_json::Value {
     }
     if is_valid_device(device) {
         body.insert("device".into(), device.into());
+    }
+    if let (Some(r), false) = (reviewed, d == Decision::Deny) {
+        body.insert("reviewed".into(), r.digest.clone().into());
+        if r.confirmed {
+            body.insert("confirmed".into(), true.into());
+        }
     }
     serde_json::Value::Object(body)
 }
@@ -275,7 +298,7 @@ mod tests {
         let req = &t.requests()[0];
         assert_eq!(
             req.url,
-            "https://b.example:8800/v1/approver/pending?since=2&wait=25"
+            "https://b.example:8800/v1/approver/pending?since=2&wait=25&api=2"
         );
         assert_eq!(req.header_value("authorization"), Some("Bearer old"));
         assert_eq!(req.timeout, Duration::from_secs(40));
@@ -312,7 +335,7 @@ mod tests {
         let t = FakeTransport::new(|_| json(401, ""));
         let api = ApiClient::new("https://b", tok(true), t);
         assert_eq!(
-            api.decide("r", Decision::Deny, "pc"),
+            api.decide("r", Decision::Deny, "pc", None),
             Err(Error::SignInRequired)
         );
     }
@@ -348,31 +371,43 @@ mod tests {
             (410, DecideResult::AlreadyDecided),
             (404, DecideResult::NotFound),
             (400, DecideResult::Refused),
+            (409, DecideResult::Changed),
         ] {
             let t = FakeTransport::new(move |_| json(status, "{}"));
             let api = ApiClient::new("https://b", tok(false), t);
-            assert_eq!(api.decide("r", Decision::Approve, "pc"), Ok(want));
+            assert_eq!(api.decide("r", Decision::Approve, "pc", None), Ok(want));
         }
     }
 
     #[test]
     fn decide_bodies() {
-        let v = decide_body("r1", Decision::Grant(60), "my-pc");
+        let v = decide_body("r1", Decision::Grant(60), "my-pc", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 60, "device": "my-pc"})
         );
-        let v = decide_body("r1", Decision::Always, "bad device!");
+        let v = decide_body("r1", Decision::Always, "bad device!", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "approve", "always": true})
         );
-        let v = decide_body("r1", Decision::AlwaysScript, "");
+        let v = decide_body("r1", Decision::AlwaysScript, "", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "approve", "always": "script"})
         );
-        let v = decide_body("r1", Decision::Deny, "x");
+        let rv = Reviewed {
+            digest: "d1".into(),
+            confirmed: true,
+        };
+        let v = decide_body("r1", Decision::Approve, "", Some(&rv));
+        assert_eq!(
+            v,
+            serde_json::json!({"id": "r1", "decision": "approve", "reviewed": "d1", "confirmed": true})
+        );
+        let v = decide_body("r1", Decision::Deny, "", Some(&rv));
+        assert_eq!(v, serde_json::json!({"id": "r1", "decision": "deny"}));
+        let v = decide_body("r1", Decision::Deny, "x", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "deny", "device": "x"})

@@ -402,7 +402,7 @@ class Wait(Base):
 
     def test_fingerprint(self):
         req = self.pushed()
-        self.assertEqual(approver_api.fingerprint(self.broker), ((req.id, True, "low", True),))
+        self.assertEqual(approver_api.fingerprint(self.broker), ((req.id, True, "low", True, None, None, True),))
 
     def test_finish_bumps(self):
         req = self.pushed()

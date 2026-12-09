@@ -10,6 +10,11 @@
   details are the masked `request_details` view, and no secret value is ever in it.
 - `decide` validates an app decision against `offered_actions` and goes through
   `Broker.decide_via("app", ...)`.
+- API level 2 (the app asks `/pending?api=2`): the kinds only a page used to decide (a root or remote command,
+  a held WebSocket message, a proposal, a plan, a WebSocket setup change) come with a `review`, the exact text
+  the page shows (see approver_review), and are approvable only with that review's `digest` echoed back as
+  `reviewed`. Level 1 (an older app, which cannot show it) still sees them as deny-only. A credential request
+  whose value is typed on the page gets `entry_url` and stays deny-only: only that page can take a value.
 
 `handle` answers the `/v1/approver/*` routes on the client listener (dispatched before the client
 key check). Every route but `config` needs the approver's OIDC bearer token; the agent's client key
@@ -17,12 +22,15 @@ is refused there, and a JWT authenticates nothing else.
 """
 import collections
 import hashlib
+import hmac
 import json
 import re
 import threading
 import time
 import urllib.parse
 
+from . import approver_review as review_mod
+from . import execmode as exec_mod
 from . import notify, oidc, standing
 from . import request_details as details_mod
 
@@ -33,13 +41,15 @@ TEXT_MAX = 2000             # target lines, risk reasons
 MAX_REASONS = 10
 MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forgotten at once)
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
-_KEYS = frozenset({"id", "decision", "grant_minutes", "always", "rule_scope", "device"})
+_KEYS = frozenset({"id", "decision", "grant_minutes", "always", "rule_scope", "device", "reviewed", "confirmed"})
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
 WAIT_MAX = 25               # seconds a long poll may block
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 1
+API_VERSION = 2               # 2: reviews (see the module docstring)
+API_LEVELS = (1, 2)
 _PRESENCE_KEYS = frozenset({"active", "device"})
 _TAB_BAD = re.compile(r"[^A-Za-z0-9_-]")
 _QINT = re.compile(r"^[0-9]{1,12}$")
@@ -241,12 +251,32 @@ def with_app_leaf(notifier, app, on_undelivered=None):
 
 
 def browser_only(req):
-    """Requests that only the approval site can decide (anything but a deny needs input there)."""
-    return req.mode in BROWSER_ONLY or (req.mode == "exec" and bool(req.spec.get("host_state")))
+    """Requests an API level 1 app cannot approve (anything but a deny needs input there, or text it cannot show)."""
+    return (req.mode in BROWSER_ONLY or (req.mode == "exec" and bool(req.spec.get("host_state")))
+            or (req.mode == "exec" and _exec_hidden_at_level_1(req)))
 
 
-def offered_actions(broker, req):
-    """The decisions the app may offer (and `decide` accepts) for `req`, as action ids."""
+def _exec_hidden_at_level_1(req):
+    """A remote command a level 1 app could not show exactly: a script (its `target` is the hash, not the body), or a
+    command its `target` line clips or scrubs (execmode.push_text)."""
+    sp = req.spec
+    if "script" in sp:
+        return True
+    text = exec_mod.display_text(sp)
+    return len(text) > 200 or exec_mod.scrub(text) != text
+
+
+def offered_actions(broker, req, api=1, rv=None):
+    """The decisions the app may offer (and `decide` accepts) for `req`, as action ids. At level 2 a kind with a
+    review offers Approve only while the review has text (`rv`: its Review, computed when not given)."""
+    if api >= 2 and req.mode in review_mod.KINDS:
+        rv = review_mod.review(broker, req) if rv is None else rv
+        if rv is None or rv.text is None:
+            return ["deny"]
+        out = ["deny", "approve"]
+        if req.mode == "exec" and not req.spec.get("host_state") and broker.grant_eligibility(req)[0]:
+            out += [f"grant:{m}" for m in broker.grant_durations()]
+        return out
     if browser_only(req):
         return ["deny"]
     out = ["deny"]
@@ -277,10 +307,14 @@ def _details(broker, req):
     return None
 
 
-def request_view(broker, req):
+def request_view(broker, req, api=1):
     """One pending request as the app shows it (plain text only; see the module docstring)."""
     banner = broker.approver.feed.notified(req.id) if broker.approver is not None else None
-    actions = offered_actions(broker, req)
+    rv = review_mod.review(broker, req) if api >= 2 else None
+    actions = offered_actions(broker, req, api, rv)
+    banner_actions = banner or []
+    if rv is not None:          # a banner cannot show the review: it may deny, or open the app on it
+        banner_actions = [a for a in banner_actions if a == "deny"]
     risk = None
     if req.risk:
         risk = {"level": req.risk.get("level"),
@@ -298,12 +332,16 @@ def request_view(broker, req):
         "target": clean(broker._what(req), TEXT_MAX, keep_newlines=True),
         "details": _details(broker, req),
         "notified": banner is not None,
-        "banner_actions": banner or [],
+        "banner_actions": banner_actions,
         "actions": actions,
         "browser_url": broker._approve_url(req),
         # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
         "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
                          else None),
+        **({"review": rv.view() if rv is not None else None,
+            "hold": rv.hold if rv is not None else None,
+            "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
+           if api >= 2 else {}),
     }
 
 
@@ -311,7 +349,8 @@ def fingerprint(broker):
     """What the long poll compares: one tuple per pending request."""
     feed = broker.approver.feed if broker.approver is not None else None
     return tuple((r.id, feed is not None and feed.notified(r.id) is not None,
-                  r.risk.get("level") if r.risk else None, r.summary is not None)
+                  r.risk.get("level") if r.risk else None, r.summary is not None,
+                  r.spec.get("probe"), r.spec.get("host_state"), getattr(r, "ws_shown", None) is None)
                  for r in broker.pending())
 
 
@@ -330,7 +369,12 @@ def _parse(body):
     decision = body.get("decision")
     gm, always = body.get("grant_minutes"), body.get("always", False)
     scope, device = body.get("rule_scope", "client"), body.get("device")
+    reviewed, confirmed = body.get("reviewed"), body.get("confirmed", False)
     if decision not in ("approve", "deny"):
+        return None
+    if reviewed is not None and not (isinstance(reviewed, str) and _DIGEST.fullmatch(reviewed)):
+        return None
+    if not isinstance(confirmed, bool) or ((reviewed is not None or confirmed) and decision != "approve"):
         return None
     if gm is not None and (isinstance(gm, bool) or not isinstance(gm, int)):
         return None
@@ -346,29 +390,45 @@ def _parse(body):
         return None
     action = (f"grant:{gm}" if gm is not None else "always_script" if always == "script"
               else "always" if always else decision)
-    return decision, gm, always, scope, device, action
+    return decision, gm, always, scope, device, action, reviewed, confirmed
 
 
 def decide(broker, rid, body, user, peer, token_id):
     """An app decision -> (http status, body). 400 malformed or not offered, 404 unknown, 410
-    already decided or expired; nothing is claimed unless it is 200."""
+    already decided or expired, 409 the review changed (look again); nothing is claimed unless it
+    is 200. An approval that sends `reviewed` is checked at API level 2: it must match the current
+    review's digest, and a review with a `confirm` line needs `confirmed: true`."""
     p = _parse(body)
     if p is None or not isinstance(rid, str) or (isinstance(body, dict) and body.get("id", rid) != rid):
         return 400, {"ok": False}
-    decision, gm, always, scope, device, action = p
+    decision, gm, always, scope, device, action, reviewed, confirmed = p
     with broker._lock:
         req = broker._by_id.get(rid)
     if req is None:
         return 404, {"ok": False}
     if req.status != "pending" or req.session is not None:
         return 410, {"ok": False}
-    if action not in offered_actions(broker, req):
+    extra = {}
+    if reviewed is not None:
+        rv = review_mod.review(broker, req)
+        if rv is None:
+            return 400, {"ok": False}           # nothing to review: a level 1 decision
+        if rv.text is None or not hmac.compare_digest(rv.digest, reviewed):
+            return 409, {"ok": False}           # changed or no longer approvable since the app showed it
+        if rv.confirm is not None and not confirmed:
+            return 400, {"ok": False}
+        if action not in offered_actions(broker, req, 2, rv):
+            return 400, {"ok": False}
+        extra, bad = review_mod.decide_kwargs(broker, req, confirmed)
+        if bad is not None:
+            return bad, {"ok": False}
+    elif confirmed or action not in offered_actions(broker, req):
         return 400, {"ok": False}
     code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=always, grant_minutes=gm,
-                                rule_scope=scope, peer=peer, device=device, token_id=token_id)
+                                rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
     if code == 200:
         return 200, {"ok": True}
-    return (code if code in (404, 410) else 400), {"ok": False}
+    return (code if code in (404, 409, 410) else 400), {"ok": False}
 
 
 # -- HTTP routes (client listener) -------------------------------------------------------------
@@ -482,9 +542,10 @@ def _qint(q, key):
 
 def _pending(h, broker, app, query):
     q = urllib.parse.parse_qs(query, keep_blank_values=True)
-    since, wait = _qint(q, "since"), _qint(q, "wait")
-    if since is _BAD or wait is _BAD:
+    since, wait, api = _qint(q, "since"), _qint(q, "wait"), _qint(q, "api")
+    if since is _BAD or wait is _BAD or api is _BAD:
         return _reply(h, 400, {"error": "bad request"})
+    api = min(max(api or 1, 1), API_LEVELS[-1])     # a newer app than this broker gets this broker's newest
     wait = min(wait or 0, WAIT_MAX)
     since = -1 if since is None else since          # never a version: answers at once
     t0 = time.monotonic()
@@ -494,7 +555,7 @@ def _pending(h, broker, app, query):
     # app to back off rather than let it spin.
     if wait > 0 and version == since and time.monotonic() - t0 < min(1.0, wait / 2):
         headers["Retry-After"] = RETRY_AFTER_BUSY
-    rows = [request_view(broker, r) for r in broker.pending()]     # oldest first
+    rows = [request_view(broker, r, api) for r in broker.pending()]     # oldest first
     _reply(h, 200, {"version": version, "requests": rows}, headers)
 
 

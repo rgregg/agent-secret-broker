@@ -12,6 +12,8 @@ struct RequestRow: View {
 
     /// The "Always" variant waiting for confirmation, if any.
     @State private var pendingAlways: Decision?
+    /// The review's confirmation question, while it is being asked.
+    @State private var pendingConfirm: String?
 
     private var expanded: Bool { model.expandedIDs.contains(request.id) }
     private var busy: Bool { model.busyIDs.contains(request.id) }
@@ -50,6 +52,21 @@ struct RequestRow: View {
         } message: { decision in
             Text(verbatim: Self.alwaysMessage(request, decision))
         }
+        .confirmationDialog(Text(verbatim: request.approveLabel + "?"),
+                            isPresented: Binding(get: { pendingConfirm != nil },
+                                                 set: { if !$0 { pendingConfirm = nil } }),
+                            titleVisibility: .visible,
+                            presenting: pendingConfirm) { _ in
+            Button(request.approveLabel, role: .destructive) {
+                model.decide(request, .approve, confirmed: true)
+                pendingConfirm = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingConfirm = nil
+            }
+        } message: { question in
+            Text(verbatim: question)
+        }
     }
 
     // MARK: - Pieces
@@ -77,6 +94,12 @@ struct RequestRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                if let hold = request.hold, !hold.isEmpty {
+                    Text(verbatim: hold)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !request.notified {
                     Text("Assessing…")
                         .font(.caption)
@@ -122,6 +145,20 @@ struct RequestRow: View {
                     .background(Color.secondary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
             }
+            if let review = request.review {
+                // The exact text the approval page shows; Approve is offered only while it is on screen.
+                ScrollView {
+                    Text(verbatim: review.text)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                }
+                .frame(maxHeight: 320)
+                .background(Color.secondary.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
             Text(verbatim: "Mode: \(request.mode)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -132,16 +169,36 @@ struct RequestRow: View {
     /// Buttons for exactly the request's `actions`, plus "Open in browser".
     private var actionBar: some View {
         let actions = request.actions
-        let grants = Self.grantMinutes(actions)
+        // A request with a review offers nothing that approves until the review is on screen.
+        let reviewHidden = request.review != nil && !expanded
+        let grants = reviewHidden ? [] : Self.grantMinutes(actions)
         return HStack(spacing: 6) {
             if actions.contains(.deny) {
                 Button("Deny", role: .destructive) {
                     model.decide(request, .deny)
                 }
             }
+            if request.entryUrl != nil {
+                // A value is typed on the approval page: the app can only open it there.
+                Button("Open to enter value") {
+                    model.openEntry(request)
+                }
+                .buttonStyle(.borderedProminent)
+            }
             if actions.contains(.approve) {
-                Button("Approve") {
-                    model.decide(request, .approve)
+                if request.review != nil && !expanded {
+                    // Read first: this opens the review, which holds the Approve button.
+                    Button("Review…") {
+                        model.toggleExpanded(request.id)
+                    }
+                } else if let question = request.review?.confirm {
+                    Button(request.approveLabel) {
+                        pendingConfirm = question
+                    }
+                } else {
+                    Button(request.approveLabel) {
+                        model.decide(request, .approve)
+                    }
                 }
             }
             if !grants.isEmpty {
@@ -154,12 +211,12 @@ struct RequestRow: View {
                 }
                 .fixedSize()
             }
-            if actions.contains(.always) {
+            if actions.contains(.always) && !reviewHidden {
                 Button("Always…") {
                     pendingAlways = .always
                 }
             }
-            if actions.contains(.alwaysScript) {
+            if actions.contains(.alwaysScript) && !reviewHidden {
                 Button("Always (script)…") {
                     pendingAlways = .alwaysScript
                 }

@@ -73,6 +73,15 @@ final class AppModel {
         notifications.onOpen = { [weak self] id in
             self?.focus(id)
         }
+        notifications.onEnterValue = { [weak self] id in
+            guard let self else { return }
+            // The URL comes from the broker's page for a request this app still lists, never from the banner.
+            if let request = self.requests.first(where: { $0.id == id }) {
+                self.openEntry(request)
+            } else {
+                self.focus(id)
+            }
+        }
     }
 
     // MARK: - Launch
@@ -307,10 +316,14 @@ final class AppModel {
 
     // MARK: - Decisions
 
-    /// Sends a decision from the popover. Only decisions the request offers are sent.
-    func decide(_ request: PendingRequest, _ decision: Decision) {
+    /// Sends a decision from the popover. Only decisions the request offers are sent. An approval of
+    /// a request with a review carries that review's digest; when the review asks a `confirm`
+    /// question, `confirmed` says the user answered yes (without it nothing is sent).
+    func decide(_ request: PendingRequest, _ decision: Decision, confirmed: Bool = false) {
         guard request.actions.contains(decision) else { return }
-        send(id: request.id, decision, fromPopover: true)
+        if decision != .deny, request.review?.confirm != nil, !confirmed { return }
+        send(id: request.id, decision, fromPopover: true,
+             reviewed: request.reviewed(for: decision, confirmed: confirmed))
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the
@@ -326,6 +339,10 @@ final class AppModel {
         }
         guard receivedFirstPage else {
             queuedBannerActions.append((id: id, decision: decision))
+            return
+        }
+        if let request = requests.first(where: { $0.id == id }), request.review != nil, decision != .deny {
+            focus(id)           // approved only in the popover, where the review is shown
             return
         }
         guard let request = requests.first(where: { $0.id == id }),
@@ -355,14 +372,14 @@ final class AppModel {
         notifications.removeDelivered(ids)
     }
 
-    private func send(id: String, _ decision: Decision, fromPopover: Bool = false) {
+    private func send(id: String, _ decision: Decision, fromPopover: Bool = false, reviewed: Reviewed? = nil) {
         guard let feed, !busyIDs.contains(id) else { return }
         busyIDs.insert(id)
         decideError = nil
         let device = self.device
         Task { [weak self] in
             do {
-                let result = try await feed.decide(id: id, decision, device: device)
+                let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed)
                 guard let self else { return }
                 self.busyIDs.remove(id)
                 switch result {
@@ -378,6 +395,9 @@ final class AppModel {
                     }
                 case .refused:
                     self.decideError = "The broker refused that decision (it no longer offers it)."
+                case .changed:
+                    self.decideError = "This request changed after it was shown, or can no longer be approved "
+                        + "here. Read it again."
                 }
             } catch {
                 guard let self else { return }
@@ -408,6 +428,13 @@ final class AppModel {
             notifications.removeDelivered([id])
         }
         StatusBarController.shared.open()
+    }
+
+    /// Opens the approval page where a credential request's value is typed.
+    func openEntry(_ request: PendingRequest) {
+        guard let url = request.entryUrl, let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { return }
+        NSWorkspace.shared.open(url)
     }
 
     func openInBrowser(_ request: PendingRequest) {

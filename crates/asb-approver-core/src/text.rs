@@ -56,6 +56,48 @@ pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
     }
 }
 
+/// A banner button that opens something instead of deciding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerLink {
+    /// Open the app on the request: its review must be read before it can be approved.
+    Review,
+    /// Open the approval page where the value is typed (`entry_url`).
+    EnterValue,
+}
+
+impl BannerLink {
+    pub fn label(self) -> &'static str {
+        match self {
+            BannerLink::Review => "Review…",
+            BannerLink::EnterValue => ENTER_VALUE,
+        }
+    }
+}
+
+/// The label of the button that opens a credential request's entry page.
+pub const ENTER_VALUE: &str = "Open to enter value";
+
+/// The banner's opening button, shown before its decision buttons: Review for a request the app approves after
+/// showing its review, Open to enter value for a credential request whose value is typed on the approval page.
+pub fn banner_link(r: &PendingRequest) -> Option<BannerLink> {
+    if r.entry_url.is_some() {
+        Some(BannerLink::EnterValue)
+    } else if r.review.is_some() && r.actions.contains(&Decision::Approve) {
+        Some(BannerLink::Review)
+    } else {
+        None
+    }
+}
+
+/// The text of the Approve button: the review's label (for example "Run as root"), else "Approve".
+pub fn approve_label(r: &PendingRequest) -> String {
+    r.review
+        .as_ref()
+        .map(|v| v.approve_label.clone())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "Approve".into())
+}
+
 pub fn grant_minutes(actions: &[Decision]) -> Vec<u32> {
     actions
         .iter()
@@ -355,6 +397,27 @@ mod tests {
         assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
         r.banner_actions = vec![Decision::Approve];
         assert_eq!(banner_buttons(&r), vec![]);
+    }
+
+    #[test]
+    fn banner_links_and_approve_labels() {
+        let mut r = PendingRequest::sample("x");
+        assert_eq!(banner_link(&r), None);
+        assert_eq!(approve_label(&r), "Approve");
+        r.review = Some(crate::models::Review {
+            text: "t".into(),
+            approve_label: "Run as root".into(),
+            confirm: None,
+            digest: "d".into(),
+        });
+        assert_eq!(banner_link(&r), Some(BannerLink::Review));
+        assert_eq!(approve_label(&r), "Run as root");
+        r.actions = vec![Decision::Deny];
+        assert_eq!(banner_link(&r), None);
+        r.review = None;
+        r.entry_url = Some("https://a.example/credential/x".into());
+        assert_eq!(banner_link(&r), Some(BannerLink::EnterValue));
+        assert_eq!(BannerLink::EnterValue.label(), "Open to enter value");
     }
 
     #[test]

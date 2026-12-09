@@ -183,14 +183,18 @@ author). CI only proves the app builds.
 2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner "Secret
    request [LOW]" / "<credential> from <client>" appears with Approve and Deny. Choose Approve on
    the banner: the agent gets its response and the row leaves the popover.
-3. **Browser-only mode.** Start an `asb request-credential ...` request. Its row shows only Deny
-   and "Open in browser" (which opens the approval page), and its banner has at most Deny.
-4. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
+3. **Value entry.** Start an `asb request-credential ...` request. Its row shows Deny and
+   **Open to enter value** (which opens the page where you type the value), and so does its banner.
+4. **Reviewed kinds.** Start an `asb exec` (or a root command, a plan, a `request-credential --ws`
+   change, a rules proposal). Its banner shows **Review…** and Deny; Review… opens the popover on it.
+   The row's Approve button appears once the row is expanded and shows the exact text the approval
+   page shows; a root command and a changed host key ask once more. Approving runs it once.
+5. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
    disappears from the popover within a few seconds and its banner is removed, with no error.
-5. **Presence.** With `notify_presence` configured and the Mac in use, a new request produces the
+6. **Presence.** With `notify_presence` configured and the Mac in use, a new request produces the
    Mac banner and no phone push until the presence fallback; lock the screen (Ctrl-Cmd-Q), make
    another request, and the phone push arrives at once.
-6. **Plain text.** Make a request whose summary or URL contains Markdown, for example
+7. **Plain text.** Make a request whose summary or URL contains Markdown, for example
    `**bold** [link](https://example.com)`: the popover shows the asterisks and brackets literally,
    with no link.
 

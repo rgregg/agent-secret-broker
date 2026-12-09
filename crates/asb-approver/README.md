@@ -85,7 +85,13 @@ extension:
 
 Banners come from the app itself (GNotification), so GNOME lists **ASB Approver** under Settings > Notifications.
 The title is "Secret request [RISK]" and the body is "<credentials> from <client>". A banner has at most Approve
-and Deny, from the request's `banner_actions`. The window shows exactly the request's `actions`. A banner button
+and Deny, from the request's `banner_actions`. The window shows exactly the request's `actions`.
+
+A request the page used to decide alone (a root or remote command, a held WebSocket message, a guidance or policy
+proposal, a plan, a WebSocket setup change) has a banner with **Review…** and Deny. Review… opens the window on it;
+expand it to read the exact text the approval page shows, then press its Approve button (for example
+**Run as root**). A root command, a changed host key and a high plan ask once more before approving. A credential
+request whose value you type gets **Open to enter value**, which opens that page in the browser. A banner button
 works even after the app was quit, because GNOME starts it over D-Bus. The action is held until the first page of
 requests arrives and is checked against it.
 

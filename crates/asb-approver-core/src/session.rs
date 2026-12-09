@@ -4,7 +4,7 @@
 
 use crate::error::Error;
 use crate::feed::FeedEvent;
-use crate::models::{DecideResult, Decision, PendingRequest};
+use crate::models::{DecideResult, Decision, PendingRequest, Reviewed};
 use crate::text;
 use std::collections::HashSet;
 
@@ -32,6 +32,8 @@ pub enum Effect {
         id: String,
         decision: Decision,
         from_window: bool,
+        /// The review the user was shown (an approval of a request that has one).
+        reviewed: Option<Reviewed>,
     },
     /// The session is gone: stop the feed and presence.
     StopFeed,
@@ -195,12 +197,21 @@ impl Session {
         fx
     }
 
-    /// A button in the window. Only decisions the request offers are sent.
-    pub fn decide_from_window(&mut self, id: &str, d: Decision) -> Vec<Effect> {
-        match self.requests.iter().find(|r| r.id == id) {
-            Some(r) if r.actions.contains(&d) => self.send(id, d, true),
-            _ => vec![],
-        }
+    /// A button in the window. Only decisions the request offers are sent. An approval of a request with a
+    /// review carries that review's digest; when the review asks a `confirm` question, `confirmed` says the user
+    /// answered yes in the window (without it nothing is sent).
+    pub fn decide_from_window(&mut self, id: &str, d: Decision, confirmed: bool) -> Vec<Effect> {
+        let reviewed = match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if r.actions.contains(&d) => {
+                let needs_confirm = r.review.as_ref().is_some_and(|v| v.confirm.is_some());
+                if d != Decision::Deny && needs_confirm && !confirmed {
+                    return vec![];
+                }
+                r.reviewed_for(d, confirmed)
+            }
+            _ => return vec![],
+        };
+        self.send(id, d, true, reviewed)
     }
 
     /// A banner button. The banner offered only the request's `banner_actions`. Before the first page the list
@@ -214,15 +225,23 @@ impl Session {
             return vec![];
         }
         match self.requests.iter().find(|r| r.id == id) {
+            // A request with a review is approved only in the window, where the review is shown.
+            Some(r) if r.review.is_some() && d != Decision::Deny => self.focus(id),
             Some(r) if r.banner_actions.contains(&d) && r.actions.contains(&d) => {
-                self.send(id, d, false)
+                self.send(id, d, false, None)
             }
             // Not shown any more (decided elsewhere, expired): drop the stale banner.
             _ => self.withdraw(vec![id.to_string()]),
         }
     }
 
-    fn send(&mut self, id: &str, d: Decision, from_window: bool) -> Vec<Effect> {
+    fn send(
+        &mut self,
+        id: &str,
+        d: Decision,
+        from_window: bool,
+        reviewed: Option<Reviewed>,
+    ) -> Vec<Effect> {
         if !self.has_feed || self.busy.contains(id) {
             return vec![];
         }
@@ -232,6 +251,7 @@ impl Session {
             id: id.to_string(),
             decision: d,
             from_window,
+            reviewed,
         }]
     }
 
@@ -257,6 +277,13 @@ impl Session {
                     fx.push(Effect::CloseWindow);
                 }
                 fx
+            }
+            Ok(DecideResult::Changed) => {
+                self.decide_error = Some(
+                    "This request changed after it was shown, or can no longer be approved here. Read it again."
+                        .into(),
+                );
+                vec![]
             }
             Ok(DecideResult::Refused) => {
                 self.decide_error =
@@ -337,6 +364,7 @@ mod tests {
             id: id.into(),
             decision: d,
             from_window: w,
+            reviewed: None,
         }
     }
 
@@ -387,10 +415,13 @@ mod tests {
     fn window_decisions_need_an_offered_action() {
         let mut s = ready();
         s.handle(page(&["a"]));
-        assert_eq!(s.decide_from_window("a", Decision::Always), vec![]);
-        assert_eq!(s.decide_from_window("zzz", Decision::Approve), vec![]);
+        assert_eq!(s.decide_from_window("a", Decision::Always, false), vec![]);
         assert_eq!(
-            s.decide_from_window("a", Decision::Approve),
+            s.decide_from_window("zzz", Decision::Approve, false),
+            vec![]
+        );
+        assert_eq!(
+            s.decide_from_window("a", Decision::Approve, false),
             vec![send("a", Decision::Approve, true)]
         );
         assert!(s.busy.contains("a"));
@@ -400,14 +431,14 @@ mod tests {
     fn settling_the_last_request_from_the_window_closes_it() {
         let mut s = ready();
         s.handle(page(&["a", "b"]));
-        s.decide_from_window("a", Decision::Approve);
+        s.decide_from_window("a", Decision::Approve, false);
         // b is still listed: stays open
         assert_eq!(
             s.decision_done("a", true, Ok(DecideResult::Ok)),
             vec![Effect::Withdraw(vec!["a".into()])]
         );
         s.handle(page(&["b"]));
-        s.decide_from_window("b", Decision::Deny);
+        s.decide_from_window("b", Decision::Deny, false);
         assert_eq!(
             s.decision_done("b", true, Ok(DecideResult::AlreadyDecided)),
             vec![Effect::Withdraw(vec!["b".into()]), Effect::CloseWindow]
@@ -418,13 +449,13 @@ mod tests {
     fn refused_and_failed_decisions_show_an_error() {
         let mut s = ready();
         s.handle(page(&["a"]));
-        s.decide_from_window("a", Decision::Approve);
+        s.decide_from_window("a", Decision::Approve, false);
         assert_eq!(
             s.decision_done("a", true, Ok(DecideResult::Refused)),
             vec![]
         );
         assert!(s.decide_error.as_deref().unwrap().contains("refused"));
-        s.decide_from_window("a", Decision::Approve);
+        s.decide_from_window("a", Decision::Approve, false);
         assert_eq!(s.decide_error, None);
         s.decision_done("a", true, Err(Error::Network));
         assert_eq!(
@@ -449,7 +480,7 @@ mod tests {
         // a decision failing with sign-in required does the same
         let mut s = ready();
         s.handle(page(&["a"]));
-        s.decide_from_window("a", Decision::Deny);
+        s.decide_from_window("a", Decision::Deny, false);
         assert!(s
             .decision_done("a", true, Err(Error::SignInRequired))
             .contains(&Effect::StopFeed));
@@ -508,5 +539,69 @@ mod tests {
             s.decide_from_banner("a", Decision::Approve),
             vec![Effect::Withdraw(vec!["a".into()])]
         );
+    }
+
+    fn reviewed_page() -> FeedEvent {
+        let mut r = PendingRequest::sample("s");
+        r.mode = "sudo".into();
+        r.banner_actions = vec![Decision::Deny];
+        r.review = Some(crate::models::Review {
+            text: "Run as root on h:\n\nls /root".into(),
+            approve_label: "Run as root".into(),
+            confirm: Some("Run this command as root on h?".into()),
+            digest: "d1".into(),
+        });
+        FeedEvent::Page(PendingPage {
+            version: 1,
+            requests: vec![r],
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn a_reviewed_approval_carries_the_digest_and_needs_the_confirmation() {
+        let mut s = ready();
+        s.handle(reviewed_page());
+        assert_eq!(s.decide_from_window("s", Decision::Approve, false), vec![]);
+        assert_eq!(
+            s.decide_from_window("s", Decision::Approve, true),
+            vec![Effect::Send {
+                id: "s".into(),
+                decision: Decision::Approve,
+                from_window: true,
+                reviewed: Some(Reviewed {
+                    digest: "d1".into(),
+                    confirmed: true
+                }),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_deny_needs_no_review_and_a_banner_never_approves_a_reviewed_request() {
+        let mut s = ready();
+        s.handle(reviewed_page());
+        assert_eq!(
+            s.decide_from_banner("s", Decision::Approve),
+            vec![Effect::PresentWindow]
+        );
+        assert_eq!(s.focused.as_deref(), Some("s"));
+        assert_eq!(
+            s.decide_from_window("s", Decision::Deny, false),
+            vec![send("s", Decision::Deny, true)]
+        );
+    }
+
+    #[test]
+    fn a_changed_review_is_reported() {
+        let mut s = ready();
+        s.handle(reviewed_page());
+        s.decide_from_window("s", Decision::Approve, true);
+        assert_eq!(
+            s.decision_done("s", true, Ok(DecideResult::Changed)),
+            vec![]
+        );
+        assert!(s.decide_error.as_deref().unwrap().contains("changed"));
+        assert!(s.busy.is_empty());
     }
 }

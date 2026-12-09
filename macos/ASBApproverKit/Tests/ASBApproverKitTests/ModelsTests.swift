@@ -63,6 +63,30 @@ final class ModelsTests: XCTestCase {
         }
     }
 
+    func testDecodesReviewHoldAndEntryURL() throws {
+        var sudo = Fixtures.row("s", notified: true, actions: ["deny", "approve"])
+        sudo["mode"] = "sudo"
+        sudo["review"] = ["text": "Run as root on h:\n\nls /root", "approve_label": "Run as root",
+                          "confirm": "Run this command as root on h?", "digest": "ab"]
+        var held = Fixtures.row("e", notified: true, actions: ["deny"])
+        held["review"] = NSNull()
+        held["hold"] = "The host key is still being checked."
+        var cred = Fixtures.row("c", notified: true, actions: ["deny"])
+        cred["entry_url"] = "https://approve.example/credential/c"
+        let data = try JSONSerialization.data(withJSONObject: Fixtures.page(2, [sudo, held, cred]))
+        let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data)
+        let s = page.requests[0]
+        XCTAssertEqual(s.review?.approveLabel, "Run as root")
+        XCTAssertEqual(s.review?.confirm, "Run this command as root on h?")
+        XCTAssertEqual(s.approveLabel, "Run as root")
+        XCTAssertEqual(s.reviewed(for: .approve, confirmed: true), Reviewed(digest: "ab", confirmed: true))
+        XCTAssertNil(s.reviewed(for: .deny, confirmed: true))
+        XCTAssertNil(page.requests[1].review)
+        XCTAssertEqual(page.requests[1].hold, "The host key is still being checked.")
+        XCTAssertEqual(page.requests[1].approveLabel, "Approve")
+        XCTAssertEqual(page.requests[2].entryUrl, URL(string: "https://approve.example/credential/c"))
+    }
+
     func testUnknownActionsAreSkippedNotFatal() throws {
         var row = Fixtures.row("r1", notified: false, actions: ["deny", "approve", "teleport", "grant:30"])
         row["summary"] = NSNull()
