@@ -170,7 +170,8 @@ class UiRulesMixin:
         else:
             sc.pop("auto_rules", None)
 
-    def add_auto_rule(self, name, fields, expiry, confirm, user, peer=None, client_ip=None, channel="policies"):
+    def add_auto_rule(self, name, fields, expiry, confirm, user, peer=None, client_ip=None, channel="policies",
+                      req_client=None):
         """The credential Policies page's 'Add rule'. `fields`: name, mode (http|env), host, scheme, methods (list),
         path_prefix, argv (list), client ("*" = any enrolled client, or a client id). Returns {"status":
         created|refused|failed, "message", "rule_id"?}; raises ValueError for an unknown or ssh credential."""
@@ -195,7 +196,12 @@ class UiRulesMixin:
             return refused("invalid", _invalid("clients"))
         now = time.time()
         with self._cfg_lock:
-            sc = self.cfg["secrets"][name]
+            if ((req_client is not None and not self.clients.is_active(req_client))
+                    or (client != clients_mod.ANY and not self.clients.is_active(client))):
+                return refused("invalid", _invalid("clients"))
+            sc = self.cfg["secrets"].get(name)
+            if sc is None:
+                return {"status": "failed", "message": "Could not save the rule."}
             existing = list(sc.get("auto_rules") or [])
             taken = {r["id"] for r in existing}
             rid = secrets.token_hex(4)

@@ -245,6 +245,9 @@ class Request:
         self.notification = None  # the Notification sent for this request
         self._notify_state = "none"   # none|queued|sending|done: the send job (see _notify_job)
         self._resolve_after = None    # status to announce when the in-flight send finishes
+        self._held_sending = False    # True while _release_held is sending held leaves
+        self._held_resolve_after = None  # status to announce to held leaves once _release_held finishes
+        self._held_leaves = None      # leaves currently being sent by _release_held
         self._sent_to = None      # leaf transports that sent it; None = all (presence hold)
         self.offered = frozenset()  # action ids offered on any token-carrying transport
         self.apply = None         # guidance proposal: the entry indexes the approver ticked
@@ -278,6 +281,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._backend_ok = True         # False while the last vault read failed
         self._refreshing = threading.Lock()
         self._cfg_lock = threading.Lock()
+        self._cred_busy_lock = threading.Lock()   # leaf lock: serializes rename/delete against new bindings
+        self._cred_busy = set()                   # credential names currently being renamed or deleted
         self.watchdog = None            # set by __main__: hang detection for /healthz (see watchdog.py)
         self._cfg_gen = 0               # bumped by every write of a credential's rules; see refresh_catalog
         self.summarizer = summarizer
@@ -788,8 +793,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         names = {kp.name for kp in getattr(self.summarizer, "key_providers", ())}
         if not names:
             return frozenset(), frozenset()
-        with self._cfg_lock:
-            secrets_ = dict(self.cfg["secrets"])
+        # Atomic reference snapshot: self.cfg["secrets"] is replaced copy-on-write, so reading it
+        # needs no _cfg_lock (avoiding lock-order cycles with _sess_lock and PlanStore._lock).
+        secrets_ = self.cfg["secrets"]
         items = {str(r.get("item")).lower() for n in names for r in (secrets_.get(n, {}).get("vars") or {}).values()}
         for kp in getattr(self.summarizer, "key_providers", ()):
             # remember where the key lives: while the entry is briefly missing from the catalog the
@@ -1573,6 +1579,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.log("credential_change_failed", reason="vault_write", **who)
                 return {"status": "failed", "message": "Could not save the credential", "reason": "vault_write",
                         "widen": []}
+            self._cfg_gen += 1          # a concurrent catalog refresh must not swap the old metadata back in
+            self._guard_entry_hosts(name, _entry)
+            new_secrets = {**self.cfg["secrets"], name: _entry}
+            self.cfg["secrets"] = new_secrets
+            self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
         self._refresh_if(0)          # rebuild the live catalog from the vault, outside the lock
         self.log("credential_changed", changed_keys=len(crededitor_mod.changed_keys(current, new_meta)),
                  widened=sorted(widen), old_sha256=crededitor_mod.digest(current),
@@ -1735,7 +1746,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             new_meta = copy.deepcopy(stored)
             new_meta.setdefault("vars", {})[var] = {"field": var}
             try:
-                Broker._entry(self.cfg["secrets"][name]["_item"], new_meta)
+                _, new_entry = Broker._entry(self.cfg["secrets"][name]["_item"], new_meta)
                 backend_base.check_new_field(var)
             except (ValueError, BackendInvalid) as e:
                 self.log("credential_value_refused", action="add", reason="invalid_name", secret=name, user=user,
@@ -1751,6 +1762,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return res("field_exists")
             except (OSError, ValueError, KeyError, BackendError):
                 return res("vault_write")
+            self._cfg_gen += 1
+            self._guard_entry_hosts(name, new_entry)
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: new_entry}
         self._refresh_if(0)
         self.log("credential_value_added", secret=name, var=var, value_bytes=len(value.encode()), user=user,
                  peer=peer, client_ip=client_ip)
@@ -1784,7 +1798,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             new_meta = copy.deepcopy(stored)
             del new_meta["vars"][var]
             try:
-                Broker._entry(item, new_meta)
+                _, new_entry = Broker._entry(item, new_meta)
             except ValueError as e:
                 self.log("credential_value_refused", action="remove", reason="invalid", secret=name, user=user,
                          peer=peer, client_ip=client_ip)
@@ -1812,6 +1826,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return res("invalid")
             except (OSError, ValueError, KeyError, BackendError):
                 return res("vault_write")
+            self._cfg_gen += 1
+            self._guard_entry_hosts(name, new_entry)
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: new_entry}
         self._refresh_if(0)
         self.log("credential_value_removed", secret=name, var=var, outcome=outcome,
                  previous_dropped=outcome != valueremoval_mod.FIELD_KEPT, user=user, peer=peer, client_ip=client_ip)
@@ -1870,12 +1887,30 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return done("failed", errclass.TLS, errclass.TLS)
         return done("ok", "", details=crededitor_mod.cert_details(der))
 
+    def _is_cred_busy(self, names):
+        """True if any credential in `names` is currently being renamed or deleted (leaf lock)."""
+        with self._cred_busy_lock:
+            return any(n in self._cred_busy for n in names)
+
+    def _acquire_cred_manage(self, name):
+        """Reserve `name` for rename/delete so no new requests, sessions, plans or grants can bind to it."""
+        with self._cred_busy_lock:
+            if name in self._cred_busy:
+                return False
+            self._cred_busy.add(name)
+            return True
+
+    def _release_cred_manage(self, name):
+        with self._cred_busy_lock:
+            self._cred_busy.discard(name)
+
     def credential_bindings(self, name):
         """What is bound to this credential's NAME right now. Rename and delete refuse while any is non-zero:
         a grant, plan, session or standing entry names the credential, so it must not silently follow or
-        outlive it. Counts only."""
+        outlive it. Counts only. Never call while holding `_cfg_lock`."""
         with self._lock:
-            pending = sum(1 for r in self._by_id.values() if r.status == "pending" and name in r.names)
+            pending = sum(1 for r in self._by_id.values()
+                          if r.status in ("pending", "deciding", "running") and name in r.names)
         sc = self.cfg["secrets"].get(name) or {}
         return {"timed_grants": sum(1 for g in self.active_grants() if name in g["secrets"]),
                 "always": len(sc.get("standing") or []),
@@ -1913,15 +1948,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return {"status": "created", "reason": "", "message": ""}
 
     def _manage_guard(self, name, who, internal):
-        """Shared preconditions of rename and delete -> a refusal dict, or None to go on. Runs under
-        _cfg_lock, so `internal` is the caller's internal_snapshot() taken BEFORE the lock:
-        _internal_secrets takes that lock itself (a plain Lock, so taking it twice deadlocks)."""
+        """Shared preconditions of rename and delete -> a refusal dict, or None to go on. Called OUTSIDE
+        `_cfg_lock` (and while `name` is reserved in `_cred_busy`) so `credential_bindings` never nests
+        `_lock`, `plans._lock` or `_sess_lock` inside `_cfg_lock`."""
         def refused(reason, msg):
             self.log("credential_change_refused", reason=reason, **who)
             return {"status": "refused", "reason": reason, "message": msg}
         if backend_base.CAP_SET_META not in self.backend.capabilities:
             return refused("unsupported", "This vault backend cannot store metadata")
-        sc = self.cfg["secrets"][name]
+        sc = self.cfg["secrets"].get(name)
+        if sc is None:
+            return refused("conflict", "Credential no longer exists")
         if name in internal:
             return refused("internal", "This is the broker's own key and cannot be changed here")
         if sc.get("auto"):
@@ -1949,44 +1986,66 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return refused("invalid", "secret name must be 1-41 chars of a-z 0-9 _ - ")
         if new_name == name:
             return refused("invalid", "That is already its name")
-        own = (self.cfg["secrets"][name].get("aliases") or ())
-        if (new_name in self.cfg["secrets"] or self._internal_hit([new_name])
-                or (self._alias_taken(new_name) and new_name not in own)):
-            return refused("exists", "A credential with that name already exists")
         if self._plan_denied(name):
             return refused("denied_by_name", "plans.deny_secrets names this credential; "
                                              "change the config first, or the deny rule would stop matching")
-        internal = self.internal_snapshot()          # before the lock: it takes _cfg_lock itself
-        with self._cfg_lock:
+        if not self._acquire_cred_manage(name):
+            return refused("conflict", "Another change to this credential is already in progress", status="conflict")
+        try:
+            internal = self.internal_snapshot()
+            # Pre-check outside _cfg_lock (and again inside _cfg_lock below so concurrent renames cannot race).
+            own = (self.cfg["secrets"].get(name) or {}).get("aliases") or ()
+            if (new_name in self.cfg["secrets"] or new_name in internal
+                    or (self._alias_taken(new_name) and new_name not in own)):
+                return refused("exists", "A credential with that name already exists")
+            # Check bindings outside _cfg_lock while `name` is reserved in _cred_busy (prevents both
+            # _cfg_lock <-> _lock/plans._lock/_sess_lock deadlocks and binding TOCTOU).
             guard = self._manage_guard(name, who, internal)
             if guard:
                 return guard
-            sc = self.cfg["secrets"][name]
-            try:
-                current = self.credential_stored_meta(name)
-            except (OSError, ValueError, KeyError, BackendError):
-                return {"status": "failed", "reason": "vault_read", "message": "Could not read the vault"}
-            if crededitor_mod.digest(current) != old_sha:
-                return refused("conflict", "Changed in the vault since you opened it", status="conflict")
-            meta = {**current, "name": new_name}
-            aliases = [a for a in current.get("aliases") or [] if a != new_name]
-            if keep_alias:
-                aliases.append(name)
-            if aliases:
-                meta["aliases"] = aliases
-            else:
-                meta.pop("aliases", None)
-            try:
-                got, _e = Broker._entry(sc["_item"], meta)
-            except ValueError as e:
-                return refused("invalid", str(e)[:200])
-            if got != new_name:
-                return refused("invalid", "That name cannot be used")
-            try:
-                self.backend.set_meta(sc["_item"], meta)
-            except (OSError, ValueError, KeyError, BackendError):
-                self.log("credential_change_failed", reason="vault_write", **who)
-                return {"status": "failed", "reason": "vault_write", "message": "Could not save the credential"}
+            with self._cfg_lock:
+                sc = self.cfg["secrets"].get(name)
+                if sc is None:
+                    return refused("conflict", "Changed in the vault since you opened it", status="conflict")
+                own = sc.get("aliases") or ()
+                if (new_name in self.cfg["secrets"] or new_name in internal
+                        or (self._alias_taken(new_name) and new_name not in own)):
+                    return refused("exists", "A credential with that name already exists")
+                if sc.get("standing"):
+                    return refused("bound", f"Still in use by {len(sc['standing'])} always. Revoke or finish those first.")
+                try:
+                    current = self.credential_stored_meta(name)
+                except (OSError, ValueError, KeyError, BackendError):
+                    return {"status": "failed", "reason": "vault_read", "message": "Could not read the vault"}
+                if crededitor_mod.digest(current) != old_sha:
+                    return refused("conflict", "Changed in the vault since you opened it", status="conflict")
+                meta = {**current, "name": new_name}
+                aliases = [a for a in current.get("aliases") or [] if a != new_name]
+                if keep_alias:
+                    aliases.append(name)
+                if aliases:
+                    meta["aliases"] = aliases
+                else:
+                    meta.pop("aliases", None)
+                try:
+                    got, _e = Broker._entry(sc["_item"], meta)
+                except ValueError as e:
+                    return refused("invalid", str(e)[:200])
+                if got != new_name:
+                    return refused("invalid", "That name cannot be used")
+                try:
+                    self.backend.set_meta(sc["_item"], meta)
+                except (OSError, ValueError, KeyError, BackendError):
+                    self.log("credential_change_failed", reason="vault_write", **who)
+                    return {"status": "failed", "reason": "vault_write", "message": "Could not save the credential"}
+                self._cfg_gen += 1
+                self._guard_entry_hosts(new_name, _e)
+                new_secrets = {k: v for k, v in self.cfg["secrets"].items() if k != name}
+                new_secrets[new_name] = _e
+                self.cfg["secrets"] = new_secrets
+                self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
+        finally:
+            self._release_cred_manage(name)
         self._refresh_if(0)
         self.log("credential_renamed", new_secret=new_name, alias_kept=bool(keep_alias), **who)
         return {"status": "renamed", "reason": "", "message": ""}
@@ -2018,11 +2077,18 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             meta = {**current, "aliases": [a for a in have if a != alias]}
             if not meta["aliases"]:
                 del meta["aliases"]
+            item = self.cfg["secrets"][name]["_item"]
+            _, new_entry = Broker._entry(item, meta)
             try:
-                self.backend.set_meta(self.cfg["secrets"][name]["_item"], meta)
+                self.backend.set_meta(item, meta)
             except (OSError, ValueError, KeyError, BackendError):
                 self.log("credential_change_failed", reason="vault_write", **who)
                 return {"status": "failed", "reason": "vault_write", "message": "Could not save the credential"}
+            self._cfg_gen += 1
+            self._guard_entry_hosts(name, new_entry)
+            new_secrets = {**self.cfg["secrets"], name: new_entry}
+            self.cfg["secrets"] = new_secrets
+            self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
         self._refresh_if(0)
         self.log("credential_alias_removed", alias=alias, **who)
         return {"status": "ok", "reason": "", "message": ""}
@@ -2038,17 +2104,36 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if typed != name:
             self.log("credential_change_refused", reason="confirm", **who)
             return {"status": "refused", "reason": "confirm", "message": "Type the credential's name to confirm"}
-        internal = self.internal_snapshot()          # before the lock: it takes _cfg_lock itself
-        with self._cfg_lock:
+        if not self._acquire_cred_manage(name):
+            self.log("credential_change_refused", reason="conflict", **who)
+            return {"status": "refused", "reason": "conflict",
+                    "message": "Another change to this credential is already in progress"}
+        try:
+            internal = self.internal_snapshot()
             guard = self._manage_guard(name, who, internal)
             if guard:
                 return guard
-            item = self.cfg["secrets"][name]["_item"]
-            try:
-                self.backend.delete(item)
-            except (OSError, ValueError, KeyError, BackendError):
-                self.log("credential_change_failed", reason="vault_write", **who)
-                return {"status": "failed", "reason": "vault_write", "message": "Could not delete the credential"}
+            with self._cfg_lock:
+                sc = self.cfg["secrets"].get(name)
+                if sc is None:
+                    self.log("credential_change_refused", reason="conflict", **who)
+                    return {"status": "refused", "reason": "conflict", "message": "Credential no longer exists"}
+                if sc.get("standing"):
+                    self.log("credential_change_refused", reason="bound", **who)
+                    return {"status": "refused", "reason": "bound",
+                            "message": f"Still in use by {len(sc['standing'])} always. Revoke or finish those first."}
+                item = sc["_item"]
+                try:
+                    self.backend.delete(item)
+                except (OSError, ValueError, KeyError, BackendError):
+                    self.log("credential_change_failed", reason="vault_write", **who)
+                    return {"status": "failed", "reason": "vault_write", "message": "Could not delete the credential"}
+                self._cfg_gen += 1
+                new_secrets = {k: v for k, v in self.cfg["secrets"].items() if k != name}
+                self.cfg["secrets"] = new_secrets
+                self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
+        finally:
+            self._release_cred_manage(name)
         self._refresh_if(0)
         self.log("credential_deleted", **who)
         return {"status": "deleted", "reason": "", "message": ""}
@@ -2185,6 +2270,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if not self.clients.is_active((client or clients_mod.ClientStore.LEGACY_VIEW)["id"]):
                 err = ("this client is disabled" if (self.clients.get((client or clients_mod.ClientStore.LEGACY_VIEW)["id"])
                                                       or {}).get("state") == "disabled" else "this client has been revoked")
+            elif self._is_cred_busy(names):
+                err = "this credential is being modified; try again"
             elif mode == "guidance":
                 # proposals have their own small cap and never count against (or get
                 # blocked by) the cap and deny cooldown of real credential requests
@@ -2269,20 +2356,27 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return self._session_pending(req)
         return self._assess_and_route(req)
 
-    def _enqueue_request(self, mode, names, spec, source, ttl, peer, client):
+    def _enqueue_request(self, mode, names, spec, source, ttl, peer, client, *, setup=None):
         """Register a request that a broker component built itself (a held WebSocket message): the same client check
-        and pending cap as `create`, nothing else. Raises PermissionError with the fixed text."""
+        and pending cap as `create`, nothing else. Raises PermissionError with the fixed text. When `setup` is given
+        it runs on the new Request before it is published in `_by_id`/`_by_nonce` (and `routing` starts True until
+        `_push` exposes it)."""
         with self._lock:
             self._expire_locked()
             cl = client or clients_mod.ClientStore.LEGACY_VIEW
             err = None
             if not self.clients.is_active(cl["id"]):
                 err = "this client has been revoked"
+            elif self._is_cred_busy(names):
+                err = "this credential is being modified; try again"
             elif sum(r.status == "pending" and r.mode not in ("guidance", "plan")
                      for r in self._by_id.values()) >= MAX_PENDING:
                 err = "too many pending requests"
             if err is None:
                 req = Request(mode, names, spec, source, ttl, peer, client)
+                if setup is not None:
+                    req.routing = True
+                    setup(req)
                 self._by_id[req.id] = req
                 self._by_nonce[req.nonce] = req
         if err:
@@ -2356,8 +2450,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return req
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _rule_claim(self, req):
@@ -2458,8 +2552,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    entry_sha256=[e["sha"] for e in ents])
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _apply_proposal(self, req, who):
@@ -2534,8 +2628,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    entry_names=[e["label"] for e in ents])
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _apply_rules_proposal(self, req, who):
@@ -2831,8 +2925,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    summary_reason=None)
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _exec_unpinned_pending(self, req):
@@ -2862,8 +2956,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             a["rating_late"].add_done_callback(lambda f, r=req: self._rating_arrived(r, f))
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _sudo_pending(self, req):
@@ -2886,8 +2980,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             a["summary_late"].add_done_callback(lambda f, r=req: self._description_arrived(r, f))
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+            self._fail_notify(req, e)
         return req
 
     def _credential_check(self, req, form):
@@ -3934,31 +4028,52 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def _release_held(self, req, reason):
         with self._held_lock:
             h = self._held.pop(req.id, None)
-        if h is None:
+            if h is None:
+                return
+            if req.status != "pending":
+                dropped = req.status
+                leaves = None
+            else:
+                dropped = None
+                leaves = h["leaves"]
+                before = list(getattr(req, "_sent_to", None) or [])
+                req._sent_to = before + leaves
+                req._held_sending = True
+                req._held_leaves = list(leaves)
+                req._held_resolve_after = None
+        if dropped is not None:
+            self.audit("notify_dropped", req, outcome=dropped)
             return
-        leaves = h["leaves"]
-        req._sent_to = list(getattr(req, "_sent_to", None) or []) + leaves
         self.audit("notify_released", req, reason=reason, transports=sorted(
             {notify_mod.transport_type(t) or "?" for t in leaves}))
+        ok = False
         try:
-            notify_mod.send_to(leaves, h["n"])
-        except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
-            before = req._sent_to[:-len(leaves)]
-            if not before:                              # nothing was ever delivered
-                self._finish(req, "failed", error="could not notify")
-            elif self.approver is not None and not any(
-                    getattr(t, "counts_as_delivery", True) for t in before):
-                self.approver.on_undelivered(h["n"], getattr(e, "failures", None) or [])   # only the app has it
-        else:
-            self.audit("notified", req)
-        if req.status not in ("pending", "deciding"):   # settled while sending
-            for t in leaves:
-                fn = getattr(t, "resolved", None)
-                if fn:
-                    try:
-                        fn(h["n"], req.status)
-                    except Exception:   # noqa: BLE001
-                        pass
+            try:
+                notify_mod.send_to(leaves, h["n"])
+                ok = True
+            except Exception as e:  # noqa: BLE001 -- a request must always settle; the notify error text is never kept
+                if not before:                              # nothing was ever delivered
+                    self._fail_notify(req, e)
+                elif self.approver is not None and not any(
+                        getattr(t, "counts_as_delivery", True) for t in before):
+                    self.approver.on_undelivered(h["n"], getattr(e, "failures", None) or [])   # only the app has it
+            else:
+                self.audit("notified", req)
+        finally:
+            with self._held_lock:
+                req._held_sending = False
+                req._held_leaves = None
+                later = req._held_resolve_after
+                req._held_resolve_after = None
+            st = later or (req.status if req.status not in ("pending", "deciding") else None)
+            if ok and st:                                   # settled (including deciding->approved) while sending
+                for t in leaves:
+                    fn = getattr(t, "resolved", None)
+                    if fn:
+                        try:
+                            fn(h["n"], st)
+                        except Exception:   # noqa: BLE001
+                            pass
 
     def presence_beat(self, user, visible, tab, peer=None):
         """Record a heartbeat from the approval page. False: rate limited."""
@@ -3981,13 +4096,22 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def _resolved(self, req, status):
         """Tell the transport the request is settled (e.g. edit the chat message)."""
         self._drop_held(req, status)
+        sent_to = None
         with self._held_lock:
+            if req._held_sending:
+                req._held_resolve_after = status    # _release_held resolves its leaves once send_to finishes
             if req._notify_state in ("queued", "sending"):
                 req._resolve_after = status     # the send job calls resolved once it is done
                 return
-        self._call_resolved(req, status)
+            sent_to = getattr(req, "_sent_to", None)
+            if req._held_sending and sent_to is not None:
+                in_flight = req._held_leaves or ()
+                sent_to = [t for t in sent_to if all(t is not x for x in in_flight)]
+                if not sent_to:
+                    return
+        self._call_resolved(req, status, sent_to=sent_to)
 
-    def _call_resolved(self, req, status):
+    def _call_resolved(self, req, status, sent_to=...):
         fn = getattr(self.notifier, "resolved", None)
         if fn is None or req.mode is None:
             return
@@ -3996,7 +4120,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             risk=req.risk["level"] if req.risk else None, url="", source=req.source,
             summary=req.summary, expires_at=req.expires)
 
-        sent_to = getattr(req, "_sent_to", None)    # None: every transport got it
+        if sent_to is ...:
+            sent_to = getattr(req, "_sent_to", None)    # None: every transport got it
 
         def run():
             if sent_to is None:
@@ -4694,6 +4819,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         rule_refused, req, code = (req, cls_r), None, 409
                 if req is not None:
                     req.status = "deciding"     # claim it: a second submit must not also act
+                    if req.mode == "plan" and approve and req.plan_id:
+                        self.plans.claim(req.plan_id)   # stop PlanStore from expiring pending_until while activating
                     if req.mode == "exec" and req.spec.get("host_state") and approve:
                         req.exec_choice, req.exec_channel = exec_host or "once", channel
         if req is None:
@@ -4728,6 +4855,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    **({"always_bound": "script"} if always == "script" else {}), **who)
         if not approve:
             self._finish(req, "denied", **who)
+            return 200, req
+        if not self.clients.is_active(req.client["id"]):
+            # Revoked right after claim: never create rules or release
+            self._finish(req, "denied", error="this client was revoked", via="client_revoked")
             return 200, req
         rscope = "any" if rule_scope == "any" else "client"
         if always and req.mode == "session":
@@ -4899,12 +5030,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             sc.pop("standing", None)
 
-    def _add_always(self, name, mode, scope, by, client=clients_mod.ANY, scripts=None):
+    def _add_always(self, name, mode, scope, by, client=clients_mod.ANY, scripts=None, req_client=None):
         """Create (or find) an Always approval for one client (or `*` = any client). Returns
-        (status, entry): created | exists | cap | backend | failed. One entry per (credential,
+        (status, entry): created | exists | cap | backend | failed | revoked. One entry per (credential,
         mode, client): a broader method scope replaces a narrower one; a narrower one is
         already covered. A rule for any client also covers a client-scoped request."""
         with self._cfg_lock:
+            if ((req_client is not None and not self.clients.is_active(req_client))
+                    or (client != clients_mod.ANY and not self.clients.is_active(client))):
+                return "revoked", None
+            if self._is_cred_busy([name]) or name not in self.cfg["secrets"]:
+                return "failed", None
             sc = self.cfg["secrets"][name]
             entries = [dict(e) for e in sc.get("standing") or []]
             for e in entries:
@@ -4960,7 +5096,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req.always = "not applied: this request has no script text to bind to"
                 self.audit("policy_change_refused", req, reason="no_script_to_bind", **who)
                 return
-        status, e = self._add_always(req.names[0], req.mode, scope, actor, rc, scripts)
+        status, e = self._add_always(req.names[0], req.mode, scope, actor, rc, scripts,
+                                     req_client=req.client["id"])
         if status == "created":
             req.always = "applied"
             self.audit("grant_created", req, kind="always", grant_id=e["id"], scope=scope, rule_client=rc,
@@ -4970,6 +5107,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                           if scripts else {}))
         elif status == "exists":
             req.always = "exists"
+        elif status == "revoked":
+            req.always = "not applied: this client was revoked"
+            self.audit("policy_change_refused", req, reason="client_revoked", **who)
         elif status == "failed":
             req.always = "not applied: could not write the config file"
             self.audit("standing_change_failed", req, op="create", error="could not write the vault metadata",
@@ -4988,7 +5128,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if req.mode == "exec":      # pinned to this host, port and account; covers up to this command's risk
             extra = {"target": grants_mod.exec_target(req.spec), "max_risk": self._exec_grant_ceiling(req.risk["level"])}
         g = self.grants.add(req.names, minutes, grants_mod.scope_for(req.mode, req.spec), actor,
-                            channel, req.id, mode=req.mode, client=self._rule_client(req, rule_scope), **extra)
+                            channel, req.id, mode=req.mode, client=self._rule_client(req, rule_scope),
+                            check=lambda: self.clients.is_active(req.client["id"]) and not self._is_cred_busy(req.names),
+                            **extra)
+        if g is None:
+            why = "this client was revoked" if not self.clients.is_active(req.client["id"]) else "credential is being modified"
+            self.audit("grant_refused", req, kind="timed", reason=why, **who)
+            return
         if req.mode == "exec":
             extra = {"grant_target": g["target"], "grant_max_risk": g["max_risk"]}
         self.audit("grant_created", req, kind="timed", grant_id=g["id"], scope=g["scope"],
@@ -5131,6 +5277,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._finish(req, "approved", result=result, **who)
             return
         if req.mode == "credential":
+            if not self.clients.is_active(req.client["id"]):
+                self._finish(req, "failed", error="this client was revoked", **who)
+                return
             try:
                 result = self._credential_store(req, who)
             except Exception as e:  # noqa: BLE001 -- the request must always settle; never repeat the value
@@ -5147,6 +5296,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._finish(req, "approved", result=result, **who)
             return
         if req.mode == "rules":
+            if not self.clients.is_active(req.client["id"]):
+                self._finish(req, "failed", error="this client was revoked", **who)
+                return
             try:
                 result = self._apply_rules_proposal(req, who)
             except Exception as e:  # noqa: BLE001 -- the proposal must always settle
@@ -5155,6 +5307,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._finish(req, "approved", result=result, **who)
             return
         if req.mode == "guidance":
+            if not self.clients.is_active(req.client["id"]):
+                self._finish(req, "failed", error="this client was revoked", **who)
+                return
             try:
                 result = self._apply_proposal(req, who)
             except Exception as e:  # noqa: BLE001 -- the proposal must always settle
@@ -5202,8 +5357,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             meta.update(ssh=True, ssh_public_key=sp["ssh_public_key"])   # stored as an ssh_key item
         self.backend.put(sp["item"], sp["field"], sp["value"], create=True, meta=meta)
         _, entry = self._entry(sp["item"], meta)
+        self._guard_entry_hosts(name, entry)
         with self._cfg_lock:
-            self.cfg["secrets"][name] = entry
+            self._cfg_gen += 1
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: entry}
 
     def _store(self, req):
         """Write the credential to the vault; a create also writes its catalog entry."""
@@ -5266,7 +5423,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     entry.pop(k, None)
                 else:
                     entry[k] = sc[k]
-            self.cfg["secrets"][name] = entry
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: entry}
         self.audit("stored", req, duration_ms=int((time.time() - t0) * 1000), hosts_added=sp["add_hosts"],
                    hosts_removed=sp["remove_hosts"], hosts=sp["hosts_after"])
         return {"stored": {"name": name, "op": "update", "item": sp["item"], "field": sp["field"],
@@ -5323,8 +5480,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             self.backend.put(fin["item"], fin["field"], value, create=True, meta=meta)
         _, entry = self._entry(fin["item"], meta)
+        self._guard_entry_hosts(name, entry)
         with self._cfg_lock:
-            self.cfg["secrets"][name] = entry
+            self._cfg_gen += 1
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: entry}
         req.names = [name]
         self.audit("stored", req, op="create", item=fin["item"], field=fin["field"], hosts=fin["hosts"],
                    value_bytes=len(value.encode()), duration_ms=int((time.time() - t0) * 1000))

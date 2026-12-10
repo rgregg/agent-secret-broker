@@ -381,12 +381,17 @@ class SshRulesMixin:
         fp, account, _ = identity(req.spec)
         return account, server_name(req.spec.get("host")), fp
 
-    def _add_rule(self, name, fp, account, label, by, days, client=clients_mod.ANY):
+    def _add_rule(self, name, fp, account, label, by, days, client=clients_mod.ANY, req_client=None):
         """Create (or find) a rule for one client (or `*` = any). Returns (status, rule):
-        created | exists | cap | backend | failed. A rule that already covers this client
+        created | exists | cap | backend | failed | revoked. A rule that already covers this client
         (its own, or one for any client) counts as existing."""
         with self._cfg_lock:
-            sc = self.cfg["secrets"][name]
+            if ((req_client is not None and not self.clients.is_active(req_client))
+                    or (client != clients_mod.ANY and not self.clients.is_active(client))):
+                return "revoked", None
+            sc = self.cfg["secrets"].get(name)
+            if sc is None:
+                return "failed", None
             rules = [dict(r) for r in sc.get("ssh_rules") or []]
             now = time.time()
             have, _ = find(rules, fp, account, now, client)
@@ -415,7 +420,7 @@ class SshRulesMixin:
             return "refused"
         fp, account, _ = identity(req.spec)
         status, rule = self._add_rule(name, fp, account, ", ".join(req.spec["host"].get("names") or []),
-                                      actor, days, scope)
+                                      actor, days, scope, req_client=req.client["id"])
         if status == "created":
             self.audit("ssh_rule_created", req, credential=name, account=account, rule_id=rule["id"],
                        rule_host=rule["host"], expires_at=rule["expires_at"], created_by=actor,
