@@ -1129,6 +1129,8 @@ class WsMixin:
         with self._sess_lock:
             # the handshake took a while and ran without a lock: look again, now, right before the session exists
             problem = self._ws_scope_problem(name, host, port, cid, sp.get("sig"), sp["target"])
+            if not problem and self._is_cred_busy([name]):
+                problem = "the credential is being modified; try again"
             mine = sum(isinstance(s, WsSession) and s.cid == cid for s in self._sess.values())
             if problem or mine >= cfg["max_per_client"] or len(self._sess) >= S.MAX_TOTAL:
                 conn.t.close()
@@ -1334,28 +1336,30 @@ class WsMixin:
         spec = {"kind": "ws_message", "session": s.pid, "host": s.hosts[0], "type": mtype, "bytes": len(data),
                 "allowed": sorted(allow or ()), "sha256": hashlib.sha256(data).hexdigest(),
                 "pinned": s.allow_pin is not None}
+        def _attach(r):
+            r.ws_frame, r.ws_shown, r.ws_session = text, shown, s
+            r.risk = {"level": "medium", "model": None, "reasons": [HELD_REASON]}
         try:
-            req = self._enqueue_request("ws_message", [s.cred], spec, f"WebSocket session {s.pid}", ttl, peer, client)
+            req = self._enqueue_request("ws_message", [s.cred], spec, f"WebSocket session {s.pid}", ttl, peer, client,
+                                        setup=_attach)
         except BaseException:
             with s.lock:
                 if s.held is _RESERVED:
                     s.held = None
             raise
-        req.ws_frame, req.ws_shown, req.ws_session = text, shown, s
         with s.lock:
             s.held = req
             s.last_activity = now
             dead = s.dead
         self.audit("requested", req)
-        req.risk = {"level": "medium", "model": None, "reasons": [HELD_REASON]}
         self.audit("assessed", req, model=None, reasons=req.risk["reasons"], summary_source=None, summary_reason=None)
         if dead:                                    # ended while we enqueued: settle it now, nothing is sent
             self._ws_settle_held(req)
             return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- the card is on the page whatever the transport does
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- the card is on the page whatever the transport does
+            self._fail_notify(req, e)
         return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
 
     def _ws_settle_held(self, req):
@@ -1428,12 +1432,12 @@ class WsMixin:
             return
         res = self.ws_allow_change(req.names[0], "add", [req.spec["type"]], actor, confirm=True,
                                    peer=who.get("approver_peer"), client_ip=who.get("approver_ip"), channel=channel,
-                                   request=req.id)
+                                   request=req.id, req_client=req.client["id"])
         req.always = ("applied" if res["status"] == "saved" else "exists" if res["status"] == "unchanged"
                       else f"not applied: {res['message'] or 'refused'}")
 
     def ws_allow_change(self, name, op, types, user, confirm=False, peer=None, client_ip=None, channel="policies",
-                        request=None):
+                        request=None, req_client=None):
         """Change a credential's stored WebSocket allow list (vault metadata `ws.allow_send`) through the Credentials
         editor's save (Broker.set_credential_meta: the catalog's own validator, the vault-first write and the
         credential_changed event). `op`:
@@ -1481,7 +1485,7 @@ class WsMixin:
             ws["allow_send"] = new
         meta["ws"] = ws
         res = self.set_credential_meta(name, meta, ce.digest(current), user, confirm_widen=confirm, peer=peer,
-                                       client_ip=client_ip)
+                                       client_ip=client_ip, req_client=req_client)
         if res["status"] == "saved":
             self.log("ws_allow_changed", secret=name, op=op, types=types if op in ("add", "remove") else [],
                      user=user, peer=peer, client_ip=client_ip, channel=channel, request=request,

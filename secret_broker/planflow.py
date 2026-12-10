@@ -179,6 +179,8 @@ class PlansMixin:
             self._expire_locked()
             if not self.clients.is_active(cid):
                 err = (403, "this client has been revoked")
+            elif self._is_cred_busy(names):
+                err = (409, "a credential is being modified; try again")
             else:
                 plan, perr = self.plans.submit(client, man, None, man["ttl_s"])
                 if perr is not None:
@@ -205,8 +207,8 @@ class PlansMixin:
                    summary_reason=None)
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- a send failure is a class, never its text
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- a send failure is a class, never its text
+            self._fail_notify(req, e)
         return req
 
     # -- decide ---------------------------------------------------------------------

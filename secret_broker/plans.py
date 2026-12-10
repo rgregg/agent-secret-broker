@@ -1072,6 +1072,7 @@ class Plan:
         self.rules = tuple(manifest["rules"])
         self.manifest_hash, self.rules_hash = manifest["manifest_hash"], manifest["rules_hash"]
         self.state = "pending"
+        self.claimed = False            # True once decide_via accepted approval: pending_until no longer expires it
         self.created_at, self.pending_until = now, now + pending_ttl
         self.requested_s = requested_s
         self.request_id = request_id
@@ -1172,7 +1173,7 @@ class PlanStore:
         return True
 
     def _tick_locked(self, p, ev):
-        if p.state == "pending" and self.now() >= p.pending_until:
+        if p.state == "pending" and not p.claimed and self.now() >= p.pending_until:
             p.state, p.ended_at = "expired", self.now()
         elif p.state == "active" and self._expired_locked(p):
             p.state, p.ended_at = "ended", self.now()
@@ -1251,6 +1252,16 @@ class PlanStore:
                 p.request_id = request_id
                 if expires is not None:
                     p.pending_until = expires
+
+    def claim(self, pid):
+        """The human's approval was accepted on the card: stop expiring `pending_until` while
+        `_plan_activate` runs asynchronously."""
+        with self._lock:
+            p = self._plans.get(pid)
+            if p is None or p.state != "pending":
+                return False
+            p.claimed = True
+            return True
 
     def settle(self, pid, state, cooldown=True):
         """The card ended without an approval: state "denied" or "expired" (or "failed" -> expired). A denial
