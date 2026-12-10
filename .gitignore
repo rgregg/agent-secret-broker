@@ -17,3 +17,8 @@ __pycache__/
 macos/ASBApprover/*.xcodeproj/
 macos/ASBApprover/Info.plist
 macos/ASBApprover/build/
+
+# TLA+ / TLC local model-checking output
+tla/states/
+tla/*.out
+tla/tla2tools.jar
