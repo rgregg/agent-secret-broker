@@ -96,6 +96,8 @@ def _enroll_client(broker, name="agent1", secret="asb_c_" + "a" * 32):
 class F1LockOrderTests(t.Harness):
     """F1: Broker._cfg_lock self-deadlock and AB-BA lock-order cycles."""
 
+    decision = None
+
     def tweak(self, cfg):
         cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1", "localhost"]
         cfg["plans"] = {"enabled": True, "allow_legacy": True}
@@ -217,6 +219,8 @@ class F1LockOrderTests(t.Harness):
 
 class F2F9PresenceReleaseRaceTests(t.Harness):
     """F2 & F9: _release_held failure/success racing human approval in 'deciding'."""
+
+    decision = None
 
     def tweak(self, cfg):
         cfg["notify_presence"] = {"enabled": True, "ttl_s": 25, "fallback_s": 10, "transports": ["telegram"]}
@@ -368,6 +372,8 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
 class F3RevocationRaceTests(t.Harness):
     """F3: Revoked client cannot mint grants/standing/SSH rules or mutate vault after claim."""
 
+    decision = None
+
     def tweak(self, cfg):
         cfg["timed_grants"] = {"enabled": True, "durations": [15], "max_minutes": 60}
         cfg["enrollment"] = {"enabled": True, "ttl_s": 300, "max_pending": 5}
@@ -437,6 +443,8 @@ class F3RevocationRaceTests(t.Harness):
 class F4WsHoldInitRaceTests(t.Harness):
     """F4: _ws_hold attaches ws_frame/ws_session/risk and keeps routing=True until _push."""
 
+    decision = None
+
     def tweak(self, cfg):
         cfg["ws_sessions"] = {"enabled": True}
 
@@ -498,6 +506,8 @@ class F4WsHoldInitRaceTests(t.Harness):
 class F5SessionOpenDisableRaceTests(t.Harness):
     """F5: HTTP _session_open re-checks clients.is_active(cid) under _sess_lock."""
 
+    decision = None
+
     def tweak(self, cfg):
         cfg["sessions"] = {"enabled": True}
         cfg["enrollment"] = {"enabled": True, "ttl_s": 300, "max_pending": 5}
@@ -515,7 +525,7 @@ class F5SessionOpenDisableRaceTests(t.Harness):
         disabled_once = []
 
         def disable_during_open():
-            if not disabled_once:
+            if req.status == "deciding" and not disabled_once:
                 disabled_once.append(True)
                 b.disable_client(cli["id"], "alice")
             return orig_sweep()
@@ -536,6 +546,8 @@ class F5SessionOpenDisableRaceTests(t.Harness):
 
 class F6F7CatalogGenAndBindingsTests(t.Harness):
     """F6 & F7: _cfg_gen bumps on credential CRUD and credential_bindings TOCTOU closure."""
+
+    decision = None
 
     def tweak(self, cfg):
         cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1", "localhost"]
@@ -659,6 +671,8 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
 
 class F10PlanClaimExpiryRaceTests(t.Harness):
     """F10: PlanStore.sweep / approve() must not expire a plan after decide_via claimed it."""
+
+    decision = None
 
     def tweak(self, cfg):
         cfg["plans"] = {"enabled": True, "allow_legacy": True, "pending_ttl_s": 120}
