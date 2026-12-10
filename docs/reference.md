@@ -1556,13 +1556,15 @@ Anything running as you on the computer where an approver app is signed in can a
   a proposal applies every entry with the expiry each proposes, a plan runs for the time it asked for. Shorter
   times, picking entries, Always on a message type and remembering a host key stay on the approval page. A root
   command, a changed host key, a high plan, every guidance or policy proposal (Apply all), and a WebSocket setup
-  change that sends more without asking (it drops or adds to the allow list, or leaves neither an allow list nor a
-  blocked type) ask a second question in the app first; the broker refuses the approval without it. A remote
+  change that lets any message type through more easily than now (compared type by type: refused becomes held or
+  sent, held becomes sent; turning WebSocket on counts, and so does replacing a preset's blocked types) ask a second
+  question in the app first; the broker refuses the approval without it. A remote
   command on a pinned host may also offer a timed grant (**For…**), as its notification does: for that long the
   client's matching commands on that host run without asking.
 - Guidance approved in the app (a guidance proposal, or guidance inside a policy proposal) is written only over the
   current text its review showed: if that text changes before the write, the entry fails as `stale` ("changed since
-  proposed") and nothing is overwritten. On the approval page a changed entry is marked and you may still tick it.
+  proposed") and nothing is overwritten; it is not offered for Retry (propose it again). On the approval page a
+  changed entry is marked and you may still tick it.
 - A credential request that needs its value (`asb request-credential`, a new or a replacement value) stays
   deny-only; its row carries `entry_url`, the approval page where you type the value, and the app shows
   **Open to enter value** (also on its banner).

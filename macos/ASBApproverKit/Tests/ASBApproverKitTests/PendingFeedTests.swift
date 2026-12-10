@@ -138,6 +138,28 @@ final class PendingFeedTests: XCTestCase {
         XCTAssertEqual(polls.first?.query["wait"], "0")
     }
 
+    /// A refresh that answers with an older version than the page already shown (the long poll got there first)
+    /// is dropped: the list never goes back in time.
+    func testRefreshNowNeverRollsBack() async throws {
+        let newer = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
+        let older = Self.json(Fixtures.page(8, [Fixtures.row("A", notified: true)]))
+        let s = server { rec in
+            // the long poll (no `wait=0`) answers v9 once, then holds; the refresh (wait=0) answers v8
+            if rec.query["wait"] == "0" {
+                return .raw(200, older)
+            }
+            return .raw(200, newer).after(rec.query["since"] != nil ? 2 : 0)
+        }
+        let (f, events) = feed(s)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v9 + newlyNotified
+        await f.refreshNow()
+        let page = await f.currentPage
+        XCTAssertEqual(page?.version, 9)
+        XCTAssertEqual(page?.requests.count, 2)
+        XCTAssertFalse(events.snapshot.contains { $0.page?.version == 8 })
+    }
+
     func testBackoffSequenceCapsAt30() async throws {
         XCTAssertEqual((0..<8).map { PendingFeed.backoff(attempt: $0) }, [1, 2, 4, 8, 16, 30, 30, 30])
         XCTAssertEqual(PendingFeed.backoff(attempt: 1_000), 30)

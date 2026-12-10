@@ -2486,10 +2486,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         bases = ({e["name"]: e["base"] for e in req.spec["entries"]} if req.guidance_base_check else None)
         applied, failed, classes = self._apply_entries(req.id, items, who, "proposal", bases)
         req.gclasses = classes
-        if failed:
+        # A `stale` entry (approved in the app over a current text that changed before the write) is never retried:
+        # a retry has no base to check, so it would write over text nobody compared it with. It needs a new proposal.
+        retryable = [n for n in failed if classes.get(n) != "stale"]
+        if retryable:
             texts = dict(items)
             with self._gretry_lock:
-                self._gretry[req.id] = {"texts": {n: texts[n] for n in failed}, "running": False,
+                self._gretry[req.id] = {"texts": {n: texts[n] for n in retryable}, "running": False,
                                         "until": time.time() + self.proposals_cfg["ttl_s"], "req": req}
         return {"applied": applied, "denied": denied, "failed": failed}
 

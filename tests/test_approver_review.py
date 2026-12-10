@@ -100,6 +100,18 @@ class Units(unittest.TestCase):
         # a tag inside <pre> does not end its line
         self.assertEqual(approver_review.page_text("<pre>a<div>b</div>\nc</pre>"), "| ab\n| c")
 
+    def test_ws_loosened_compares_what_each_setup_does(self):
+        lo = approver_review.ws_loosened
+        ha = {"handshake": "home-assistant"}
+        self.assertIn("auth/long_lived_access_token", lo(ha, {**ha, "deny_send": ["fake"]}))
+        self.assertEqual(lo({**ha, "deny_send": ["a", "b"]}, {**ha, "deny_send": ["a"]}), ["b"])
+        self.assertEqual(lo({**ha, "deny_send": ["a"]}, {**ha, "deny_send": ["a", "b"]}), [])
+        self.assertEqual(lo({**ha, "allow_send": ["x"]}, {**ha, "allow_send": ["x", "y"]}), ["y"])
+        self.assertEqual(lo({**ha, "allow_send": ["x", "y"]}, {**ha, "allow_send": ["x"]}), [])
+        self.assertEqual(lo({**ha, "allow_send": ["x"]}, ha), [None])          # every other type: held -> sent
+        self.assertEqual(lo(None, {**ha, "allow_send": []}), [None])          # off -> on: refused -> held
+        self.assertEqual(lo(ha, None), [])                                    # turning it off
+
     def test_digest_covers_id_text_label_and_confirm(self):
         d = approver_review._digest
         base = d("r", "t", "Approve", None)
@@ -307,6 +319,9 @@ class Proposals(AppMixin, bare(trp.Base)):
         self.assertEqual(self.guid("beta"), "EDITED")
         self.assertEqual((req.result["failed"], req.gclasses), (["beta"], {"beta": "stale"}))
         self.assertTrue([e for e in self.events("guidance_change_refused") if e.get("proposal") == rid])
+        # re-review finding 2: a stale entry is not retried (a retry has no base to check)
+        self.assertEqual(self.broker.retry_proposal(rid, "alice", "dashboard"), (410, 0))
+        self.assertEqual(self.guid("beta"), "EDITED")
 
     def test_an_app_approved_policy_proposal_never_writes_over_edited_guidance(self):
         rid = self.one()
@@ -413,19 +428,42 @@ class Credential(AppMixin, bare(cws.Base)):
         self.assertIsNone(self.view(rid)["review"]["confirm"])
 
     def test_a_setup_that_sends_everything_needs_the_second_confirmation(self):
+        self.set_svc_meta(ws=cws.HA)
         rid = self.ws_change({**cws.HA, "deny_send": []})["id"]
         v = self.assert_reviewed_only(rid, confirm=True)
-        self.assertIn("every message type is sent without asking", v["review"]["confirm"])
+        self.assertIn("auth/long_lived_access_token", v["review"]["confirm"])
+
+    def test_a_dummy_deny_send_entry_cannot_skip_the_second_confirmation(self):
+        # re-review finding 1: one made-up blocked type replaces the preset's blocks, which then go without asking
+        self.set_svc_meta(ws=cws.HA)
+        rid = self.ws_change({**cws.HA, "deny_send": ["totally_fake_noop"]})["id"]
+        v = self.assert_reviewed_only(rid, confirm=True)
+        self.assertIn("auth/long_lived_access_token", v["review"]["confirm"])
+        self.assertEqual(self.app_approve(rid), (400, {"ok": False}))          # enforced, not only shown
+        self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
+
+    def test_dropping_a_blocked_type_cannot_skip_the_second_confirmation(self):
+        self.set_svc_meta(ws={**cws.HA, "deny_send": ["supervisor/api", "config/auth/create"]})
+        rid = self.ws_change({**cws.HA, "deny_send": ["supervisor/api"]})["id"]
+        v = self.assert_reviewed_only(rid, confirm=True)
+        self.assertIn("config/auth/create", v["review"]["confirm"])
+        self.assertNotIn("supervisor/api", v["review"]["confirm"])
+
+    def test_blocking_one_more_type_is_asked_once(self):
+        self.set_svc_meta(ws={**cws.HA, "deny_send": ["supervisor/api"]})
+        rid = self.ws_change({**cws.HA, "deny_send": ["supervisor/api", "x/y"]})["id"]
+        self.assertIsNone(self.view(rid)["review"]["confirm"])
 
     def test_a_websocket_setup_change_is_applied_from_the_app(self):
         r = self.ws_change(cws.HA)
         rid = r["id"]
-        v = self.assert_reviewed_only(rid)
+        v = self.assert_reviewed_only(rid, confirm=True)       # Off -> on lets messages through: asked twice
+        self.assertIn("every other message type", v["review"]["confirm"])
         self.assertIn("Now: Off", v["review"]["text"])
         self.assertIn("Home Assistant preset", v["review"]["text"])
         self.assertEqual(v["review"]["approve_label"], "Apply this setup")
         self.assertIsNone(v["entry_url"])
-        self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
+        self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
         self.settle(rid)
         self.assertEqual(self.result(rid)["status"], "approved")
         self.assertEqual(self.svc_meta()["ws"], cws.HA)

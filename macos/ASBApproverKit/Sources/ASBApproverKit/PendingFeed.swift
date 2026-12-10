@@ -99,9 +99,13 @@ public actor PendingFeed {
         return result
     }
 
-    /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop.
+    /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
+    /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
     public func refreshNow() async {
         guard let page = try? await api.pending(since: nil, wait: 0) else { return }
+        if let last = lastPage, page.version < last.version {
+            return
+        }
         accept(page)
     }
 

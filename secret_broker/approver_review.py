@@ -364,17 +364,52 @@ def _credential(broker, req):
     return _ready(req, page_text(what) + "\n\n" + note, "Apply this setup", confirm=_ws_widen_confirm(req.spec))
 
 
+_OTHER = object()        # any message type named in neither setup's lists
+
+
+def _ws_rank(ws, t):
+    """What a setup does with message type `t`: 0 refused (deny_send), 1 held for the human (an allow list that does
+    not name it), 2 sent without asking. A setup of None (WebSocket off) sends nothing: every type ranks 0."""
+    from . import crededitor
+    if ws is None:
+        return 0
+    if t is not _OTHER and t in crededitor.ws_blocked(ws):
+        return 0
+    allowed = crededitor.ws_allowed(ws)
+    return 2 if allowed is None or (t is not _OTHER and t in allowed) else 1
+
+
+def ws_loosened(before, after):
+    """The message types `after` treats more loosely than `before` (refused -> held or sent, held -> sent), compared
+    by what each setup does with each type, never by the shape of its lists: a dummy `deny_send` entry that replaces
+    a preset's blocks, a type dropped from `deny_send`, a dropped or grown allow list, turning WebSocket on. `None` in
+    the result stands for every type neither setup names."""
+    from . import crededitor
+    named = set()
+    for ws in (before, after):
+        if ws is not None:
+            named.update(crededitor.ws_blocked(ws))
+            named.update(crededitor.ws_allowed(ws) or ())
+    out = sorted(t for t in named if _ws_rank(after, t) > _ws_rank(before, t))
+    if _ws_rank(after, _OTHER) > _ws_rank(before, _OTHER):
+        out.append(None)
+    return out
+
+
 def _ws_widen_confirm(sp):
-    """The second question before a WebSocket setup change that widens what is sent without asking: it drops the
-    allow list or adds types to it, or leaves neither an allow list nor a blocked type. None otherwise."""
-    from . import crededitor, credreq as credreq_mod
-    new = sp.get("ws")
-    if credreq_mod.ws_allow_widen_html(sp.get("ws_before"), new):
-        return ("This setup sends more message types without asking than now (see the warning above). "
-                "Apply it anyway?")
-    if new is not None and crededitor.ws_allowed(new) is None and not crededitor.ws_blocked(new):
-        return "With this setup every message type is sent without asking. Apply it anyway?"
-    return None
+    """The second question before a WebSocket setup change that lets anything through more easily than now (see
+    ws_loosened). None when nothing is loosened."""
+    loose = ws_loosened(sp.get("ws_before"), sp.get("ws"))
+    if not loose:
+        return None
+    names = [t for t in loose if t is not None]
+    parts = []
+    if names:
+        parts.append(", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else ""))
+    if None in loose:
+        parts.append("every other message type")
+    return (f"This setup lets more through than now (refused types held or sent, held types sent without asking): "
+            f"{'; '.join(parts)}. Apply it anyway?")
 
 
 _BUILDERS = {"sudo": _sudo, "exec": _exec, "ws_message": _ws_message, "guidance": _guidance, "rules": _rules,
