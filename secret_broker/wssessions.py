@@ -1432,12 +1432,12 @@ class WsMixin:
             return
         res = self.ws_allow_change(req.names[0], "add", [req.spec["type"]], actor, confirm=True,
                                    peer=who.get("approver_peer"), client_ip=who.get("approver_ip"), channel=channel,
-                                   request=req.id)
+                                   request=req.id, req_client=req.client["id"])
         req.always = ("applied" if res["status"] == "saved" else "exists" if res["status"] == "unchanged"
                       else f"not applied: {res['message'] or 'refused'}")
 
     def ws_allow_change(self, name, op, types, user, confirm=False, peer=None, client_ip=None, channel="policies",
-                        request=None):
+                        request=None, req_client=None):
         """Change a credential's stored WebSocket allow list (vault metadata `ws.allow_send`) through the Credentials
         editor's save (Broker.set_credential_meta: the catalog's own validator, the vault-first write and the
         credential_changed event). `op`:
@@ -1485,7 +1485,7 @@ class WsMixin:
             ws["allow_send"] = new
         meta["ws"] = ws
         res = self.set_credential_meta(name, meta, ce.digest(current), user, confirm_widen=confirm, peer=peer,
-                                       client_ip=client_ip)
+                                       client_ip=client_ip, req_client=req_client)
         if res["status"] == "saved":
             self.log("ws_allow_changed", secret=name, op=op, types=types if op in ("add", "remove") else [],
                      user=user, peer=peer, client_ip=client_ip, channel=channel, request=request,

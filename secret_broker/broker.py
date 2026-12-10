@@ -247,7 +247,8 @@ class Request:
         self._resolve_after = None    # status to announce when the in-flight send finishes
         self._held_sending = False    # True while _release_held is sending held leaves
         self._held_resolve_after = None  # status to announce to held leaves once _release_held finishes
-        self._held_leaves = None      # leaves currently being sent by _release_held
+        self._held_leaves = None      # leaves currently being sent (or just resolved) by _release_held
+        self._held_resolved_status = None  # status already resolved on _held_leaves by _release_held
         self._sent_to = None      # leaf transports that sent it; None = all (presence hold)
         self.offered = frozenset()  # action ids offered on any token-carrying transport
         self.apply = None         # guidance proposal: the entry indexes the approver ticked
@@ -1276,7 +1277,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
 
-    def _guidance_attempt(self, name, text, user, peer, client_ip, audit_extra, catch=None):
+    def _guidance_attempt(self, name, text, user, peer, client_ip, audit_extra, catch=None, req_client=None):
         """One try at setting guidance -> (ok, error_class, error_text). Logs the refusal and
         the success events; the caller logs a failure. Raises ValueError for an unknown secret
         unless `catch` is set (then it is an `invalid` result)."""
@@ -1291,6 +1292,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self.log("guidance_change_refused", reason=str(e)[:120], **who)
             return False, "invalid", None
         with self._cfg_lock:
+            if req_client is not None and not self.clients.is_active(req_client):
+                return False, "revoked", "this client was revoked"
             sc = self.cfg["secrets"].get(name)
             if sc is None:
                 return False, "invalid", "unknown secret"
@@ -1340,7 +1343,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if wait > 0:
                 self._sleep(wait)
 
-    def _apply_guidance_entry(self, name, text, approver, peer, client_ip, via, rid):
+    def _apply_guidance_entry(self, name, text, approver, peer, client_ip, via, rid, req_client=None):
         """Apply one proposal entry: vault writes are serialized across proposals with a
         minimum spacing, and a transient error (rate limit, backend unavailable, conflict)
         is retried with exponential backoff and jitter. Never holds the cfg or decision
@@ -1352,7 +1355,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self._space_write()
                 try:
                     ok, cls, err = self._guidance_attempt(name, text, approver, peer, client_ip,
-                                                          {**extra, "attempts": attempt + 1}, catch=True)
+                                                          {**extra, "attempts": attempt + 1}, catch=True,
+                                                          req_client=req_client)
                 finally:
                     self._gwrite_last = self._mono()
             if ok:
@@ -1368,13 +1372,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._sleep(delay)
         return False, "other"       # not reached
 
-    def _apply_entries(self, rid, items, who, via):
+    def _apply_entries(self, rid, items, who, via, req_client=None):
         """[(name, text)] one after another, each independent -> (applied, failed, classes)."""
         applied, failed, classes = [], [], {}
         for name, text in items:
             try:
                 ok, cls = self._apply_guidance_entry(name, text, who["approver"], who["approver_peer"],
-                                                     who["approver_ip"], via, rid)
+                                                     who["approver_ip"], via, rid, req_client=req_client)
             except Exception as e:  # noqa: BLE001 -- one entry never stops the others
                 ok, cls = False, proposals_mod.classify(e)
             if ok:
@@ -1427,7 +1431,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             st = self._gretry[rid]
             items, req = list(st["texts"].items()), st["req"]
         try:
-            applied, failed, classes = self._apply_entries(rid, items, who, "proposal_retry")
+            applied, failed, classes = self._apply_entries(rid, items, who, "proposal_retry",
+                                                           req_client=req.client["id"])
         except Exception:  # noqa: BLE001
             applied, failed, classes = [], [n for n, _ in items], {n: "other" for n, _ in items}
         with self._lock:
@@ -1530,7 +1535,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return row["meta"]
         return sc["_meta"]
 
-    def set_credential_meta(self, name, new_meta, old_sha, user, confirm_widen=False, peer=None, client_ip=None):
+    def set_credential_meta(self, name, new_meta, old_sha, user, confirm_widen=False, peer=None, client_ip=None,
+                            req_client=None):
         """Replace a credential's `broker` metadata from the Credentials editor. The new metadata goes through
         Broker._entry, the validator the catalog loader runs; it must be what the human was shown (`old_sha` is
         the hash of the stored metadata they opened) and a change that widens access needs `confirm_widen`.
@@ -1559,6 +1565,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                for a in _entry.get("aliases") or ()):
             return refused("alias_taken", "An alias is already another credential's name or alias")
         with self._cfg_lock:
+            if req_client is not None and not self.clients.is_active(req_client):
+                return refused("revoked", "This client was revoked")
+            if any(a in self.cfg["secrets"] or (a in self.cfg["aliases"] and self.cfg["aliases"][a] != name)
+                   for a in _entry.get("aliases") or ()):
+                return refused("alias_taken", "An alias is already another credential's name or alias")
             try:
                 current = self.credential_stored_meta(name)
             except (OSError, ValueError, KeyError, BackendError):
@@ -2565,7 +2576,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         entries is kept in memory for a retry (see retry_proposal)."""
         items = [(e["name"], e["text"]) for i, e in enumerate(req.spec["entries"]) if i in (req.apply or ())]
         denied = [e["name"] for i, e in enumerate(req.spec["entries"]) if i not in (req.apply or ())]
-        applied, failed, classes = self._apply_entries(req.id, items, who, "proposal")
+        applied, failed, classes = self._apply_entries(req.id, items, who, "proposal",
+                                                       req_client=req.client["id"])
         req.gclasses = classes
         if failed:
             texts = dict(items)
@@ -2645,6 +2657,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         denied = [e["label"] for i, e in enumerate(ents) if i not in sel]
         chosen = [e for i, e in enumerate(ents) if i in sel]
         actor = who["approver"]
+        req_client = req.client["id"]
         extra = dict(user=actor, peer=who.get("approver_peer"), client_ip=who.get("approver_ip"),
                      channel="proposal", proposal=req.id)
 
@@ -2654,7 +2667,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         for e in (x for x in chosen if x["kind"] == "guidance"):
             try:
                 ok, cls = self._apply_guidance_entry(e["name"], e["text"], actor, who.get("approver_peer"),
-                                                     who.get("approver_ip"), "rules_proposal", req.id)
+                                                     who.get("approver_ip"), "rules_proposal", req.id,
+                                                     req_client=req_client)
             except Exception as ex:  # noqa: BLE001 -- one entry never stops the others
                 ok, cls = False, proposals_mod.classify(ex)
             if ok:
@@ -2664,8 +2678,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         ro = [x for x in chosen if x["kind"] == "readonly"]
         for d in sorted({days(x) or 0 for x in ro}):
             group = [x for x in ro if (days(x) or 0) == d]
+            if not self.clients.is_active(req_client):
+                for x in group:
+                    fail(x, "revoked")
+                continue
             try:
-                self.readonly_store.add([x["entry"] for x in group], actor, d or None, req.id)
+                self.readonly_store.add([x["entry"] for x in group], actor, d or None, req.id,
+                                        check=lambda c=req_client: self.clients.is_active(c))
+            except PermissionError:
+                for x in group:
+                    fail(x, "revoked")
+                continue
             except ValueError:
                 for x in group:
                     fail(x, "cap")
@@ -2687,7 +2710,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 for x in group:
                     fail(x, "backend" if sc is not None else "invalid")
                 continue
-            created, refused = self._apply_rule_group(cred, group, days, actor, now, extra)
+            created, refused = self._apply_rule_group(cred, group, days, actor, now, extra, req_client=req_client)
             for x, cls in refused:
                 fail(x, cls)
             for x, rule in created:
@@ -2701,12 +2724,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         order = {e["label"]: i for i, e in enumerate(ents)}
         return {"applied": sorted(applied, key=order.get), "denied": denied, "failed": sorted(failed, key=order.get)}
 
-    def _rule_group_attempt(self, cred, group, days, actor, now):
+    def _rule_group_attempt(self, cred, group, days, actor, now, req_client=None):
         """One try at writing `group` into the credential's stored auto_rules, under _cfg_lock. Duplicate names,
         the cap and each rule's validity are checked afresh on every try. -> (created, refused, error class or
         None): created is [(entry, rule)] once the write succeeded, refused is [(entry, class)]."""
         refused = []
         with self._cfg_lock:
+            if req_client is not None and not self.clients.is_active(req_client):
+                return [], [(x, "revoked") for x in group], None
             sc = self.cfg["secrets"].get(cred)
             if sc is None:
                 return [], [(x, "invalid") for x in group], None
@@ -2750,7 +2775,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return [], refused + [(x, cls) for x, _ in new], cls
             return new, refused, None
 
-    def _apply_rule_group(self, cred, group, days, actor, now, extra):
+    def _apply_rule_group(self, cred, group, days, actor, now, extra, req_client=None):
         """Write one credential's ticked rules (one vault write). Like guidance entries, the write is serialized
         across proposals with a minimum spacing, and a transient error (rate limit, backend unavailable,
         conflict) is retried with backoff and jitter, never holding the cfg or decision lock while waiting.
@@ -2760,7 +2785,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             with self._gwrite_lock:
                 self._space_write()
                 try:
-                    created, refused, cls = self._rule_group_attempt(cred, group, days, actor, now)
+                    created, refused, cls = self._rule_group_attempt(cred, group, days, actor, now,
+                                                                     req_client=req_client)
                 finally:
                     self._gwrite_last = self._mono()
             if cls is None:
@@ -3932,12 +3958,18 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             elif rest is None:          # nothing delivered and nothing held: fail like a sync send
                 self._fail_notify(req, err)
         finally:
+            sent_to = ...
             with self._held_lock:
                 req._notify_state = "done"
                 later = req._resolve_after
                 req._resolve_after = None
-            if later:                   # settled while the send was in flight
-                self._call_resolved(req, later)
+                if later:
+                    sent_to = getattr(req, "_sent_to", None)
+                    if sent_to is not None and (req._held_sending or req._held_resolved_status == later):
+                        in_flight = req._held_leaves or ()
+                        sent_to = [t for t in sent_to if all(t is not x for x in in_flight)]
+            if later and sent_to != []:         # settled while the send was in flight
+                self._call_resolved(req, later, sent_to=sent_to)
 
     def _fail_notify(self, req, err):
         with self._lock:                # same claim a decision makes: one of the two wins
@@ -4041,6 +4073,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req._held_sending = True
                 req._held_leaves = list(leaves)
                 req._held_resolve_after = None
+                req._held_resolved_status = None
         if dropped is not None:
             self.audit("notify_dropped", req, outcome=dropped)
             return
@@ -4062,10 +4095,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         finally:
             with self._held_lock:
                 req._held_sending = False
-                req._held_leaves = None
                 later = req._held_resolve_after
                 req._held_resolve_after = None
-            st = later or (req.status if req.status not in ("pending", "deciding") else None)
+                st = later or (req.status if req.status not in ("pending", "deciding") else None)
+                if ok and st:
+                    req._held_resolved_status = st
+                else:
+                    req._held_leaves = None
             if ok and st:                                   # settled (including deciding->approved) while sending
                 for t in leaves:
                     fn = getattr(t, "resolved", None)
@@ -4872,6 +4908,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if ssh_rule is not None:
             req.ssh_rule = self._ssh_rule_create(req, ssh_rule["days"], actor, channel, who,
                                                  self._rule_client(req, rscope))
+        if not self.clients.is_active(req.client["id"]):
+            self._finish(req, "denied", error="this client was revoked", via="client_revoked")
+            return 200, req
         self._resolved(req, "approved")
         # Releasing can take seconds (vault unlock, upstream call). It runs off
         # the request thread: the approver's page has already been answered, the

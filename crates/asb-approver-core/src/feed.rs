@@ -3,7 +3,7 @@
 use crate::api::ApiClient;
 use crate::error::Error;
 use crate::models::{DecideResult, Decision, PendingPage, PendingRequest};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -31,6 +31,40 @@ struct State {
     notified_ids: HashSet<String>,
     locally_removed: HashSet<String>,
     reachable: bool,
+    outbox: VecDeque<FeedEvent>,
+    emitting: bool,
+}
+
+struct EmitGuard<'a>(&'a Shared);
+
+impl Drop for EmitGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.emitting = false;
+    }
+}
+
+/// Drains `s.outbox` in strict FIFO state-transition order without holding `shared.state` across `emit`.
+/// Callers must have already observed `!s.emitting` and set `s.emitting = true` under `shared.state`.
+fn drain_outbox(shared: &Shared) {
+    let guard = EmitGuard(shared);
+    loop {
+        let next = {
+            let mut s = shared.state.lock().unwrap();
+            match s.outbox.pop_front() {
+                Some(ev) => Some(ev),
+                None => {
+                    s.emitting = false;
+                    None
+                }
+            }
+        };
+        let Some(ev) = next else {
+            std::mem::forget(guard);
+            return;
+        };
+        (shared.emit)(ev);
+    }
 }
 
 struct Shared {
@@ -78,6 +112,8 @@ impl PendingFeed {
                     notified_ids: HashSet::new(),
                     locally_removed: HashSet::new(),
                     reachable: true,
+                    outbox: VecDeque::new(),
+                    emitting: false,
                 }),
                 wake: Condvar::new(),
                 sleeper,
@@ -112,6 +148,7 @@ impl PendingFeed {
         let mut s = self.shared.state.lock().unwrap();
         s.generation += 1;
         s.running = false;
+        s.outbox.clear();
         self.shared.wake.notify_all();
     }
 
@@ -141,7 +178,7 @@ impl PendingFeed {
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).
     pub fn remove(&self, id: &str) {
-        let event = {
+        let should_drain = {
             let mut s = self.shared.state.lock().unwrap();
             let Some(page) = s.last_page.as_mut() else {
                 return;
@@ -154,9 +191,17 @@ impl PendingFeed {
             // Remember locally decided ids so an in-flight older poll cannot resurrect them or
             // re-trigger a NewlyNotified banner; pruned as soon as the broker drops the id.
             s.locally_removed.insert(id.to_string());
-            FeedEvent::Page(page)
+            s.outbox.push_back(FeedEvent::Page(page));
+            if s.emitting {
+                false
+            } else {
+                s.emitting = true;
+                true
+            }
         };
-        (self.shared.emit)(event);
+        if should_drain {
+            drain_outbox(&self.shared);
+        }
     }
 }
 
@@ -192,12 +237,12 @@ fn run(shared: &Shared, gen: u64) {
         let result = shared
             .api
             .pending(since, if recovering { 0 } else { shared.wait });
-        let (pause, events, stop) = {
+        let (pause, should_drain, stop) = {
             let mut s = shared.state.lock().unwrap();
             if s.generation != gen {
                 return;
             }
-            match result {
+            let (pause, events, stop) = match result {
                 Ok(page) => {
                     attempt = 0;
                     s.reachable = true;
@@ -222,10 +267,22 @@ fn run(shared: &Shared, gen: u64) {
                     }
                     (Some(delay), events, false)
                 }
-            }
+            };
+            let should_drain = if events.is_empty() {
+                false
+            } else {
+                s.outbox.extend(events);
+                if s.emitting {
+                    false
+                } else {
+                    s.emitting = true;
+                    true
+                }
+            };
+            (pause, should_drain, stop)
         };
-        for ev in events {
-            (shared.emit)(ev);
+        if should_drain {
+            drain_outbox(shared);
         }
         if stop {
             return;
@@ -612,5 +669,165 @@ mod tests {
         // Initial Page(1) + NewlyNotified(1) + decide Page(0)
         assert!(got.contains(&(true, 1)));
         assert!(got.contains(&(true, 0)));
+    }
+
+    #[test]
+    fn concurrent_and_reentrant_remove_preserves_fifo_event_order() {
+        use std::sync::Condvar;
+
+        let in_emit = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_emit = Arc::new((Mutex::new(false), Condvar::new()));
+        let slot: Arc<Mutex<Option<PendingFeed>>> = Arc::new(Mutex::new(None));
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ie = in_emit.clone();
+        let re = release_emit.clone();
+        let sl = slot.clone();
+        let stopper = slot.clone();
+        let lg = log.clone();
+
+        let answers =
+            Mutex::new(vec![json(200, &page(1, &[row("a", true), row("b", false)]))].into_iter());
+        let t = FakeTransport::new(move |_| match answers.lock().unwrap().next() {
+            Some(a) => a,
+            None => {
+                if let Some(f) = stopper.lock().unwrap().as_ref() {
+                    f.stop();
+                }
+                Err(NetError)
+            }
+        });
+        let api = Arc::new(ApiClient::new("https://b", Arc::new(Fixed), t));
+        let feed = PendingFeed::with_sleeper(
+            api,
+            25,
+            Arc::new(move |ev| {
+                let tag = match &ev {
+                    FeedEvent::Page(p) => format!(
+                        "page:[{}]",
+                        p.requests
+                            .iter()
+                            .map(|r| r.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    FeedEvent::NewlyNotified(rs) => format!(
+                        "new:[{}]",
+                        rs.iter()
+                            .map(|r| r.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    FeedEvent::Unreachable => "down".into(),
+                    FeedEvent::SignInRequired => "signin".into(),
+                };
+                lg.lock().unwrap().push(tag.clone());
+                if tag == "page:[a,b]" {
+                    // Signal another thread to call remove("a") concurrently while run() is emitting.
+                    {
+                        let mut g = ie.0.lock().unwrap();
+                        *g = true;
+                        ie.1.notify_all();
+                    }
+                    let mut g = re.0.lock().unwrap();
+                    while !*g {
+                        g = re.1.wait(g).unwrap();
+                    }
+                    // Also call remove("b") re-entrantly from inside emit.
+                    if let Some(f) = sl.lock().unwrap().as_ref() {
+                        f.remove("b");
+                    }
+                }
+            }),
+            Some(Arc::new(|_| {})),
+        );
+        *slot.lock().unwrap() = Some(feed.clone());
+
+        feed.start();
+        {
+            let mut g = in_emit.0.lock().unwrap();
+            while !*g {
+                g = in_emit.1.wait(g).unwrap();
+            }
+        }
+        // Concurrent UI-thread remove("a"): must queue behind run()'s batch, never overtake it.
+        feed.remove("a");
+        {
+            let mut g = release_emit.0.lock().unwrap();
+            *g = true;
+            release_emit.1.notify_all();
+        }
+        while feed.is_running() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["page:[a,b]", "new:[a]", "page:[b]", "page:[]"]
+        );
+    }
+
+    #[test]
+    fn stop_clears_queued_outbox_events_from_old_generation() {
+        use std::sync::Condvar;
+
+        let in_emit = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_emit = Arc::new((Mutex::new(false), Condvar::new()));
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ie = in_emit.clone();
+        let re = release_emit.clone();
+        let lg = log.clone();
+
+        let answers = Mutex::new(vec![json(200, &page(1, &[row("a", true)]))].into_iter());
+        let t = FakeTransport::new(move |_| match answers.lock().unwrap().next() {
+            Some(a) => a,
+            None => Err(NetError),
+        });
+        let api = Arc::new(ApiClient::new("https://b", Arc::new(Fixed), t));
+        let feed = PendingFeed::with_sleeper(
+            api,
+            25,
+            Arc::new(move |ev| {
+                let tag = match ev {
+                    FeedEvent::Page(_) => "page",
+                    FeedEvent::NewlyNotified(_) => "new",
+                    FeedEvent::Unreachable => "down",
+                    FeedEvent::SignInRequired => "signin",
+                };
+                lg.lock().unwrap().push(tag.into());
+                if tag == "page" {
+                    {
+                        let mut g = ie.0.lock().unwrap();
+                        *g = true;
+                        ie.1.notify_all();
+                    }
+                    let mut g = re.0.lock().unwrap();
+                    while !*g {
+                        g = re.1.wait(g).unwrap();
+                    }
+                }
+            }),
+            Some(Arc::new(|_| {})),
+        );
+
+        feed.start();
+        {
+            let mut g = in_emit.0.lock().unwrap();
+            while !*g {
+                g = in_emit.1.wait(g).unwrap();
+            }
+        }
+        // Stop while NewlyNotified is still sitting in the outbox.
+        feed.stop();
+        {
+            let mut g = release_emit.0.lock().unwrap();
+            *g = true;
+            release_emit.1.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        assert_eq!(*log.lock().unwrap(), vec!["page"]);
     }
 }

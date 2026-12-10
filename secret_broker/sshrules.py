@@ -472,6 +472,7 @@ class SshRulesMixin:
                      error="could not write the vault metadata", **who)
             return {"status": "failed", "message": "Could not save the rule"}
         return refused(status, "This key already has the maximum number of rules." if status == "cap"
+                       else "Pick an enrolled client, or any client." if status == "revoked"
                        else "The vault backend cannot record rules.")
 
     def revoke_ssh_rule(self, name, rule_id, user, peer=None, client_ip=None):
