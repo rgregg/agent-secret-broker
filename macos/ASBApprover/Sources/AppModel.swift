@@ -317,13 +317,22 @@ final class AppModel {
     // MARK: - Decisions
 
     /// Sends a decision from the popover. Only decisions the request offers are sent. An approval of
-    /// a request with a review carries that review's digest; when the review asks a `confirm`
-    /// question, `confirmed` says the user answered yes (without it nothing is sent).
-    func decide(_ request: PendingRequest, _ decision: Decision, confirmed: Bool = false) {
+    /// a request with a review carries that review's digest; one whose review asks a `confirm` question is sent
+    /// only by `approveConfirmed`.
+    func decide(_ request: PendingRequest, _ decision: Decision) {
         guard request.actions.contains(decision) else { return }
-        if decision != .deny, request.review?.confirm != nil, !confirmed { return }
+        // A confirmed approval goes through approveConfirmed, with the digest the dialog showed.
+        if decision != .deny, request.review?.confirm != nil { return }
         send(id: request.id, decision, fromPopover: true,
-             reviewed: request.reviewed(for: decision, confirmed: confirmed))
+             reviewed: request.reviewed(for: decision, confirmed: false))
+    }
+
+    /// The user answered yes to a review's `confirm` question. `digest` is the review the dialog was opened on
+    /// (pinned then): it is sent as is, so if the review changed while the dialog was open the broker answers
+    /// 409 and nothing is approved under text the user did not see.
+    func approveConfirmed(_ request: PendingRequest, digest: String) {
+        guard request.actions.contains(.approve), request.review?.confirm != nil else { return }
+        send(id: request.id, .approve, fromPopover: true, reviewed: Reviewed(digest: digest, confirmed: true))
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the

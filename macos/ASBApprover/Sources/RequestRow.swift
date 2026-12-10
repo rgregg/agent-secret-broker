@@ -12,8 +12,14 @@ struct RequestRow: View {
 
     /// The "Always" variant waiting for confirmation, if any.
     @State private var pendingAlways: Decision?
-    /// The review's confirmation question, while it is being asked.
-    @State private var pendingConfirm: String?
+    /// The review's confirmation question, while it is being asked, and the digest of the review shown when it
+    /// was asked: that review is the one approved (a review that changed meanwhile is refused by the broker).
+    @State private var pendingConfirm: PendingConfirm?
+
+    struct PendingConfirm: Equatable {
+        let question: String
+        let digest: String
+    }
 
     private var expanded: Bool { model.expandedIDs.contains(request.id) }
     private var busy: Bool { model.busyIDs.contains(request.id) }
@@ -56,16 +62,18 @@ struct RequestRow: View {
                             isPresented: Binding(get: { pendingConfirm != nil },
                                                  set: { if !$0 { pendingConfirm = nil } }),
                             titleVisibility: .visible,
-                            presenting: pendingConfirm) { _ in
-            Button(request.approveLabel, role: .destructive) {
-                model.decide(request, .approve, confirmed: true)
+                            presenting: pendingConfirm) { asked in
+            Button(role: .destructive) {
+                model.approveConfirmed(request, digest: asked.digest)
                 pendingConfirm = nil
+            } label: {
+                Text(verbatim: request.approveLabel)
             }
             Button("Cancel", role: .cancel) {
                 pendingConfirm = nil
             }
-        } message: { question in
-            Text(verbatim: question)
+        } message: { asked in
+            Text(verbatim: asked.question)
         }
     }
 
@@ -156,6 +164,7 @@ struct RequestRow: View {
                         .padding(6)
                 }
                 .frame(maxHeight: 320)
+                .scrollIndicators(.visible)     // a long review shows it scrolls (nothing below the fold hides)
                 .background(Color.secondary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             }
@@ -191,13 +200,17 @@ struct RequestRow: View {
                     Button("Review…") {
                         model.toggleExpanded(request.id)
                     }
-                } else if let question = request.review?.confirm {
-                    Button(request.approveLabel) {
-                        pendingConfirm = question
+                } else if let review = request.review, let question = review.confirm {
+                    Button {
+                        pendingConfirm = PendingConfirm(question: question, digest: review.digest)
+                    } label: {
+                        Text(verbatim: request.approveLabel)
                     }
                 } else {
-                    Button(request.approveLabel) {
+                    Button {
                         model.decide(request, .approve)
+                    } label: {
+                        Text(verbatim: request.approveLabel)
                     }
                 }
             }

@@ -123,7 +123,8 @@ impl PendingFeed {
     }
 
     /// Decides through the API (blocking). When the request is settled either way (200, 410 decided elsewhere,
-    /// 404 gone) the row is dropped at once and a `Page` without it is emitted.
+    /// 404 gone) the row is dropped at once and a `Page` without it is emitted. On 409 the list is fetched
+    /// again at once (`refresh_now`).
     pub fn decide(
         &self,
         id: &str,
@@ -132,10 +133,30 @@ impl PendingFeed {
         reviewed: Option<&Reviewed>,
     ) -> Result<DecideResult, Error> {
         let result = self.shared.api.decide(id, decision, device, reviewed)?;
-        if !matches!(result, DecideResult::Refused | DecideResult::Changed) {
-            self.remove(id);
+        match result {
+            DecideResult::Refused => {}
+            // The review changed while it was shown: fetch the list now, so the new review (or its hold) shows
+            // without waiting for the long poll.
+            DecideResult::Changed => self.refresh_now(),
+            _ => self.remove(id),
         }
         Ok(result)
+    }
+
+    /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
+    /// page older than the one shown (the long poll answered first) is dropped.
+    pub fn refresh_now(&self) {
+        let Ok(page) = self.shared.api.pending(None, 0) else {
+            return;
+        };
+        let mut s = self.shared.state.lock().unwrap();
+        if s.last_page
+            .as_ref()
+            .is_some_and(|l| page.version < l.version)
+        {
+            return;
+        }
+        accept(&self.shared, &mut s, page, false);
     }
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).
@@ -427,5 +448,43 @@ mod tests {
         }
         feed.remove("zzz"); // not shown: nothing
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_changed_review_refreshes_the_list_at_once() {
+        let t = FakeTransport::new(|r| {
+            if r.url.contains("/decide") {
+                json(409, "{}")
+            } else {
+                json(200, &page(5, &[row("a", true)]))
+            }
+        });
+        let api = Arc::new(ApiClient::new("https://b", Arc::new(Fixed), t.clone()));
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let feed = PendingFeed::new(
+            api,
+            25,
+            Arc::new(move |e| {
+                let _ = tx.lock().unwrap().send(e);
+            }),
+        );
+        let reviewed = Reviewed {
+            digest: "a".repeat(64),
+            confirmed: false,
+        };
+        // not started: only the refresh asks for the list
+        assert_eq!(
+            feed.decide("a", Decision::Approve, "pc", Some(&reviewed)),
+            Ok(DecideResult::Changed)
+        );
+        match rx.try_recv().unwrap() {
+            FeedEvent::Page(p) => assert_eq!(p.version, 5),
+            e => panic!("{e:?}"),
+        }
+        let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].ends_with("/pending?wait=0&api=2"));
+        assert_eq!(feed.current_page().map(|p| p.version), Some(5));
     }
 }

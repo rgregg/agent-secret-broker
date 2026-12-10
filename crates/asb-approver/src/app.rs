@@ -818,13 +818,14 @@ impl App {
     }
 
     pub fn decide(&self, id: &str, d: Decision) {
-        let fx = self.session.borrow_mut().decide_from_window(id, d, false);
+        let fx = self.session.borrow_mut().decide_from_window(id, d);
         self.apply(fx);
     }
 
-    /// An approval after the user answered yes to the review's confirmation question.
-    pub fn decide_confirmed(&self, id: &str, d: Decision) {
-        let fx = self.session.borrow_mut().decide_from_window(id, d, true);
+    /// An approval after the user answered yes to the review's confirmation question; `digest` is the review
+    /// the dialog was opened on (see `Session::approve_confirmed`).
+    pub fn approve_confirmed(&self, id: &str, digest: &str) {
+        let fx = self.session.borrow_mut().approve_confirmed(id, digest);
         self.apply(fx);
     }
 

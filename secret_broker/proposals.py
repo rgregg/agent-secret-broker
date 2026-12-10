@@ -33,10 +33,12 @@ TTL_MIN, TTL_MAX = 300, 86400
 SPACING_MIN, SPACING_MAX = 0, 30
 RETRY_DELAYS = (5, 15, 45)      # seconds before retry 1, 2, 3 of a transient vault error (plus jitter)
 RETRY_JITTER = 0.25             # each delay is scaled by 1 +/- this fraction
-CLASSES = ("rate_limited", "backend_unavailable", "conflict", "invalid", "other")
+CLASSES = ("rate_limited", "backend_unavailable", "conflict", "invalid", "stale", "other")
 TRANSIENT = frozenset({"rate_limited", "backend_unavailable", "conflict"})
 CLASS_LABEL = {"rate_limited": "rate limited", "backend_unavailable": "backend unavailable",
                "conflict": "conflict", "invalid": "invalid", "other": "other error",
+               # approved in the approver app over a current text that changed before it was written
+               "stale": "changed since proposed",
                # policy proposals only
                "duplicate_name": "a rule with that name exists", "cap": "limit reached",
                "backend": "the vault cannot store rules"}

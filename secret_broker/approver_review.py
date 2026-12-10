@@ -22,10 +22,8 @@ never approve (a credential request that needs its value).
 """
 import dataclasses
 import hashlib
-import html
 import html.parser
 import json
-import re
 
 from . import execmode as exec_mod
 from . import guidance as guidance_mod
@@ -91,46 +89,82 @@ def _held(why):
 
 
 class _Text(html.parser.HTMLParser):
-    """A page fragment as plain text: tags dropped, entities decoded, block elements as line breaks, whitespace
-    collapsed as a browser does except inside <pre>, whose lines are kept behind a `| ` gutter (agent text there
-    cannot pass for the broker's own lines). Form controls are dropped with their labels' boxes."""
+    """A page fragment as plain text, built as a list of lines (structure kept out of band: no marker character is
+    ever put in the text, so no text can pass for one). Tags are dropped, entities decoded, block elements end a
+    line, form controls are dropped with their labels' boxes.
+
+    - Flow text (outside <pre>) is shown exactly, each character: spaces are kept as they are (not collapsed), and
+      every character that is not printable ASCII, a newline or tab included, is shown as <U+XXXX> (`one_line`).
+      So a value cannot start a line of its own, and "a  b" never reads as "a b".
+    - <pre> text keeps its lines, each behind the `| ` gutter (see `block`), so agent text there cannot pass for
+      the broker's own lines."""
     BLOCK = {"p", "div", "br", "li", "ol", "ul", "pre", "h1", "h2", "h3", "h4", "details", "summary", "tr", "section"}
     SKIP = {"button", "select", "option", "script", "style", "textarea"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.out, self.pre, self.skip = [], 0, 0
+        self.lines = []         # (in a <pre>, text) per finished line
+        self.flow = []          # the open flow line's parts
+        self.pre_lines = None   # the open <pre>'s lines
+        self.pre, self.skip = 0, 0
+
+    def _end_flow(self):
+        ln = "".join(self.flow).strip(" ")
+        self.flow = []
+        if ln:
+            self.lines.append((False, ln))
+
+    def _end_pre(self):
+        lines = self.pre_lines or []
+        if lines and lines[0] == "":
+            lines = lines[1:]           # a line break right after <pre> is not content (as in HTML)
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+        self.lines.extend((True, ln) for ln in lines)
+        self.pre_lines = None
 
     def handle_starttag(self, tag, attrs):
         if tag in self.SKIP:
             self.skip += 1
-        elif tag in self.BLOCK:
-            self.out.append("\n")
+            return
+        if self.skip or self.pre:
+            return              # inside <pre> only its text counts (its own lines)
+        if tag in self.BLOCK:
+            self._end_flow()
         if tag == "li":
-            self.out.append("- ")
+            self.flow.append("- ")
         if tag == "pre":
-            self.pre += 1
-            self.out.append("\x04")         # its first line's gutter
+            self.pre, self.pre_lines = 1, [""]
 
     def handle_endtag(self, tag):
         if tag in self.SKIP:
             self.skip = max(0, self.skip - 1)
-        elif tag in self.BLOCK:
-            self.out.append("\n")
-        if tag == "pre":
-            self.pre = max(0, self.pre - 1)
+            return
+        if self.skip:
+            return
+        if self.pre:
+            if tag == "pre":
+                self.pre = 0
+                self._end_pre()
+            return
+        if tag in self.BLOCK:
+            self._end_flow()
 
     def handle_data(self, data):
         if self.skip:
             return
-        # inside <pre> spaces and line breaks are kept (as markers that survive the line clean-up below)
-        self.out.append(data.replace(" ", "\x02").replace("\n", "\x03") if self.pre else re.sub(r"\s+", " ", data))
+        if self.pre:
+            first, *rest = data.split("\n")
+            self.pre_lines[-1] += first
+            self.pre_lines.extend(rest)
+        else:
+            self.flow.append(one_line(data))
 
     def text(self):
-        lines = [ln.strip(" ") for ln in "".join(self.out).split("\n")]
-        # <pre> text keeps its lines, each behind the `| ` gutter (see block)
-        return ("\n".join(ln for ln in lines if ln).replace("\x03", "\n\x04").replace("\x04", "| ")
-                .replace("\x02", " "))
+        if self.pre:
+            self._end_pre()
+        self._end_flow()
+        return "\n".join(("| " + one_line(t)) if in_pre else t for in_pre, t in self.lines)
 
 
 def page_text(fragment):
@@ -164,6 +198,9 @@ def _exec(broker, req):
                      "request cannot be approved. Deny it.")
     if sp.get("probe") != "ready":
         return _held("The host key has not been checked, so this request cannot be approved. Deny it.")
+    if st is not None and st not in exec_mod.HOST_STATES:
+        return _held("The host key state is not known, so this request cannot be approved here. Open it on the "
+                     "approval page.")
     lines = []
     confirm = None
     if st in exec_mod.HOST_STATES:
@@ -244,7 +281,18 @@ def _guidance(broker, req):
     n = len(ents)
     text = "\n\n".join([f"Guidance proposal: {n} credential{'' if n == 1 else 's'}", proposals_mod.WARNING]
                        + blocks + ["Apply all applies every entry above. To pick entries, use the approval page."])
-    return _ready(req, text, f"Apply all {n}")
+    return _ready(req, text, f"Apply all {n}", confirm=_guidance_confirm(ents))
+
+
+def _guidance_confirm(ents):
+    """The second question before guidance is changed from the app (the page has no Apply all at all): always
+    asked, naming the entries the lint flagged."""
+    n = len(ents)
+    flagged = [e["name"] for e in ents if proposals_mod.lint(e["text"])]
+    q = f"Change the risk guidance of {n} credential{'' if n == 1 else 's'}? Guidance can lower ratings."
+    if flagged:
+        q += f" Flagged phrases in: {', '.join(flagged)}."
+    return q
 
 
 def _rules(broker, req):
@@ -253,10 +301,10 @@ def _rules(broker, req):
     blocks = []
     for i, ent in enumerate(ents):
         if ent["kind"] == "rule":
-            blocks.append(page_text(rulesprop_mod._rule_html(i, ent)).replace("\nApply this one", ""))
+            blocks.append(page_text(rulesprop_mod._rule_html(i, ent)).removesuffix("\nApply this one"))
         elif ent["kind"] == "readonly":
             blocks.append("Read-only command: " + page_text(rulesprop_mod._readonly_html(i, ent, have))
-                          .replace("\nApply this one", ""))
+                          .removesuffix("\nApply this one"))
         else:
             g = _guidance_entry(broker, ent)
             if g is None:
@@ -268,7 +316,11 @@ def _rules(broker, req):
         head.append("Agent's note (unverified): " + one_line(req.spec["note"]))
     tail = (f"Apply all applies all {n} entr{'y' if n == 1 else 'ies'} with the expiry each proposes. To pick "
             "entries or shorten the expiry, use the approval page.")
-    return _ready(req, "\n\n".join(head + blocks + [tail]), f"Apply all {n}")
+    forever = sum(1 for e in ents if e["kind"] != "guidance" and e.get("expiry") == "never")
+    confirm = (f"Apply all {n}: {rulesprop_mod.summary(ents)}"
+               + (f", {forever} never expiring" if forever else "")
+               + "? They change what agents may do without asking you.")
+    return _ready(req, "\n\n".join(head + blocks + [tail]), f"Apply all {n}", confirm=confirm)
 
 
 def _plan(broker, req):
@@ -309,7 +361,20 @@ def _credential(broker, req):
         return None             # a value is typed on the approval page: see entry_url
     from . import credreq as credreq_mod
     what, note = credreq_mod.describe_html(req)
-    return _ready(req, page_text(what) + "\n\n" + note, "Apply this setup")
+    return _ready(req, page_text(what) + "\n\n" + note, "Apply this setup", confirm=_ws_widen_confirm(req.spec))
+
+
+def _ws_widen_confirm(sp):
+    """The second question before a WebSocket setup change that widens what is sent without asking: it drops the
+    allow list or adds types to it, or leaves neither an allow list nor a blocked type. None otherwise."""
+    from . import crededitor, credreq as credreq_mod
+    new = sp.get("ws")
+    if credreq_mod.ws_allow_widen_html(sp.get("ws_before"), new):
+        return ("This setup sends more message types without asking than now (see the warning above). "
+                "Apply it anyway?")
+    if new is not None and crededitor.ws_allowed(new) is None and not crededitor.ws_blocked(new):
+        return "With this setup every message type is sent without asking. Apply it anyway?"
+    return None
 
 
 _BUILDERS = {"sudo": _sudo, "exec": _exec, "ws_message": _ws_message, "guidance": _guidance, "rules": _rules,

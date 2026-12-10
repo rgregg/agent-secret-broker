@@ -17,6 +17,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     static let reviewCategory = "ASB_REVIEW"
     /// A credential request whose value is typed on the approval page: Open to enter value and Deny.
     static let enterValueCategory = "ASB_ENTER_VALUE"
+    /// The same two, without Deny: the broker's banner policy offers no Deny (`banner_actions` lacks it).
+    static let reviewOnlyCategory = "ASB_REVIEW_ONLY"
+    static let enterValueOnlyCategory = "ASB_ENTER_VALUE_ONLY"
     static let reviewAction = "asb.review"
     static let enterValueAction = "asb.enter_value"
 
@@ -49,6 +52,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                                    intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.enterValueCategory, actions: [enter, deny],
                                    intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.reviewOnlyCategory, actions: [review],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.enterValueOnlyCategory, actions: [enter],
+                                   intentIdentifiers: [], options: []),
         ])
     }
 
@@ -75,21 +82,20 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Content
 
+    /// The banner's category: `PendingRequest.bannerButtons` (Deny only when the broker offers one on banners).
     static func category(for request: PendingRequest) -> String {
-        if request.entryUrl != nil {
-            return enterValueCategory
-        }
-        if request.review != nil, request.actions.contains(.approve) {
-            return reviewCategory
-        }
-        let offered = request.bannerActions
-        if offered.contains(.approve) && offered.contains(.deny) {
+        switch request.bannerButtons {
+        case .enterValue(let deny):
+            return deny ? enterValueCategory : enterValueOnlyCategory
+        case .review(let deny):
+            return deny ? reviewCategory : reviewOnlyCategory
+        case .approveDeny:
             return approveDenyCategory
-        }
-        if offered.contains(.deny) {
+        case .deny:
             return denyCategory
+        case .empty:
+            return noneCategory
         }
-        return noneCategory
     }
 
     static func title(for request: PendingRequest) -> String {

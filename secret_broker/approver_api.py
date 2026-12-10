@@ -313,7 +313,7 @@ def request_view(broker, req, api=1):
     rv = review_mod.review(broker, req) if api >= 2 else None
     actions = offered_actions(broker, req, api, rv)
     banner_actions = banner or []
-    if rv is not None:          # a banner cannot show the review: it may deny, or open the app on it
+    if rv is not None or browser_only(req):     # a banner cannot show the review: it may deny, or open the app on it
         banner_actions = [a for a in banner_actions if a == "deny"]
     risk = None
     if req.risk:
@@ -403,6 +403,7 @@ def decide(broker, rid, body, user, peer, token_id):
         return 400, {"ok": False}
     decision, gm, always, scope, device, action, reviewed, confirmed = p
     with broker._lock:
+        broker._expire_locked()             # an expired request is 410, whatever else is wrong with the decision
         req = broker._by_id.get(rid)
     if req is None:
         return 404, {"ok": False}
@@ -414,6 +415,8 @@ def decide(broker, rid, body, user, peer, token_id):
         if rv is None:
             return 400, {"ok": False}           # nothing to review: a level 1 decision
         if rv.text is None or not hmac.compare_digest(rv.digest, reviewed):
+            if broker.approver is not None:
+                broker.approver.feed.bump()     # wake the app's long poll: it shows the new review at once
             return 409, {"ok": False}           # changed or no longer approvable since the app showed it
         if rv.confirm is not None and not confirmed:
             return 400, {"ok": False}
@@ -421,6 +424,8 @@ def decide(broker, rid, body, user, peer, token_id):
             return 400, {"ok": False}
         extra, bad = review_mod.decide_kwargs(broker, req, confirmed)
         if bad is not None:
+            if bad == 409 and broker.approver is not None:
+                broker.approver.feed.bump()
             return bad, {"ok": False}
     elif confirmed or action not in offered_actions(broker, req):
         return 400, {"ok": False}

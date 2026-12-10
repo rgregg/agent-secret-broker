@@ -188,7 +188,8 @@ author). CI only proves the app builds.
 4. **Reviewed kinds.** Start an `asb exec` (or a root command, a plan, a `request-credential --ws`
    change, a rules proposal). Its banner shows **Review…** and Deny; Review… opens the popover on it.
    The row's Approve button appears once the row is expanded and shows the exact text the approval
-   page shows; a root command and a changed host key ask once more. Approving runs it once.
+   page shows; a root command, a changed host key, a high plan, a proposal and a widening WebSocket
+   setup ask once more. Approving runs it once. Deny on the banner denies it (the row leaves the popover).
 5. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
    disappears from the popover within a few seconds and its banner is removed, with no error.
 6. **Presence.** With `notify_presence` configured and the Mac in use, a new request produces the

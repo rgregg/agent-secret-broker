@@ -119,6 +119,18 @@ public struct Review: Codable, Equatable, Sendable {
     }
 }
 
+/// What a banner offers: decisions, and the button that opens the review or the value-entry page.
+public enum BannerButtons: Equatable, Sendable {
+    case approveDeny
+    case deny
+    /// No button (the banner still opens the app on the request).
+    case empty
+    /// Review… (opens the popover on the request), and Deny when `deny`.
+    case review(deny: Bool)
+    /// Open to enter value, and Deny when `deny`.
+    case enterValue(deny: Bool)
+}
+
 /// The review an approval was made after: sent with the decision.
 public struct Reviewed: Equatable, Sendable {
     public var digest: String
@@ -304,6 +316,22 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
 
     /// The text of the Approve button: the review's label (for example "Run as root"), else "Approve".
     public var approveLabel: String { review?.approveLabel ?? "Approve" }
+
+    /// The buttons a banner for this request has. Deny only when `banner_actions` has it (so a banner Deny is
+    /// always one the app then sends); never Approve for a request with a review or a value to type.
+    public var bannerButtons: BannerButtons {
+        let deny = bannerActions.contains(.deny)
+        if entryUrl != nil {
+            return .enterValue(deny: deny)
+        }
+        if review != nil, actions.contains(.approve) {
+            return .review(deny: deny)
+        }
+        if review == nil, bannerActions.contains(.approve), deny {
+            return .approveDeny
+        }
+        return deny ? .deny : .empty
+    }
 
     public var createdDate: Date { Date(timeIntervalSince1970: created) }
     public var expiresDate: Date { Date(timeIntervalSince1970: expires) }

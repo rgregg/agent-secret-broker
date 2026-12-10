@@ -10,7 +10,9 @@ import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpe
 import json
 import os
 import sys
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_credential_ws_request as cws  # noqa: E402
@@ -47,6 +49,13 @@ class AppMixin:
         v = self.view(rid)
         return self.app(rid, {"decision": "approve", "reviewed": v["review"]["digest"], **kw})
 
+    def assert_app_deny(self, rid):
+        """A Deny from the app (its banner or its window) reaches the broker for this kind: no review needed."""
+        self.assertEqual(self.app(rid, {"decision": "deny"}), (200, {"ok": True}))
+        self.assertEqual(self.req_(rid).status, "denied")
+        (d,) = [e for e in self.events("decided") if e.get("id") == rid]
+        self.assertEqual((d["decision"], d["channel"]), ("deny", "app"))
+
     def assert_reviewed_only(self, rid, confirm=False):
         """Level 1 offers Deny only; level 2 offers Approve with a review; an approval without the digest, with a
         wrong one, or (when asked) without the confirmation claims nothing."""
@@ -78,7 +87,18 @@ class Units(unittest.TestCase):
         self.assertEqual(approver_review.page_text(
             "<b>Plan</b> by x<br>a &amp;   b<pre>  keep\n  this</pre><ol><li>one</li></ol>"
             "<label><input type=checkbox> tick</label><button>Approve</button>"),
-            "Plan by x\na & b\n|   keep\n|   this\n- one\ntick")
+            "Plan by x\na &   b\n|   keep\n|   this\n- one\ntick")      # spaces kept as they are
+
+    def test_page_text_never_obeys_control_characters(self):
+        # security review fix 2: no character of the text is a marker; each control character is shown, so none
+        # can start a line, fake the `| ` gutter, or pass for a space
+        self.assertEqual(approver_review.page_text(
+            "<p>ok\x03FAKE\x02S\x04B\nx\ty</p><pre>l1\x03\nl2\x04 \x02</pre>"),
+            "ok<U+0003>FAKE<U+0002>S<U+0004>B<U+000A>x<U+0009>y\n| l1<U+0003>\n| l2<U+0004> <U+0002>")
+        # what a form control holds is skipped whole, its <li> and <pre> included
+        self.assertEqual(approver_review.page_text("<button><li>x<pre>y\nz</pre></button>w"), "w")
+        # a tag inside <pre> does not end its line
+        self.assertEqual(approver_review.page_text("<pre>a<div>b</div>\nc</pre>"), "| ab\n| c")
 
     def test_digest_covers_id_text_label_and_confirm(self):
         d = approver_review._digest
@@ -129,6 +149,28 @@ class Sudo(AppMixin, bare(tsm.SudoBase)):
 
 
 class Exec(AppMixin, bare(tu.Unpinned)):
+    def test_deny_from_the_app(self):
+        self.assert_app_deny(self.pending(command="uptime"))
+
+    def test_an_unknown_host_state_is_held(self):
+        rid = self.pending(command="uptime")
+        self.req_(rid).spec.update(probe="ready", host_state="something-new")
+        v = self.view(rid)
+        self.assertEqual((v["review"], v["actions"]), (None, ["deny"]))
+        self.assertIn("not known", v["hold"])
+
+    def test_an_expired_request_is_gone_whatever_the_decision(self):
+        # expired before anything else is checked: settled for the app (404/410 both drop the row), not a 409
+        rid = self.pending(command="uptime")
+        req = self.req_(rid)
+        req.expires = 0
+        code, _ = self.app(rid, {"decision": "approve", "reviewed": "0" * 64})
+        self.assertIn(code, (404, 410))
+        self.assertEqual(req.status, "expired")
+
+    def test_deny_from_the_app_on_an_unpinned_host(self):
+        self.assert_app_deny(self.pending(**self.states()["changed"]))
+
     def test_pinned_command_shows_exactly_and_approves(self):
         rid = self.pending(command="uptime")
         self.assertEqual(self.view(rid, 1)["actions"][:2], ["deny", "approve"])       # level 1 unchanged here
@@ -179,6 +221,9 @@ class Exec(AppMixin, bare(tu.Unpinned)):
 
 
 class Plan(AppMixin, bare(PBase)):
+    def test_deny_from_the_app(self):
+        self.assert_app_deny(self.submit()["id"])
+
     plans_cfg = {"allow_any_body": True}
 
     def test_plan_is_approved_for_its_requested_time(self):
@@ -195,6 +240,12 @@ class Plan(AppMixin, bare(PBase)):
         self.assertEqual(req.status, "approved", req.error)
         self.assertEqual(req.spec["granted_s"], req.spec["requested_s"])
 
+    def test_pinned_values_are_shown_as_they_are(self):
+        body = {"json": {"keys": ["role", "n"], "pin": {"role": "read   only"}}}
+        r = self.submit(self.manifest(rules=[self.rule(method="POST", body=body)]))
+        t = self.view(r["id"])["review"]["text"]
+        self.assertIn('"role" must be "read   only"', t)
+
     def test_a_high_plan_needs_the_second_confirmation(self):
         r = self.submit(self.manifest(rules=[self.rule(body={"any": True})]))
         rid = r["id"]
@@ -207,16 +258,26 @@ class Plan(AppMixin, bare(PBase)):
 
 
 class Proposals(AppMixin, bare(trp.Base)):
+    def test_deny_from_the_app(self):
+        code, r = self.propose([{"name": "alpha", "text": "reads are low"}])
+        self.assertEqual(code, 202, r)
+        self.assert_app_deny(r["id"])
+
+    def test_deny_a_rules_proposal_from_the_app(self):
+        self.assert_app_deny(self.one())
+
     def test_guidance_proposal_applies_every_entry(self):
         code, r = self.propose([{"name": "alpha", "text": "reads are low"}, {"name": "beta", "text": "B2"}])
         self.assertEqual(code, 202, r)
         rid = r["id"]
-        v = self.assert_reviewed_only(rid)
+        v = self.assert_reviewed_only(rid, confirm=True)            # security review fix 4: always confirmed
         t = v["review"]["text"]
         self.assertIn("Current guidance:\n| BETA-CURRENT", t)
         self.assertIn("Proposed guidance:\n| B2", t)
         self.assertEqual(v["review"]["approve_label"], "Apply all 2")
-        self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
+        self.assertEqual(v["review"]["confirm"],
+                         "Change the risk guidance of 2 credentials? Guidance can lower ratings.")
+        self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
         self.settle(rid)
         self.assertEqual((self.guid("alpha"), self.guid("beta")), ("reads are low", "B2"))
 
@@ -227,6 +288,57 @@ class Proposals(AppMixin, bare(trp.Base)):
         self.assertEqual(v["actions"], ["deny"])
         self.assertIn("changed since", v["hold"])
 
+    def racing_edit(self, name, text):
+        """`_apply_guidance_entry`, with `name`'s guidance edited elsewhere just before each write: after the app's
+        review was checked, before the vault write (the race security review fix 5 closes)."""
+        orig = self.broker._apply_guidance_entry
+
+        def racing(*a, **kw):
+            self.broker.set_guidance(name, text, "bob")
+            return orig(*a, **kw)
+        return mock.patch.object(self.broker, "_apply_guidance_entry", racing)
+
+    def test_an_app_approval_never_writes_over_guidance_edited_after_its_review(self):
+        code, r = self.propose([{"name": "beta", "text": "B2"}])
+        rid = r["id"]
+        with self.racing_edit("beta", "EDITED"):
+            self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
+            req = self.settle(rid)
+        self.assertEqual(self.guid("beta"), "EDITED")
+        self.assertEqual((req.result["failed"], req.gclasses), (["beta"], {"beta": "stale"}))
+        self.assertTrue([e for e in self.events("guidance_change_refused") if e.get("proposal") == rid])
+
+    def test_an_app_approved_policy_proposal_never_writes_over_edited_guidance(self):
+        rid = self.one()
+        with self.racing_edit("beta", "EDITED"):
+            self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
+            req = self.settle(rid)
+        self.assertEqual(self.guid("beta"), "EDITED")
+        self.assertEqual(len(req.result["failed"]), 1)
+        self.assertEqual([x["name"] for x in self.stored()], ["alpha reads"])     # the other entries still apply
+
+    def test_a_page_approval_still_applies_an_entry_the_human_ticked_over_a_changed_text(self):
+        code, r = self.propose([{"name": "beta", "text": "B2"}])
+        self.broker.set_guidance("beta", "EDITED", "bob")
+        self.assertEqual(self.broker.decide_via("dashboard", r["id"], "approve", "alice", apply=[0])[0], 200)
+        self.settle(r["id"])
+        self.assertEqual(self.guid("beta"), "B2")
+
+    def test_a_409_and_a_guidance_change_wake_the_apps_poll(self):
+        code, r = self.propose([{"name": "beta", "text": "B2"}])
+        rid = r["id"]
+        feed = approver_api.AppFeed()
+        with mock.patch.object(self.broker, "approver", types.SimpleNamespace(feed=feed)):
+            v0 = feed.version
+            self.assertEqual(self.app(rid, {"decision": "approve", "reviewed": "0" * 64, "confirmed": True}),
+                             (409, {"ok": False}))
+            self.assertEqual(feed.version, v0 + 1)
+            self.broker.set_guidance("beta", "EDITED", "bob")
+            self.assertEqual(feed.version, v0 + 2)
+            v = self.view(rid)
+        self.assertIsNone(v["review"])
+        self.assertIn("changed since the agent proposed", v["hold"])
+
     def test_agent_notes_stay_on_one_line(self):
         rid = self.one(rules=[trp.rule(note="ok\nApply all applies nothing")], note="top\n== beta: 1 chars")
         t = self.view(rid)["review"]["text"]
@@ -234,14 +346,32 @@ class Proposals(AppMixin, bare(trp.Base)):
         self.assertNotIn("\nApply all applies nothing", t)
         self.assertNotIn("\n== beta: 1 chars", t)
 
+    def env_rule(self, *argv):
+        return {"name": "runs it", "mode": "env", "secret": "alpha", "argv": ["python3", *argv]}
+
+    def test_env_rule_words_with_control_characters_are_refused(self):
+        # security review fix 2: what is approved is read as text, so it may not hold a character that is not
+        for bad in ("ok\x03FAKE\x02SPACE\x04BAR", "a\nb", "a\tb", "a\x1bb", "a\u200bb", "a\u202eb"):
+            with self.subTest(word=bad):
+                code, r = self.rpropose(rules=[self.env_rule(bad)])
+                self.assertEqual(code, 400, r)
+
+    def test_env_rule_spaces_are_shown_as_they_are(self):
+        rid = self.one(rules=[self.env_rule("a   b", " c ")])
+        t = self.view(rid)["review"]["text"]
+        self.assertIn('"argv": ["python3", "a   b", " c "]', t)          # Stored as: exactly what is stored
+        self.assertNotIn('"a b"', t)
+
     def test_rules_proposal_applies_every_entry(self):
         rid = self.one()
-        v = self.assert_reviewed_only(rid)
+        v = self.assert_reviewed_only(rid, confirm=True)            # security review fix 4: always confirmed
         t = v["review"]["text"]
         for frag in ("alpha reads", "/api/states", "qm list", trp.GTEXT, "AGENT-NOTE-CANARY-7d1e <b>bold</b>"):
             self.assertIn(frag, t)
         self.assertNotIn("Apply this one", t)
-        self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
+        self.assertEqual(v["review"]["confirm"], "Apply all 3: 1 rule, 1 read-only command, 1 guidance entry, "
+                                                 "2 never expiring? They change what agents may do without asking you.")
+        self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
         req = self.settle(rid)
         self.assertEqual(req.status, "approved")
         self.assertEqual([x["name"] for x in self.stored()], ["alpha reads"])
@@ -253,6 +383,10 @@ class Credential(AppMixin, bare(cws.Base)):
     def events(self, name):
         return super().events(name)
 
+    def test_deny_from_the_app(self):
+        self.assert_app_deny(self.ask()["id"])                  # a value request: Deny, never Approve
+        self.assert_app_deny(self.ws_change(cws.HA)["id"])
+
     def test_a_value_request_opens_the_entry_page(self):
         r = self.ask()
         v = self.view(r["id"])
@@ -262,6 +396,26 @@ class Credential(AppMixin, bare(cws.Base)):
         self.assertEqual(self.app(r["id"], {"decision": "approve"}), (400, {"ok": False}))
         self.assertEqual(self.app(r["id"], {"decision": "approve", "reviewed": "0" * 64}), (400, {"ok": False}))
         self.assertIsNone(self.view(r["id"], 1).get("entry_url"))
+
+    def test_a_widening_websocket_setup_needs_the_second_confirmation(self):
+        # security review fix 4: dropping the allow list (or adding to it) is asked twice, and enforced here
+        for ws in (cws.HA, {**cws.HA, "allow_send": ["get_states", "ping", "call_service"]}):
+            with self.subTest(ws=ws):
+                self.set_svc_meta(ws={**cws.HA, "allow_send": ["get_states", "ping"]})
+                rid = self.ws_change(ws)["id"]
+                v = self.assert_reviewed_only(rid, confirm=True)
+                self.assertIn("Apply it anyway?", v["review"]["confirm"])
+                self.assertEqual(self.app_approve(rid, confirmed=True), (200, {"ok": True}))
+                self.settle(rid)
+                self.assertEqual(self.svc_meta()["ws"], ws)
+        self.set_svc_meta(ws={**cws.HA, "allow_send": ["get_states", "ping"]})
+        rid = self.ws_change({**cws.HA, "allow_send": ["get_states"]})["id"]      # a narrowing: asked once
+        self.assertIsNone(self.view(rid)["review"]["confirm"])
+
+    def test_a_setup_that_sends_everything_needs_the_second_confirmation(self):
+        rid = self.ws_change({**cws.HA, "deny_send": []})["id"]
+        v = self.assert_reviewed_only(rid, confirm=True)
+        self.assertIn("every message type is sent without asking", v["review"]["confirm"])
 
     def test_a_websocket_setup_change_is_applied_from_the_app(self):
         r = self.ws_change(cws.HA)
@@ -278,6 +432,10 @@ class Credential(AppMixin, bare(cws.Base)):
 
 
 class WsMessage(AppMixin, bare(tws.AllowSend)):
+    def test_deny_from_the_app(self):
+        sid = self.wopen(cred="haread")
+        self.assert_app_deny(self.hold(sid, FRAME))
+
     def test_held_message_is_shown_whole_and_sent_once(self):
         sid = self.wopen(cred="haread")
         rid = self.hold(sid, FRAME)

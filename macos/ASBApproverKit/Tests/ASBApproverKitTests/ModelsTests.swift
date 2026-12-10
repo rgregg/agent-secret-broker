@@ -87,6 +87,27 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(page.requests[2].entryUrl, URL(string: "https://approve.example/credential/c"))
     }
 
+    /// Security review fix 1: a banner has Deny exactly when `banner_actions` has it (so the app never drops a
+    /// banner Deny), and never Approve for a request with a review or a value to type.
+    func testBannerButtons() {
+        func req(banner: [Decision], actions: [Decision] = [.deny, .approve], review: Review? = nil,
+                 entry: URL? = nil) -> PendingRequest {
+            PendingRequest(id: "r", mode: "sudo", created: 0, expires: 60, credentials: [],
+                           client: .init(name: "a", id: "c"), notified: true, bannerActions: banner,
+                           actions: actions, review: review, entryUrl: entry)
+        }
+        let rv = Review(text: "t", digest: String(repeating: "a", count: 64))
+        let url = URL(string: "https://approve.example/credential/r")
+        XCTAssertEqual(req(banner: [.deny], review: rv).bannerButtons, .review(deny: true))
+        XCTAssertEqual(req(banner: [], review: rv).bannerButtons, .review(deny: false))
+        XCTAssertEqual(req(banner: [.deny, .approve], review: rv).bannerButtons, .review(deny: true))
+        XCTAssertEqual(req(banner: [.deny], actions: [.deny], entry: url).bannerButtons, .enterValue(deny: true))
+        XCTAssertEqual(req(banner: [], actions: [.deny], entry: url).bannerButtons, .enterValue(deny: false))
+        XCTAssertEqual(req(banner: [.deny], actions: [.deny]).bannerButtons, .deny)        // a hold: deny only
+        XCTAssertEqual(req(banner: [.deny, .approve]).bannerButtons, .approveDeny)
+        XCTAssertEqual(req(banner: []).bannerButtons, BannerButtons.empty)
+    }
+
     func testUnknownActionsAreSkippedNotFatal() throws {
         var row = Fixtures.row("r1", notified: false, actions: ["deny", "approve", "teleport", "grant:30"])
         row["summary"] = NSNull()

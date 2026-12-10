@@ -47,7 +47,9 @@ pub fn banner_body(r: &PendingRequest) -> String {
 /// The banner's buttons: Approve and Deny, only Deny, or none, from the request's `banner_actions`.
 pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
     let a = &r.banner_actions;
-    if a.contains(&Decision::Approve) && a.contains(&Decision::Deny) {
+    // A request with a review or a value to type is never approved from a banner (the broker never offers it).
+    let approvable = r.review.is_none() && r.entry_url.is_none();
+    if approvable && a.contains(&Decision::Approve) && a.contains(&Decision::Deny) {
         vec![Decision::Approve, Decision::Deny]
     } else if a.contains(&Decision::Deny) {
         vec![Decision::Deny]
@@ -418,6 +420,29 @@ mod tests {
         r.entry_url = Some("https://a.example/credential/x".into());
         assert_eq!(banner_link(&r), Some(BannerLink::EnterValue));
         assert_eq!(BannerLink::EnterValue.label(), "Open to enter value");
+    }
+
+    #[test]
+    fn banners_of_reviewed_and_value_requests_keep_their_deny() {
+        // Security review fix 1: Deny shows next to the Review… / Open to enter value button whenever the broker
+        // offers it; Approve never does.
+        let mut r = PendingRequest::sample("x");
+        r.banner_actions = vec![Decision::Deny, Decision::Approve];
+        r.review = Some(crate::models::Review {
+            text: "t".into(),
+            approve_label: "Run as root".into(),
+            confirm: None,
+            digest: "d".into(),
+        });
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        r.review = None;
+        r.actions = vec![Decision::Deny];
+        r.banner_actions = vec![Decision::Deny];
+        r.entry_url = Some("https://a.example/credential/x".into());
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        assert_eq!(banner_link(&r), Some(BannerLink::EnterValue));
+        r.banner_actions = vec![];
+        assert_eq!(banner_buttons(&r), vec![]);
     }
 
     #[test]

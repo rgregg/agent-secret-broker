@@ -602,6 +602,8 @@ fn request_row(
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
                 .max_content_height(360)
+                // a long review shows it scrolls: nothing below the fold hides behind a hidden scrollbar
+                .overlay_scrolling(false)
                 .build();
             scroll.add_css_class("card");
             more.append(&scroll);
@@ -712,8 +714,12 @@ fn request_row(
     (row.upcast(), first, sub)
 }
 
-/// A review with a confirmation question asks it before approving.
+/// A review with a confirmation question asks it before approving. The review's digest is captured now, so the
+/// approval is of the review this dialog was opened on (a review that changed meanwhile is refused with 409).
 fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, question: &str) {
+    let Some(digest) = r.review.as_ref().map(|v| v.digest.clone()) else {
+        return;
+    };
     let label = text::approve_label(r);
     let dialog = adw::AlertDialog::new(Some(&format!("{label}?")), Some(question));
     dialog.add_response("cancel", "Cancel");
@@ -724,7 +730,7 @@ fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest
     let (a, id) = (app.clone(), r.id.clone());
     dialog.connect_response(None, move |_, response| {
         if response == "approve" {
-            a.decide_confirmed(&id, Decision::Approve);
+            a.approve_confirmed(&id, &digest);
         }
     });
     dialog.present(Some(window));

@@ -1555,7 +1555,14 @@ Anything running as you on the computer where an approver app is signed in can a
   (an unpinned host key is used once and pinned nowhere; pinning stays on the page), a held message is sent once,
   a proposal applies every entry with the expiry each proposes, a plan runs for the time it asked for. Shorter
   times, picking entries, Always on a message type and remembering a host key stay on the approval page. A root
-  command, a changed host key and a high plan ask a second question in the app first.
+  command, a changed host key, a high plan, every guidance or policy proposal (Apply all), and a WebSocket setup
+  change that sends more without asking (it drops or adds to the allow list, or leaves neither an allow list nor a
+  blocked type) ask a second question in the app first; the broker refuses the approval without it. A remote
+  command on a pinned host may also offer a timed grant (**For…**), as its notification does: for that long the
+  client's matching commands on that host run without asking.
+- Guidance approved in the app (a guidance proposal, or guidance inside a policy proposal) is written only over the
+  current text its review showed: if that text changes before the write, the entry fails as `stale` ("changed since
+  proposed") and nothing is overwritten. On the approval page a changed entry is marked and you may still tick it.
 - A credential request that needs its value (`asb request-credential`, a new or a replacement value) stays
   deny-only; its row carries `entry_url`, the approval page where you type the value, and the app shows
   **Open to enter value** (also on its banner).
@@ -1640,8 +1647,8 @@ At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url
 
 - `review`: `{"text", "approve_label", "confirm", "digest"}` for a kind listed above while it can be approved.
   `text` is plain text with every character outside printable ASCII (tab, non-ASCII, invisible) as `<U+XXXX>`;
-  newlines are line breaks, except inside a command or a one-line agent field (a note, a plan's task), where they
-  are shown as `<U+000A>`. Multi-line agent text (a script, a held message, guidance, a GraphQL document) is shown
+  newlines are line breaks, except inside a command or a one-line agent field (a note, a plan's task, a rule's
+  stored form), where they are shown as `<U+000A>`; spaces are shown as they are (never collapsed). Multi-line agent text (a script, a held message, guidance, a GraphQL document) is shown
   with every line behind a `| ` gutter, so none of it can pass for the broker's own lines. It is never clipped: a
   review over 64 K characters is not sent, and `hold` sends you to the approval page instead. `approve_label` is
   the Approve button's text ("Run as root", "Approve once", "Send once", "Apply all 3", "Approve plan: 2 rules",
@@ -1652,8 +1659,15 @@ At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url
   `["deny"]`.
 - `entry_url`: for a credential request that needs its value, the approval page where it is typed.
 
-`banner_actions` never includes `approve` for a row with a `review`: a banner cannot show the review. The apps put
-a **Review…** button on such a banner, which opens the app on the request.
+`banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
+decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
+Deny (the default), so a banner Deny always reaches the broker. The apps put a **Review…** button (or **Open to
+enter value**) on such a banner, which opens the app on the request (or the value page), and Deny beside it only when
+`banner_actions` has it. No token-carrying transport (push, Home Assistant, Telegram) gets a button for these kinds.
+
+A 409 (or a guidance change) wakes the long poll, and the apps fetch the list again at once (`wait=0`), so the new
+review or its `hold` shows right away. A confirmation dialog approves the review it was opened on: the app sends that
+review's `digest`, so a review that changed while the dialog was open is refused with 409.
 
 `decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes`, `always`
 (`true` or `"script"`), `rule_scope` (`client` or `any`), `device`, `reviewed` (the row's `review.digest`) and

@@ -20,6 +20,8 @@ from secret_broker.notify import FakeNotifier  # noqa: E402
 
 ISSUER = "https://idp.example/application/o/asb-app/"
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo")
+# every kind whose notification carries no button on a token transport (broker._push)
+BUTTONLESS = BROWSER_ONLY + ("ws_message", "exec")
 
 
 def fake_fetch(url):
@@ -221,10 +223,14 @@ class Views(Base):
         req.mode = mode
         req.spec = {"guidance": {}, "rules": {"entries": [], "note": ""}, "credential": {}, "plan": {"rules": [{}]},
                     "session": {"hosts": ["h.example"], "methods": ["GET"], "ttl_s": 600, "max_calls": 5},
-                    "sudo": {"argv": ["ls", "/root"], "user": "root"}}[mode]
+                    "sudo": {"argv": ["ls", "/root"], "user": "root"},
+                    "ws_message": {"type": "call_service", "host": "ha.example", "session": "s1", "bytes": 10,
+                                   "sha256": "0" * 64, "allowed": []},
+                    "exec": {"host": "h.example", "port": 22, "user": "ryan", "command": "ls", "timeout_s": 30,
+                             "host_state": "new", "probe": "ready"}}[mode]
 
     def test_browser_only_modes(self):
-        for mode in BROWSER_ONLY:
+        for mode in BUTTONLESS:
             with self.subTest(mode=mode):
                 req = self.pushed()
                 self.browser_only(req, mode)
@@ -232,10 +238,20 @@ class Views(Base):
                 self.broker.flush_notifications(10)
                 v = self.view(req)
                 self.assertEqual(v["actions"], ["deny"])
-                self.assertEqual(v["banner_actions"], [])
+                # the app's banner keeps its Deny (sent through decide, no token); no token-bearing transport
+                # gets a button (security review fix 1)
+                self.assertEqual(v["banner_actions"], ["deny"])
+                self.assertEqual((req.notification.actions, req.notification.action_token, req.offered),
+                                 ([], None, frozenset()))
+                for leaf in notify.leaves(self.broker.notifier):
+                    if getattr(leaf, "carries_token", True):
+                        self.assertEqual(req.notification.for_transport(leaf).actions, [])
                 self.assertTrue(v["notified"])
                 self.assertTrue(v["browser_url"].startswith("https://secrets.example/a/"))
                 self.assertIsNone(v["details"])
+                # out of the way of the next request (pending limit); a real banner Deny of each kind is in
+                # test_approver_review
+                req.status = "denied"
 
     def test_session_can_be_approved_in_the_app(self):
         for kind in ("http", "ws"):
@@ -499,6 +515,24 @@ class Decide(Base):
         import hashlib
         self.assertEqual(approver_api.token_id({}, "tok"), hashlib.sha256(b"tok").hexdigest()[:16])
         self.assertEqual(approver_api.token_id({"jti": 5}, "tok"), hashlib.sha256(b"tok").hexdigest()[:16])
+
+
+class NoBannerDeny(Views):
+    """`approver_api.actions.deny: false`: no banner Deny for any kind, the browser-only ones included."""
+    approver_cfg = {"issuer": ISSUER, "client_id": "asb-app", "actions": {"deny": False}}
+
+    def test_browser_only_modes(self):
+        for mode in BUTTONLESS:
+            with self.subTest(mode=mode):
+                req = self.pushed()
+                self.browser_only(req, mode)
+                self.broker._push(req)
+                self.broker.flush_notifications(10)
+                v = self.view(req)
+                self.assertEqual((v["notified"], v["banner_actions"], v["actions"]), (True, [], ["deny"]))
+                req.status = "denied"           # out of the way of the next request (pending limit)
+
+    test_session_can_be_approved_in_the_app = None      # covered by Views
 
 
 if __name__ == "__main__":
