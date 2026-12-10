@@ -1275,8 +1275,8 @@ class SessionsMixin:
             return req
         try:
             self._push(req)
-        except Exception:  # noqa: BLE001 -- the card is on the page whatever the transport does
-            self._finish(req, "failed", error="could not notify")
+        except Exception as e:  # noqa: BLE001 -- the card is on the page whatever the transport does
+            self._fail_notify(req, e)
         return req
 
     def _session_rule_claim(self, req):
@@ -1406,7 +1406,8 @@ class SessionsMixin:
             return
         fields = {**self.session_always_fields(req, final), "name": rname, "client": self._rule_client(req, rule_scope)}
         res = self.add_auto_rule(name, fields, "never", True, actor, peer=who.get("approver_peer"),
-                                 client_ip=who.get("approver_ip"), channel=channel)
+                                 client_ip=who.get("approver_ip"), channel=channel,
+                                 req_client=req.client["id"])
         req.always = "applied" if res["status"] == "created" else f"not applied: {res['message'] or 'refused'}"
         if res["status"] == "created":
             req.session_rule_name = rname
@@ -1432,6 +1433,10 @@ class SessionsMixin:
             raise SessionOpenError("a host is no longer allowed for this credential")
         self.sweep_sessions()
         with self._sess_lock:
+            if not self.clients.is_active(cid):
+                raise SessionOpenError("this client was revoked")
+            if self._is_cred_busy([req.names[0]]):
+                raise SessionOpenError("the credential is being modified; try again")
             mine = sum(s.cid == cid and getattr(s, "kind", "http") == "http" for s in self._sess.values())
             if mine >= self.sessions_cfg["max_per_client"] or len(self._sess) >= MAX_TOTAL:
                 raise SessionOpenError("too many open sessions")

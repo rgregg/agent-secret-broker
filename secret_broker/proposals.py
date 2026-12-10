@@ -39,7 +39,7 @@ CLASS_LABEL = {"rate_limited": "rate limited", "backend_unavailable": "backend u
                "conflict": "conflict", "invalid": "invalid", "other": "other error",
                # policy proposals only
                "duplicate_name": "a rule with that name exists", "cap": "limit reached",
-               "backend": "the vault cannot store rules"}
+               "backend": "the vault cannot store rules", "revoked": "this client was revoked"}
 
 
 def reasons(failed, classes):

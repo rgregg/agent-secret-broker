@@ -481,11 +481,14 @@ class ReadonlyStore:
     def entries(self, now=None):
         return sorted({d["entry"] for d in self.active(now)})
 
-    def add(self, new, by, days, proposal, now=None):
+    def add(self, new, by, days, proposal, now=None, check=None):
         """Add entries (strings). Returns the ones added (an entry already stored is replaced: the new expiry wins).
-        Raises ValueError at the cap, OSError when the file cannot be written."""
+        Raises ValueError at the cap, OSError when the file cannot be written, PermissionError if `check` returns
+        False under the lock."""
         now = time.time() if now is None else now
         with self.lock:
+            if check is not None and not check():
+                raise PermissionError("revoked")
             keep = [d for d in self.active(now) if d["entry"] not in new]
             if len(keep) + len(new) > MAX_READONLY_STORED:
                 raise ValueError("cap")

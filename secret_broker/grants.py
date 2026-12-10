@@ -262,9 +262,10 @@ class GrantStore:
             return self._expire_locked()
 
     def add(self, names, minutes, scope, created_by, channel, request_id, mode=None, client=clients_mod.ANY,
-            target=None, max_risk=None):
+            target=None, max_risk=None, check=None):
         """`target` ((host, port, account)) and `max_risk` (low|medium|high) are required for an exec
-        grant and ignored for any other mode."""
+        grant and ignored for any other mode. If `check` is given it is called under the store lock;
+        returning False refuses to record the grant and returns None."""
         now = self._clock()
         mode = mode or LEGACY
         g = {"id": secrets.token_hex(4), "secrets": sorted(frozenset(names)), "scope": scope, "mode": mode,
@@ -278,6 +279,8 @@ class GrantStore:
         key = key_of(g)
         with self._lock:
             self._expire_locked()
+            if check is not None and not check():
+                return None
             self._by_set[key] = g
             self._save_locked()
         return dict(g)
