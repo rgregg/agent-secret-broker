@@ -82,17 +82,31 @@ public actor PendingFeed {
 
     /// Decides through the API. When the request is settled either way (200, 410 decided
     /// elsewhere, 404 gone) the row is dropped at once and a `.page` without it is emitted, so the
-    /// app removes the row and its banner without an error.
+    /// app removes the row and its banner without an error. On 409 (the review changed) the list is
+    /// fetched again at once, so the new review (or its hold) shows without waiting for the long poll.
     @discardableResult
-    public func decide(id: String, _ decision: Decision, device: String) async throws -> DecideResult {
-        let result = try await api.decide(id: id, decision, device: device)
+    public func decide(id: String, _ decision: Decision, device: String,
+                       reviewed: Reviewed? = nil) async throws -> DecideResult {
+        let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed)
         switch result {
         case .ok, .alreadyDecided, .notFound:
             remove(id: id)
         case .refused:
             break
+        case .changed:
+            await refreshNow()      // the review changed: show the new one now, not after the long poll
         }
         return result
+    }
+
+    /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
+    /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
+    public func refreshNow() async {
+        guard let page = try? await api.pending(since: nil, wait: 0) else { return }
+        if let last = lastPage, page.version < last.version {
+            return
+        }
+        accept(page)
     }
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).

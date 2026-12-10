@@ -61,6 +61,7 @@ public actor APIClient {
             query.append(URLQueryItem(name: "since", value: String(max(0, since))))
         }
         query.append(URLQueryItem(name: "wait", value: String(w)))
+        query.append(URLQueryItem(name: "api", value: String(Self.apiLevel)))
         let items = query
         let base = baseURL
         let (data, resp) = try await authorized { token in
@@ -73,11 +74,16 @@ public actor APIClient {
         return page
     }
 
-    /// `POST /v1/approver/decide`. 200 `.ok`, 410 `.alreadyDecided`, 404 `.notFound`, 400 `.refused`;
-    /// anything else throws. `device` is sent only when it is a valid label (1-64 of
-    /// `A-Za-z0-9_.:-`); the broker refuses the whole decision otherwise.
-    public func decide(id: String, _ d: Decision, device: String) async throws -> DecideResult {
-        let body = try JSONSerialization.data(withJSONObject: Self.decideBody(id: id, d, device: device))
+    /// The approver API level this app speaks: 2 shows reviews (`PendingRequest.review`) and sends `reviewed`.
+    public static let apiLevel = 2
+
+    /// `POST /v1/approver/decide`. 200 `.ok`, 410 `.alreadyDecided`, 404 `.notFound`, 400 `.refused`,
+    /// 409 `.changed`; anything else throws. `device` is sent only when it is a valid label (1-64 of
+    /// `A-Za-z0-9_.:-`); the broker refuses the whole decision otherwise. `reviewed` is the review the
+    /// user was shown (API level 2).
+    public func decide(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil) async throws -> DecideResult {
+        let body = try JSONSerialization.data(withJSONObject: Self.decideBody(id: id, d, device: device,
+                                                                             reviewed: reviewed))
         let base = baseURL
         let (_, resp) = try await authorized { token in
             Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/decide", token: token, body: body)
@@ -87,6 +93,7 @@ public actor APIClient {
         case 410: return .alreadyDecided
         case 404: return .notFound
         case 400: return .refused
+        case 409: return .changed
         default: throw Self.failure(resp)
         }
     }
@@ -121,7 +128,7 @@ public actor APIClient {
         return second
     }
 
-    static func decideBody(id: String, _ d: Decision, device: String) -> [String: Any] {
+    static func decideBody(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil) -> [String: Any] {
         var body: [String: Any] = ["id": id]
         switch d {
         case .deny:
@@ -140,6 +147,12 @@ public actor APIClient {
         }
         if isValidDevice(device) {
             body["device"] = device
+        }
+        if let reviewed, d != .deny {
+            body["reviewed"] = reviewed.digest
+            if reviewed.confirmed {
+                body["confirmed"] = true
+            }
         }
         return body
     }

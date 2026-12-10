@@ -65,6 +65,33 @@ pub enum DecideResult {
     NotFound,
     /// 400: malformed, or an action that request does not offer.
     Refused,
+    /// 409: the request's review changed (or it can no longer be approved here) since the app showed it.
+    Changed,
+}
+
+/// What the app must show before it may approve a request the notifications cannot decide (API level 2): the
+/// exact text the approval page shows, plain text with every hidden character as `<U+XXXX>`. An approval echoes
+/// `digest`; when `confirm` is set the app asks that question first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Review {
+    pub text: String,
+    #[serde(default = "approve_label")]
+    pub approve_label: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+    pub digest: String,
+}
+
+fn approve_label() -> String {
+    "Approve".into()
+}
+
+/// The review an approval was made after: sent with the decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviewed {
+    pub digest: String,
+    /// The app asked the review's `confirm` question and the user said yes.
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -112,6 +139,25 @@ pub struct PendingRequest {
     pub browser_url: Option<String>,
     /// For a session offering Always: what the stored rule lets later sessions open (plain text).
     pub always_scope: Option<String>,
+    /// API level 2: what to show before Approve (requests only a page could decide before).
+    pub review: Option<Review>,
+    /// API level 2: why this request cannot be approved in the app right now (plain text), if it cannot.
+    pub hold: Option<String>,
+    /// API level 2: the approval page where the human types a value (a credential request); the app opens it.
+    pub entry_url: Option<String>,
+}
+
+impl PendingRequest {
+    /// The review an approval of this request is sent with (`None` for a deny or a request without one).
+    pub fn reviewed_for(&self, d: Decision, confirmed: bool) -> Option<Reviewed> {
+        if d == Decision::Deny {
+            return None;
+        }
+        self.review.as_ref().map(|r| Reviewed {
+            digest: r.digest.clone(),
+            confirmed: confirmed && r.confirm.is_some(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -144,6 +190,12 @@ struct RawRequest {
     browser_url: Option<String>,
     #[serde(default)]
     always_scope: Option<String>,
+    #[serde(default)]
+    review: Option<Review>,
+    #[serde(default)]
+    hold: Option<String>,
+    #[serde(default)]
+    entry_url: Option<String>,
 }
 
 fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
@@ -174,6 +226,9 @@ impl<'de> Deserialize<'de> for PendingRequest {
             actions: lossy(r.actions),
             browser_url: r.browser_url,
             always_scope: r.always_scope,
+            review: r.review,
+            hold: r.hold,
+            entry_url: r.entry_url,
         })
     }
 }
@@ -201,6 +256,9 @@ impl PendingRequest {
             actions: vec![Decision::Approve, Decision::Deny],
             browser_url: None,
             always_scope: None,
+            review: None,
+            hold: None,
+            entry_url: None,
         }
     }
 }
@@ -311,6 +369,49 @@ mod tests {
         assert!(!r.notified);
         assert_eq!(r.client, Client::default());
         assert_eq!(r.details, None);
+    }
+
+    #[test]
+    fn decodes_a_review_hold_and_entry_url() {
+        let json = r#"{"version": 2, "requests": [
+            {"id": "s", "mode": "sudo", "created": 1, "expires": 2, "actions": ["deny", "approve"],
+             "review": {"text": "Run as root on h:\n\nls /root", "approve_label": "Run as root",
+                        "confirm": "Run this command as root on h?", "digest": "ab"},
+             "hold": null, "entry_url": null},
+            {"id": "e", "mode": "exec", "created": 1, "expires": 2, "actions": ["deny"],
+             "review": null, "hold": "The host key is still being checked."},
+            {"id": "c", "mode": "credential", "created": 1, "expires": 2, "actions": ["deny"],
+             "entry_url": "https://approve.example/credential/c"}
+        ]}"#;
+        let page: PendingPage = serde_json::from_str(json).unwrap();
+        let s = &page.requests[0];
+        let rv = s.review.as_ref().unwrap();
+        assert_eq!(rv.approve_label, "Run as root");
+        assert_eq!(
+            rv.confirm.as_deref(),
+            Some("Run this command as root on h?")
+        );
+        assert_eq!(
+            s.reviewed_for(Decision::Approve, true),
+            Some(Reviewed {
+                digest: "ab".into(),
+                confirmed: true
+            })
+        );
+        assert_eq!(s.reviewed_for(Decision::Deny, true), None);
+        assert_eq!(page.requests[1].review, None);
+        assert_eq!(
+            page.requests[1].hold.as_deref(),
+            Some("The host key is still being checked.")
+        );
+        assert_eq!(
+            page.requests[2].entry_url.as_deref(),
+            Some("https://approve.example/credential/c")
+        );
+        assert_eq!(
+            PendingRequest::sample("x").reviewed_for(Decision::Approve, true),
+            None
+        );
     }
 
     #[test]

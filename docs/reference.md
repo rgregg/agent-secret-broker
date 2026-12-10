@@ -1545,10 +1545,34 @@ Anything running as you on the computer where an approver app is signed in can a
   with the limits the agent asked for (shorten them on the approval site). They also get `always` when an
   [Always on the session card](#always-on-a-session-card) is possible: it opens the session and stores a session rule
   bounded by that request.
-- Requests in the modes `guidance`, `credential`, `plan` and `sudo`, and `exec`
-  requests that need host-state input, can only be denied in the app (`actions: ["deny"]`); the
-  row carries a `browser_url` for the approval site. An `exec` request whose host check has not
-  finished (or failed) is also deny-only in the app until the check is ready.
+- Every kind of request can be approved in the app, except a credential request whose value you type. For the kinds
+  a notification button cannot decide (`sudo`, `exec`, `ws_message`, `guidance`, `rules`, `plan`, and a `credential`
+  WebSocket setup change), an app at API level 2 gets a `review`: the exact text the approval page shows (the whole
+  command or script, the host key fingerprints, the whole held message, every proposed entry, the plan's rules).
+  The app shows it, and Approve is accepted only with the review's `digest`, so the app approves what it showed;
+  if the request changed since, the answer is 409 and nothing is claimed. See "Reviews" below.
+- What Approve means for those kinds is the page's most literal choice: a root or remote command runs once as shown
+  (an unpinned host key is used once and pinned nowhere; pinning stays on the page), a held message is sent once,
+  a proposal applies every entry with the expiry each proposes, a plan runs for the time it asked for. Shorter
+  times, picking entries, Always on a message type and remembering a host key stay on the approval page. A root
+  command, a changed host key, a high plan, every guidance or policy proposal (Apply all), and a WebSocket setup
+  change that lets any message type through more easily than now (compared type by type: refused becomes held or
+  sent, held becomes sent; turning WebSocket on counts, and so does replacing a preset's blocked types) ask a second
+  question in the app first; the broker refuses the approval without it. A remote
+  command on a pinned host may also offer a timed grant (**For…**), as its notification does: for that long the
+  client's matching commands on that host run without asking.
+- Guidance approved in the app (a guidance proposal, or guidance inside a policy proposal) is written only over the
+  current text its review showed: if that text changes before the write, the entry fails as `stale` ("changed since
+  proposed") and nothing is overwritten; it is not offered for Retry (propose it again). On the approval page a
+  changed entry is marked and you may still tick it.
+- A credential request that needs its value (`asb request-credential`, a new or a replacement value) stays
+  deny-only; its row carries `entry_url`, the approval page where you type the value, and the app shows
+  **Open to enter value** (also on its banner).
+- An `exec` request whose host check has not finished (or failed) is deny-only in the app until the check is
+  ready; its `hold` says why, and the app's long poll wakes when the check finishes.
+- An older app (API level 1) still gets the kinds above as deny-only with a `browser_url`. At level 1 an `exec`
+  request whose command the `target` line cannot show exactly (a script, or a command it clips or scrubs) is
+  deny-only too.
 
 #### Token rules
 
@@ -1576,8 +1600,8 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 
 | Request | Auth | Answer |
 | --- | --- | --- |
-| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 1}`, so the app only needs the broker URL |
-| `GET /v1/approver/pending?since=<n>&wait=<s>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
+| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 2}`, so the app only needs the broker URL |
+| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
 
@@ -1602,11 +1626,12 @@ only with the `state` it generated for this sign-in (an old tab, another program
 that URL then answers `/v1/approver/config` as the client API itself. The sign-in proxy needs no change: the
 page is identity-checked like every other approval page.
 
-`pending`: `since` and `wait` are plain non-negative integers (400 otherwise). `wait` is capped at
-25 s. The call returns at once when `since` is not the broker's current version (a broker restart
+`pending`: `since`, `wait` and `api` are plain non-negative integers (400 otherwise). `wait` is capped at
+25 s. `api` is the app's API level (default 1; a level above the broker's is served as the broker's newest). The call returns at once when `since` is not the broker's current version (a broker restart
 resets it, so an app that remembers an older, larger number does not hang) or when `wait` is 0 or
 absent. Otherwise it blocks until the version changes: a request is created, notified, decided,
-expires, or has its risk or summary arrive. At most 8 calls wait at once; beyond that the call
+expires, has its risk or summary arrive, or (for `exec` and `ws_message`) has its host check or held message
+change. At most 8 calls wait at once; beyond that the call
 answers at once with `Retry-After: 2` and the app should back off.
 
 Each request row: `id`, `mode`, `created`, `expires`, `credentials` (names), `client` (`name`,
@@ -1620,15 +1645,44 @@ the approval card says it, for example "WebSocket sessions on wss://ha.example:4
 a query string"; otherwise null). Text fields are cleaned of control and invisible characters and capped (the summary
 at 500 characters); no secret value is ever in a row.
 
+At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url` (or null):
+
+- `review`: `{"text", "approve_label", "confirm", "digest"}` for a kind listed above while it can be approved.
+  `text` is plain text with every character outside printable ASCII (tab, non-ASCII, invisible) as `<U+XXXX>`;
+  newlines are line breaks, except inside a command or a one-line agent field (a note, a plan's task, a rule's
+  stored form), where they are shown as `<U+000A>`; spaces are shown as they are (never collapsed). Multi-line agent text (a script, a held message, guidance, a GraphQL document) is shown
+  with every line behind a `| ` gutter, so none of it can pass for the broker's own lines. It is never clipped: a
+  review over 64 K characters is not sent, and `hold` sends you to the approval page instead. `approve_label` is
+  the Approve button's text ("Run as root", "Approve once", "Send once", "Apply all 3", "Approve plan: 2 rules",
+  "Apply this setup"). `confirm` is a question the app asks before approving, or null. `digest` is a SHA-256 over
+  the request id, text, label and question.
+- `hold`: why a kind listed above cannot be approved in the app right now (the host key is being checked or could
+  not be read, a guidance entry changed since it was proposed, the review is too long); `actions` is then
+  `["deny"]`.
+- `entry_url`: for a credential request that needs its value, the approval page where it is typed.
+
+`banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
+decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
+Deny (the default), so a banner Deny always reaches the broker. The apps put a **Review…** button (or **Open to
+enter value**) on such a banner, which opens the app on the request (or the value page), and Deny beside it only when
+`banner_actions` has it. No token-carrying transport (push, Home Assistant, Telegram) gets a button for these kinds.
+
+A 409 (or a guidance change) wakes the long poll, and the apps fetch the list again at once (`wait=0`), so the new
+review or its `hold` shows right away. A confirmation dialog approves the review it was opened on: the app sends that
+review's `digest`, so a review that changed while the dialog was open is refused with 409.
+
 `decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes`, `always`
-(`true` or `"script"`), `rule_scope` (`client` or `any`) and `device`. Unknown keys, `grant_minutes`
-together with `always`, and either of them with `deny` are refused (400). It goes through
-`decide_via("app", ...)`.
+(`true` or `"script"`), `rule_scope` (`client` or `any`), `device`, `reviewed` (the row's `review.digest`) and
+`confirmed` (`true` once the app asked the review's `confirm` question). Unknown keys, `grant_minutes`
+together with `always`, and any of them, `reviewed` or `confirmed` with `deny` are refused (400). An approval of a
+row with a review needs `reviewed`, and `confirmed` when the review has a question (400 otherwise); a `reviewed`
+that no longer matches is 409. It goes through `decide_via("app", ...)` with the same checks as the page.
 
 | Status | Meaning |
 | --- | --- |
 | 200 | decided |
 | 400 | malformed body, or an action that request does not offer |
+| 409 | the request's review changed since the app showed it, or it can no longer be approved in the app (nothing is claimed; look again) |
 | 401 | missing or refused token (with `WWW-Authenticate: Bearer`), or the agent client key was sent |
 | 404 | unknown request id |
 | 410 | already decided or expired (for example, decided on your phone first) |

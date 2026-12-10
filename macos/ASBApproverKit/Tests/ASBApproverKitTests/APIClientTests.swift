@@ -33,7 +33,7 @@ final class APIClientTests: XCTestCase {
     }
 
     func testDecideMapsStatuses() async throws {
-        let cases: [(Int, DecideResult)] = [(200, .ok), (404, .notFound), (400, .refused)]
+        let cases: [(Int, DecideResult)] = [(200, .ok), (404, .notFound), (400, .refused), (409, .changed)]
         for (status, want) in cases {
             let s = decideServer(status: status)
             let got = try await client(s).decide(id: "r1", .deny, device: "mac-1")
@@ -79,6 +79,12 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(bodies[4]["decision"] as? String, "approve")
         XCTAssertEqual(bodies[4]["always"] as? String, "script")
 
+        let reviewed = Reviewed(digest: "d1", confirmed: true)
+        XCTAssertEqual(APIClient.decideBody(id: "r6", .approve, device: "", reviewed: reviewed) as NSDictionary,
+                       ["id": "r6", "decision": "approve", "reviewed": "d1", "confirmed": true] as NSDictionary)
+        XCTAssertEqual(APIClient.decideBody(id: "r7", .deny, device: "", reviewed: reviewed) as NSDictionary,
+                       ["id": "r7", "decision": "deny"] as NSDictionary)
+
         let rec = try XCTUnwrap(s.recorded(path: "/v1/approver/decide").first)
         XCTAssertEqual(rec.request.httpMethod, "POST")
         XCTAssertEqual(rec.authorization, "Bearer tok")
@@ -99,8 +105,8 @@ final class APIClientTests: XCTestCase {
 
         let recs = s.recorded(path: "/v1/approver/pending")
         XCTAssertEqual(recs.count, 2)
-        XCTAssertEqual(recs[0].query, ["wait": "25"])               // no since: answers at once
-        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40"]) // the broker caps wait itself
+        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "2"])               // no since: answers at once
+        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "2"]) // the broker caps wait itself
         XCTAssertEqual(recs[0].authorization, "Bearer tok")
         XCTAssertEqual(recs[0].request.httpMethod, "GET")
         XCTAssertGreaterThan(recs[0].request.timeoutInterval, 25)

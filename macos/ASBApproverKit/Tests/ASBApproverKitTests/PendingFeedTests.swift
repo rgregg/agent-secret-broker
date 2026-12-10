@@ -113,6 +113,53 @@ final class PendingFeedTests: XCTestCase {
         XCTAssertFalse(events.snapshot.contains { $0 == .unreachable || $0 == .signInRequired })
     }
 
+    /// A 409 (the review changed while it was shown): the feed fetches the list at once (wait=0), so the new
+    /// review shows without waiting for the long poll, and the row stays.
+    func testDecide409RefreshesAtOnce() async throws {
+        let page = Self.json(Fixtures.page(7, [Fixtures.row("A", notified: true)]))
+        let s = server { rec in
+            switch rec.path {
+            case "/v1/approver/decide":
+                return .json(409, ["ok": false])
+            case "/v1/approver/pending":
+                return .raw(200, page)
+            default:
+                return .json(404, ["error": "not found"])
+            }
+        }
+        let (f, events) = feed(s)       // not started: only the refresh asks for the list
+        let result = try await f.decide(id: "A", .approve, device: "mac-1",
+                                        reviewed: Reviewed(digest: String(repeating: "a", count: 64), confirmed: false))
+        XCTAssertEqual(result, .changed)
+        await fulfillment(of: [events.expectation(count: 1)], timeout: 10)
+        XCTAssertEqual(events.snapshot.first?.page?.version, 7)
+        let polls = s.recorded(path: "/v1/approver/pending")
+        XCTAssertEqual(polls.count, 1)
+        XCTAssertEqual(polls.first?.query["wait"], "0")
+    }
+
+    /// A refresh that answers with an older version than the page already shown (the long poll got there first)
+    /// is dropped: the list never goes back in time.
+    func testRefreshNowNeverRollsBack() async throws {
+        let newer = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
+        let older = Self.json(Fixtures.page(8, [Fixtures.row("A", notified: true)]))
+        let s = server { rec in
+            // the long poll (no `wait=0`) answers v9 once, then holds; the refresh (wait=0) answers v8
+            if rec.query["wait"] == "0" {
+                return .raw(200, older)
+            }
+            return .raw(200, newer).after(rec.query["since"] != nil ? 2 : 0)
+        }
+        let (f, events) = feed(s)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v9 + newlyNotified
+        await f.refreshNow()
+        let page = await f.currentPage
+        XCTAssertEqual(page?.version, 9)
+        XCTAssertEqual(page?.requests.count, 2)
+        XCTAssertFalse(events.snapshot.contains { $0.page?.version == 8 })
+    }
+
     func testBackoffSequenceCapsAt30() async throws {
         XCTAssertEqual((0..<8).map { PendingFeed.backoff(attempt: $0) }, [1, 2, 4, 8, 16, 30, 30, 30])
         XCTAssertEqual(PendingFeed.backoff(attempt: 1_000), 30)

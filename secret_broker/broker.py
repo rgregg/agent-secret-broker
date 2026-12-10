@@ -252,6 +252,9 @@ class Request:
         self._sent_to = None      # leaf transports that sent it; None = all (presence hold)
         self.offered = frozenset()  # action ids offered on any token-carrying transport
         self.apply = None         # guidance proposal: the entry indexes the approver ticked
+        # guidance (also inside a policy proposal) approved in the approver app: each entry is written only over
+        # the current text its review showed (the page instead shows a stale entry and lets the human tick it)
+        self.guidance_base_check = False
         self.exec_settled = threading.Event()   # exec: set when the background host check has been fully acted on
         self.exec_choice = None   # unpinned exec: what the human chose ("once", "remember", "replace"); None until decided
         self.exec_channel = None  # unpinned exec: the channel that decision came through (audit)
@@ -1277,10 +1280,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._cfg_gen += 1              # a refresh that read the vault before this write must not swap in
         sc["_meta"] = meta
 
-    def _guidance_attempt(self, name, text, user, peer, client_ip, audit_extra, catch=None, req_client=None):
+    def _guidance_attempt(self, name, text, user, peer, client_ip, audit_extra, catch=None, req_client=None,
+                          base=None):
         """One try at setting guidance -> (ok, error_class, error_text). Logs the refusal and
         the success events; the caller logs a failure. Raises ValueError for an unknown secret
-        unless `catch` is set (then it is an `invalid` result)."""
+        unless `catch` is set (then it is an `invalid` result). With `base` (the digest of the current text
+        the human was shown), the text is replaced only if it still is that text, checked under the config
+        lock: otherwise the result is `stale` and nothing is written."""
         if name not in self.cfg["secrets"]:
             if catch:
                 return False, "invalid", "unknown secret"
@@ -1298,6 +1304,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if sc is None:
                 return False, "invalid", "unknown secret"
             old = sc.get("guidance") or ""
+            if base is not None and (guidance_mod.digest(old) or "") != base:
+                self.log("guidance_change_refused", reason="the current guidance changed since it was shown", **who)
+                return False, "stale", None
             if old == new:
                 return True, None, None
             try:
@@ -1315,6 +1324,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             sc.pop("guidance_invalid", None)
         self.log("guidance_changed", length=len(new), old_sha256=guidance_mod.digest(old),
                  new_sha256=guidance_mod.digest(new), **who)
+        if self.approver is not None:
+            self.approver.feed.bump()       # a pending proposal's review may have gone stale: wake the app's poll
         return True, None, None
 
     SUGGEST_RATE = guidancesuggest_mod.RATE   # guidance drafts: per credential, in total, per window (s)
@@ -1343,11 +1354,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if wait > 0:
                 self._sleep(wait)
 
-    def _apply_guidance_entry(self, name, text, approver, peer, client_ip, via, rid, req_client=None):
+    def _apply_guidance_entry(self, name, text, approver, peer, client_ip, via, rid, req_client=None, base=None):
         """Apply one proposal entry: vault writes are serialized across proposals with a
         minimum spacing, and a transient error (rate limit, backend unavailable, conflict)
         is retried with exponential backoff and jitter. Never holds the cfg or decision
-        lock while waiting. Returns (ok, error_class)."""
+        lock while waiting. Returns (ok, error_class). `base`: see _guidance_attempt."""
         delays = proposals_mod.RETRY_DELAYS
         extra = {"via": via, "proposal": rid}
         for attempt in range(len(delays) + 1):
@@ -1356,7 +1367,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 try:
                     ok, cls, err = self._guidance_attempt(name, text, approver, peer, client_ip,
                                                           {**extra, "attempts": attempt + 1}, catch=True,
-                                                          req_client=req_client)
+                                                          req_client=req_client, base=base)
                 finally:
                     self._gwrite_last = self._mono()
             if ok:
@@ -1372,13 +1383,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._sleep(delay)
         return False, "other"       # not reached
 
-    def _apply_entries(self, rid, items, who, via, req_client=None):
-        """[(name, text)] one after another, each independent -> (applied, failed, classes)."""
+    def _apply_entries(self, rid, items, who, via, req_client=None, bases=None):
+        """[(name, text)] one after another, each independent -> (applied, failed, classes). `bases`
+        ({name: digest}): apply each entry only over the current text it was reviewed against."""
         applied, failed, classes = [], [], {}
         for name, text in items:
             try:
                 ok, cls = self._apply_guidance_entry(name, text, who["approver"], who["approver_peer"],
-                                                     who["approver_ip"], via, rid, req_client=req_client)
+                                                     who["approver_ip"], via, rid, req_client=req_client,
+                                                     base=(bases or {}).get(name))
             except Exception as e:  # noqa: BLE001 -- one entry never stops the others
                 ok, cls = False, proposals_mod.classify(e)
             if ok:
@@ -2576,13 +2589,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         entries is kept in memory for a retry (see retry_proposal)."""
         items = [(e["name"], e["text"]) for i, e in enumerate(req.spec["entries"]) if i in (req.apply or ())]
         denied = [e["name"] for i, e in enumerate(req.spec["entries"]) if i not in (req.apply or ())]
+        bases = ({e["name"]: e["base"] for e in req.spec["entries"]} if req.guidance_base_check else None)
         applied, failed, classes = self._apply_entries(req.id, items, who, "proposal",
-                                                       req_client=req.client["id"])
+                                                       req_client=req.client["id"], bases=bases)
         req.gclasses = classes
-        if failed:
+        # A `stale` entry (approved in the app over a current text that changed before the write) is never retried:
+        # a retry has no base to check, so it would write over text nobody compared it with. It needs a new proposal.
+        retryable = [n for n in failed if classes.get(n) != "stale"]
+        if retryable:
             texts = dict(items)
             with self._gretry_lock:
-                self._gretry[req.id] = {"texts": {n: texts[n] for n in failed}, "running": False,
+                self._gretry[req.id] = {"texts": {n: texts[n] for n in retryable}, "running": False,
                                         "until": time.time() + self.proposals_cfg["ttl_s"], "req": req}
         return {"applied": applied, "denied": denied, "failed": failed}
 
@@ -2668,7 +2685,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             try:
                 ok, cls = self._apply_guidance_entry(e["name"], e["text"], actor, who.get("approver_peer"),
                                                      who.get("approver_ip"), "rules_proposal", req.id,
-                                                     req_client=req_client)
+                                                     req_client=req_client,
+                                                     base=e["base"] if req.guidance_base_check else None)
             except Exception as ex:  # noqa: BLE001 -- one entry never stops the others
                 ok, cls = False, proposals_mod.classify(ex)
             if ok:
@@ -3880,9 +3898,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             default_policy=self.action_policy)
         if req.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message") or (
                 req.mode == "exec" and req.spec.get("host_state")):
-            # no buttons on any transport: only the dashboard or the link page can decide
+            # No Approve button on any transport: only the dashboard, the link page or an approver app that shows the
+            # whole review can approve. No token either, so no push/ha/telegram button decides anything. The approver
+            # app's banner keeps its Deny (when its policy allows one): it denies through `approver_api.decide`,
+            # which never needs the token.
             n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
-                id(leaf): [] for leaf in notify_mod.leaves(self.notifier)})
+                id(leaf): ([a for a in n.transport_actions.get(id(leaf), []) if a.id == "deny"]
+                           if not getattr(leaf, "carries_token", True) else [])
+                for leaf in notify_mod.leaves(self.notifier)})
         req.notification = n
         # The token is shared by every transport, so what it may do is the UNION
         # of the actions offered anywhere (per-transport narrowing is not tracked).
@@ -4772,7 +4795,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                 not isinstance(i, int) or not 0 <= i < n_ent for i in sel)))):
                         req, code = None, 400   # nothing is claimed or changed
                     else:
-                        req.apply = sel
+                        req.apply, req.guidance_base_check = sel, channel == "app"
                 if req is not None and req.mode == "rules":
                     n_ent = len(req.spec.get("entries") or ())
                     po = proposal or {}
@@ -4785,6 +4808,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         req, code = None, 400   # nothing is claimed or changed
                     else:
                         req.apply, req.rules_expiry = sel, exp or None
+                        req.guidance_base_check = channel == "app"
                 if req is not None and req.mode == "plan":
                     # a plan is approved only on the approval pages, with a chosen duration (never
                     # longer than asked) and, for a high plan, the second confirmation; never an

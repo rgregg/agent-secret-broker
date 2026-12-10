@@ -566,8 +566,9 @@ def describe_html(req):
 def _agent_note(text):
     if not text:
         return ""
-    return (f"<p class=ragent>Agent's note (unverified): "
-            f"{''.join(proposals_mod._esc(line) for line in text.splitlines()) or ''}</p>")
+    # one line: a line break or control character in it is shown as <U+XXXX>, never dropped or obeyed
+    shown = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else f"<U+{ord(ch):04X}>" for ch in text)
+    return f"<p class=ragent>Agent's note (unverified): {proposals_mod._esc(shown)}</p>"
 
 
 def _pick(i):

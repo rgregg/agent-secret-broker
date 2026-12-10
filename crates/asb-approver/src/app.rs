@@ -16,7 +16,7 @@ use asb_approver_core::pkce::{random_url_safe, Pkce};
 use asb_approver_core::presence::{BeatSender, Gate, IDLE_LIMIT};
 use asb_approver_core::session::{Effect, Phase, Session};
 use asb_approver_core::store::TokenStore;
-use asb_approver_core::{text, update, DecideResult, Decision, Error, PendingRequest};
+use asb_approver_core::{text, update, DecideResult, Decision, Error, PendingRequest, Reviewed};
 use async_channel::Sender;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
@@ -339,6 +339,31 @@ impl App {
             a.apply(fx);
         });
         self.app.add_action(&focus);
+
+        // "Open to enter value" on a banner: the entry page of a request this app still lists (the URL comes from
+        // the broker's page, never from the notification).
+        let entry = gio::SimpleAction::new("open-entry", Some(glib::VariantTy::STRING));
+        let a = self.clone();
+        entry.connect_activate(move |_, param| {
+            let Some(id) = param.and_then(|p| p.get::<String>()) else {
+                return;
+            };
+            let req = a
+                .session
+                .borrow()
+                .requests
+                .iter()
+                .find(|r| r.id == id)
+                .cloned();
+            match req {
+                Some(r) => a.open_entry(&r),
+                None => {
+                    let fx = a.session.borrow_mut().focus(&id);
+                    a.apply(fx);
+                }
+            }
+        });
+        self.app.add_action(&entry);
 
         let show = gio::SimpleAction::new("show", None);
         let a = self.clone();
@@ -753,7 +778,8 @@ impl App {
                     id,
                     decision,
                     from_window,
-                } => self.send(id, decision, from_window),
+                    reviewed,
+                } => self.send(id, decision, from_window, reviewed),
                 Effect::StopFeed => {
                     // The session is over (the OIDC client already forgot its tokens, keyring included): stop
                     // polling and presence.
@@ -775,13 +801,13 @@ impl App {
         self.refresh();
     }
 
-    fn send(&self, id: String, decision: Decision, from_window: bool) {
+    fn send(&self, id: String, decision: Decision, from_window: bool, reviewed: Option<Reviewed>) {
         let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
             return;
         };
         let (gen, tx, device) = (self.gen.get(), self.tx.clone(), self.device.clone());
         spawn_worker(move || {
-            let result = feed.decide(&id, decision, &device);
+            let result = feed.decide(&id, decision, &device, reviewed.as_ref());
             let _ = tx.send_blocking(Msg::Decided {
                 gen,
                 id,
@@ -796,6 +822,13 @@ impl App {
         self.apply(fx);
     }
 
+    /// An approval after the user answered yes to the review's confirmation question; `digest` is the review
+    /// the dialog was opened on (see `Session::approve_confirmed`).
+    pub fn approve_confirmed(&self, id: &str, digest: &str) {
+        let fx = self.session.borrow_mut().approve_confirmed(id, digest);
+        self.apply(fx);
+    }
+
     pub fn toggle_expanded(&self, id: &str) {
         self.session.borrow_mut().toggle_expanded(id);
         self.refresh();
@@ -803,13 +836,21 @@ impl App {
 
     // ---- Notifications ----
 
-    /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", and the request's banner
-    /// buttons (at most Approve and Deny). Clicking it opens the window on the request.
+    /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", an opening button when the
+    /// request needs one (Review…, or Open to enter value) and the request's banner buttons (at most Approve and
+    /// Deny). Clicking it opens the window on the request.
     fn post(&self, r: &PendingRequest) {
         let n = gio::Notification::new(&text::banner_title(r));
         n.set_body(Some(&text::banner_body(r)));
         n.set_priority(gio::NotificationPriority::High);
         n.set_default_action_and_target_value("app.focus", Some(&r.id.to_variant()));
+        if let Some(link) = text::banner_link(r) {
+            let action = match link {
+                text::BannerLink::Review => "app.focus",
+                text::BannerLink::EnterValue => "app.open-entry",
+            };
+            n.add_button_with_target_value(link.label(), action, Some(&r.id.to_variant()));
+        }
         for d in text::banner_buttons(r) {
             let label = if d == Decision::Approve {
                 "Approve"
@@ -987,6 +1028,18 @@ impl App {
 
     pub fn open_in_browser(&self, r: &PendingRequest) {
         let Some(url) = r.browser_url.as_deref() else {
+            return;
+        };
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return;
+        }
+        gtk::UriLauncher::new(url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
+    }
+
+    /// Opens the approval page where a credential request's value is typed.
+    pub fn open_entry(&self, r: &PendingRequest) {
+        let Some(url) = r.entry_url.as_deref() else {
             return;
         };
         let lower = url.to_ascii_lowercase();

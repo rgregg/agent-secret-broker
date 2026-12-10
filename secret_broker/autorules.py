@@ -201,6 +201,12 @@ def _parse_rule(r, where, *, implicit_secret=None, extra_keys=(), stored_modes=S
         if (not isinstance(argv, list) or not argv or len(argv) > 64
                 or not all(isinstance(a, str) and len(a) <= 4096 for a in argv)):
             raise ValueError(f"{where}.argv is required: the exact command as a list of words")
+        for w in argv:
+            # what a human approves is read as text: no word may hold a control character (a line break, an
+            # escape) or an invisible or look-alike one, so the rule shown is the rule that runs
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in w) or guidance_mod.hidden_problem(w):
+                raise ValueError(f"{where}.argv words must be plain text (no control, hidden or look-alike "
+                                 "characters)")
         rule["argv"] = tuple(argv)
         rule["script_sha256"] = _hashes(r, where)
     return rule

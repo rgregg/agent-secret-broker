@@ -2,7 +2,7 @@
 
 use crate::api::ApiClient;
 use crate::error::Error;
-use crate::models::{DecideResult, Decision, PendingPage, PendingRequest};
+use crate::models::{DecideResult, Decision, PendingPage, PendingRequest, Reviewed};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -162,18 +162,55 @@ impl PendingFeed {
     }
 
     /// Decides through the API (blocking). When the request is settled either way (200, 410 decided elsewhere,
-    /// 404 gone) the row is dropped at once and a `Page` without it is emitted.
+    /// 404 gone) the row is dropped at once and a `Page` without it is emitted. On 409 the list is fetched
+    /// again at once (`refresh_now`).
     pub fn decide(
         &self,
         id: &str,
         decision: Decision,
         device: &str,
+        reviewed: Option<&Reviewed>,
     ) -> Result<DecideResult, Error> {
-        let result = self.shared.api.decide(id, decision, device)?;
-        if result != DecideResult::Refused {
-            self.remove(id);
+        let result = self.shared.api.decide(id, decision, device, reviewed)?;
+        match result {
+            DecideResult::Refused => {}
+            // The review changed while it was shown: fetch the list now, so the new review (or its hold) shows
+            // without waiting for the long poll.
+            DecideResult::Changed => self.refresh_now(),
+            _ => self.remove(id),
         }
         Ok(result)
+    }
+
+    /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
+    /// page older than the one shown (the long poll answered first) is dropped.
+    pub fn refresh_now(&self) {
+        let Ok(page) = self.shared.api.pending(None, 0) else {
+            return;
+        };
+        let should_drain = {
+            let mut s = self.shared.state.lock().unwrap();
+            if s.last_page
+                .as_ref()
+                .is_some_and(|l| page.version < l.version)
+            {
+                return;
+            }
+            let events = accept(&mut s, page, false);
+            if events.is_empty() {
+                return;
+            }
+            s.outbox.extend(events);
+            if s.emitting {
+                false
+            } else {
+                s.emitting = true;
+                true
+            }
+        };
+        if should_drain {
+            drain_outbox(&self.shared);
+        }
     }
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).
@@ -453,9 +490,9 @@ mod tests {
             .collect();
         assert_eq!(kinds, vec!["page1", "page2", "new:a,b", "page3"]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[0].ends_with("/pending?wait=25"));
-        assert!(urls[1].ends_with("/pending?since=1&wait=25"));
-        assert!(urls[3].ends_with("/pending?since=2&wait=25"));
+        assert!(urls[0].ends_with("/pending?wait=25&api=2"));
+        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=2"));
+        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=2"));
     }
 
     #[test]
@@ -475,8 +512,8 @@ mod tests {
         assert!(matches!(events[1], FeedEvent::Page(_))); // recovery shows even though nothing changed
         assert_eq!(slept.lock().unwrap()[..3], [1.0, 60.0, 7.0]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[1].ends_with("wait=0") && urls[2].ends_with("wait=0"));
-        assert!(urls[3].ends_with("since=1&wait=25"));
+        assert!(urls[1].ends_with("wait=0&api=2") && urls[2].ends_with("wait=0&api=2"));
+        assert!(urls[3].ends_with("since=1&wait=25&api=2"));
     }
 
     #[test]
@@ -492,7 +529,7 @@ mod tests {
             feed_over(vec![json(200, &page(1, &[row("a", true), row("b", true)]))]);
         drain(&feed, &rx);
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc"),
+            feed.decide("a", Decision::Approve, "pc", None),
             Ok(DecideResult::Ok)
         );
         match rx.try_recv().unwrap() {
@@ -576,7 +613,7 @@ mod tests {
             }
         }
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc"),
+            feed.decide("a", Decision::Approve, "pc", None),
             Ok(DecideResult::Ok)
         );
         assert!(feed.current_page().unwrap().requests.is_empty());
@@ -662,7 +699,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc"),
+            feed.decide("a", Decision::Approve, "pc", None),
             Ok(DecideResult::Ok)
         );
         let got = seen.lock().unwrap().clone();
@@ -829,5 +866,74 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         assert_eq!(*log.lock().unwrap(), vec!["page"]);
+    }
+
+    #[test]
+    fn a_changed_review_refreshes_the_list_at_once() {
+        let t = FakeTransport::new(|r| {
+            if r.url.contains("/decide") {
+                json(409, "{}")
+            } else {
+                json(200, &page(5, &[row("a", true)]))
+            }
+        });
+        let api = Arc::new(ApiClient::new("https://b", Arc::new(Fixed), t.clone()));
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let feed = PendingFeed::new(
+            api,
+            25,
+            Arc::new(move |e| {
+                let _ = tx.lock().unwrap().send(e);
+            }),
+        );
+        let reviewed = Reviewed {
+            digest: "a".repeat(64),
+            confirmed: false,
+        };
+        // not started: only the refresh asks for the list
+        assert_eq!(
+            feed.decide("a", Decision::Approve, "pc", Some(&reviewed)),
+            Ok(DecideResult::Changed)
+        );
+        match rx.try_recv().unwrap() {
+            FeedEvent::Page(p) => assert_eq!(p.version, 5),
+            e => panic!("{e:?}"),
+        }
+        let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].ends_with("/pending?wait=0&api=2"));
+        assert_eq!(feed.current_page().map(|p| p.version), Some(5));
+    }
+
+    #[test]
+    fn a_refresh_never_rolls_the_list_back() {
+        let (feed, rx, _, _) = feed_over(vec![json(200, &page(9, &[row("a", true)]))]);
+        drain(&feed, &rx);
+        // the refresh answers an older version than the one shown: dropped
+        let t = FakeTransport::new(|_| json(200, &page(8, &[])));
+        let api = Arc::new(ApiClient::new("https://b", Arc::new(Fixed), t));
+        let older = PendingFeed {
+            shared: Arc::new(Shared {
+                api,
+                emit: feed.shared.emit.clone(),
+                wait: 25,
+                state: Mutex::new(State {
+                    generation: 0,
+                    running: false,
+                    last_page: feed.current_page(),
+                    notified_ids: HashSet::new(),
+                    locally_removed: HashSet::new(),
+                    reachable: true,
+                    outbox: VecDeque::new(),
+                    emitting: false,
+                }),
+                wake: Condvar::new(),
+                sleeper: None,
+            }),
+        };
+        older.refresh_now();
+        assert_eq!(older.current_page().map(|p| p.version), Some(9));
+        assert!(rx.try_recv().is_err());
     }
 }
