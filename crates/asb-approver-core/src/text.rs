@@ -127,11 +127,31 @@ pub fn duration_label(minutes: u32) -> String {
     }
 }
 
+/// The extra line an Always confirmation carries when the request is rated high: the broker lets the human choose
+/// Always at any risk level, and the rule then covers later requests rated up to that level.
+pub const HIGH_RISK_ALWAYS_WARNING: &str =
+    "This request is rated high risk: later matching requests will be approved without asking even when they are rated high too.";
+
+fn is_high(r: &PendingRequest) -> bool {
+    matches!(
+        r.risk.as_ref().and_then(|k| k.level.as_deref()),
+        Some("high") | Some("critical")
+    )
+}
+
 pub fn always_message(r: &PendingRequest, d: Decision) -> String {
     let what = credential_line(r);
     let who = client_name(r);
+    // A session is high by code and its rule is bounded by the card instead, so it carries no warning.
+    let warn = if r.mode != "session" && is_high(r) {
+        format!(" {HIGH_RISK_ALWAYS_WARNING}")
+    } else {
+        String::new()
+    };
     if d == Decision::AlwaysScript {
-        return format!("Approve {what} for {who} now, and every later request from this script, without asking?");
+        return format!(
+            "Approve {what} for {who} now, and every later request from this script, without asking?{warn}"
+        );
     }
     if r.mode == "session" {
         // The broker stores a session rule bounded by this request and says exactly what it covers.
@@ -143,7 +163,7 @@ pub fn always_message(r: &PendingRequest, d: Decision) -> String {
             "Approve this session ({what}) for {who} now, and open later {scope}, up to these limits, without asking?"
         );
     }
-    format!("Approve {what} for {who} now, and every later matching request, without asking?")
+    format!("Approve {what} for {who} now, and every later matching request, without asking?{warn}")
 }
 
 /// "3 min ago" style age of a request.
@@ -470,6 +490,29 @@ mod tests {
         r.always_scope = Some("sessions to wss://h/x".into());
         assert!(always_message(&r, Decision::Always)
             .contains("open later sessions to wss://h/x, up to"));
+    }
+
+    #[test]
+    fn always_message_warns_on_a_high_request() {
+        let mut r = PendingRequest::sample("x");
+        r.risk = Some(Risk {
+            level: Some("medium".into()),
+            reasons: vec![],
+        });
+        assert!(!always_message(&r, Decision::Always).contains("high risk"));
+        r.risk = Some(Risk {
+            level: Some("high".into()),
+            reasons: vec![],
+        });
+        assert_eq!(
+            always_message(&r, Decision::Always),
+            format!(
+                "Approve github for agent now, and every later matching request, without asking? {HIGH_RISK_ALWAYS_WARNING}"
+            )
+        );
+        assert!(always_message(&r, Decision::AlwaysScript).ends_with(HIGH_RISK_ALWAYS_WARNING));
+        r.mode = "session".into(); // high by code, bounded by the card: no warning
+        assert!(!always_message(&r, Decision::Always).contains("high risk"));
     }
 
     #[test]

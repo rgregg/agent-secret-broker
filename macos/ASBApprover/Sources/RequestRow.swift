@@ -278,11 +278,19 @@ struct RequestRow: View {
         return minutes == 1 ? "1 minute" : "\(minutes) minutes"
     }
 
+    /// The extra line an Always confirmation carries when the request is rated high: the broker lets the human
+    /// choose Always at any risk level, and the rule then covers later requests rated up to that level.
+    static let highRiskAlwaysWarning = "This request is rated high risk: later matching requests will be approved "
+        + "without asking even when they are rated high too."
+
     static func alwaysMessage(_ r: PendingRequest, _ d: Decision) -> String {
         let what = credentialLine(r)
         let who = clientName(r)
+        // A session is high by code and its rule is bounded by the card instead, so it carries no warning.
+        let level = r.risk?.level ?? ""
+        let warn = r.mode != "session" && (level == "high" || level == "critical") ? " " + highRiskAlwaysWarning : ""
         if d == .alwaysScript {
-            return "Approve \(what) for \(who) now, and every later request from this script, without asking?"
+            return "Approve \(what) for \(who) now, and every later request from this script, without asking?" + warn
         }
         if r.mode == "session" {
             // The broker stores a session rule bounded by this request and says exactly what it covers (a WebSocket
@@ -291,7 +299,7 @@ struct RequestRow: View {
             return "Approve this session (\(what)) for \(who) now, and open later \(scope), up to these limits, "
                 + "without asking?"
         }
-        return "Approve \(what) for \(who) now, and every later matching request, without asking?"
+        return "Approve \(what) for \(who) now, and every later matching request, without asking?" + warn
     }
 }
 
