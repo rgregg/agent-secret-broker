@@ -1187,9 +1187,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """(ok, reason). `reason` is shown to the approver when not ok.
 
         An Always standing approval is only meaningful (and only offered) when it
-        would actually take effect, and it is never established from a request that
-        is itself high risk. It is narrow: this secret, this mode, and for web the
-        request's method class (reads only, or any method). Duplicates are not
+        would actually take effect. It is offered at every risk level, high included:
+        the human approving is the trust boundary, so the card warns about a high
+        request instead of hiding the choice, and the approval records the level it was
+        made at (standing.new_max_risk). It is narrow: this secret, this mode, and for
+        web the request's method class (reads only, or any method). Duplicates are not
         refused here; `_always_create` treats them as a no-op.
         """
         if req.mode == "store" or (req.mode == "http" and req.spec.get("store_as")):
@@ -1213,10 +1215,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                            "for auto-approval (auto_modes)")
         if not self._backend_can("set_meta"):
             return False, "the vault backend cannot record this"
-        if req.risk:
-            lvl = req.risk["level"]
-            if lvl == "high" or not risk_mod.auto_ok(lvl, self.auto_max_for(cid)):
-                return False, f"this request is rated {lvl}; such requests always prompt"
+        if self.auto_max_for(cid) == "none":
+            return False, "auto-approve is off (risk.auto_approve_max none)"
         if self._script_not_visible(req.mode, req.spec):
             return False, "the script text is not visible, so env requests like this always prompt"
         return True, ""
@@ -2470,7 +2470,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req.status = "deciding"
             self._release_by_policy(req, auto_max=auto_max)
             return req
-        if not never and self._standing_claim(req):   # Always (auto_approve_max ceiling), then timed (none)
+        if not never and self._standing_claim(req):   # Always (auto_approve_max or its own max_risk), then timed
             return req
         try:
             self._push(req)
@@ -5055,9 +5055,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             for e in sc.get("standing") or []:
                 off = e["mode"] not in self._effective_auto_modes(sc, e.get("client") if e.get("client", clients_mod.ANY) != clients_mod.ANY
                                                                    else None)
+                covers = standing_mod.covers_label(e["mode"], e["scope"], e.get("scripts"), max_risk=e.get("max_risk"))
                 rows.append({"kind": "always", "id": e["id"], "secrets": [name + internal_tag(name)], "names": [name],
                              "mode": e["mode"],
-                             "client": e.get("client", clients_mod.ANY), "scope": e["scope"], "covers": standing_mod.covers_label(e["mode"], e["scope"], e.get("scripts"))
+                             "client": e.get("client", clients_mod.ANY), "scope": e["scope"], "covers": covers
                              + (" (not active: mode not enabled)" if off else ""),
                              "expires_at": None, "left_s": None, "created_by": e["created_by"],
                              "created_at": e["created_at"].replace("T", " ").replace("Z", " UTC")})
@@ -5093,11 +5094,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             sc.pop("standing", None)
 
-    def _add_always(self, name, mode, scope, by, client=clients_mod.ANY, scripts=None, req_client=None):
+    def _add_always(self, name, mode, scope, by, client=clients_mod.ANY, scripts=None, req_client=None,
+                    max_risk=None):
         """Create (or find) an Always approval for one client (or `*` = any client). Returns
         (status, entry): created | exists | cap | backend | failed | revoked. One entry per (credential,
         mode, client): a broader method scope replaces a narrower one; a narrower one is
-        already covered. A rule for any client also covers a client-scoped request."""
+        already covered. A rule for any client also covers a client-scoped request. `max_risk` is the
+        approval's own risk ceiling (None: risk.auto_approve_max); an existing approval with a lower one
+        does not cover the new one, which then replaces it keeping the broader scope and the higher
+        ceiling of the two."""
+        def _rank(r):
+            return risk_mod.rank(r) if r in risk_mod.LEVELS else -1
         with self._cfg_lock:
             if ((req_client is not None and not self.clients.is_active(req_client))
                     or (client != clients_mod.ANY and not self.clients.is_active(client))):
@@ -5109,13 +5116,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             for e in entries:
                 if (e["mode"] == mode and (e["scope"] == "any" or e["scope"] == scope)
                         and e.get("client", clients_mod.ANY) in (client, clients_mod.ANY)
-                        and e.get("scripts") in (None, scripts)):   # an unbound one covers a bound one
+                        and e.get("scripts") in (None, scripts)     # an unbound one covers a bound one
+                        and _rank(e.get("max_risk")) >= _rank(max_risk)):
                     return "exists", e
             # a new rule replaces the same client's rules it covers: all of them when it is
             # unbound, only the one bound to the same scripts when it is bound
-            kept = [e for e in entries if not (e["mode"] == mode
-                                               and e.get("client", clients_mod.ANY) == client
-                                               and (scripts is None or e.get("scripts") == scripts))]
+            gone = [e for e in entries if e["mode"] == mode
+                    and e.get("client", clients_mod.ANY) == client
+                    and (scripts is None or e.get("scripts") == scripts)]
+            kept = [e for e in entries if not any(e is g for g in gone)]
+            for g in gone:      # never narrower than what it replaces
+                if g["scope"] == "any":
+                    scope = "any"
+                if _rank(g.get("max_risk")) > _rank(max_risk):
+                    max_risk = g["max_risk"]
             if len(kept) >= standing_mod.MAX_STANDING:
                 return "cap", None
             if not self._backend_can("set_meta"):
@@ -5130,6 +5144,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 entry["client"] = client
             if scripts is not None:
                 entry["scripts"] = scripts
+            if max_risk is not None:
+                entry["max_risk"] = max_risk
             try:
                 self._persist_standing(name, kept + [entry], by)
             except (OSError, ValueError, KeyError, BackendError):
@@ -5159,11 +5175,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 req.always = "not applied: this request has no script text to bind to"
                 self.audit("policy_change_refused", req, reason="no_script_to_bind", **who)
                 return
+        max_risk = standing_mod.new_max_risk(req.risk["level"] if req.risk else None,
+                                             self.auto_max_for(req.client["id"]))
         status, e = self._add_always(req.names[0], req.mode, scope, actor, rc, scripts,
-                                     req_client=req.client["id"])
+                                     req_client=req.client["id"], max_risk=max_risk)
         if status == "created":
             req.always = "applied"
-            self.audit("grant_created", req, kind="always", grant_id=e["id"], scope=scope, rule_client=rc,
+            self.audit("grant_created", req, kind="always", grant_id=e["id"], scope=e["scope"], rule_client=rc,
+                       **({"max_risk": e["max_risk"]} if e.get("max_risk") else {}),
                        grant_mode=req.mode, expires_at=None, created_by=actor, channel=channel,
                        approver_peer=who.get("approver_peer"), approver_ip=who.get("approver_ip"),
                        **({"script_sha256": scripts["sha256"], "script_command": scripts["command"]}
@@ -5215,7 +5234,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     def _standing_claim(self, req):
         """Approve `req` from a standing approval, in this order: an Always approval
-        (checked against risk.auto_approve_max; a missing verdict counts as high),
+        (checked against risk.auto_approve_max, or its own higher max_risk; a missing verdict
+        counts as high),
         then a timed grant (no risk ceiling). Called from create() for requests no
         credential-wide policy already approved. Returns True when the request was
         claimed and finished here. Checked and claimed under the decision lock, so a
@@ -5227,10 +5247,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         hidden = self._script_not_visible(req.mode, req.spec)
         cid = req.client["id"]
         for kind in ("always", "timed"):
-            ceiling = self.auto_max_for(cid) if kind == "always" else self.grants_cfg["max_risk"]
             g = self._standing_find(req, kind)
             if g is None:
                 continue
+            ceiling = (standing_mod.ceiling(g, self.auto_max_for(cid)) if kind == "always"
+                       else self.grants_cfg["max_risk"])
             if g.get("mode") == "exec" and ceiling != "none" and risk_mod.rank(g["max_risk"]) < risk_mod.rank(ceiling):
                 ceiling = g["max_risk"]     # an exec grant never covers a command rated above the one approved
             skip = None
@@ -7591,11 +7612,14 @@ def _approve_actions(broker, req):
             f"for {label}{env_note}'>{label}</button>")
     if ok_a:
         what = standing_mod.scope_phrase(req.mode, scope)
+        lvl = req.risk["level"] if req.risk else None
         mx = broker.auto_approve_max(req.client["id"])
+        mx = standing_mod.new_max_risk(lvl, mx) or mx      # the ceiling the new approval is used under
+        rated = "at any risk level" if mx == "high" else f"when the request is rated {mx} or lower"
         tip = (f"Approve this request and approve future requests for this secret without asking: "
-               f"{what}, when the request is rated {mx} or lower. "
+               f"{what}, {rated}. "
                "Applies to the client chosen above. Revoke any time on the credential's Policies page.")
-        ask = standing_mod.confirm_html(credlinks_mod.link(req.names[0]), req.mode, scope, mx)
+        ask = standing_mod.confirm_html(credlinks_mod.link(req.names[0]), req.mode, scope, mx, lvl)
         chips.append(
             f"<details class=alw><summary class='chip always' data-tip='{e(tip)}' "
             f"aria-label='Always approve {e(req.names[0])}: {e(tip)}'>Always</summary>"
@@ -7605,14 +7629,15 @@ def _approve_actions(broker, req):
         if req.mode == "env" and standing_mod.script_binding(req.spec):
             b = standing_mod.script_binding(req.spec)
             btip = (f"Approve this request and approve future runs of {b['command']} over exactly this script "
-                    f"text (sha256 {b['sha256'][0][:12]}) without asking, when the request is rated {mx} or "
-                    "lower. A changed script asks again. Applies to the client chosen above. "
+                    f"text (sha256 {b['sha256'][0][:12]}) without asking, {rated}. "
+                    "A changed script asks again. Applies to the client chosen above. "
                     "Revoke any time on the credential's Policies page.")
             chips.append(
                 f"<details class=alw><summary class='chip always' data-tip='{e(btip)}' "
                 f"aria-label='Always approve this script: {e(btip)}'>Always, this script</summary>"
                 f"<div class=confirm><span>Always approve {e(b['command'])} for {credlinks_mod.link(req.names[0])} while the "
-                f"script is unchanged (sha256 {e(b['sha256'][0][:12])})? Any change to the script asks again.</span>"
+                f"script is unchanged (sha256 {e(b['sha256'][0][:12])})? Any change to the script asks again."
+                f"{e(standing_mod.high_warning(lvl))}</span>"
                 "<button class='btn sm approve' name=decision value=approve_always_script>Confirm</button>"
                 "<span class=muted>Click again to cancel.</span></div></details>")
     elif mins:
@@ -8882,8 +8907,9 @@ def approval_handler(broker):
                   "<section class=card><h2>Broker</h2><div class=srow><div class=t>"
                   "<b>Auto-approve</b><small class=muted>"
                   f"{html.escape(auto[0].upper() + auto[1:])}."
-                  " The ceiling for Always approvals and secrets set to always allow; set in the "
-                  "broker config (risk.auto_approve_max).</small></div></div>"
+                  " The ceiling for secrets set to always allow, and for Always approvals unless the "
+                  "approver chose Always on a request rated higher (that approval then covers up to its "
+                  "level); set in the broker config (risk.auto_approve_max).</small></div></div>"
                   "<div class=srow><div class=t><b>Notifications</b><small class=muted>"
                   f"{html.escape(presence_mod.describe(broker.presence_cfg))}</small></div></div>"
                   "<div class=srow><div class=t><b>Plans</b><small class=muted>"

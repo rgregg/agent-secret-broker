@@ -21,7 +21,7 @@ instead of reading them as a grant on the whole key.
 A timed grant has no risk ceiling by default (the human chose it explicitly for
 a short time; `timed_grants.max_risk` defaults to `high`, and an operator may set
 it lower to cap them); the no-expiry kind, "Always", lives in the credential's vault metadata
-and is checked against risk.auto_approve_max (see standing.py).
+and is checked against risk.auto_approve_max, or the higher level it was chosen at (see standing.py).
 
 This module holds the store, config validation and persistence. The decision
 hooks live in broker.py (`Broker.create`, `Broker.decide_via`).
@@ -141,7 +141,7 @@ def describe(cfg, auto_max="low"):
                else f"(up to {ceil} risk)")
         timed = f"timed grants {lim} " + "/".join(str(m) for m in cfg["durations"]) + " min"
     always = ("Always off (risk.auto_approve_max none)" if auto_max == "none"
-              else f"Always up to {auto_max} risk")
+              else f"Always up to {auto_max} risk, or the level of the request it was chosen on")
     return f"Standing approvals: {timed}; {always}"
 
 

@@ -283,8 +283,9 @@ class Views(Base):
         self.assertNotIn("always_script", acts)                     # http: no script to bind
         self.broker.summarizer = t._Stub("Deletes things", "high")
         high = self.pushed("/y")
-        self.assertFalse(self.broker.always_allow_eligibility(high)[0])
-        self.assertNotIn("always", approver_api.offered_actions(self.broker, high))
+        self.assertEqual(high.risk["level"], "high")
+        self.assertEqual(self.broker.always_allow_eligibility(high), (True, ""))  # a human may choose it at any risk
+        self.assertIn("always", approver_api.offered_actions(self.broker, high))
         self.broker.grants_cfg["enabled"] = False
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req) if a.startswith("grant:")])
 
@@ -468,6 +469,20 @@ class Decide(Base):
         self.result(req.id)
         self.assertEqual(req.always, "applied")
         self.assertTrue(self.events("decided")[0]["always_requested"])
+
+    def test_always_on_a_high_request_from_the_app(self):
+        self.broker.summarizer = t._Stub("Deletes things", "high")
+        req = self.pushed()
+        self.assertEqual(req.risk["level"], "high")
+        self.assertIn("always", approver_api.offered_actions(self.broker, req))
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True}), (200, {"ok": True}))
+        self.result(req.id)
+        self.assertEqual(req.always, "applied")
+        (e,) = self.broker.cfg["secrets"]["svc"]["standing"]
+        self.assertEqual(e["max_risk"], "high")
+        later = self.ask("/z")                                  # a later high request is released by it
+        self.assertEqual(self.result(later)["status"], "approved")
+        self.assertEqual(self.events("grant_used")[-1]["grant_id"], e["id"])
 
     def test_decide_refuses_unoffered(self):
         code, text = self.api("POST", "/v1/requests", {"mode": "credential", "names": ["newapi"], "kind": "token",

@@ -1107,7 +1107,10 @@ and an `escalated` event is audited.
 | `high` | every risk level: risk never blocks an eligible request |
 
 `high` does not make more secrets or modes eligible; `approval: prompt`
-secrets and modes outside `auto_modes` still ask. A request with no model
+secrets and modes outside `auto_modes` still ask. This is the ceiling for what the
+broker releases with no human rule; it does not stop a human from choosing
+**Always** on a request rated above it (that Always records the level, see
+"Standing approvals"). A request with no model
 verdict (no `summary` model configured, a timeout, an error, or an
 unrecognised answer) counts as **high**. **That makes `high` fail open: with
 it, an outage of the analysis model lets eligible requests through unprompted.**
@@ -2572,8 +2575,9 @@ and stores a stored session rule on the credential, exactly as the Policies form
   (`auto_rule_created` with the approver, the `channel` (`dashboard`, `link` or `app`) and the rule's hosts and caps,
   or `policy_change_refused`).
 
-This is the one Always made from a high request. A single-call Always is never offered on a high request, but a session
-rule ignores the risk rating by design: it bounds the window instead (hosts, methods or path, time and calls). Revoke it
+A session is high by code, so this Always is always made from a high request. A session rule ignores the risk rating by
+design: it bounds the window instead (hosts, methods or path, time and calls). (A single-call Always can be chosen on a
+high request too; it records the level, see "The two kinds and their ceilings".) Revoke it
 on the credential's Policies page like any stored rule.
 
 **What this does not cover.** The rule does not pin the credential's WebSocket sign-in or blocked message types: those
@@ -2668,15 +2672,32 @@ values are `approve_grant_<minutes>` and `approve_always`.
 | | Always | Timed |
 | --- | --- | --- |
 | Expires | never (until revoked) | at an absolute deadline (using it does not extend it) |
-| Risk ceiling | `risk.auto_approve_max` | none by default (`timed_grants.max_risk`, default `high`) |
+| Risk ceiling | `risk.auto_approve_max`, or the approval's own higher `max_risk` | none by default (`timed_grants.max_risk`, default `high`) |
 | Stored in | the credential's vault metadata (`standing`) | `grants.json` beside the audit log |
 
-- **Always** is checked against `risk.auto_approve_max`. A request rated above
-  it prompts as usual and is audited `grant_skipped` (`kind: always`,
-  `reason: risk`, `risk_level`, `max_risk`). A missing model verdict counts as
-  high for this check only. With `auto_approve_max` `none` an Always is never used.
-  The Always chip is not offered for a request already rated above the ceiling or
-  rated high.
+- **Always can be chosen at any risk level.** The human approving is the trust
+  boundary, so the chip (and the app's Always) is offered on a request rated
+  medium or high, or above `auto_approve_max`, like any other. Its confirmation
+  says what the approval will cover ("at any risk level", or "when the request is
+  rated medium or lower"), and on a request rated high it adds: "This request is
+  rated high risk: later matching requests will be approved without asking even
+  when they are rated high too." The apps' confirmation carries the same line.
+- **Always is checked against a ceiling**: `risk.auto_approve_max`, or the
+  approval's own `max_risk` when that is higher. An Always made on a request rated
+  above `auto_approve_max` records that level as `max_risk` (a request with no
+  verdict counts as high), so later requests rated up to it are released; one made
+  at or below `auto_approve_max` records nothing and follows `auto_approve_max`
+  as before (so approvals made before this field existed keep their meaning, and
+  their vault shape). A request rated above the ceiling prompts as usual and is
+  audited `grant_skipped` (`kind: always`, `reason: risk`, `risk_level`,
+  `max_risk`: the ceiling used). A missing model verdict counts as high for this
+  check only. Choosing Always on a request a narrower or lower Always already
+  exists for replaces it, keeping the broader scope and the higher ceiling of the
+  two. With `auto_approve_max` `none` (globally, or a client's own) an Always is
+  never used and not offered ("auto-approve is off").
+- **The automatic ceiling is unchanged.** `risk.auto_approve_max` still caps what
+  the broker releases with no human rule at all (`approval: allow` secrets and
+  credential creation); only a human's explicit Always can go above it.
 - **Timed grants have no risk ceiling by default.** The human chose one
   explicitly for a short time, so it releases at any risk level, including HIGH
   (every `ssh_sign` is rated high) and with no model verdict. This is
@@ -2701,7 +2722,7 @@ configuration rules (next section):
    "What `approval: allow` covers"): `auto_modes` / `risk.auto_modes`, with the
    `auto_approve_max` ceiling and the script safeguard, exactly as before.
 2. An Always standing approval (mode, exact set and scope; effective `auto_modes`;
-   `auto_approve_max` ceiling; script safeguard for env). One that does not apply is audited
+   `auto_approve_max` ceiling or its own higher `max_risk`; script safeguard for env). One that does not apply is audited
    `grant_skipped` and evaluation continues.
 3. A timed grant (mode, exact set and scope; script safeguard; `timed_grants.max_risk`,
    default no ceiling).
@@ -2752,7 +2773,10 @@ approval never both act. A request released by a standing approval ends
 
   `secrets` (if present) must be exactly the credential's own name; `mode` is
   `http` or `env`; `scope` is `read` or `any` (`any` for env); `expires_at` must be
-  null. Writing also records `standing_changed` ({by, at}). A failed write leaves
+  null. `max_risk` (`low`, `medium` or `high`) is optional and written only for an Always chosen on a request
+  rated above `auto_approve_max`; a broker from before this field refuses it (unknown key), so after a downgrade
+  such a credential is invalid until that entry is revoked or the field removed. Writing also records
+  `standing_changed` ({by, at}). A failed write leaves
   the live state unchanged, the request is still approved, and
   `standing_change_failed` is audited.
 - **Timed** grants live in `grants.json` next to the audit log (atomic write,
@@ -2767,7 +2791,7 @@ approval never both act. A request released by a standing approval ends
   most 1440) and `max_risk` (`none|low|medium|high`, default `high` = no ceiling). `enabled: false` hides the timed chips,
   rejects timed choices and ignores persisted timed grants; Always is unaffected.
   Settings shows "Standing approvals: timed grants (no ceiling) 5/15/30 min; Always
-  up to low risk" ("(up to medium risk)" when `max_risk` is lowered).
+  up to low risk, or the level of the request it was chosen on" ("(up to medium risk)" when `max_risk` is lowered).
 
 ### Legacy `approval: allow`
 
@@ -2792,7 +2816,7 @@ All but the last few carry the request `id`; all are hidden from the agent audit
 | Event | Fields |
 | --- | --- |
 | `decided` / `approved` | `grant_minutes` for a timed choice, `always_requested` for Always (`via: user`, `channel`) |
-| `grant_created` | `kind` (`always`/`timed`), `grant_id`, `scope`, `grant_mode` (Always) or `mode`, `grant_minutes` (timed), `expires_at` (null for Always), `created_by`, `channel`, `approver_peer`, `approver_ip` |
+| `grant_created` | `kind` (`always`/`timed`), `grant_id`, `scope`, `grant_mode` (Always) or `mode`, `max_risk` (an Always chosen above `auto_approve_max`), `grant_minutes` (timed), `expires_at` (null for Always), `created_by`, `channel`, `approver_peer`, `approver_ip` |
 | `grant_refused` | `kind`, `reason` (ineligible mode, `cap`, `backend`) |
 | `policy_change_refused` | `reason` when an Always was requested but is not eligible |
 | `grant_used` | `kind`, `grant_id`, `scope`, `grant_minutes`, `grant_left_s` (timed) |

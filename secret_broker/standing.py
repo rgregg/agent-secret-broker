@@ -8,7 +8,13 @@ always `any`). Two kinds exist:
 
   Always   expires_at is null. Stored in the credential's vault metadata (field
            `standing`, validated here), so it survives restarts and vault rebuilds.
-           Checked against `risk.auto_approve_max`.
+           Checked against a risk ceiling: `risk.auto_approve_max`, or the
+           approval's own `max_risk` when that is higher. A human may choose Always
+           on a request of any risk level, high included: the approval then records
+           that level as `max_risk` (only when it is above `auto_approve_max`, so an
+           approval that needs no more than the ceiling keeps its old shape), and
+           later requests rated up to it are released. With `auto_approve_max`
+           `none` no Always is used or offered.
   timed    expires_at is a deadline. Kept in grants.json by grants.GrantStore.
            No risk ceiling: the human chose it explicitly for a short time.
 
@@ -28,9 +34,10 @@ import time
 
 from . import clients as clients_mod
 from . import grants as grants_mod
+from . import risk as risk_mod
 
 MAX_STANDING = 50                       # Always approvals per credential
-KEYS = ("id", "secrets", "mode", "scope", "expires_at", "created_by", "created_at", "client", "scripts")
+KEYS = ("id", "secrets", "mode", "scope", "expires_at", "created_by", "created_at", "client", "scripts", "max_risk")
 ALWAYS_MODES = ("http", "env")          # SSH keeps its own per-host rules (sshrules.py)
 _ID = re.compile(r"[A-Za-z0-9_-]{4,16}")
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
@@ -89,14 +96,40 @@ def parse(raw, name, field="standing"):
             scripts = parse_scripts(r["scripts"], f"{at}.scripts")
             if r["mode"] != "env":
                 raise ValueError(f"{at}.scripts is only for env approvals")
+        max_risk = r.get("max_risk")
+        if max_risk is not None and max_risk not in risk_mod.LEVELS:
+            raise ValueError(f"{at}.max_risk must be one of {', '.join(risk_mod.LEVELS)}")
         entry = {"id": sid, "secrets": [name], "mode": r["mode"], "scope": r["scope"],
                  "expires_at": None, "created_by": _CTRL.sub(" ", by).strip(), "created_at": when}
         if client != clients_mod.ANY:       # a global rule has exactly the shape it always had
             entry["client"] = client
         if scripts is not None:
             entry["scripts"] = scripts
+        if max_risk is not None:
+            entry["max_risk"] = max_risk
         out.append(entry)
     return out
+
+
+def ceiling(entry, auto_max):
+    """The risk ceiling an Always approval is used under: `none` when auto-approve is off
+    (`auto_max` none), else the higher of `auto_max` and the approval's own `max_risk`."""
+    if auto_max not in risk_mod.LEVELS:
+        return "none"
+    own = (entry or {}).get("max_risk")
+    if own in risk_mod.LEVELS and risk_mod.rank(own) > risk_mod.rank(auto_max):
+        return own
+    return auto_max
+
+
+def new_max_risk(level, auto_max):
+    """The `max_risk` an Always made from a request rated `level` records: that level when it
+    is above `auto_max` (a missing level counts as high), else None (the approval follows
+    `auto_max`, as every Always did before this field existed)."""
+    if auto_max not in risk_mod.LEVELS:
+        return None
+    level = level if level in risk_mod.LEVELS else "high"
+    return level if risk_mod.rank(level) > risk_mod.rank(auto_max) else None
 
 
 def serialize(entries):
@@ -108,6 +141,8 @@ def serialize(entries):
         d = {k: v for k, v in e.items() if k != "client"}
         if e.get("scripts") is None:
             d.pop("scripts", None)
+        if e.get("max_risk") is None:
+            d.pop("max_risk", None)
         if e.get("client", clients_mod.ANY) != clients_mod.ANY:
             d["client"] = e["client"]
         out.append(d)
@@ -151,7 +186,11 @@ def exec_where(target):
 
 
 def covers_label(mode, scope, scripts=None, target=None, max_risk=None):
-    """Short phrase for what a standing approval covers."""
+    """Short phrase for what a standing approval covers. For an Always, `max_risk` is its own
+    recorded ceiling (shown when set)."""
+    if mode != "exec" and max_risk in risk_mod.LEVELS:
+        base = covers_label(mode, scope, scripts)
+        return base + (", any risk level" if max_risk == "high" else f", rated up to {max_risk}")
     if mode == "exec":
         return f"remote commands on {exec_where(target)} rated {max_risk} or lower" if target else "remote commands"
     if mode == "env":
@@ -174,28 +213,41 @@ def decided_by(kind, minutes, mode, scope):
     return f"standing approval ({how}, {what})"
 
 
-def _confirm_parts(mode, scope, auto_max):
-    """The text of the Always chip's question as (before the name, after the name)."""
+def _rated(ceil):
+    return "at any risk level" if ceil == "high" else f"when the request is rated {ceil} or lower"
+
+
+def high_warning(level):
+    """The extra line an Always confirmation carries for a request rated high (or with no rating)."""
+    if level in ("low", "medium"):
+        return ""
+    return (" This request is rated high risk: later matching requests will be approved without asking "
+            "even when they are rated high too.")
+
+
+def _confirm_parts(mode, scope, ceil, level="low"):
+    """The text of the Always chip's question as (before the name, after the name). `ceil` is the
+    ceiling the new approval will be used under; `level` the request's own rating."""
+    warn = high_warning(level)
     if mode == "env":
         return ("Always approve run-with-secret requests for ",
-                "? The secret value will be released to the requesting machine without asking again when "
-                f"the request is rated {auto_max} or lower.")
+                "? The secret value will be released to the requesting machine without asking again "
+                f"{_rated(ceil)}." + warn)
     what = "reads-only" if scope == "read" else "any-method"
     return (f"Always approve {what} requests for ",
-            f"? The secret will be used for matching requests without asking again when the request is "
-            f"rated {auto_max} or lower.")
+            f"? The secret will be used for matching requests without asking again {_rated(ceil)}." + warn)
 
 
-def confirm_text(name, mode, scope, auto_max):
+def confirm_text(name, mode, scope, ceil, level="low"):
     """The question behind the Always chip."""
-    before, after = _confirm_parts(mode, scope, auto_max)
+    before, after = _confirm_parts(mode, scope, ceil, level)
     return before + name + after
 
 
-def confirm_html(name_html, mode, scope, auto_max):
+def confirm_html(name_html, mode, scope, ceil, level="low"):
     """The same question as HTML: `name_html` (already escaped, or a link) goes in verbatim, the rest is escaped."""
     import html
-    before, after = _confirm_parts(mode, scope, auto_max)
+    before, after = _confirm_parts(mode, scope, ceil, level)
     return html.escape(before) + name_html + html.escape(after)
 
 

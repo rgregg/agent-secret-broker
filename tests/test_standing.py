@@ -189,16 +189,116 @@ class AlwaysScope(Base):
         self.assertEqual(self.approve(self.http(("other",), path="/1"), "approve_grant_15"), 303)
         self.assertEqual(len(self.broker.active_grants()), 1)
 
-    def test_not_offered_when_rated_high_or_above_ceiling(self):
+    def test_offered_on_a_high_request_with_a_warning(self):
+        """A human may choose Always at any risk level: the chip is offered on a high request (and one above
+        auto_approve_max), and its confirmation says so."""
         self.broker.summarizer = _Stub("x", "high")
         rid = self.http(method="DELETE")
-        self.assertNotIn("value=approve_always", self.card(rid))
-        self.broker.decide_via("dashboard", rid, "approve", "alice", always=True)
-        self.assertEqual(self.standing(), [])
+        self.assertEqual(self.broker._by_id[rid].risk["level"], "high")          # the premise
+        page = _fast.unlink_names(self.card(rid))
+        self.assertIn("value=approve_always", page)
+        self.assertNotIn("Always not offered", page)
+        self.assertIn("Always approve any-method requests for svc? The secret will be used for matching requests "
+                      "without asking again at any risk level. This request is rated high risk: later matching "
+                      "requests will be approved without asking even when they are rated high too.", page)
         self.broker.summarizer = _Stub("x", "medium")            # above auto_approve_max low
         self.broker._denied_at.clear()
         rid = self.http(path="/m")
-        self.assertNotIn("value=approve_always", self.card(rid))
+        page = _fast.unlink_names(self.card(rid))
+        self.assertIn("value=approve_always", page)
+        self.assertIn("without asking again when the request is rated medium or lower.", page)
+        self.assertNotIn("rated high risk", page)
+
+    def test_not_offered_when_auto_approve_is_off(self):
+        self.broker._auto_max = "none"
+        rid = self.http(path="/off")
+        page = self.card(rid)
+        self.assertIn("Always not offered: auto-approve is off (risk.auto_approve_max none)", page)
+        self.assertNotIn("value=approve_always", page)
+
+
+class AlwaysAtHighRisk(Base):
+    """A human may create an Always from a high-risk request; it records that level and later high requests
+    are released by it, while approval: allow stays capped by auto_approve_max."""
+
+    def test_always_on_a_high_request_releases_later_high_requests(self):
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.http(method="DELETE", path="/h1")
+        self.assertEqual(self.approve(rid, "approve_always"), 303)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker._by_id[rid].always, "applied")
+        self.assertEqual([(e["mode"], e["scope"], e.get("max_risk")) for e in self.standing()],
+                         [("http", "any", "high")])
+        self.assertEqual(self.disk_standing()[0]["max_risk"], "high")             # persisted in the vault
+        created = self.events("grant_created")[-1]
+        self.assertEqual((created["kind"], created["max_risk"]), ("always", "high"))
+        n = self.pushes()
+        self.assertEqual(self.result(self.http(method="DELETE", path="/h2"))["status"], "approved")
+        self.assertEqual(self.pushes(), n)
+        used = self.events("grant_used")[-1]
+        self.assertEqual(used["kind"], "always")
+        self.broker.summarizer = None                       # no verdict counts as high: still covered
+        self.assertEqual(self.result(self.http(method="POST", path="/h3"))["status"], "approved")
+        self.assertEqual(self.pushes(), n)
+        self.assertIn("any risk level", self.broker.standing_rows()[0]["covers"])
+
+    def test_survives_a_reload_and_auto_approve_max_none_still_turns_it_off(self):
+        self.broker.summarizer = _Stub("x", "high")
+        self.approve(self.http(method="DELETE", path="/r1"), "approve_always")
+        b = Broker(dict(self.broker.cfg), self.broker.backend, FakeNotifier(), self.audit)
+        self.assertEqual(b.cfg["secrets"]["svc"]["standing"][0]["max_risk"], "high")
+        self.broker._auto_max = "none"
+        n = self.pushes()
+        self.http(method="DELETE", path="/r2")
+        self.assertEqual(self.pushes(), n + 1)
+        self.assertEqual(self.events("grant_skipped")[-1]["reason"], "risk")
+
+    def test_always_on_a_low_request_keeps_the_old_shape_and_ceiling(self):
+        self.always_it("POST", path="/l1")                  # rated low = auto_approve_max: no max_risk
+        self.assertEqual([e.get("max_risk") for e in self.standing()], [None])
+        self.assertNotIn("max_risk", self.disk_standing()[0])
+        self.broker.summarizer = _Stub("x", "high")
+        n = self.pushes()
+        self.http(method="POST", path="/l2")
+        self.assertEqual(self.pushes(), n + 1)               # a high request still asks
+        sk = self.events("grant_skipped")[-1]
+        self.assertEqual((sk["kind"], sk["reason"], sk["max_risk"]), ("always", "risk", "low"))
+
+    def test_a_later_high_always_raises_the_existing_one(self):
+        self.always_it("POST", path="/u1")
+        self.assertEqual([e.get("max_risk") for e in self.standing()], [None])
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.http(method="GET", path="/u2")            # a reads-only request: the scope stays any
+        self.assertEqual(self.approve(rid, "approve_always"), 303)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker._by_id[rid].always, "applied")
+        self.assertEqual([(e["scope"], e.get("max_risk")) for e in self.standing()], [("any", "high")])
+        rid = self.http(method="DELETE", path="/u3")         # now covered
+        self.assertEqual(self.result(rid)["status"], "approved")
+        self.broker.summarizer = _Stub("x", "medium")
+        rid = self.http(method="POST", path="/u4")
+        self.assertEqual(self.result(rid)["status"], "approved")
+
+    def test_a_high_always_already_covering_is_exists(self):
+        self.broker.summarizer = _Stub("x", "high")
+        self.approve(self.http(method="POST", path="/e1"), "approve_always")
+        (e,) = self.standing()
+        cl = e.get("client", "*")
+        # the same rule asked again at a lower or equal ceiling, or a narrower scope, adds nothing
+        for scope, mx in (("any", None), ("read", "medium"), ("any", "high")):
+            status, got = self.broker._add_always("svc", "http", scope, "alice", cl, max_risk=mx)
+            self.assertEqual((status, got["id"]), ("exists", e["id"]), (scope, mx))
+        self.assertEqual(len(self.standing()), 1)
+
+    def test_approval_allow_is_still_capped_by_auto_approve_max(self):
+        """The automatic ceiling (no human rule) is unchanged: a credential set to always allow still asks for a
+        request rated above auto_approve_max."""
+        self.broker.cfg["secrets"]["svc"]["approval"] = "allow"
+        self.broker.summarizer = _Stub("x", "high")
+        n = self.pushes()
+        self.http(method="DELETE", path="/a1")
+        self.assertEqual(self.pushes(), n + 1)
+        self.assertIn("above auto_approve_max", self.events("escalated")[-1]["reason"])
 
 
 class ChipText(Base):
@@ -238,7 +338,8 @@ class Persistence(Base):
         self.always_it(mode="env")
         d = self.disk_standing()
         self.assertEqual(sorted((e["mode"], e["scope"]) for e in d), [("env", "any"), ("http", "read")])
-        self.assertEqual(set(d[0]), set(standing_mod.KEYS) - {"scripts"})   # scripts only when bound
+        # scripts only when bound; max_risk only when chosen above auto_approve_max
+        self.assertEqual(set(d[0]), set(standing_mod.KEYS) - {"scripts", "max_risk"})
         self.assertEqual(self.disk()["secrets"]["svc"]["standing_changed"]["by"], "alice")
         self.assertEqual(self.disk()["secrets"]["svc"]["allowed_hosts"], ["127.0.0.1"])
         b = self.reload()
@@ -541,7 +642,8 @@ class TimedCeilingConfig(Base):
 
     def test_describe(self):
         self.assertEqual(grants_mod.describe(grants_mod.parse_config(None), "low"),
-                         "Standing approvals: timed grants (no ceiling) 5/15/30 min; Always up to low risk")
+                         "Standing approvals: timed grants (no ceiling) 5/15/30 min; Always up to low risk, "
+                         "or the level of the request it was chosen on")
         self.assertIn("(up to medium risk)",
                       grants_mod.describe(grants_mod.parse_config({"max_risk": "medium"}), "low"))
         self.assertIn("timed grants off", grants_mod.describe(grants_mod.parse_config({"enabled": False}), "high"))

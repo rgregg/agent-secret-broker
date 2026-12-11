@@ -267,10 +267,13 @@ class AlwaysChip(EnvAutoBase):
         _, r = self.page()
         self.assertEqual(self.broker.always_allow_eligibility(r), (True, ""))
         r.risk = {"level": "high", "model": "high", "reasons": []}
+        self.assertEqual(self.broker.always_allow_eligibility(r), (True, ""))   # a human may choose it at any risk
+        self.broker._auto_max = "none"
         ok, why = self.broker.always_allow_eligibility(r)
         self.assertFalse(ok)
-        self.assertIn("rated high", why)
+        self.assertEqual(why, "auto-approve is off (risk.auto_approve_max none)")
         self.assertNotIn("requesting host", why)
+        self.broker._auto_max = "low"
         r.risk = {"level": "low", "model": "low", "reasons": []}
         self.broker.cfg["secrets"]["svc"]["approval"] = "allow"
         self.assertEqual(self.broker.always_allow_eligibility(r), (False, "already always-allowed"))
@@ -278,13 +281,14 @@ class AlwaysChip(EnvAutoBase):
         r2 = type("R", (), {"mode": "store", "names": ["svc"], "spec": {}, "risk": None})()
         self.assertFalse(self.broker.always_allow_eligibility(r2)[0])
 
-    def test_above_ceiling_not_offered(self):
+    def test_above_ceiling_offered_with_its_level(self):
         self.broker.summarizer = _Stub("x", "medium")
         self.broker._auto_max = "low"
         self.env()
         page, r = self.page()
-        self.assertNotIn("value=approve_always", page)
-        self.assertFalse(self.broker.always_allow_eligibility(r)[0])
+        self.assertIn("value=approve_always", page)
+        self.assertIn("without asking again when the request is rated medium or lower.", page)
+        self.assertEqual(self.broker.always_allow_eligibility(r), (True, ""))
 
 
 class PoliciesList(EnvAutoBase):

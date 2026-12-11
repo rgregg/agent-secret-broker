@@ -935,16 +935,18 @@ class AutoApproveMax(Harness):
     def test_always_allow_is_not_offered_when_the_setting_would_block_it(self):
         self.broker.cfg["secrets"]["svc"]["approval"] = "prompt"
         self.broker.summarizer = _Stub("x", "medium")
-        for setting, offered in (("none", False), ("low", False), ("medium", True), ("high", True)):
+        # only `none` (auto-approve off) hides it; a human may choose Always above the setting, high included
+        for setting, offered in (("none", False), ("low", True), ("medium", True), ("high", True)):
             self.broker._auto_max = setting
             self.broker._by_id.clear()
             self.http()
             r = list(self.broker._by_id.values())[-1]
             self.assertEqual(self.broker.always_allow_eligibility(r)[0], offered, setting)
+        self.broker._auto_max = "low"
         self.broker.summarizer = _Stub("x", "high")
         self.broker._by_id.clear()
         self.http()
-        self.assertFalse(self.broker.always_allow_eligibility(list(self.broker._by_id.values())[-1])[0])
+        self.assertEqual(self.broker.always_allow_eligibility(list(self.broker._by_id.values())[-1]), (True, ""))
 
 
 class AutoApproveConfig(unittest.TestCase):
@@ -1562,14 +1564,17 @@ class AlwaysAllow(Harness):
         self.assertEqual(self.disk()["secrets"]["svc"].get("standing"), None)
         self.assertEqual(self.events("policy_change_refused")[0]["reason"], "no_script_to_bind")
 
-    def test_high_risk_request_cannot_establish_standing_allow(self):
+    def test_high_risk_request_can_establish_a_narrow_always(self):
         self.broker.summarizer = _Stub("Deletes things", "high")
         self.http_req("DELETE")
-        self.assertNotIn("value=approve_always", self.page())
+        self.assertIn("value=approve_always", self.page())
         self.post(f"/a/{self.nonce()}", decision="approve_always")
         self.finish()
+        # an Always for this secret and mode at up to high risk; never the credential-wide approval: allow
         self.assertEqual(self.disk()["secrets"]["svc"].get("approval", "prompt"), "prompt")
-        self.assertIn("rated high", self.events("policy_change_refused")[0]["reason"])
+        self.assertEqual([(e["mode"], e["scope"], e.get("max_risk")) for e in self.disk()["secrets"]["svc"]["standing"]],
+                         [("http", "any", "high")])
+        self.assertEqual(self.events("policy_change_refused"), [])
 
     def test_write_failure_leaves_policy_unchanged_but_approves(self):
         self.http_req()
