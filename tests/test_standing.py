@@ -1,5 +1,6 @@
 """Standing approvals: 'Always' and time-boxed grants as one feature."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import hashlib
 import json
 import os
 import sys
@@ -264,20 +265,53 @@ class AlwaysAtHighRisk(Base):
         sk = self.events("grant_skipped")[-1]
         self.assertEqual((sk["kind"], sk["reason"], sk["max_risk"]), ("always", "risk", "low"))
 
-    def test_a_later_high_always_raises_the_existing_one(self):
-        self.always_it("POST", path="/u1")
+    def test_a_later_high_always_is_kept_beside_a_broader_one_never_merged(self):
+        self.always_it("POST", path="/u1")                   # any method, follows auto_approve_max (low)
         self.assertEqual([e.get("max_risk") for e in self.standing()], [None])
         self.broker.summarizer = _Stub("x", "high")
-        rid = self.http(method="GET", path="/u2")            # a reads-only request: the scope stays any
+        rid = self.http(method="GET", path="/u2")            # reads only, at high
         self.assertEqual(self.approve(rid, "approve_always"), 303)
         self.broker._by_id[rid].done.wait(10)
         self.assertEqual(self.broker._by_id[rid].always, "applied")
-        self.assertEqual([(e["scope"], e.get("max_risk")) for e in self.standing()], [("any", "high")])
-        rid = self.http(method="DELETE", path="/u3")         # now covered
-        self.assertEqual(self.result(rid)["status"], "approved")
-        self.broker.summarizer = _Stub("x", "medium")
-        rid = self.http(method="POST", path="/u4")
-        self.assertEqual(self.result(rid)["status"], "approved")
+        self.assertEqual(sorted((e["scope"], e.get("max_risk") or "") for e in self.standing()),
+                         [("any", ""), ("read", "high")])
+        self.assertEqual(self.result(self.http(method="GET", path="/u3"))["status"], "approved")  # the read one
+        n = self.pushes()
+        self.http(method="DELETE", path="/u4")               # neither covers a high DELETE: no merged rule
+        self.assertEqual(self.pushes(), n + 1)
+        self.assertEqual(self.events("grant_skipped")[-1]["reason"], "risk")
+
+    def test_a_bound_high_always_never_lifts_an_unbound_one(self):
+        script = {"path": "run.sh", "size": 8, "text": "echo hi\n", "truncated": False,
+                  "sha256": hashlib.sha256(b"echo hi\n").hexdigest()}
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.env(scripts=[script])                      # bound to this script, at high
+        self.assertEqual(self.approve(rid, "approve_always_script"), 303)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker._by_id[rid].always, "applied")
+        self.broker.summarizer = _Stub("x", "low")
+        self.always_it(mode="env")                            # then an unbound one at low (follows auto_approve_max)
+        self.assertEqual(sorted((bool(e.get("scripts")), e.get("max_risk") or "") for e in self.standing()),
+                         [(False, ""), (True, "high")])
+        self.broker.summarizer = _Stub("x", "high")
+        n = self.pushes()
+        self.env()                                            # another command at high: not lifted to high
+        self.assertEqual(self.pushes(), n + 1)
+
+    def test_any_client_high_always_does_not_lift_a_client_with_its_own_ceiling(self):
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.http(method="DELETE", path="/c1")
+        cid = self.broker._by_id[rid].client["id"]
+        self.broker.decide_via("dashboard", rid, "approve", "alice", always=True, rule_scope="any")
+        (e,) = self.standing()
+        self.assertEqual((e.get("client", "*"), e["max_risk"]), ("*", "high"))
+        self.assertEqual(self.result(self.http(method="DELETE", path="/c2"))["status"], "approved")
+        self.broker.clients_cfg["overrides"][cid] = {"auto_approve_max": "medium"}    # operator caps this client
+        n = self.pushes()
+        self.http(method="DELETE", path="/c3")
+        self.assertEqual(self.pushes(), n + 1)
+        sk = self.events("grant_skipped")[-1]
+        self.assertEqual((sk["reason"], sk["max_risk"]), ("risk", "medium"))
 
     def test_a_high_always_already_covering_is_exists(self):
         self.broker.summarizer = _Stub("x", "high")

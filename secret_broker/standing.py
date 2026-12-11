@@ -111,12 +111,14 @@ def parse(raw, name, field="standing"):
     return out
 
 
-def ceiling(entry, auto_max):
+def ceiling(entry, auto_max, own_ok=True):
     """The risk ceiling an Always approval is used under: `none` when auto-approve is off
-    (`auto_max` none), else the higher of `auto_max` and the approval's own `max_risk`."""
+    (`auto_max` none), else the higher of `auto_max` and the approval's own `max_risk`. With
+    `own_ok` False (an any-client approval used by a client with its own auto_approve_max) the
+    approval's `max_risk` is ignored: that client's operator-set ceiling governs."""
     if auto_max not in risk_mod.LEVELS:
         return "none"
-    own = (entry or {}).get("max_risk")
+    own = (entry or {}).get("max_risk") if own_ok else None
     if own in risk_mod.LEVELS and risk_mod.rank(own) > risk_mod.rank(auto_max):
         return own
     return auto_max

@@ -2691,9 +2691,13 @@ values are `approve_grant_<minutes>` and `approve_always`.
   their vault shape). A request rated above the ceiling prompts as usual and is
   audited `grant_skipped` (`kind: always`, `reason: risk`, `risk_level`,
   `max_risk`: the ceiling used). A missing model verdict counts as high for this
-  check only. Choosing Always on a request a narrower or lower Always already
-  exists for replaces it, keeping the broader scope and the higher ceiling of the
-  two. With `auto_approve_max` `none` (globally, or a client's own) an Always is
+  check only. A new Always replaces only the same client's Always approvals it
+  fully covers (scope, ceiling and script binding); any other is kept beside it and
+  never merged, so no approval becomes broader than what a human confirmed (a
+  reads-only Always at high and an any-method one at low can coexist; a request uses
+  whichever covers it). An any-client Always's own `max_risk` does not lift a client
+  that has its own `auto_approve_max` override: that client stays capped by it
+  (choose "only this client" on that client's card to go above). With `auto_approve_max` `none` (globally, or a client's own) an Always is
   never used and not offered ("auto-approve is off").
 - **The automatic ceiling is unchanged.** `risk.auto_approve_max` still caps what
   the broker releases with no human rule at all (`approval: allow` secrets and

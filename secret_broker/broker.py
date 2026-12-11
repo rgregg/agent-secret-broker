@@ -5101,8 +5101,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         mode, client): a broader method scope replaces a narrower one; a narrower one is
         already covered. A rule for any client also covers a client-scoped request. `max_risk` is the
         approval's own risk ceiling (None: risk.auto_approve_max); an existing approval with a lower one
-        does not cover the new one, which then replaces it keeping the broader scope and the higher
-        ceiling of the two."""
+        does not cover the new one. The new one replaces only the same client's approvals it fully covers
+        (scope, ceiling and script binding); any other is kept beside it, never merged into it, so no
+        approval ends up broader than what a human confirmed."""
         def _rank(r):
             return risk_mod.rank(r) if r in risk_mod.LEVELS else -1
         with self._cfg_lock:
@@ -5121,15 +5122,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     return "exists", e
             # a new rule replaces the same client's rules it covers: all of them when it is
             # unbound, only the one bound to the same scripts when it is bound
-            gone = [e for e in entries if e["mode"] == mode
-                    and e.get("client", clients_mod.ANY) == client
-                    and (scripts is None or e.get("scripts") == scripts)]
-            kept = [e for e in entries if not any(e is g for g in gone)]
-            for g in gone:      # never narrower than what it replaces
-                if g["scope"] == "any":
-                    scope = "any"
-                if _rank(g.get("max_risk")) > _rank(max_risk):
-                    max_risk = g["max_risk"]
+            kept = [e for e in entries if not (e["mode"] == mode
+                                               and e.get("client", clients_mod.ANY) == client
+                                               and (scope == "any" or e["scope"] == scope)
+                                               and _rank(max_risk) >= _rank(e.get("max_risk"))
+                                               and (scripts is None or e.get("scripts") == scripts))]
             if len(kept) >= standing_mod.MAX_STANDING:
                 return "cap", None
             if not self._backend_can("set_meta"):
@@ -5250,8 +5247,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             g = self._standing_find(req, kind)
             if g is None:
                 continue
-            ceiling = (standing_mod.ceiling(g, self.auto_max_for(cid)) if kind == "always"
-                       else self.grants_cfg["max_risk"])
+            ceiling = self._always_ceiling(g, cid) if kind == "always" else self.grants_cfg["max_risk"]
             if g.get("mode") == "exec" and ceiling != "none" and risk_mod.rank(g["max_risk"]) < risk_mod.rank(ceiling):
                 ceiling = g["max_risk"]     # an exec grant never covers a command rated above the one approved
             skip = None
@@ -5301,7 +5297,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        if e["mode"] == req.mode
                        and e.get("client", clients_mod.ANY) in (req.client["id"], clients_mod.ANY)),
                       key=lambda e: e.get("client", clients_mod.ANY) == clients_mod.ANY)
-        return next((e for e in mine if grants_mod.covers(e, req.mode, req.spec)), mine[0] if mine else None)
+        # prefer one that covers it by scope and by risk ceiling, then by scope alone (two approvals for the
+        # same client may differ in scope and ceiling: a reads-only one at high beside an any-method one at low)
+        level = req.risk["level"] if req.risk else "high"
+        fits = [e for e in mine if grants_mod.covers(e, req.mode, req.spec)]
+        return next((e for e in fits if risk_mod.auto_ok(level, self._always_ceiling(e, req.client["id"]))),
+                    fits[0] if fits else mine[0] if mine else None)
+
+    def _always_ceiling(self, entry, cid):
+        """The risk ceiling an Always is used under for client `cid` (standing.ceiling). An any-client
+        approval's own max_risk does not lift a client that has its own auto_approve_max override: that
+        operator-set per-client ceiling still governs it."""
+        own_ok = (entry.get("client", clients_mod.ANY) != clients_mod.ANY
+                  or "auto_approve_max" not in self.client_override(cid))
+        return standing_mod.ceiling(entry, self.auto_max_for(cid), own_ok)
 
     def revoke_grant(self, grant_id, user, peer=None, client_ip=None):
         """End a standing approval early (timed, or Always: removed from the vault
