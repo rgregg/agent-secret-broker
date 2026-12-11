@@ -61,7 +61,8 @@ pub enum Msg {
         manual: bool,
         result: Result<String, Error>,
     },
-    Tray(TrayAction),
+    /// A tray click, with the host's XDG activation token (if any) for raising the window.
+    Tray(TrayAction, Option<String>),
     TrayHost(HostEvent),
 }
 
@@ -744,12 +745,12 @@ impl App {
                 self.refresh();
             }
             Msg::UpdateChecked { manual, result } => self.update_checked(manual, result),
-            Msg::Tray(action) => match action {
-                TrayAction::Open => self.present(),
+            Msg::Tray(action, token) => match action {
+                TrayAction::Open => self.present_activated(token.as_deref()),
                 TrayAction::ToggleAutostart => self.set_autostart(!desktop::autostart_enabled()),
                 TrayAction::CheckForUpdates => {
                     if self.update.borrow().available.is_some() {
-                        self.present();
+                        self.present_activated(token.as_deref());
                     } else {
                         self.check_updates(true);
                     }
@@ -1019,6 +1020,15 @@ impl App {
         if let Some(w) = self.window() {
             w.present();
         }
+    }
+
+    /// Presents the window for a tray click. Wayland raises and focuses a window only with the XDG activation
+    /// token the click came with; GTK uses it as the startup id for the next present.
+    fn present_activated(&self, token: Option<&str>) {
+        if let (Some(t), Some(w)) = (token, self.window()) {
+            w.set_startup_id(t);
+        }
+        self.present();
     }
 
     pub fn quit(&self) {

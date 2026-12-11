@@ -81,6 +81,16 @@ extension:
 - notifications still carry the buttons;
 - clicking a notification or the app-grid launcher opens the window.
 
+Clicking the icon:
+- **GNOME (Ubuntu):** a click opens the menu, whose first item is **Open ASB Approver**. A double click opens the
+  window directly. The AppIndicators extension always shows the menu on a single left click when the icon has one
+  (it ignores the icon's "not a menu" flag), so a single click can't open the window there. The Mac app's
+  one-click popover has no equivalent on GNOME.
+- **KDE Plasma:** a left click opens the window and a right click opens the menu.
+
+The window comes to the front and takes focus on Wayland too: the tray host hands the app an activation token
+with each click, and the app passes it to GTK.
+
 ### Notifications
 
 Banners come from the app itself (GNotification), so GNOME lists **ASB Approver** under Settings > Notifications.
@@ -203,3 +213,6 @@ Also worth a look:
 - Stopping the broker shows "Can't reach the broker. Retrying…", and the list recovers when it returns.
 - Revoking the app's session at the provider shows "Sign in again".
 - Turning the AppIndicators extension off shows the no-tray note in the window.
+- Tray clicks, with the window closed and again with it open behind another window: a single click opens the menu,
+  and **Open ASB Approver** brings the window to the front, focused. A double click does the same without the menu.
+  No "ASB Approver is ready" notification appears instead.

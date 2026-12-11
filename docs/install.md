@@ -150,9 +150,10 @@ that key signed. To let unattended-upgrades install it too, add `"origin=asb-app
 Without the repository, download `asb-approver_<version>_<arch>.deb` and its `.sha256`, check it with
 `sha256sum -c`, and `sudo apt install ./asb-approver_<version>_<arch>.deb`; you then upgrade by hand.
 
-The tray icon needs the Ubuntu AppIndicators extension, which stock Ubuntu turns on. The broker and identity
-provider setup is the same as for the Mac app, and so is signing in: type the approval site's address (with
-`approver_api.api_url` set) or the client URL. The app's guide is
+The tray icon needs the Ubuntu AppIndicators extension, which stock Ubuntu turns on. On GNOME a click on the icon
+opens its menu (**Open ASB Approver** is first) and a double click opens the window; GNOME's extension doesn't let
+a single click open it. The broker and identity provider setup is the same as for the Mac app, and so is signing
+in: type the approval site's address (with `approver_api.api_url` set) or the client URL. The app's guide is
 [crates/asb-approver/README.md](../crates/asb-approver/README.md).
 
 ## Which versions go together
