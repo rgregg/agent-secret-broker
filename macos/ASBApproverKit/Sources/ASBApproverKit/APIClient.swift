@@ -74,8 +74,9 @@ public actor APIClient {
         return page
     }
 
-    /// The approver API level this app speaks: 2 shows reviews (`PendingRequest.review`) and sends `reviewed`.
-    public static let apiLevel = 2
+    /// The approver API level this app speaks: 2 shows reviews (`PendingRequest.review`) and sends `reviewed`;
+    /// 3 offers every approval option (`grant:<kind>:<minutes>`, `PendingRequest.grantOptions`).
+    public static let apiLevel = 3
 
     /// `POST /v1/approver/decide`. 200 `.ok`, 410 `.alreadyDecided`, 404 `.notFound`, 400 `.refused`,
     /// 409 `.changed`; anything else throws. `device` is sent only when it is a valid label (1-64 of
@@ -135,9 +136,12 @@ public actor APIClient {
             body["decision"] = "deny"
         case .approve:
             body["decision"] = "approve"
-        case .grant(let minutes):
+        case .grant(let kind, let minutes):
             body["decision"] = "approve"
             body["grant_minutes"] = minutes
+            if let k = kind {
+                body["grant_kind"] = k.rawValue
+            }
         case .always:
             body["decision"] = "approve"
             body["always"] = true

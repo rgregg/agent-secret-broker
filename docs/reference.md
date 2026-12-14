@@ -1642,7 +1642,8 @@ Each request row: `id`, `mode`, `created`, `expires`, `credentials` (names), `cl
 shows: method and URL, host, or argv), `details` (the masked request-details view, or null),
 `notified` (true once a human is really being asked; before that the row is still being assessed),
 `banner_actions` (the action ids the banner offered), `actions` (the decisions the app may offer:
-`deny`, `approve`, `grant:<minutes>` for each offered duration, `always`, `always_script`),
+`deny`, `approve`, `grant:<minutes>` for each offered duration (levels 1-2: approval option 3, "up to this
+rating", offered only where the card offers it) or `grant:<kind>:<minutes>` (level 3), `always`, `always_script`),
 `browser_url` and `always_scope` (for a session offering `always`: what the stored rule lets later sessions open, as
 the approval card says it, for example "WebSocket sessions on wss://ha.example:443/api and any path below it, without
 a query string"; otherwise null). Text fields are cleaned of control and invisible characters and capped (the summary
@@ -1664,6 +1665,11 @@ At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url
   `["deny"]`.
 - `entry_url`: for a credential request that needs its value, the approval page where it is typed.
 
+At level 3 (the approval options, "Standing approvals" below) a row offers each timed-grant kind the card offers as
+`grant:<kind>:<minutes>` (`exact`, `ceiling`, `any`; a session too), and carries `grant_labels` (`{kind: what it
+covers}`, the card's words, for example "web calls with this credential rated low or lower") and `grant_confirm`
+(`{kind: question}`, for `any`: the apps ask it before sending). The apps compose no policy wording of their own.
+
 `banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
 decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
 Deny (the default), so a banner Deny always reaches the broker. The apps put a **Review…** button (or **Open to
@@ -1674,7 +1680,8 @@ A 409 (or a guidance change) wakes the long poll, and the apps fetch the list ag
 review or its `hold` shows right away. A confirmation dialog approves the review it was opened on: the app sends that
 review's `digest`, so a review that changed while the dialog was open is refused with 409.
 
-`decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes`, `always`
+`decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes` with `grant_kind` (level 3;
+without it a grant is option 3), `always`
 (`true` or `"script"`), `rule_scope` (`client` or `any`), `device`, `reviewed` (the row's `review.digest`) and
 `confirmed` (`true` once the app asked the review's `confirm` question). Unknown keys, `grant_minutes`
 together with `always`, and any of them, `reviewed` or `confirmed` with `deny` are refused (400). An approval of a

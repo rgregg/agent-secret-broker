@@ -5021,6 +5021,23 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         hidden = req.mode == "env" and self._script_not_visible(req.mode, req.spec)
         return aopts_mod.view(req.mode, req.spec, req.names, req.client["id"], level, self.grant_target(req), hidden)
 
+    def grant_texts(self, req):
+        """(kinds, {kind: covers label}, {kind: second-tap question}) for the options a card or app offers on `req`;
+        the dashboard card and the approver apps show the same words."""
+        kinds, _why = self.grant_kinds(req)
+        if not kinds:
+            return [], {}, {}
+        v = self.grant_view(req)
+        where = aopts_mod.where_label(v["target"], self.host_names_by_fp()) if v["target"] else None
+        with self._cfg_lock:
+            is_ssh = any((self.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names)
+        labels = {k: aopts_mod.covers_label(k, v["family"], req.names, level=v["level"], where=where,
+                                            is_ssh_key=is_ssh, target=v["target"]) for k in kinds}
+        hidden = not is_ssh         # option 4 covers env scripts the broker cannot read, whatever this request is (S2)
+        confirm = {k: aopts_mod.confirm_text(k, labels[k], "the chosen time", hidden) for k in kinds
+                   if aopts_mod.confirm_text(k, labels[k], "the chosen time", hidden)}
+        return kinds, labels, confirm
+
     def grant_kinds(self, req):
         """([kinds a card for `req` offers], reason when none): the approval options 2-4 this request can create.
         Section 3.4 of docs/proposals/approval-options.md."""
@@ -7840,16 +7857,11 @@ def _grant_options_html(broker, req):
     """The "Keep approving for" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2): a
     pick between this exact request and up to this rating, the duration chips that approve and make that grant, and
     option 4 (anything with this credential, every kind of use) behind a second tap. Empty when no grant is offered."""
-    kinds, _why = broker.grant_kinds(req)
+    kinds, labels, confirm = broker.grant_texts(req)
     mins = broker.grant_durations() if kinds else []
     if not mins:
         return ""
     e = html.escape
-    v = broker.grant_view(req)
-    where = aopts_mod.where_label(v["target"], broker.host_names_by_fp()) if v["target"] else None
-    is_ssh = any((broker.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names)
-    labels = {k: aopts_mod.covers_label(k, v["family"], req.names, level=v["level"], where=where, is_ssh_key=is_ssh,
-                                        target=v["target"]) for k in kinds}
     picks = [k for k in ("exact", "ceiling") if k in kinds]
     out = ["<div class='auto grants'><span class=lbl>Keep approving for...</span>"]
     if picks:
@@ -7863,7 +7875,7 @@ def _grant_options_html(broker, req):
         out.append(f"<fieldset class=gkinds><legend class=muted>Keep approving</legend>{radios}</fieldset>"
                    f"<div class=chips>{chips}</div>")
     if "any" in kinds:
-        ask = aopts_mod.confirm_text("any", labels["any"], "the chosen time", not is_ssh)   # whatever this request is
+        ask = confirm["any"]
         any_chips = "".join(
             f"<button class='btn sm approve' name=decision value='approve_grant_any_{m}' "
             f"aria-label='Approve {e(labels['any'])} for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"

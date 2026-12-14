@@ -55,12 +55,43 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(Decision(actionID: "grant:15"), .grant(minutes: 15))
         XCTAssertEqual(Decision(actionID: "always"), .always)
         XCTAssertEqual(Decision(actionID: "always_script"), .alwaysScript)
-        for bad in ["grant:", "grant:x", "grant:-5", "grant:0", "grant:1.5", "grant: 5", "Approve", "", "ssh_rule"] {
+        XCTAssertEqual(Decision(actionID: "grant:exact:15"), .grant(kind: .exact, minutes: 15))
+        XCTAssertEqual(Decision(actionID: "grant:any:60"), .grant(kind: GrantKind.any, minutes: 60))
+        for bad in ["grant:", "grant:x", "grant:-5", "grant:0", "grant:1.5", "grant: 5", "Approve", "", "ssh_rule",
+                    "grant:all:15", "grant:any:", "grant:any:0", "grant::15", "grant:any:15:x"] {
             XCTAssertNil(Decision(actionID: bad), bad)
         }
-        for d: Decision in [.approve, .deny, .grant(minutes: 240), .always, .alwaysScript] {
+        for d: Decision in [.approve, .deny, .grant(minutes: 240), .grant(kind: .ceiling, minutes: 5), .always,
+                            .alwaysScript] {
             XCTAssertEqual(Decision(actionID: d.actionID), d)
         }
+    }
+
+    func testGrantOptionsGroupByKindWithTheBrokersWords() throws {
+        var row = Fixtures.row("g", notified: true,
+                               actions: ["deny", "approve", "grant:any:15", "grant:exact:15", "grant:exact:60"])
+        row["grant_labels"] = ["exact": "this exact request again", "any": "anything with this credential: web calls"]
+        row["grant_confirm"] = ["any": "Approve anything? Really."]
+        let data = try JSONSerialization.data(withJSONObject: Fixtures.page(3, [row]))
+        let r = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data).requests[0]
+        XCTAssertEqual(r.grantLabels["exact"], "this exact request again")    // dictionary keys stay as sent
+        let o = r.grantOptions
+        XCTAssertEqual(o.map(\.kind), [.exact, GrantKind.any])
+        XCTAssertEqual(o[0].label, "this exact request again")
+        XCTAssertEqual(o[0].minutes, [15, 60])
+        XCTAssertNil(o[0].confirm)
+        XCTAssertEqual(o[1].confirm, "Approve anything? Really.")
+    }
+
+    func testGrantOptionsFromAnOlderBrokerAndAnyAlwaysAsks() {
+        let r = PendingRequest(id: "x", mode: "http", created: 0, expires: 1, credentials: ["svc"],
+                               client: .init(name: nil, id: nil),
+                               actions: [.grant(minutes: 15), .grant(kind: GrantKind.any, minutes: 5)])
+        let o = r.grantOptions
+        XCTAssertNil(o[0].kind)
+        XCTAssertEqual(o[0].label, "requests like this, up to this risk rating")
+        XCTAssertNil(o[0].confirm)
+        XCTAssertTrue(o[1].confirm?.contains("whatever its risk rating") ?? false)
     }
 
     func testDecodesReviewHoldAndEntryURL() throws {

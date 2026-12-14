@@ -156,7 +156,7 @@ fn send(transport: &dyn Transport, req: &Request) -> Result<Response, Error> {
 }
 
 /// The approver API level this app speaks: 2 shows reviews (`PendingRequest::review`) and sends `reviewed`.
-pub const API_LEVEL: u32 = 2;
+pub const API_LEVEL: u32 = 3;
 
 pub fn decide_body(
     id: &str,
@@ -173,9 +173,12 @@ pub fn decide_body(
         Decision::Approve => {
             body.insert("decision".into(), "approve".into());
         }
-        Decision::Grant(m) => {
+        Decision::Grant(kind, m) => {
             body.insert("decision".into(), "approve".into());
             body.insert("grant_minutes".into(), m.into());
+            if let Some(k) = kind {
+                body.insert("grant_kind".into(), k.as_str().into());
+            }
         }
         Decision::Always => {
             body.insert("decision".into(), "approve".into());
@@ -298,7 +301,7 @@ mod tests {
         let req = &t.requests()[0];
         assert_eq!(
             req.url,
-            "https://b.example:8800/v1/approver/pending?since=2&wait=25&api=2"
+            "https://b.example:8800/v1/approver/pending?since=2&wait=25&api=3"
         );
         assert_eq!(req.header_value("authorization"), Some("Bearer old"));
         assert_eq!(req.timeout, Duration::from_secs(40));
@@ -381,10 +384,21 @@ mod tests {
 
     #[test]
     fn decide_bodies() {
-        let v = decide_body("r1", Decision::Grant(60), "my-pc", None);
+        let v = decide_body("r1", Decision::Grant(None, 60), "my-pc", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 60, "device": "my-pc"})
+        );
+        let v = decide_body(
+            "r1",
+            Decision::Grant(Some(crate::models::GrantKind::Any), 15),
+            "my-pc",
+            None,
+        );
+        assert_eq!(
+            v,
+            serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 15, "grant_kind": "any",
+                               "device": "my-pc"})
         );
         let v = decide_body("r1", Decision::Always, "bad device!", None);
         assert_eq!(

@@ -557,3 +557,68 @@ class NoBannerDeny(Views):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApprovalOptions(Base):
+    """API level 3: every approval option, with the card's own words; levels 1-2 keep grant:<m> = option 3."""
+    grants = {"durations": [15, 60]}
+
+    def decide(self, rid, body):
+        return approver_api.decide(self.broker, rid, body, "alice", "127.0.0.1", "jti-1")
+
+    def test_level_3_offers_each_kind_with_its_words(self):
+        req = self.pushed()
+        v = approver_api.request_view(self.broker, req, api=3)
+        grants = [a for a in v["actions"] if a.startswith("grant:")]
+        self.assertEqual(grants, ["grant:exact:15", "grant:exact:60", "grant:ceiling:15", "grant:ceiling:60",
+                                  "grant:any:15", "grant:any:60"])
+        self.assertEqual(v["grant_labels"], {"exact": "this exact request again",
+                                             "ceiling": "web calls with this credential rated low or lower",
+                                             "any": v["grant_labels"]["any"]})
+        self.assertTrue(v["grant_labels"]["any"].startswith("anything with this credential: web calls"))
+        self.assertEqual(set(v["grant_confirm"]), {"any"})
+        self.assertIn("whatever its risk rating", v["grant_confirm"]["any"])
+        old = approver_api.request_view(self.broker, req, api=2)
+        self.assertNotIn("grant_labels", old)
+        self.assertEqual([a for a in old["actions"] if a.startswith("grant:")], ["grant:15", "grant:60"])
+
+    def test_a_high_request_offers_no_ceiling_and_old_apps_no_grant(self):
+        self.broker.summarizer = t._Stub("Deletes things", "high")
+        req = self.pushed()
+        v = approver_api.request_view(self.broker, req, api=3)
+        self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["any", "exact"])
+        self.assertNotIn("ceiling", v["grant_labels"])
+        self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
+
+    def test_decide_with_a_kind(self):
+        for kind in ("exact", "any"):
+            req = self.pushed(f"/{kind}")
+            self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 15, "grant_kind": kind}),
+                             (200, {"ok": True}))
+            self.result(req.id)
+            self.assertEqual(self.events("grant_created")[-1]["grant_kind"], kind)
+            self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
+
+    def test_a_kind_not_offered_or_malformed_is_400_and_claims_nothing(self):
+        self.broker.summarizer = t._Stub("Deletes things", "high")
+        req = self.pushed()
+        for body in ({"decision": "approve", "grant_minutes": 15, "grant_kind": "ceiling"},   # not on a high request
+                     {"decision": "approve", "grant_minutes": 15, "grant_kind": "everything"},
+                     {"decision": "approve", "grant_kind": "exact"},                        # a kind needs minutes
+                     {"decision": "approve", "grant_minutes": 7, "grant_kind": "exact"},
+                     {"decision": "deny", "grant_minutes": 15, "grant_kind": "exact"}):
+            self.assertEqual(self.decide(req.id, body), (400, {"ok": False}), body)
+        self.assertEqual(req.status, "pending")
+        self.assertEqual(self.broker.active_grants(), [])
+
+    def test_a_session_gets_grants_only_at_level_3(self):
+        self.broker.cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1"]
+        _, body = self.api("POST", "/v1/requests", {
+            "mode": "session", "names": ["svc"], "purpose": "p", "hosts": ["127.0.0.1"], "methods": ["GET"],
+            "source": "t@box"})
+        req = self.broker._by_id[json.loads(body)["id"]]
+        self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
+        acts = approver_api.offered_actions(self.broker, req, 3)
+        self.assertIn("grant:exact:15", acts)
+        self.assertIn("grant:any:60", acts)
+        self.assertNotIn("grant:ceiling:15", acts)

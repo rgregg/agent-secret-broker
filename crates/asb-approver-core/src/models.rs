@@ -1,5 +1,7 @@
 //! The broker's approver API, as `secret_broker/approver_api.py` emits it (snake_case JSON).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,15 +14,50 @@ pub struct ApproverConfig {
     pub api_version: i64,
 }
 
+/// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
+/// again, anything of this kind of use up to this request's rating, or anything with the credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GrantKind {
+    Exact,
+    Ceiling,
+    Any,
+}
+
+impl GrantKind {
+    pub const ALL: [GrantKind; 3] = [GrantKind::Exact, GrantKind::Ceiling, GrantKind::Any];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GrantKind::Exact => "exact",
+            GrantKind::Ceiling => "ceiling",
+            GrantKind::Any => "any",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<GrantKind> {
+        GrantKind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
 /// A decision the app may offer and send. On the wire (a request's `actions` and `banner_actions`) these are
-/// the action ids `approve`, `deny`, `grant:<minutes>`, `always` and `always_script`.
+/// the action ids `approve`, `deny`, `grant:<minutes>` (API levels 1-2: "up to this rating"),
+/// `grant:<kind>:<minutes>` (level 3), `always` and `always_script`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Decision {
     Approve,
     Deny,
-    Grant(u32),
+    /// A timed grant: its kind (`None` for a level 1-2 `grant:<minutes>`) and minutes.
+    Grant(Option<GrantKind>, u32),
     Always,
     AlwaysScript,
+}
+
+fn minutes(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let m: u32 = s.parse().ok()?;
+    (m > 0).then_some(m)
 }
 
 impl Decision {
@@ -33,11 +70,12 @@ impl Decision {
             "always_script" => Some(Decision::AlwaysScript),
             _ => {
                 let rest = id.strip_prefix("grant:")?;
-                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
+                match rest.split_once(':') {
+                    None => Some(Decision::Grant(None, minutes(rest)?)),
+                    Some((kind, m)) => {
+                        Some(Decision::Grant(Some(GrantKind::parse(kind)?), minutes(m)?))
+                    }
                 }
-                let minutes: u32 = rest.parse().ok()?;
-                (minutes > 0).then_some(Decision::Grant(minutes))
             }
         }
     }
@@ -47,7 +85,8 @@ impl Decision {
         match self {
             Decision::Approve => "approve".into(),
             Decision::Deny => "deny".into(),
-            Decision::Grant(m) => format!("grant:{m}"),
+            Decision::Grant(None, m) => format!("grant:{m}"),
+            Decision::Grant(Some(k), m) => format!("grant:{}:{m}", k.as_str()),
             Decision::Always => "always".into(),
             Decision::AlwaysScript => "always_script".into(),
         }
@@ -145,6 +184,10 @@ pub struct PendingRequest {
     pub hold: Option<String>,
     /// API level 2: the approval page where the human types a value (a credential request); the app opens it.
     pub entry_url: Option<String>,
+    /// API level 3: what each offered grant kind covers, in the broker's (and the approval card's) words.
+    pub grant_labels: BTreeMap<String, String>,
+    /// API level 3: the question to ask before a grant of that kind (`any`), plain text.
+    pub grant_confirm: BTreeMap<String, String>,
 }
 
 impl PendingRequest {
@@ -196,6 +239,10 @@ struct RawRequest {
     hold: Option<String>,
     #[serde(default)]
     entry_url: Option<String>,
+    #[serde(default)]
+    grant_labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    grant_confirm: Option<BTreeMap<String, String>>,
 }
 
 fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
@@ -229,6 +276,8 @@ impl<'de> Deserialize<'de> for PendingRequest {
             review: r.review,
             hold: r.hold,
             entry_url: r.entry_url,
+            grant_labels: r.grant_labels.unwrap_or_default(),
+            grant_confirm: r.grant_confirm.unwrap_or_default(),
         })
     }
 }
@@ -259,6 +308,8 @@ impl PendingRequest {
             review: None,
             hold: None,
             entry_url: None,
+            grant_labels: BTreeMap::new(),
+            grant_confirm: BTreeMap::new(),
         }
     }
 }
@@ -311,6 +362,9 @@ mod tests {
             "always_script",
             "grant:15",
             "grant:1440",
+            "grant:exact:15",
+            "grant:ceiling:60",
+            "grant:any:5",
         ] {
             assert_eq!(Decision::from_action_id(id).unwrap().action_id(), id);
         }
@@ -322,6 +376,11 @@ mod tests {
             "grant:1.5",
             "grant:+5",
             "grant: 5",
+            "grant:all:15",
+            "grant:any:",
+            "grant:any:0",
+            "grant::15",
+            "grant:any:15:x",
             "Approve",
             "nope",
         ] {
@@ -351,13 +410,36 @@ mod tests {
             vec![
                 Decision::Deny,
                 Decision::Approve,
-                Decision::Grant(60),
+                Decision::Grant(None, 60),
                 Decision::Always
             ]
         );
         // free-form keys are kept as the broker sent them (the Swift decoder camel-cases them)
         assert_eq!(r.details.as_ref().unwrap()["headers_total"], 3);
         assert_eq!(r.risk.as_ref().unwrap().reasons, vec!["read only"]);
+    }
+
+    #[test]
+    fn decodes_level_3_grant_options() {
+        let json = r#"{"version": 3, "requests": [{
+            "id": "r1", "mode": "http", "created": 1, "expires": 2,
+            "actions": ["deny", "approve", "grant:exact:15", "grant:any:60", "grant:later:5"],
+            "grant_labels": {"exact": "this exact request again", "any": "anything with this credential: web calls"},
+            "grant_confirm": {"any": "Approve anything with this credential for the chosen time?"}
+        }]}"#;
+        let page: PendingPage = serde_json::from_str(json).unwrap();
+        let r = &page.requests[0];
+        assert_eq!(
+            r.actions,
+            vec![
+                Decision::Deny,
+                Decision::Approve,
+                Decision::Grant(Some(GrantKind::Exact), 15),
+                Decision::Grant(Some(GrantKind::Any), 60)
+            ]
+        );
+        assert_eq!(r.grant_labels["exact"], "this exact request again");
+        assert!(r.grant_confirm["any"].starts_with("Approve anything"));
     }
 
     #[test]

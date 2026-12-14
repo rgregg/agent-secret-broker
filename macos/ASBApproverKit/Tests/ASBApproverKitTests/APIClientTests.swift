@@ -79,6 +79,9 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(bodies[4]["decision"] as? String, "approve")
         XCTAssertEqual(bodies[4]["always"] as? String, "script")
 
+        XCTAssertEqual(APIClient.decideBody(id: "r8", .grant(kind: .exact, minutes: 30), device: "") as NSDictionary,
+                       ["id": "r8", "decision": "approve", "grant_minutes": 30, "grant_kind": "exact"] as NSDictionary)
+
         let reviewed = Reviewed(digest: "d1", confirmed: true)
         XCTAssertEqual(APIClient.decideBody(id: "r6", .approve, device: "", reviewed: reviewed) as NSDictionary,
                        ["id": "r6", "decision": "approve", "reviewed": "d1", "confirmed": true] as NSDictionary)
@@ -105,8 +108,8 @@ final class APIClientTests: XCTestCase {
 
         let recs = s.recorded(path: "/v1/approver/pending")
         XCTAssertEqual(recs.count, 2)
-        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "2"])               // no since: answers at once
-        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "2"]) // the broker caps wait itself
+        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "3"])               // no since: answers at once
+        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "3"]) // the broker caps wait itself
         XCTAssertEqual(recs[0].authorization, "Bearer tok")
         XCTAssertEqual(recs[0].request.httpMethod, "GET")
         XCTAssertGreaterThan(recs[0].request.timeoutInterval, 25)
