@@ -34,14 +34,42 @@ from . import sudomode
 MODE = "exec"
 DEFAULTS = {"enabled": False, "clients": [], "max_concurrent": 4, "max_output_bytes": 262144,
             "max_seconds": 600, "max_pending_per_client": 3, "readonly": [], "ssh_path": None,
-            "probe_per_client": 30, "probe_overall": 120, "probe_allow_cidrs": None}
+            "probe_per_client": 30, "probe_overall": 120, "probe_allow_cidrs": None, "auth_precheck": True}
 MAX_COMMAND_CHARS = 4096
 MAX_SCRIPT_BYTES = 32 * 1024
 DEFAULT_TIMEOUT_S = 60
 INTERPRETERS = ("sh", "bash")
 AUDIT_WORDS, AUDIT_WORD_CHARS = 50, 300
 LABELS = ("host_key_mismatch", "host_not_pinned", "connect_failed", "auth_failed", "timeout", "output_cap",
-          "ssh_unavailable", "internal")
+          "ssh_unavailable", "internal", "unreachable")
+
+# The server could not be reached, before anyone was asked or after approval (design: approval-options.md, section 9).
+# The answer is `released` with `label: "unreachable"` (an older client prints "exec failed: unreachable", exit 3) and
+# an `unreachable` object: {stage, reason, host, port, account, hint}. Never a denial: no cooldown, nobody asked again.
+UNREACHABLE_REASONS = ("no_answer", "not_allowed", "rate_limited", "account_rejected", "account_refused",
+                       "host_key_changed", "ssh_unavailable")
+# a probe label (execprobe.LABELS) or a run label (LABELS) -> the coarse reason the agent is told
+PROBE_REASON = {"unreachable": "no_answer", "not_ssh": "no_answer", "timeout": "no_answer",
+                "refused_destination": "not_allowed", "rate_limited": "rate_limited",
+                "ssh_unavailable": "ssh_unavailable"}
+RUN_REASON = {"connect_failed": "no_answer", "auth_failed": "account_refused", "host_key_mismatch": "host_key_changed",
+              "ssh_unavailable": "ssh_unavailable"}
+
+
+def unreachable_hint(reason, user, host, port, ssh_agent_on=True):
+    """The one line of advice for an unreachable answer. It names the command form, never what a key allows."""
+    target = f"{user}@{host}" + (f" -p {port}" if port != 22 else "")
+    local = (f"If your machine can reach it, connect from there with: asb ssh-agent -- ssh {target}"
+             if ssh_agent_on else "This key is exec-only (ssh_agent: off), so asb ssh-agent cannot be used instead.")
+    return {"no_answer": "The broker could not reach this server. " + local,
+            "not_allowed": "The broker is not allowed to connect there. " + local,
+            "rate_limited": "Too many host checks are running; try again in a minute.",
+            "account_rejected": "The server does not accept this key for this account: check --user, or the "
+                                "server's authorized_keys (asb ssh-agent uses the same key).",
+            "account_refused": "The server accepted the key but refused the login (a locked or expired account, "
+                               "PAM, AllowUsers or MaxSessions): check the account on the server.",
+            "host_key_changed": "The server's host key changed after it was checked; ask the human to compare it.",
+            "ssh_unavailable": "The broker cannot run ssh (it is misconfigured); tell the human."}.get(reason, local)
 
 _BAD_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")       # tab and newline are legal
 _HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -73,8 +101,9 @@ def parse_config(raw, field="exec"):
         if k not in DEFAULTS:
             raise ValueError(f"{field}.{k} is not a known option")
     out = {**DEFAULTS, **raw}
-    if not isinstance(out["enabled"], bool):
-        raise ValueError(f"{field}.enabled must be true or false")
+    for key in ("enabled", "auth_precheck"):
+        if not isinstance(out[key], bool):
+            raise ValueError(f"{field}.{key} must be true or false")
     if not isinstance(out["clients"], list) or not all(
             isinstance(c, str) and clients_mod.ID_RE.fullmatch(c) for c in out["clients"]):
         raise ValueError(f"{field}.clients must be a list of client ids such as c-1a2b3c4d")

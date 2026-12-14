@@ -168,6 +168,8 @@ HIDDEN = frozenset({
     # the server directory (labels for SSH servers): approver actions and its file
     "server_name_saved", "server_name_added", "server_name_replaced", "server_name_removed", "server_name_refused",
     "servers_seeded", "servers_file_corrupt", "servers_file_write_failed",
+    # remote commands answered `unreachable` (the client already got the reason class), the auth pre-check, bursts
+    "exec_unreachable", "exec_auth_precheck", "exec_probe_burst",
     "client_event",
     "request_details_store_error",
     # exist only when a human was asked to decide (policy / presence by absence)

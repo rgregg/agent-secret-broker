@@ -65,6 +65,7 @@ from . import credreq as credreq_mod
 from . import sudomode as sudo_mod
 from . import execmode as exec_mod
 from . import execprobe as execprobe_mod
+from . import execprecheck as execprecheck_mod
 from . import execrun as execrun_mod
 from . import riskmodel as riskmodel_mod
 from . import autorules as autorules_mod
@@ -375,6 +376,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                                on_abandon=self._download_abandoned)
         self._exec_prober = execprobe_mod.Prober(self.dest_guard, lambda: self.exec_cfg)
         self.exec_probe = self._exec_prober.probe       # (host, port, client_id) -> keys or {"label"}; tests replace it
+        self.exec_precheck = self._exec_precheck        # (req, fingerprint, address) -> (result, detail, cached)
+        self._precheck_cache = {}                       # (host fp, port, account, key fp) -> (result, until)
+        self._unreachable_times = {}                    # client id -> recent exec_unreachable times (burst audit)
         if self.exec_cfg["enabled"] and self._exec_state_dir():
             execrun_mod.sweep(self._exec_state_dir())       # a crashed run may have left an agent and a directory
         self.auto_rules = autorules_mod.parse(config.get("auto_approve"))
@@ -3448,25 +3452,77 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             req.exec_settled.set()
 
     def _exec_probe_failed(self, req, label):
-        """The check could not read a host key. A host the key pins ends with the label an unreachable host always had;
-        any other host becomes a card that says what happened and offers Deny only (and sends no notification), so the
-        agent's view (pending, then a denial or an expiry) is the same whatever the host did."""
+        """The check could not read a host key (any host, pinned or not): the client is answered directly with the
+        `unreachable` result, and nobody is asked, not even to deny (design: approval-options.md, section 9)."""
+        self._exec_unreachable(req, "before_approval", exec_mod.PROBE_REASON.get(label, "no_answer"), label)
+
+    def _exec_unreachable_out(self, req, stage, reason):
         sp = req.spec
-        if sp.get("pinned_at_intake"):
+        sc = self.cfg["secrets"].get(req.names[0]) or {}
+        return {"exit_code": None, "stdout": "", "stderr": "", "truncated": False, "label": "unreachable",
+                "unreachable": {"stage": stage, "reason": reason, "host": sp["host"], "port": sp["port"],
+                                "account": sp["user"],
+                                "hint": exec_mod.unreachable_hint(reason, sp["user"], sp["host"], sp["port"],
+                                                                  sc.get("ssh_agent") != "off")}}
+
+    def _exec_unreachable(self, req, stage, reason, detail, precheck=None):
+        """Settle a remote command whose server could not be reached. Before approval: the request was never shown to
+        anyone (it was `checking`), so it simply ends: no card, no notification, no denial and no cooldown; the client
+        gets the result on its poll. After approval the caller delivers the returned result as any run's."""
+        out = self._exec_unreachable_out(req, stage, reason)
+        if stage == "before_approval":
             with self._lock:
                 if req.status != "pending":
-                    return
-                req.status = "deciding"
-            out = self._exec_failed(req, "connect_failed")
-            self._finish(req, "approved", result=out, via="probe")
-            return
+                    return None
+                req.status, req.result, req.routing = "approved", out, False
+                req.spec["probe"] = "unreachable"
+        self.audit("exec_unreachable", req, stage=stage, reason=reason, label=detail, auth_precheck=precheck,
+                   host=req.spec["host"], port=req.spec["port"], account=req.spec["user"],
+                   latency_ms=int((time.time() - req.created) * 1000))
+        self._unreachable_burst(req.client)
+        if stage == "before_approval":
+            req.done.set()
+            if self.approver is not None:
+                self.approver.feed.bump()
+        return out
+
+    UNREACHABLE_BURST = 10          # more than this many unreachable answers a minute from one client is audited
+
+    def _unreachable_burst(self, client):
+        cid, now = client["id"], time.time()
         with self._lock:
-            if req.status != "pending":
-                return
-            sp.update(probe="failed", host_state="probe_failed", probe_label=label)
-            req.risk = {"level": "high", "model": None, "reasons": [exec_mod.probe_text(label)]}
-            req.routing = False         # a Deny-only card, with no notification (so no _push)
-        self.audit("exec_host_checked", req, host_state="probe_failed", probe_label=label)
+            times = [t for t in self._unreachable_times.get(cid, []) if now - t < 60] + [now]
+            self._unreachable_times[cid] = times[-(self.UNREACHABLE_BURST * 4):]
+            burst = len(times) == self.UNREACHABLE_BURST + 1        # once per run of a burst
+        if burst:
+            self.log("exec_probe_burst", count=len(times), window_s=60, **self._client_fields(client))
+
+    PRECHECK_TTL = {"accepted": 600, "rejected": 60}
+
+    def _exec_precheck(self, req, fp, address):
+        """(result, detail, cached) of the auth pre-check for this request on the pinned host key `fp`."""
+        sp, name = req.spec, req.names[0]
+        sc = self.cfg["secrets"].get(name) or {}
+        key_fp = sshkey.fingerprint(sshkey.blob_from_line(sc["ssh_public_key"]))
+        ck, now = (fp, sp["port"], sp["user"], key_fp), time.time()
+        with self._lock:
+            hit = self._precheck_cache.get(ck)
+            if hit and hit[1] > now:
+                return hit[0], "cached", True
+        raw = ((sc.get("_meta") or {}).get("ssh_hosts") or {}).get("known_hosts") or []
+        res, detail = execprecheck_mod.check(sp, sshkey.blob_from_line(sc["ssh_public_key"]),
+                                             sshkey.known_host_lines(raw, sp["host"], sp["port"]), self.exec_cfg,
+                                             connect_ip=address, workdir_base=self._exec_state_dir())
+        self._precheck_remember(ck, res)
+        return res, detail, False
+
+    def _precheck_remember(self, ck, res):
+        if res in self.PRECHECK_TTL:
+            with self._lock:
+                self._precheck_cache[ck] = (res, time.time() + self.PRECHECK_TTL[res])
+                if len(self._precheck_cache) > 1000:
+                    for k in sorted(self._precheck_cache, key=lambda k: self._precheck_cache[k][1])[:500]:
+                        del self._precheck_cache[k]
 
     def _exec_probe_run(self, req):
         sp, names, host, port = req.spec, req.names, req.spec["host"], req.spec["port"]
@@ -3501,6 +3557,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if cls["state"] == "new":
                     sp.update(self._exec_same_server(raw, host, port, key["fingerprint"]))
         if cls["state"] == "pinned":
+            if self.exec_cfg.get("auth_precheck", True):
+                try:
+                    res_, detail, cached = self.exec_precheck(req, cls["fingerprint"], res.get("address"))
+                except Exception:  # noqa: BLE001 -- a check that fails is "unknown": the human is asked as before
+                    res_, detail, cached = "unknown", "internal", False
+                self.log("exec_auth_precheck", host_fp=cls["fingerprint"], host=host, port=port,
+                         account=sp["user"], result=res_, detail=detail, cached=cached, request_id=req.id,
+                         **self._client_fields(req.client))
+                if res_ == "rejected":
+                    self._exec_unreachable(req, "before_approval", "account_rejected", detail, precheck=res_)
+                    return
             self._assess_and_route(req)
             return
         self.audit("exec_host_checked", req, host_state=cls["state"], presented_fp=key["fingerprint"],
@@ -3659,7 +3726,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             except OSError:
                 addrs = []
             if not addrs:               # before anything is saved: a host that cannot be reached is not remembered
-                return self._exec_failed(req, "connect_failed")
+                return self._exec_after_approval(req, self._exec_failed(req, "connect_failed"))
             connect_ip = sp.get("probe_address") if sp.get("probe_address") in addrs else addrs[0]
             if req.exec_choice in ("remember", "replace"):
                 replace = req.exec_choice == "replace"
@@ -3694,7 +3761,24 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    stderr_bytes=len(res["stderr"].encode()), truncated=res["truncated"], label=res["label"],
                    duration_ms=res["duration_ms"])
         self._retain_exec_result(req, out)
-        return out
+        return self._exec_after_approval(req, out)
+
+    def _exec_after_approval(self, req, out):
+        """A run that failed before the command started because of the server (no answer, the account refused, the
+        host key changed since the check, no ssh): the same `unreachable` answer, stage after_approval. Not a
+        denial; the approver is not asked again; a refused account also updates the pre-check cache, so the next
+        request for it is answered before anyone is asked. Command failures (timeout, output_cap, internal) stay."""
+        reason = exec_mod.RUN_REASON.get(out.get("label"))
+        if reason is None:
+            return out
+        if reason == "account_refused" and req.spec.get("host_fp"):
+            sc = self.cfg["secrets"].get(req.names[0]) or {}
+            try:
+                key_fp = sshkey.fingerprint(sshkey.blob_from_line(sc["ssh_public_key"]))
+                self._precheck_remember((req.spec["host_fp"], req.spec["port"], req.spec["user"], key_fp), "rejected")
+            except (KeyError, sshkey.SshKeyError):
+                pass
+        return self._exec_unreachable(req, "after_approval", reason, out.get("label"))
 
     def _ssh_ask(self, req):
         """True for an ssh signature request for a key whose `ssh_agent` is `ask`."""
@@ -6400,6 +6484,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return {"status": "released", "download_outcome": o}     # {"outcome", "bytes"} or null
         if req.status == "released":
             return {"status": "released"}
+        if req.mode == "exec" and req.status == "pending" and req.spec.get("probe") == "checking":
+            return {"status": "checking", "error": None}
         return {"status": req.status, "error": req.error}
 
 
@@ -7106,6 +7192,7 @@ _DASH_JS = r'''
     if(hs.all){p.set('view','all');
       ['q','outcome','secret','mode'].forEach(function(k){
         var el=hform&&hform.elements[k];if(el&&el.value)p.set(k,el.value);});
+      var ua=hform&&hform.elements['unasked'];if(ua&&ua.checked)p.set('unasked','1');
       if(hs.limit>hmore)p.set('limit',hs.limit);}
     return p.toString();}
   function poll(){
@@ -8723,6 +8810,8 @@ def client_handler(broker, client_key):
             # a request policy approved is "approved" at once (its release runs on its own thread; see
             # Broker._release_by_policy): the client then collects the result with its poll
             st = "approved" if req.auto and req.status == "deciding" else req.status
+            if st == "pending" and req.mode == "exec" and req.spec.get("probe") == "checking":
+                st = "checking"         # the server is being checked; nobody has been asked yet
             _json(self, 202, broker.with_client_version({"id": req.id, "status": st, "error": req.error,
                                                          "expires_in": int(req.expires - time.time())}))
 
@@ -9021,8 +9110,9 @@ def approval_handler(broker):
             def arg(k):
                 return (q.get(k) or [""])[0][:60]
             a = {"all": arg("view") == "all", "q": arg("q").strip(), "outcome": "", "secret": "",
-                 "mode": ""}
+                 "mode": "", "unasked": ""}
             if a["all"]:
+                a["unasked"] = "1" if arg("unasked") == "1" else ""
                 if arg("outcome") in OUTCOMES + ("unknown",) and arg("outcome") != "pending":
                     a["outcome"] = arg("outcome")
                 a["secret"] = arg("secret")
@@ -9041,7 +9131,7 @@ def approval_handler(broker):
             first view, filtered views, "show more" and the live poll."""
             rows = [r for r in broker.history.rows(
                 pend_ids, a["outcome"] or None, a["secret"] or None, a["mode"] or None,
-                a["q"] or None) if r["outcome"] != "pending"]
+                a["q"] or None, unasked=a.get("unasked") == "1") if r["outcome"] != "pending"]
             total, rows = len(rows), rows[:a["limit"]]
             good, bad = ("approved", "auto-approved"), ("denied", "failed")
             today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -9092,7 +9182,7 @@ def approval_handler(broker):
                         "<li class='muted empty'>No requests yet.</li>")
             if a["all"]:
                 qs = urllib.parse.urlencode(
-                    [("view", "all")] + [(k, a[k]) for k in ("q", "outcome", "secret", "mode") if a[k]])
+                    [("view", "all")] + [(k, a[k]) for k in ("q", "outcome", "secret", "mode", "unasked") if a[k]])
                 foot = ""
                 if total > len(rows):
                     foot += (f"<a class=more-link data-hact=more href='/?{html.escape(qs)}"
@@ -9120,7 +9210,9 @@ def approval_handler(broker):
                     f"<select name=secret aria-label=Secret>"
                     f"{opt(broker.history.secrets_seen(), a['secret'], 'any secret')}</select>"
                     f"<select name=mode aria-label=Mode>"
-                    f"{opt(('http', 'env', 'store', 'ssh_sign', 'guidance', 'credential', 'plan'), a['mode'], 'any mode')}</select>"
+                    f"{opt(('http', 'env', 'store', 'ssh_sign', 'guidance', 'credential', 'plan', 'exec'), a['mode'], 'any mode')}</select>"
+                    "<label class=hunasked><input type=checkbox name=unasked value=1"
+                    f"{' checked' if a.get('unasked') else ''}> show requests that never reached you</label>"
                     "<noscript><button>Filter</button></noscript></form>")
             return ("<section id=recent><h3>History</h3><div class='card flush'>"
                     f"{form}{self._hist_list(a, pend_ids)}</div></section>")

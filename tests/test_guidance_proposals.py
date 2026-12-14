@@ -569,7 +569,8 @@ class Card(Base):
 
     def test_nothing_selected_by_default_and_names_per_index(self):
         _, page = self.card([{"name": "svc", "text": "a"}, {"name": "beta", "text": "b"}])
-        boxes = re.findall(r"<input type=checkbox[^>]*>", page)
+        boxes = [b for b in re.findall(r"<input type=checkbox[^>]*>", page)
+                 if "name=unasked" not in b]                   # (History's own filter box is on every page)
         self.assertEqual(len(boxes), 2)
         for i, b in enumerate(boxes):
             self.assertIn(f"name='apply_{i}'", b)

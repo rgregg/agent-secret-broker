@@ -134,60 +134,71 @@ class Intake(Unpinned):
 
     LABELS = ("unreachable", "not_ssh", "timeout", "refused_destination", "rate_limited", "ssh_unavailable")
 
-    def test_a_failed_host_check_is_a_pending_card_that_says_so_and_offers_deny_only(self):
+    def unreachable(self, **body):
+        """Ask, and return (request id, the agent's answer) for a request answered before anyone was asked."""
+        code, b = self.ask(**body)
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        got = self.poll(rid, wait=5)
+        self.assertEqual((got.get("status"), got.get("label"), got.get("exit_code")), ("released", "unreachable", None),
+                         got)
+        return rid, got
+
+    def test_a_failed_host_check_is_answered_unreachable_and_nobody_is_asked(self):
+        # Ryan's decision (approval-options.md, section 9): a server that cannot be reached is never a card, pinned
+        # or not, not even one to deny; the agent gets a distinct answer with a reason class and the ssh_sign hint
         self.enable(max_pending_per_client=20)
-        for label in self.LABELS:
-            self.servers.table[(NEW, 22)] = {"label": label}
-            sent = len(self.notifier.notifications)
-            rid = self.pending(host=NEW)
-            sp = self.req(rid).spec
-            self.assertEqual((sp["host_state"], sp["probe"], sp["probe_label"]), ("probe_failed", "failed", label))
-            card = self.card(rid)
-            self.assertIn(execmode.probe_text(label).replace("'", "&#x27;"), card)
-            self.assertIn("value=deny>", card)                               # premise: the card has its Deny
-            for never in ("value=approve", "approve_remember", "approve_replace", "confirm_replace"):
-                self.assertNotIn(never, card, (label, never))
-            self.assertEqual(self.poll(rid), {"status": "pending", "error": None})     # the agent sees nothing new
-            self.assertEqual(len(self.notifier.notifications), sent)                   # and the human is not paged
-            for choice in (None, "once", "remember"):
-                self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", exec_host=choice)[0], 400)
-            self.assertEqual(self.decide_form(rid, "approve")[2], "")                  # the form post claims nothing either
-            self.assertEqual(self.req(rid).status, "pending")
-            self.req_cleanup()
-        self.assertEqual([e["outcome"] for e in self.events("exec_probe")], list(self.LABELS))
-        self.assertEqual([e["probe_label"] for e in self.events("exec_host_checked")], list(self.LABELS))
+        for host in (NEW, "nas.example.com"):
+            for label in self.LABELS:
+                self.servers.table[(host, 22)] = {"label": label}
+                sent = len(self.notifier.notifications)
+                rid, got = self.unreachable(host=host)
+                u = got["unreachable"]
+                self.assertEqual((u["stage"], u["reason"], u["host"], u["port"], u["account"]),
+                                 ("before_approval", execmode.PROBE_REASON[label], host, 22, "ryan"), label)
+                self.assertTrue(u["hint"])
+                self.assertEqual(len(self.notifier.notifications), sent)              # nobody is paged
+                self.assertNotIn(rid, [r.id for r in self.broker.pending()])           # and no card is listed
+                self.assertEqual(self.broker.decide_via("dashboard", rid, "deny", "alice")[0], 410)
+                self.assertEqual(self.poll(rid)["status"], "released")
         self.assertEqual(self.ran, [])
-
-    def test_a_failed_check_can_still_be_denied(self):
-        self.servers.table[(NEW, 22)] = {"label": "unreachable"}
-        rid = self.pending(host=NEW)
-        self.assertEqual(self.broker.decide_via("dashboard", rid, "deny", "alice")[0], 200)
-        self.assertEqual(self.poll(rid)["status"], "denied")
-
-    def test_a_probe_that_raises_is_a_failed_card_with_no_exception_text(self):
-        def boom(host, port, cid):
-            raise RuntimeError("S3CR3T-probe-exception")
-        self.broker.exec_probe = boom
-        rid = self.pending(host=NEW)
-        self.assertEqual(self.req(rid).spec["probe_label"], "unreachable")
-        self.assertNotIn("S3CR3T", open(self.audit).read() + self.card(rid) + json.dumps(self.poll(rid)))
-        self.assertEqual(self.events("exec_probe")[-1]["outcome"], "unreachable")
-
-    def test_a_pinned_host_whose_check_fails_ends_with_connect_failed(self):
-        for label in self.LABELS:
-            self.servers.table[("nas.example.com", 22)] = {"label": label}
-            code, b = self.ask()
-            self.assertEqual(code, 202, b)
-            rid = json.loads(b)["id"]
-            got = self.poll(rid)
-            self.assertEqual((got["status"], got["label"], got["exit_code"]), ("released", "connect_failed", None), label)
-            self.assertIn(self.req(rid).status, ("approved", "released"))
-        self.assertEqual(self.ran, [])
-        self.assertEqual(len(self.events("exec_finished")), len(self.LABELS))
-        self.servers.table[("nas.example.com", 22)] = NAS                     # control: with a good check it is an ordinary request
+        evs = self.events("exec_unreachable")
+        self.assertEqual([(e["stage"], e["label"]) for e in evs],
+                         [("before_approval", lab) for _ in range(2) for lab in self.LABELS])
+        self.assertEqual(self.events("denied"), [])                                   # never a denial: no cooldown
+        self.servers.table[("nas.example.com", 22)] = NAS                     # control: a good check is an ordinary request
         rid = self.pending()
         self.assertEqual(self.req(rid).spec["probe"], "ready")
         self.assertEqual(self.poll(rid), {"status": "pending", "error": None})
+
+    def test_the_hint_points_at_asb_ssh_agent_unless_the_key_is_exec_only(self):
+        self.servers.table[(NEW, 2200)] = {"label": "unreachable"}
+        _, got = self.unreachable(host=NEW, port=2200)
+        self.assertIn("asb ssh-agent -- ssh ryan@new.example.com -p 2200", got["unreachable"]["hint"])
+        self.broker.cfg["secrets"]["deploy"]["ssh_agent"] = "off"
+        _, got = self.unreachable(host=NEW, port=2200)
+        self.assertIn("exec-only", got["unreachable"]["hint"])
+        self.assertNotIn("nas.example.com", got["unreachable"]["hint"])             # never what the key allows
+
+    def test_a_probe_that_raises_is_unreachable_with_no_exception_text(self):
+        def boom(host, port, cid):
+            raise RuntimeError("S3CR3T-probe-exception")
+        self.broker.exec_probe = boom
+        rid, got = self.unreachable(host=NEW)
+        self.assertEqual(got["unreachable"]["reason"], "no_answer")
+        self.assertNotIn("S3CR3T", open(self.audit).read() + json.dumps(got))
+        self.assertEqual(self.events("exec_probe")[-1]["outcome"], "unreachable")
+
+    def test_a_name_that_resolves_to_a_forbidden_address_is_not_allowed(self):
+        hit = []
+        guard = destguard.DestGuard(resolver=lambda h, p: ["93.184.216.34", "::ffff:10.1.2.3"], local_addrs=lambda: [],
+                                    connector=lambda *a, **k: hit.append(a))
+        cfg = self.broker.exec_cfg
+        self.broker.exec_probe = execprobe.Prober(guard, lambda: cfg).probe
+        rid, got = self.unreachable(host=NEW)
+        self.assertEqual(hit, [])                                    # nothing was connected to
+        self.assertEqual(got["unreachable"]["reason"], "not_allowed")
+        self.assertEqual(self.events("exec_probe")[-1]["outcome"], "refused_destination")
 
     def test_the_other_refusals_do_not_depend_on_whether_the_host_is_pinned(self):
         pair = lambda **kw: {h: self.ask(host=h, **kw) for h in ("nas.example.com", NEW)}   # noqa: E731
@@ -214,18 +225,6 @@ class Intake(Unpinned):
         code, b = self.ask(host="other-new.example.com")
         self.assertEqual((code, json.loads(b)["error"]), (403, "too many pending remote command requests"))
         self.assertEqual(len(self.servers.calls), n)                 # no probe for a request that is refused anyway
-
-    def test_a_name_that_resolves_to_a_forbidden_address_is_a_card_saying_the_destination_is_not_allowed(self):
-        hit = []
-        guard = destguard.DestGuard(resolver=lambda h, p: ["93.184.216.34", "::ffff:10.1.2.3"], local_addrs=lambda: [],
-                                    connector=lambda *a, **k: hit.append(a))
-        cfg = self.broker.exec_cfg
-        self.broker.exec_probe = execprobe.Prober(guard, lambda: cfg).probe
-        rid = self.pending(host=NEW)
-        self.assertEqual(hit, [])                                    # nothing was connected to
-        self.assertEqual(self.req(rid).spec["probe_label"], "refused_destination")
-        self.assertIn("That destination is not allowed.", self.card(rid))
-        self.assertEqual(self.events("exec_probe")[-1]["outcome"], "refused_destination")
 
     def test_the_rate_limit_follows_the_config(self):
         self.assertEqual(self.broker._exec_prober.limiter.per_client, 30)
@@ -311,28 +310,25 @@ class Background(Unpinned):
         d.pop("id"), d.pop("expires_in")
         return d
 
-    def test_the_post_does_not_wait_for_the_check_and_is_the_same_whatever_the_host_does(self):
+    def test_the_post_does_not_wait_for_the_check_and_then_says_what_the_server_did(self):
         got = {h: self.ask_raw(host=h) for h in self.HOSTS}
         self.assertEqual(self.servers.calls, [])                 # no probe has even started: not on the request thread
         self.assertEqual({h: c for h, (c, _) in got.items()}, {h: 202 for h in self.HOSTS})
         self.assertEqual(len({json.dumps(self.shape(b), sort_keys=True) for _, b in got.values()}), 1)
-        self.assertEqual(self.shape(next(iter(got.values()))[1])["status"], "pending")
+        self.assertEqual(self.shape(next(iter(got.values()))[1])["status"], "checking")
         rids = {h: json.loads(b)["id"] for h, (_, b) in got.items()}
-        seq = {h: [self.poll(rid)] for h, rid in rids.items()}                 # while the checks are unfinished
+        for rid in rids.values():
+            self.assertEqual(self.poll(rid), {"status": "checking", "error": None})   # while the checks are unfinished
+            self.assertNotIn(rid, [r.id for r in self.broker.pending()])             # and nobody has been asked
         self.gate.set()
         for rid in rids.values():
             self.assertTrue(self.req(rid).exec_settled.wait(20))
-        for h, rid in rids.items():
-            seq[h].append(self.poll(rid))                                      # after the checks finished
         self.assertEqual(len(self.servers.calls), 3)                           # premise: the three checks really ran
-        self.assertEqual({h: self.req(r).spec["host_state"] for h, r in rids.items()},
-                         {"alive.example.com": "new", "dead.example.com": "probe_failed",
-                          "blocked.example.com": "probe_failed"})              # premise: they did differ
-        self.offset += 700                                                 # nobody answers: every card expires (not yet purged)
-        for h, rid in rids.items():
-            seq[h].append(self.poll(rid))
-        self.assertEqual(len({json.dumps(v, sort_keys=True) for v in seq.values()}), 1, seq)
-        self.assertEqual([x["status"] for x in seq["alive.example.com"]], ["pending", "pending", "expired"])
+        # Ryan's decision drops "the agent cannot learn whether a host answers" for hosts it names (section 9.2):
+        # an answering host goes to the human; the others are answered at once, by reason class
+        self.assertEqual(self.poll(rids["alive.example.com"]), {"status": "pending", "error": None})
+        self.assertEqual(self.poll(rids["dead.example.com"])["unreachable"]["reason"], "no_answer")
+        self.assertEqual(self.poll(rids["blocked.example.com"])["unreachable"]["reason"], "not_allowed")
 
     def test_the_card_says_checking_and_offers_only_deny_until_the_check_is_done(self):
         rid = json.loads(self.ask_raw(host=NEW)[1])["id"]
@@ -804,7 +800,8 @@ class Run(Unpinned):
         self.broker.dest_guard._resolver = lambda h, p: ["169.254.169.254"]
         req = self.go("approve")
         got = self.poll(req.id)
-        self.assertEqual((got["status"], got["label"], got["exit_code"]), ("released", "connect_failed", None))
+        self.assertEqual((got["status"], got["label"], got["exit_code"]), ("released", "unreachable", None))
+        self.assertEqual((got["unreachable"]["stage"], got["unreachable"]["reason"]), ("after_approval", "no_answer"))
         self.assertEqual(self.ssh_calls(), [])
 
     def test_a_replace_that_races_a_change_of_the_pin_refuses_and_keeps_what_is_there(self):
@@ -825,7 +822,7 @@ class Run(Unpinned):
     def test_nothing_is_saved_when_the_destination_is_refused_at_run_time(self):
         self.broker.dest_guard._resolver = lambda h, p: ["169.254.169.254"]
         req = self.go("approve_remember")
-        self.assertEqual(self.poll(req.id)["label"], "connect_failed")
+        self.assertEqual(self.poll(req.id)["label"], "unreachable")
         self.assertEqual(json.dumps(self.meta(), sort_keys=True), self.meta0)
         self.assertEqual(self.events("exec_host_remembered"), [])
 
@@ -858,7 +855,7 @@ class Run(Unpinned):
     def test_a_forbidden_second_address_also_fails_closed(self):
         self.broker.dest_guard._resolver = lambda h, p: ["93.184.216.34", "::ffff:10.0.0.1"]
         req = self.go("approve")
-        self.assertEqual(self.poll(req.id)["label"], "connect_failed")
+        self.assertEqual(self.poll(req.id)["label"], "unreachable")
         self.assertEqual(self.ssh_calls(), [])
 
     def test_the_connect_address_is_the_probed_one_when_it_is_still_valid(self):

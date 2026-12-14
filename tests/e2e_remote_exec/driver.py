@@ -13,7 +13,9 @@ Checks: a rule-approved read of a command returns its output with no human; exit
 script runs from stdin after a human approval; a host key that differs from the pin (a rekeyed server) is a
 `changed` request for a human, never a command that runs unasked; a host or port the key does not pin prompts, and
 "approve once" persists nothing while "remember" makes the next call an ordinary pinned one; a server whose key
-changes between the card and the connection fails closed (`host_key_mismatch`) and the command does not run;
+changes between the card and the connection fails closed (`unreachable`, `host_key_changed`) and the command does
+not run; a server that does not answer, a forbidden destination and an account the server refuses the key for are
+answered `unreachable` before anyone is asked; the auth pre-check gets PK_OK from the real sshd and never signs;
 a timeout and an output cap are reported by label; the key is never on any process's command line or environment
 while a command runs, and no ssh-agent or private directory is left; `ssh_agent: off` refuses agent signing; the
 audit log holds counts and labels, never output.
@@ -173,8 +175,9 @@ class E2E:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
-    def exec_(self, command=None, script=None, port=None, host="127.0.0.1", timeout_s=20, approve=False, wait=True):
-        body = {"mode": "exec", "names": ["deploy"], "host": host, "user": self.me, "port": port or self.port,
+    def exec_(self, command=None, script=None, port=None, host="127.0.0.1", timeout_s=20, approve=False, wait=True,
+              user=None):
+        body = {"mode": "exec", "names": ["deploy"], "host": host, "user": user or self.me, "port": port or self.port,
                 "timeout_s": timeout_s, "source": "e2e"}
         if script is not None:
             body["script"] = {"text": script, "interpreter": "sh"}
@@ -193,7 +196,7 @@ class E2E:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             _, res = self.api("GET", f"/v1/requests/{rid}?wait=5")
-            if res.get("status") not in ("pending", "running"):
+            if res.get("status") not in ("pending", "running", "checking"):
                 return 200, {**res, "id": rid}
         raise Failure("no result within 60 s")
 
@@ -301,7 +304,7 @@ class E2E:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             _, res = self.api("GET", f"/v1/requests/{rid}?wait=5")
-            if res.get("status") not in ("pending", "running"):
+            if res.get("status") not in ("pending", "running", "checking"):
                 return res
         raise Failure("no result within 60 s")
 
@@ -351,7 +354,8 @@ class E2E:
         self.restart_sshd(self.port, "wrong_hostkey")
         self.eq(self.decide(r["id"]), 200, "the human approves once")
         res = self.wait_result(r["id"])
-        self.eq((res.get("label"), res.get("exit_code"), os.path.exists(marker)), ("host_key_mismatch", None, False),
+        self.eq((res.get("label"), (res.get("unreachable") or {}).get("reason"), res.get("exit_code"),
+                 os.path.exists(marker)), ("unreachable", "host_key_changed", None, False),
                 "a server key that changed after the card was shown fails closed; the command does not run")
         self.restart_sshd(self.port, "hostkey")
         probe_cache.clear()
@@ -397,45 +401,92 @@ class E2E:
         self.check(known_now.count(self.host_line()) == 1, "no pinned line was duplicated")
         meta["ssh_hosts"]["known_hosts"] = good_pin + [ln for ln in known_now if ln not in good_pin]
 
-        # 6. the agent cannot tell a host that answers from one that does not: same POST, same status sequence
+        # 6. a host that does not answer is answered `unreachable` at once: no card, no notification, no denial
         import socket
         closed = socket.socket()
         closed.bind(("127.0.0.1", 0))
         dead_port = closed.getsockname()[1]
         closed.close()                                               # nothing listens there now
-        shape = lambda r: {k: v for k, v in r.items() if k not in ("id", "expires_in")}  # noqa: E731
         probe_cache.clear()
-        body = lambda host, port: {"mode": "exec", "names": ["deploy"], "host": host, "user": self.me, "port": port,  # noqa: E731
-                                   "command": "echo x", "source": "e2e"}
+        body = lambda host, port, user=None: {"mode": "exec", "names": ["deploy"], "host": host,  # noqa: E731
+                                              "user": user or self.me, "port": port, "command": "echo x",
+                                              "source": "e2e"}
+        sent = len(broker.notifier.sent)
         code_a, alive = self.api("POST", "/v1/requests", body("alias.example.com", self.port))
         code_d, dead = self.api("POST", "/v1/requests", body("alias.example.com", dead_port))
-        self.eq((code_a, code_d, shape(alive)), (202, 202, shape(dead)), "a live and a dead destination get the same POST answer")
+        self.eq((code_a, code_d), (202, 202), "both destinations are accepted as requests")
         for r in (alive, dead):
             self.check(broker._by_id[r["id"]].exec_settled.wait(30), "the background host check finished")
-        self.eq((broker._by_id[alive["id"]].spec["host_state"], broker._by_id[dead["id"]].spec["host_state"],
-                 broker._by_id[dead["id"]].spec["probe_label"]), ("new", "probe_failed", "unreachable"),
-                "(premise) the two requests really differed, as the human sees it")
-        self.eq([self.api("GET", f"/v1/requests/{r['id']}")[1] for r in (alive, dead)],
-                [{"status": "pending", "error": None}] * 2, "the agent's status for both is the same: pending")
-        self.eq(self.decide(dead["id"]), 400, "a failed host check cannot be approved")
-        self.eq(broker._by_id[dead["id"]].status, "pending", "and the request stays as it was")
-        for r in (alive, dead):
-            broker._by_id[r["id"]].status = "expired"
+        self.eq(broker._by_id[alive["id"]].spec["host_state"], "new", "the live server is a card for the human")
+        res = self.wait_result(dead["id"])
+        u = res.get("unreachable") or {}
+        self.eq((res.get("status"), res.get("label"), u.get("stage"), u.get("reason")),
+                ("released", "unreachable", "before_approval", "no_answer"),
+                "the dead one is answered unreachable before anyone is asked")
+        self.check("asb ssh-agent -- ssh" in u.get("hint", ""), "the hint names asb ssh-agent")
+        self.eq([p.id for p in broker.pending()], [alive["id"]], "only the live server's request waits for a human")
+        self.eq(len(broker.notifier.sent) - sent, 1, "one notification: the live server's card, none for the dead one")
+        broker._by_id[alive["id"]].status = "expired"
 
-        # 7. a forbidden destination is a card that says so, never connected to
+        # 7. a forbidden destination is answered `not_allowed`, never connected to and never shown
         broker.dest_guard.allow_loopback = False
         probe_cache.clear()
-        code, r = self.exec_("echo x", host="alias.example.com", wait=False)
-        self.eq((code, broker._by_id[r["id"]].spec.get("probe_label")), (202, "refused_destination"),
-                "with the guard on, a loopback destination is a failed host check (destination not allowed)")
+        code, r = self.exec_("echo x", host="alias.example.com")
+        self.eq((code, r.get("label"), (r.get("unreachable") or {}).get("reason")), (200, "unreachable", "not_allowed"),
+                "with the guard on, a loopback destination is answered not_allowed")
         broker.dest_guard.allow_loopback = True
-        broker._by_id[r["id"]].status = "expired"
 
-        # 8. a pinned host that cannot be reached ends with connect_failed
+        # 8. the auth pre-check against the real sshd: an account that does not accept the key is answered before
+        #    asking, and the agent the check uses never signs (no login, nothing runs)
+        probe_cache.clear()
+        sent = len(broker.notifier.sent)
+        code, r = self.exec_(f"touch {marker}", user="nobody-here")
+        u = r.get("unreachable") or {}
+        self.eq((r.get("label"), u.get("stage"), u.get("reason"), os.path.exists(marker)),
+                ("unreachable", "before_approval", "account_rejected", False),
+                "an account the server refuses the key for is answered account_rejected; nothing ran")
+        self.eq((len(broker.notifier.sent) - sent, broker.pending()), (0, []), "nobody was asked")
+        from secret_broker import execprecheck, sshkey
+        sc = broker.cfg["secrets"]["deploy"]
+        blob = sshkey.blob_from_line(sc["ssh_public_key"])
+        lines = [self.host_line()]
+        signed = []
+        real_agent = execprecheck.RefusingAgent
+
+        class Watch(real_agent):
+            def __init__(s, *a, **k):
+                super().__init__(*a, **k)
+                signed.append(s)
+        with mock.patch.object(execprecheck, "RefusingAgent", Watch):
+            got_ok = execprecheck.check({"host": "127.0.0.1", "port": self.port, "user": self.me}, blob, lines,
+                                        broker.exec_cfg)
+            got_no = execprecheck.check({"host": "127.0.0.1", "port": self.port, "user": "nobody-here"}, blob, lines,
+                                        broker.exec_cfg)
+        self.eq((got_ok, got_no), (("accepted", "pk_ok"), ("rejected", "permission_denied")),
+                "the real sshd: PK_OK for the authorized account, permission denied for another")
+        self.eq([(a.sign_requested.is_set(), a.signatures) for a in signed], [(True, 0), (False, 0)],
+                "the pre-check agent was asked to sign once (that is the PK_OK) and produced no signature")
+        evs = [json.loads(e) for e in open(self.audit_path).read().splitlines() if '"exec_auth_precheck"' in e]
+        self.check(any(e.get("result") == "accepted" for e in evs), "accepted pre-checks are audited")
+
+        # 9. a pinned host that stops answering: answered unreachable, and a failure after approval is not a denial
         self.sshds.pop(self.port).terminate()
         probe_cache.clear()
         code, r = self.exec_("echo x")
-        self.eq((r.get("label"), r.get("exit_code")), ("connect_failed", None), "a pinned host that does not answer ends with connect_failed")
+        self.eq((r.get("label"), (r.get("unreachable") or {}).get("reason")), ("unreachable", "no_answer"),
+                "a pinned host that does not answer is answered unreachable")
+        proc, _ = self.spawn_sshd("hostkey", self.port)
+        self.sshd = proc
+        probe_cache.clear()
+        code, r = self.exec_("cat /dev/null", wait=False)          # no rule covers it: a card
+        self.eq(broker._by_id[r["id"]].status, "pending", "(premise) a command no rule covers waits for a human")
+        self.sshds.pop(self.port).terminate()                        # the server goes away after the card is shown
+        self.eq(self.decide(r["id"]), 200, "the human approves")
+        res = self.wait_result(r["id"])
+        u = res.get("unreachable") or {}
+        self.eq((res.get("label"), u.get("stage"), u.get("reason")), ("unreachable", "after_approval", "no_answer"),
+                "a server gone after approval ends unreachable, not with a denial")
+        self.check(broker._by_id[r["id"]].status != "denied", "the request is not a denial")
         proc, _ = self.spawn_sshd("hostkey", self.port)
         self.sshd = proc
         probe_cache.clear()
