@@ -96,6 +96,24 @@ socket, and every signature ssh asks for becomes a broker request (mode
   Enable it with `systemctl --user enable --now asb-ssh-agent`. `--socket` replaces
   a stale socket, refuses to start over a live one, requires a directory only you
   can write to, and removes the socket on stop.
+- **Naming the server from the long-lived agent.** A bare agent has no command line
+  to read a destination from. OpenSSH 8.5+ runs `KnownHostsCommand` before it
+  authenticates, so `asb ssh-agent hint %H %p %f` can tell the running agent "a
+  connection to `nas.lan:22` was offered host key `SHA256:…`". It prints nothing and
+  always exits 0, so ssh's own host key checks never change. When a sign request's
+  verified final-hop session bind has that host key (within 30 seconds), the agent
+  sends `suggested_dest: "nas.lan"` with it. The match is on the host key, so two
+  parallel logins cannot swap names, and an earlier hop of a forwarded chain gets
+  nothing. `asb ssh-agent --socket PATH --install-config` appends this to
+  `~/.ssh/config` once (and refuses an ssh older than 8.5, which would reject the
+  unknown option):
+
+      Host *
+          IdentityAgent /run/user/1000/asb-agent.sock
+          KnownHostsCommand /home/ryan/.local/bin/asb ssh-agent hint --socket /run/user/1000/asb-agent.sock %H %p %f
+
+  The card shows the suggestion as unverified until you save it (see Server names
+  below).
 - Only unencrypted OpenSSH-format ed25519, ECDSA and RSA (2048+ bits, SHA-2
   signatures only) keys are accepted: the broker is what protects the key, so
   there is no passphrase to type. Remove a passphrase from a copy with
@@ -4779,7 +4797,7 @@ Whitelist (output field from the recorded field; every event also has `seq`, `ts
 
 | Event | Fields returned |
 |---|---|
-| `requested` | names, mode, source, peer, method, url, argv, op, field, ssh_kind, fingerprint, script_paths, script_sha256, script_sizes, script_markers (env scripts: never any text), host_fp, host_name, claimed_dest |
+| `requested` | names, mode, source, peer, method, url, argv, op, field, ssh_kind, fingerprint, script_paths, script_sha256, script_sizes, script_markers (env scripts: never any text), host_fp, host_name, claimed_dest, suggested_dest |
 | `rejected` | names, mode, source, peer, url, reason (already returned to the client) |
 | `approved`, `denied`, `expired` | channel (dashboard, push, ha, link or null), approver (null for policy) |
 | `failed` | error_class (release_failed, timeout, tls, dns, connection, vault, other), channel, approver |

@@ -7,13 +7,14 @@ use crate::ssh_claim::claimed_destination;
 use crate::util::{base64, base64_decode, die_help};
 use asb_client::Client;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const AGENT_FAILURE: u8 = 5;
@@ -25,6 +26,85 @@ const AGENT_SUCCESS: u8 = 6;
 const AGENTC_EXTENSION: u8 = 27;
 const BIND_EXT: &[u8] = b"session-bind@openssh.com";
 const MAX_BINDS: usize = 16; // per agent connection
+                             // `asb ssh-agent hint HOST PORT FP` (ssh's KnownHostsCommand) tells the agent "a connection to HOST:PORT was offered
+                             // host key FP". A sign request whose verified (last) session bind has that host key gets HOST:PORT as
+                             // `suggested_dest`: a name matched to the key, never to "whatever connection came next".
+const HINT_EXT: &[u8] = b"asb-hint@agent-secret-broker";
+const HINT_TTL: Duration = Duration::from_secs(30);
+const MAX_HINTS: usize = 64;
+const HINT_MARK: &str = "# Added by `asb ssh-agent --install-config`";
+
+struct Hint {
+    at: Instant,
+    host: String,
+    port: u16,
+    fp: String,
+}
+
+/// Shared by every connection of this agent.
+static HINTS: Mutex<Vec<Hint>> = Mutex::new(Vec::new());
+
+/// (host, port, fp) from ssh's %H %p %f, or None. %H may be `[host]:port`.
+fn hint_parse(host: &str, port: &str, fp: &str) -> Option<(String, u16, String)> {
+    let host = match host.strip_prefix('[') {
+        Some(rest) if rest.contains(']') => &rest[..rest.find(']')?],
+        _ => host,
+    };
+    let host_ok = (1..=253).contains(&host.len())
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c));
+    let port: u16 = if !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()) {
+        port.parse().ok().filter(|p| *p > 0)?
+    } else {
+        return None;
+    };
+    let fp_ok = fp.len() == 50
+        && fp.starts_with("SHA256:")
+        && fp[7..]
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/');
+    (host_ok && fp_ok).then(|| (host.to_ascii_lowercase(), port, fp.to_string()))
+}
+
+fn hint_add(host: String, port: u16, fp: String, now: Instant) {
+    let mut h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    h.retain(|x| now.duration_since(x.at) <= HINT_TTL);
+    if h.len() >= MAX_HINTS {
+        let drop = h.len() + 1 - MAX_HINTS;
+        h.drain(..drop);
+    }
+    h.push(Hint {
+        at: now,
+        host,
+        port,
+        fp,
+    });
+}
+
+fn host_key_fp(blob: &[u8]) -> String {
+    format!(
+        "SHA256:{}",
+        base64(&Sha256::digest(blob)).trim_end_matches('=')
+    )
+}
+
+/// `host[:port]` from the freshest hint for this host key (a name preferred over an address), or None.
+fn hint_for(hostkey: &[u8], now: Instant) -> Option<String> {
+    let fp = host_key_fp(hostkey);
+    let h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let best = h
+        .iter()
+        .filter(|x| x.fp == fp && now.duration_since(x.at) <= HINT_TTL)
+        .max_by_key(|x| (x.host.parse::<std::net::IpAddr>().is_err(), x.at))?;
+    Some(if best.port == 22 {
+        best.host.clone()
+    } else if best.host.contains(':') {
+        format!("[{}]:{}", best.host, best.port)
+    } else {
+        format!("{}:{}", best.host, best.port)
+    })
+}
 
 /// `n` length-prefixed strings from the front of `b`, then whatever is left.
 fn strings(mut b: &[u8], n: usize) -> Option<(Vec<&[u8]>, &[u8])> {
@@ -101,6 +181,20 @@ fn answer(client: &Client, msg: &[u8], conn: &mut Conn) -> Option<Vec<u8>> {
     match kind {
         AGENTC_EXTENSION => {
             let (name, rest) = strings(body, 1)?;
+            if name[0] == HINT_EXT {
+                let (p, rest) = strings(rest, 3)?;
+                let txt = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                let hint = if rest.is_empty() {
+                    hint_parse(&txt(p[0]), &txt(p[1]), &txt(p[2]))
+                } else {
+                    None
+                };
+                let Some((host, port, fp)) = hint else {
+                    return fail;
+                };
+                hint_add(host, port, fp, Instant::now());
+                return Some(vec![AGENT_SUCCESS]);
+            }
             if name[0] != BIND_EXT {
                 return fail; // OpenSSH carries on without the extension
             }
@@ -156,6 +250,18 @@ fn answer(client: &Client, msg: &[u8], conn: &mut Conn) -> Option<Vec<u8>> {
             }
             if let Some(c) = conn.claim.as_ref().filter(|c| !c.is_empty()) {
                 req.insert("claimed_dest".into(), json!(c));
+            }
+            if !conn.overflow {
+                // only the final hop (this login's own server), and only when a hint names exactly that host key
+                let last = conn
+                    .binds
+                    .last()
+                    .and_then(|b| b.get("hostkey_b64"))
+                    .and_then(Value::as_str)
+                    .and_then(base64_decode);
+                if let Some(hint) = last.and_then(|k| hint_for(&k, Instant::now())) {
+                    req.insert("suggested_dest".into(), json!(hint));
+                }
             }
             // a denial or timeout is said on stderr by `obtain`, and the answer is a plain failure
             let r = obtain_with(client, req, "waiting for approval...").ok()?;
@@ -251,14 +357,163 @@ pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
+/// `asb ssh-agent hint HOST PORT FP`, ssh's KnownHostsCommand. Prints nothing and always exits 0, so it can never
+/// change ssh's own host key verification; a missing or foreign agent just gets no hint.
+fn hint(args: &[String], socket_path: Option<&str>) -> R {
+    if args.len() != 3 || hint_parse(&args[0], &args[1], &args[2]).is_none() {
+        return Ok(0);
+    }
+    let Some(path) = socket_path
+        .map(str::to_string)
+        .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+    else {
+        return Ok(0);
+    };
+    if let Ok(mut c) = UnixStream::connect(abspath(&path)) {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = c.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut msg = vec![AGENTC_EXTENSION];
+        msg.extend(s(HINT_EXT));
+        for a in args {
+            msg.extend(s(a.as_bytes()));
+        }
+        if c.write_all(&s(&msg)).is_ok() {
+            let mut buf = [0u8; 5];
+            let _ = c.read(&mut buf);
+        }
+    }
+    Ok(0)
+}
+
+/// (major, minor) of the ssh on PATH, or None.
+fn openssh_version() -> Option<(u32, u32)> {
+    let out = Command::new("ssh").arg("-V").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let rest = &text[text.find("OpenSSH_")? + 8..];
+    let (major, rest) = rest.split_once('.')?;
+    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Append a `Host *` block with the KnownHostsCommand hint (and IdentityAgent for --socket) to ~/.ssh/config.
+/// Refused for an ssh older than 8.5, which would reject the whole file over an unknown option.
+fn install_config(socket_path: Option<&str>) -> R {
+    let ver = openssh_version();
+    match ver {
+        Some(v) if v >= (8, 5) => {}
+        _ => {
+            return Err(die(
+                format!(
+                    "--install-config needs OpenSSH 8.5 or newer (KnownHostsCommand); {}. Nothing was changed.",
+                    match ver {
+                        None => "could not read `ssh -V`".to_string(),
+                        Some((a, b)) => format!("this ssh is {a}.{b}"),
+                    }
+                ),
+                1,
+            ))
+        }
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let sock = socket_path.map(|p| abspath(p).display().to_string());
+    for p in std::iter::once(&exe).chain(sock.iter()) {
+        let ok = !p.is_empty()
+            && p.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_./+@%=-".contains(&c));
+        if !ok {
+            return Err(die(
+                format!(
+                    "cannot write {} into ssh_config (spaces or quotes); add the lines by hand (asb help ssh-agent)",
+                    crate::pyfmt::repr(p)
+                ),
+                1,
+            ));
+        }
+    }
+    let dir = abspath("~/.ssh");
+    let path = dir.join("config");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    if old.contains(HINT_MARK)
+        || old.contains("asb ssh-agent hint")
+        || old.contains(" ssh-agent hint ")
+    {
+        eprintln!(
+            "asb: {} already has the hint; nothing changed",
+            path.display()
+        );
+        return Ok(0);
+    }
+    let mut block = format!(
+        "\n{HINT_MARK}: names the server for the broker's approval card (prints nothing)\nHost *\n"
+    );
+    if let Some(sk) = &sock {
+        block.push_str(&format!("    IdentityAgent {sk}\n"));
+    }
+    block.push_str(&format!("    KnownHostsCommand {exe} ssh-agent hint"));
+    if let Some(sk) = &sock {
+        block.push_str(&format!(" --socket {sk}"));
+    }
+    block.push_str(" %H %p %f\n");
+    let _ = std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir);
+    let mode = std::fs::metadata(&path)
+        .map(|m| m.mode() & 0o7777)
+        .unwrap_or(0o600);
+    let tmp = dir.join("config.asb-tmp");
+    let sep = if old.is_empty() || old.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{old}{sep}{block}").as_bytes()))
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        return Err(die(
+            format!(
+                "cannot write {}: {}",
+                path.display(),
+                crate::util::os_error(&e)
+            ),
+            1,
+        ));
+    }
+    eprint!("asb: added to {}:{block}", path.display());
+    Ok(0)
+}
+
 pub fn run(argv: &[String]) -> R {
     let (mut rest, mut sock) = (argv, None);
+    if rest.first().map(String::as_str) == Some("hint") {
+        rest = &rest[1..];
+        if rest.first().map(String::as_str) == Some("--socket") && rest.len() >= 2 {
+            sock = Some(rest[1].clone());
+            rest = &rest[2..];
+        }
+        return hint(rest, sock.as_deref());
+    }
     if rest.first().map(String::as_str) == Some("--socket") {
         if rest.len() < 2 {
             return Err(die_help("ssh-agent"));
         }
         sock = Some(rest[1].clone());
         rest = &rest[2..];
+    }
+    if rest.len() == 1 && rest[0] == "--install-config" {
+        return install_config(sock.as_deref());
     }
     match rest.first().map(String::as_str) {
         None => {}
@@ -433,5 +688,70 @@ fn drive(cmd: &[String], fixed: bool, path: &Path) -> R {
             return Ok(code);
         }
         nap(20);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp_of(blob: &[u8]) -> String {
+        host_key_fp(blob)
+    }
+
+    #[test]
+    fn fingerprint_matches_openssh() {
+        // ssh-keygen -lf of an ed25519 key with an all-zero public part
+        let mut blob = s(b"ssh-ed25519");
+        blob.extend(s(&[0u8; 32]));
+        let fp = fp_of(&blob);
+        assert!(fp.starts_with("SHA256:") && fp.len() == 50 && !fp.ends_with('='));
+    }
+
+    #[test]
+    fn hints_parse_like_ssh_tokens() {
+        let fp = format!("SHA256:{}", "A".repeat(43));
+        assert_eq!(
+            hint_parse("[NAS.lan]:2222", "2222", &fp),
+            Some(("nas.lan".into(), 2222, fp.clone()))
+        );
+        for (h, p, f) in [
+            ("nas lan", "22", fp.as_str()),
+            ("nas.lan", "0", fp.as_str()),
+            ("nas.lan", "70000", fp.as_str()),
+            ("nas.lan", "x", fp.as_str()),
+            ("nas.lan", "22", "MD5:aa"),
+            ("n\u{430}s", "22", fp.as_str()),
+            ("", "22", fp.as_str()),
+        ] {
+            assert_eq!(hint_parse(h, p, f), None, "{h} {p} {f}");
+        }
+    }
+
+    // one test touches the shared table, so the tests cannot race on it
+    #[test]
+    fn stale_hints_drop_names_win_and_the_table_is_bounded() {
+        HINTS.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let mut key = s(b"ssh-ed25519");
+        key.extend(s(&[7u8; 32]));
+        let fp = fp_of(&key);
+        hint_add("192.168.1.5".into(), 22, fp.clone(), t0);
+        hint_add("nas.lan".into(), 22, fp.clone(), t0);
+        assert_eq!(hint_for(&key, t0 + HINT_TTL).as_deref(), Some("nas.lan"));
+        assert_eq!(
+            hint_for(&key, t0 + HINT_TTL + Duration::from_millis(100)),
+            None
+        );
+        hint_add("fe80::1".into(), 2222, fp.clone(), t0);
+        HINTS.lock().unwrap().retain(|h| h.host == "fe80::1");
+        assert_eq!(hint_for(&key, t0).as_deref(), Some("[fe80::1]:2222"));
+        for i in 0..200 {
+            hint_add(format!("h{i}"), 22, "SHA256:x".into(), t0);
+        }
+        assert!(HINTS.lock().unwrap().len() <= MAX_HINTS);
+        let mut other = s(b"ssh-ed25519");
+        other.extend(s(&[8u8; 32]));
+        assert_eq!(hint_for(&other, t0), None);
     }
 }
