@@ -2,10 +2,10 @@
 
 (plus server names for SSH and remote commands, and unreachable remote hosts)
 
-Status: **design, for review**. Nothing here is implemented yet. Written against `main` at c677d4e (the deployed
+Status: **decided** (Ryan, 2026-12-14; see [section 11](#11-decisions)); being implemented in the order of section 10. Written against `main` at c677d4e (the deployed
 version). Sections 8 and 9 cover two related changes Ryan asked for: server names for `ssh_sign` and `exec`, and how
-an `exec` request for a server the broker cannot reach is answered. Open questions for Ryan are in
-[section 11](#11-open-questions-for-ryan).
+an `exec` request for a server the broker cannot reach is answered. Ryan's decisions on the open
+questions are in [section 11](#11-decisions).
 
 ## 1. The ask, and why
 
@@ -56,7 +56,7 @@ than 60 minutes. Option 1 creates nothing.
 {"id": "9f2c41aa",
  "kind": "exact" | "ceiling" | "any",
  "secrets": ["agent-ssh"],            // the exact credential set, sorted
- "mode": "exec",                      // the mode family it covers (table below)
+ "mode": "exec",                      // kinds exact/ceiling: the mode family; kind any: "*" (every family, section 3.1)
  "client": "c-1a2b3c4d",              // or "*" when the approver chose any client
  "target": ["SHA256:Xk9…", "ryan"],   // exec and ssh_sign: verified host key + account (else absent; section 8.6)
  "match": "sha256:…",                 // kind exact: the request fingerprint (else absent)
@@ -69,7 +69,8 @@ than 60 minutes. Option 1 creates nothing.
 A grant covers a later request when **all** of these hold:
 
 1. The request's credential set **equals** `secrets` (a subset or superset does not match, as today).
-2. Its mode is in the grant's mode family (no grant crosses families; see section 3).
+2. Its mode is in the grant's mode family. Kinds `exact` and `ceiling` never cross families; kind `any` covers every
+   family for the credential set (section 3.1), still pinned to `target` for `exec` and `ssh_sign`.
 3. Its client is `client`, or `client` is `*` and the requester is an enrolled client (never the legacy shared key;
    see section 7).
 4. For `exec` and `ssh_sign`: the request's verified host key fingerprint and account equal `target` (never the
@@ -97,10 +98,16 @@ Checked under the decision lock as today (`Broker._standing_claim`), so a human 
 | `ws_session` | `session` (kind ws) | opens a WebSocket the broker holds |
 | `ws_message` | `ws_message` (a held frame) | sends one frame of a type the credential's allow list lacks |
 
-Ryan's option 4 says "any request for this credential". This design reads that as "any request **in this mode
-family**". A grant made on an `http` call that also released the plaintext value through `env`, or opened an SSH
-login from a key whose card showed a remote command, would hand over far more than the card showed. This is open
-question Q1.
+**Option 4 crosses families (decided, Q1).** "Any request for this credential" means every kind of use: a grant
+made on an `http` call also covers `env` (which releases the plaintext value to the machine), HTTP and WebSocket
+session opens and held WebSocket messages for that credential; one made on an `exec` command also covers `ssh_sign`
+logins with that key. Because that is much more than the card's own request, option 4 is the separate, louder
+choice: its line on the card lists every kind of use it covers for this credential, it always takes a second tap,
+and the confirmation names them ("web calls, run-with-secret (releases the value to this machine), sessions").
+It stays bounded by the client (this machine only), the duration (at most 60 minutes), and for `exec` and `ssh_sign`
+the pinned server and account: an option 4 grant with a `target` covers `exec` and `ssh_sign` only for that host key
+and account. One made on an `ssh_sign` login with no verified host has no target, so it covers `ssh_sign` for any
+server and never `exec`. Options 2 and 3 stay within one family.
 
 ### 3.2 "This specific request" (option 2), per mode
 
@@ -123,10 +130,9 @@ option 1 and option 4 only.
 
 ### 3.3 What options 3 and 4 bind to, besides the credential
 
-- **The requesting client, always by default.** The existing "only this client / any client" toggle stays
-  (`rule_scope`), defaulting to this client. Recommendation: for option 4, offer only "this client" (open
-  question Q4).
-- **The mode family** (above).
+- **The requesting client.** Options 3 and 4 are for this client only (decided, Q4). The "only this client / any
+  client" toggle (`rule_scope`) stays for option 2.
+- **The mode family** for option 3; every family for option 4 (above).
 - **exec and ssh_sign: the server and account.** Recommended, and matches what Ryan said ("this server +
   credential"). "The server" means its verified host key, not the name the request used (section 8.6):
 
@@ -138,9 +144,9 @@ option 1 and option 4 only.
   | Prompts when work spans two servers | one per server (a chip each) | one |
   | Matches today | yes (exec grants are already pinned) | no |
 
-  For `ssh_sign`, option 4 is the exception: today a timed grant covers any signature by the key. Keep that for
-  option 4 when the request had **no** verified host (there is nothing to pin), and pin to the verified host when
-  it had one. Q3 asks whether Ryan also wants an explicit "any server for this key" choice.
+  Decided (Q3): pinned to the host key and account; there is no "any server for this key" choice. For `ssh_sign`
+  with **no** verified host there is nothing to pin, so option 4 then covers signatures for any server (as today's
+  timed grant does) and never `exec`.
 - **exec: an unpinned or changed host key is never covered**, and its card offers no grant (unchanged).
 
 ### 3.4 Which options each mode offers
@@ -288,7 +294,8 @@ One compact block under the request, replacing today's "Automatically approve...
  │ Keep approving for   (5) (15) (30) (60) min               │
  │   ● this exact request                                    │
  │   ○ agent-ssh on ryan@nas, rated medium or lower          │
- │   ○ anything with agent-ssh on ryan@nas                   │
+ │   ○ anything with agent-ssh on ryan@nas: remote commands  │
+ │     and SSH logins (asks you to confirm)                  │
  │   for: this client ▾                        [ Always… ]   │
  └──────────────────────────────────────────────────────────┘
 ```
@@ -369,11 +376,9 @@ The attacker is the agent (or anything running as it) on the requesting client, 
 | Option 2, exec | rerun that exact command or script on that host as that account | anything else on that host |
 | Option 2, ssh_sign | log in to that verified host as that account again, and do anything in the session | another host or account |
 | Option 3 | anything in that mode family the classifier rates at or below the ceiling. The classifier reads text the agent writes, so a determined agent can try to get a destructive call rated low. The ceiling is as strong as the classifier. | anything rated higher, or not rated (no verdict = high); hidden env scripts |
-| Option 4, http | any call the credential's allowed hosts and the destination guard permit, any method | other hosts, other credentials |
-| Option 4, env | run anything with the value in its environment; the value is in plaintext on the machine anyway once one env request was released | get another credential |
-| Option 4, exec | **a shell as that account on that server** for N minutes, including persistence (an `authorized_keys` line, a cron job) **that outlives the grant** | another server, port, account or key; a host whose key changed |
-| Option 4, ssh_sign (pinned) | log in to that host as that account any number of times | another host or account |
-| Option 4, ssh_sign (no verified host) | get signatures by that key for anything, as today's timed grant does | another key |
+| Option 4, http credential (any family) | any call the credential's allowed hosts and the destination guard permit, any method; **and** get the plaintext value through `env` and run anything with it (even when the grant was made on a web call); open sessions | other hosts, other credentials |
+| Option 4, SSH key with a target (exec and ssh_sign) | **a shell as that account on that server** for N minutes, including persistence (an `authorized_keys` line, a cron job) **that outlives the grant** | another server (host key), account or key; a host whose key changed |
+| Option 4, ssh_sign (no verified host) | get signatures by that key for anything, as today's timed grant does | another key; `exec` |
 | Option 4, sessions | open sessions within the credential's own limits | exceed `sessions.max_*`, the per-client caps, or the credential's hosts |
 
 **Why option 4 is still bounded.** It is one credential set, one mode family, one enrolled client (the client
@@ -752,53 +757,28 @@ Each step is a separate PR with its tests; the broker keeps working between them
    `risk.md` (ceiling), `cli.md` nothing (agents see no change), and a TLA+ note if the claim ordering changes the
    `tla/` model.
 
-## 11. Open questions for Ryan
+## 11. Decisions
 
-1. **Q1. Does "any request for this credential" cross modes?** Recommendation: no, one mode family per grant (a
-   grant made on an `http` call does not release the value through `env` or run a command). If yes, it should be
-   a separate, louder choice.
-2. **Q2. Option 4 on env covers scripts the broker cannot read.** Recommendation: yes (it is what "anything"
-   means, and it is the main env prompt source in the audit), with the card saying so. Option 3 still does not.
-3. **Q3. exec / ssh: pin to the server + account?** Recommendation: yes, as you described. Do you also want an
-   explicit "any server this key reaches" choice for option 4? It would be the agent-signing problem for N
-   minutes.
-4. **Q4. Option 4 for "any client"?** Recommendation: options 3 and 4 only for this client; the any-client toggle
-   stays for option 2.
-5. **Q5. Is 60 minutes enough?** It is the hard cap here (today `max_minutes` can be raised to 24 h). Longer runs
-   would use plans or rules.
-6. **Q6. App banner action.** Offer one "Approve, repeat 15 min" (option 2) button on the macOS/Linux banner?
-   Recommendation: yes, off by default, configured per approver. Push / HA / Telegram stay Approve / Deny.
-7. **Q7. Revoke from the app?** Not in this change; Policies and Clients tabs only. Worth adding a "grants active"
-   list to the app's menu later?
-8. **Q8. Default selection on the card.** Recommendation: option 2 pre-selected on every card. Alternative: remember
-   your last choice per credential (convenient, but makes a wide choice sticky).
-9. **Q9. Option 2 replay of non-idempotent calls.** Add a use cap (e.g. 100 uses) to option 2 grants, or leave
-   them bounded by time only?
-10. **Q10. Retire `read` scope.** Today a grant made from a GET covers only reads. This design drops that for new
-    grants in favour of option 3. Keep a "reads only" option for http instead?
+Ryan answered the open questions on 2026-12-14. Where a question had a recommendation and he did not say otherwise,
+the recommendation stands.
 
-Server names (section 8):
-
-11. **Q11. The `KnownHostsCommand` hint.** Is it acceptable for `asb ssh-agent --install-config` to add a
-    `KnownHostsCommand` line to `~/.ssh/config` on each agent machine? Without it, the long-lived agent (the common
-    setup) can still not suggest a name, and SSH cards keep showing only a fingerprint for unsaved servers.
-12. **Q12. Where the server directory lives.** Recommendation: a state file beside the audit log (labels only, no
-    vault write limits). The alternative is a dedicated vault item, which survives a rebuild but costs a vault
-    write per saved name.
-13. **Q13. A new name for an already-pinned key (exec).** When `192.168.1.5` presents the key pinned for `nas.lan`,
-    should that count as pinned without asking? Recommendation: ask once ("remember as another name for nas.lan"),
-    because `allowed_hosts` and exec rules are name-based.
-14. **Q14. Exec grants pinned by host key.** A grant made on `nas.lan` would also cover `192.168.1.5` once that name
-    is pinned to the same key, and nothing after a rekey. OK?
-
-Unreachable servers (section 9; prompting for an unreachable server is already decided: never):
-
-15. **Q15. Direct answers for unpinned hosts.** Answering `unreachable` at once lets an `exec` client learn whether
-    any host it names answers SSH (rate limited, audited, coarse). Accept that for every host, or only for addresses
-    inside `exec.probe_allow_cidrs` (and keep today's silent handling outside it)? Recommendation: every host,
-    and set `probe_allow_cidrs` to the home networks.
-16. **Q16. Auth pre-check on by default?** It catches a wrong `--user` or a missing `authorized_keys` entry before you
-    are asked, at the cost of one failed publickey attempt in the server's log per check (cached 10 min when
-    accepted). Recommendation: on, with `exec.auth_precheck: false` per broker.
-17. **Q17. History.** Should requests answered `unreachable` before approval show in History by default, or only
-    behind a filter? Recommendation: behind a filter, since you were never asked about them.
+| # | Question | Decision |
+|---|---|---|
+| Q1 | Does option 4 cross modes? | **Yes.** It covers every kind of use for the credential (web, run-with-secret, sessions, held WebSocket messages; remote commands and SSH logins for a key). It is the separate, louder choice: the card lists the kinds, and it always takes a second tap. Still this machine only, the chosen time, and for `exec`/`ssh_sign` the pinned server and account (section 3.1). |
+| Q2 | Option 4 on env covers scripts the broker cannot read? | **Yes**, with the card saying so. Option 3 still does not. |
+| Q3 | exec / ssh pinned to server + account? | **Yes**, by host key and account. No "any server for this key" choice. |
+| Q4 | Options 3 / 4 for any client? | **No**: this client only. The client toggle stays for option 2. |
+| Q5 | Maximum duration | **60 minutes**, hard cap. Durations 5 / 15 / 30 / 60. |
+| Q6 | App banner action | One "Approve, repeat 15 min" (option 2) banner action, **off by default**, set per approver (`approver_api.actions.repeat_minutes`). Push / HA / Telegram stay Approve / Deny. |
+| Q7 | Revoke from the app | Not in this change. Policies and Clients tabs only. |
+| Q8 | Default selection | Option 2 pre-selected on every card. No remembered choice. |
+| Q9 | Use cap for option 2 | No use cap; time only. |
+| Q10 | Retire the `read` scope | **Yes** for new grants; option 3 is the narrower choice. Migrated `read` grants keep their method filter until they expire. |
+| Q11 | `KnownHostsCommand` hint | **Yes**: `asb ssh-agent --install-config` may add the line to `~/.ssh/config`. |
+| Q12 | Server directory storage | A state file, `servers.json`, beside the audit log. |
+| Q13 | New name for an already-pinned key (exec) | Ask once ("remember as another name for nas.lan"). |
+| Q14 | exec grants pinned by host key | Yes: a grant on `nas.lan` covers `192.168.1.5` once it is pinned to the same key, and nothing after a rekey. |
+| Q15 | Direct `unreachable` answer for unpinned hosts | Every host, rate limited and audited; set `exec.probe_allow_cidrs` to the home networks. |
+| Q16 | Auth pre-check | On by default; `exec.auth_precheck: false` turns it off. |
+| Q17 | History of requests answered before approval | Behind a filter, off by default. |
+| — | Unreachable exec host | **Never prompts**, not even to deny (decided earlier; section 9). |
