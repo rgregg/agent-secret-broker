@@ -1821,6 +1821,9 @@ _HINTS = []                 # [(monotonic time, host, port, fingerprint)], share
 def _hint_parse(host, port, fp):
     """(host, port, fp) from ssh's %H %p %f, or None. %H may be `[host]:port`."""
     if host.startswith("[") and "]" in host:
+        tail = host[host.index("]") + 1:]
+        if tail and not tail.startswith(":"):
+            return None         # `[host]` then anything but a port: not a destination ssh gave
         host = host[1:host.index("]")]
     if not _HINT_HOST_RE.match(host) or not port.isdigit() or not 0 < int(port) < 65536 or not _HINT_FP_RE.match(fp):
         return None
@@ -2254,7 +2257,7 @@ def install_ssh_config(socket_path=None):
     exe = os.path.abspath(sys.argv[0])
     sock = os.path.abspath(os.path.expanduser(socket_path)) if socket_path else None
     for p in [exe] + ([sock] if sock else []):
-        if not re.fullmatch(r"[A-Za-z0-9_./+@%=-]+", p):
+        if not re.fullmatch(r"[A-Za-z0-9_./+@=-]+", p):     # no %: ssh expands %-tokens in these paths
             die(f"cannot write {p!r} into ssh_config (spaces or quotes); add the lines by hand (asb help ssh-agent)",
                 1)
     d = os.path.join(os.path.expanduser("~"), ".ssh")

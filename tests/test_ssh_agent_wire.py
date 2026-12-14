@@ -308,6 +308,8 @@ class HintTable(unittest.TestCase):
         self.assertEqual(self.asb._hint_for(host.blob, now=2.0), "[fe80::1]:2222")
         self.assertEqual(self.asb._hint_parse("[nas.lan]:2222", "2222", host.fp), ("nas.lan", 2222, host.fp))
         self.assertIsNone(self.asb._hint_parse("nas.lan", "70000", host.fp))
+        for bad in ("[nas.lan]evil", "[nas.lan] x"):                   # review N5: only a port may follow `]`
+            self.assertIsNone(self.asb._hint_parse(bad, "22", host.fp), bad)
 
 
 class InstallConfig(WireBase):
@@ -346,6 +348,14 @@ class InstallConfig(WireBase):
         self.assertEqual(p.returncode, 0)
         self.assertIn("already has the hint", p.stderr)
         self.assertEqual(self.config(), text)
+
+    def test_a_socket_path_with_a_percent_is_refused(self):
+        # review N5: ssh expands %-tokens in IdentityAgent and KnownHostsCommand, so such a path breaks every login
+        self.fake_ssh("OpenSSH_9.6p1")
+        p = self.install("--socket", os.path.join(self.home, "a%hb.sock"))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("cannot write", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".ssh", "config")))
 
     def test_a_new_config_is_private(self):
         self.fake_ssh("OpenSSH_8.5p1")

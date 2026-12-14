@@ -47,7 +47,14 @@ static HINTS: Mutex<Vec<Hint>> = Mutex::new(Vec::new());
 /// (host, port, fp) from ssh's %H %p %f, or None. %H may be `[host]:port`.
 fn hint_parse(host: &str, port: &str, fp: &str) -> Option<(String, u16, String)> {
     let host = match host.strip_prefix('[') {
-        Some(rest) if rest.contains(']') => &rest[..rest.find(']')?],
+        Some(rest) if rest.contains(']') => {
+            let end = rest.find(']')?;
+            let tail = &rest[end + 1..];
+            if !(tail.is_empty() || tail.starts_with(':')) {
+                return None; // `[host]` then anything but a port: not a destination ssh gave
+            }
+            &rest[..end]
+        }
         _ => host,
     };
     let host_ok = (1..=253).contains(&host.len())
@@ -432,7 +439,7 @@ fn install_config(socket_path: Option<&str>) -> R {
     for p in std::iter::once(&exe).chain(sock.iter()) {
         let ok = !p.is_empty()
             && p.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_./+@%=-".contains(&c));
+                .all(|c| c.is_ascii_alphanumeric() || b"_./+@=-".contains(&c));
         if !ok {
             return Err(die(
                 format!(
@@ -730,6 +737,8 @@ mod tests {
             ("nas.lan", "22", "MD5:aa"),
             ("n\u{430}s", "22", fp.as_str()),
             ("", "22", fp.as_str()),
+            ("[nas.lan]evil", "22", fp.as_str()), // review N5: only a port may follow `]`
+            ("[nas.lan] x", "22", fp.as_str()),
         ] {
             assert_eq!(hint_parse(h, p, f), None, "{h} {p} {f}");
         }
