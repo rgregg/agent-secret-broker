@@ -38,6 +38,7 @@ ANY = clients_mod.ANY
 
 class ClientMixin:
     """Enroll clients directly through the broker API (the HTTP path is covered in test_clients)."""
+    enrolled_agent = False      # these tests make and count their own clients
 
     def mk(self, name):
         secret = "asbc1_" + pysecrets.token_urlsafe(32)
@@ -172,7 +173,7 @@ class StandingScope(ClientMixin, tg.Base):
         self.assertEqual(self.card(rid, "approve_grant_15", scope="any"), 303)   # option 2 may be for any client
         self.settle(rid)
         self.assertEqual(sorted(g["client"] for g in self.broker.active_grants()), [ANY, a.id])
-        self.assert_auto(Legacy, path="/z")
+        self.assert_asked(Legacy, path="/z")                             # never the shared key (design 7.3)
         self.assert_auto(b, path="/z")
         rid = self.http_as(b, path="/w")
         self.assertEqual(self.card(rid, "approve_grant_any_15", scope="any"), 303)   # option 4 ignores the scope
@@ -375,7 +376,7 @@ class Migration(ClientMixin, tg.Base):
         self.assertEqual(g["client"], ANY)
         a = self.mk("alpha")
         self.assertEqual(b.grants.candidates(["svc"], a.id)[0]["id"], "g1")
-        self.assertEqual(b.grants.candidates(["svc"], "legacy")[0]["id"], "g1")
+        self.assertEqual(b.grants.candidates(["svc"], "legacy"), [])    # never the shared key (design 7.3)
 
     def test_client_grants_are_stored_where_an_older_broker_will_not_read_them(self):
         a = self.mk("alpha")

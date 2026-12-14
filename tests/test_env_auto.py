@@ -430,8 +430,8 @@ class EnvGrants(tg.Base):
         self.assertNotIn(SECRET, raw)
         store = grants_mod.GrantStore(path, lambda *a, **k: None)
         store.load()
-        found = store.candidates(["svc"], "legacy")                     # for the requesting (legacy) client
-        self.assertEqual([(g["mode"], g["client"]) for g in found], [("env", "legacy")])
+        found = store.candidates(["svc"], self.agent_id)                # for the requesting client
+        self.assertEqual([(g["mode"], g["client"]) for g in found], [("env", self.agent_id)])
         self.assertEqual(store.candidates(["svc"], "c-other"), [])
 
     def test_legacy_grant_without_mode_never_covers_env(self):

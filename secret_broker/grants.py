@@ -403,6 +403,8 @@ class GrantStore:
     def candidates(self, names, client):
         """Active grants for exactly this set of names that apply to `client` (its own, then any-client ones; never
         another client's), narrowest kind first. With no client, only any-client grants."""
+        if client == clients_mod.LEGACY_ID:
+            return []           # the shared key may be on several machines: no timed grant covers it (design 7.3)
         order = {k: i for i, k in enumerate(GRANT_KINDS)}
         want = frozenset(names)
         with self._lock:
@@ -426,11 +428,11 @@ class GrantStore:
                 self._save_locked()
             return [dict(g) for g in gone]
 
-    def revoke_all(self):
-        """Remove every grant; returns them."""
+    def revoke_all(self, client=None):
+        """Remove every grant (or every grant made for client id `client`); returns them."""
         with self._lock:
-            gone = list(self._by_key.values())
-            self._by_key.clear()
+            keys = [k for k, g in self._by_key.items() if client is None or g["client"] == client]
+            gone = [self._by_key.pop(k) for k in keys]
             if gone:
                 self._save_locked()
             return [dict(g) for g in gone]

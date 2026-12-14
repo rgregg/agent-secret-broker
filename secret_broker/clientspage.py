@@ -227,7 +227,7 @@ def _row_and_dialogs(broker, cid, name, state, legacy, seen, seen_abs, source, v
            f"<div class=cact>{''.join(acts)}</div></li>")
     dialogs = [_dialog(d_id, f"{st} {esc(name)}", _details(broker, cid, name, state, legacy, rec, seen, source, vtext,
                                                           upgrade, n, r_id, n_id, v_id, row_id, csrf), row_id),
-               _dialog(r_id, f"Rules for {esc(name)}", _rules_body(rules, csrf, name, legacy), row_id)]
+               _dialog(r_id, f"Rules for {esc(name)}", _rules_body(rules, csrf, name, legacy, cid), row_id)]
     if live:
         dialogs.append(_dialog(n_id, f"Rename {esc(name)}", _rename_body(cid, name, csrf, row_id), row_id))
         dialogs.append(_dialog(v_id, f"Revoke {esc(name)}", _revoke_body(cid, name, csrf, row_id), row_id))
@@ -276,11 +276,15 @@ def _details(broker, cid, name, state, legacy, rec, seen, source, vtext, upgrade
     return body
 
 
-def _rules_body(rules, csrf, name, legacy):
+def _rules_body(rules, csrf, name, legacy, cid=None):
     if not rules:
         return ("<p>No rules of its own.</p><p><small class=muted>It still gets the rules set for any client, and "
                 "every other request asks you.</small></p>")
-    return ("<ul class=rules2>" + "".join(_rule_li(r, csrf) for r in rules) + "</ul>"
+    timed = sum(r["kind"] == "Timed approval" for r in rules)
+    every = (_form("/grants/revoke_all", csrf, {"client": cid, "back": "clients"},
+                   f"<button class='btn sm deny'>Revoke all {timed} timed approval{'' if timed == 1 else 's'} "
+                   f"for {esc(name)}</button>", cls="revall") if timed and cid else "")
+    return (every + "<ul class=rules2>" + "".join(_rule_li(r, csrf) for r in rules) + "</ul>"
             "<p><small class=muted>Rules for any client are listed on each credential's Policies page.</small></p>")
 
 

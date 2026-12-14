@@ -5036,6 +5036,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         else "this kind of request is approved once")
         if self.client_never_auto(req.client["id"]):
             return [], "this client is set to never auto-approve"
+        if req.client["id"] == clients_mod.LEGACY_ID:
+            # the shared key may be on several machines, so "this client" means nothing (design 7.3)
+            return [], "the shared key may be on several machines: enroll this machine to keep approving"
         if req.mode == "exec":
             why = self._exec_grant_problem(req)
             if why:
@@ -5334,8 +5337,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             extra["grant_max_risk"] = g["max_risk"]
         if g.get("match"):
             extra["grant_match"] = g["match"][7:19]
-        if kind == "any" and req.mode == "env" and v["hidden"]:
-            extra["grant_covers_hidden_scripts"] = True
+        if kind == "any" and not any((self.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names):
+            extra["grant_covers_hidden_scripts"] = True     # option 4 covers env scripts the broker cannot read
         self.audit("grant_created", req, kind="timed", grant_kind=kind, grant_id=g["id"], scope=kind,
                    rule_client=g["client"], grant_mode=g["mode"], **extra,
                    grant_minutes=g["minutes"], expires_at=g["expires_at"], created_by=actor, channel=channel,
@@ -5356,14 +5359,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         cap = self.grants_cfg["max_risk"]
         for g in self.grants.candidates(req.names, req.client["id"]):
             ok, reason = aopts_mod.covers(g, v)
+            ceiling = g.get("max_risk") or cap         # the grant's own ceiling (option 3) when that is what failed
             if ok and not risk_mod.auto_ok(v["level"], cap):
-                ok, reason = False, "risk"
+                ok, reason, ceiling = False, "risk", cap    # the operator's cap failed: say so (review N1)
             if not ok:
                 if reason in ("names", "mode"):
                     continue            # a grant for another kind of use: not worth a line per request
                 self.audit("grant_skipped", req, kind="timed", grant_kind=g.get("kind"), reason=reason,
                            grant_id=g["id"], scope=g.get("kind"), grant_mode=g["mode"], risk_level=v["level"],
-                           **({"max_risk": g.get("max_risk") or cap} if reason == "risk" else {}))
+                           **({"max_risk": ceiling} if reason == "risk" else {}))
                 continue
             limits = None
             if v["family"] in ("http_session", "ws_session"):
@@ -5447,6 +5451,19 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         own_ok = (entry.get("client", clients_mod.ANY) != clients_mod.ANY
                   or "auto_approve_max" not in self.client_override(cid))
         return standing_mod.ceiling(entry, self.auto_max_for(cid), own_ok)
+
+    def revoke_all_grants(self, user, peer=None, client_ip=None, client=None):
+        """End every time-boxed grant at once (design 7.2), or every one made for client id `client`. Each is
+        audited grant_revoked, then one grants_revoked_all line. Returns how many were active."""
+        gone = self.grants.revoke_all(client) if self.grants_cfg["enabled"] else []
+        now = time.time()
+        for g in gone:
+            self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g.get("kind"),
+                     grant_kind=g.get("kind"), mode=g["mode"], created_by=g["created_by"], revoked_by=user,
+                     left_s=max(0, int(g["expires_at"] - now)), peer=peer, client_ip=client_ip, revoke_all=True)
+        self.log("grants_revoked_all", count=len(gone), rule_client=client, revoked_by=user, peer=peer,
+                 client_ip=client_ip)
+        return len(gone)
 
     def revoke_grant(self, grant_id, user, peer=None, client_ip=None):
         """End a standing approval early (timed, or Always: removed from the vault
@@ -7662,7 +7679,7 @@ _CLIENT_NOTES = {"planrevoked": "Plan revoked: it stops matching before its next
                  "revokedmem": "Client revoked in memory, but the client list could not be saved; it is "
                                "retried, and the revoke is lost on a restart until it is saved.",
                  "removed": "Removed from the list.",
-                 "rulerevoked": "Rule revoked.", "rulegone": "That rule no longer exists.", "rulefail": "Could not revoke the rule.",
+                 "rulerevoked": "Rule revoked.", "grantsrevoked": "Timed grants revoked.", "rulegone": "That rule no longer exists.", "rulefail": "Could not revoke the rule.",
                  "disabled": "Client disabled: every request is refused until you enable it again.",
                  "disabledmem": "Client disabled in memory, but the client list could not be saved; it is retried, and a restart before then leaves it active.",
                  "enabled": "Client enabled.", "enabledmem": "Client enabled in memory, but the client list could not be saved; "
@@ -7714,10 +7731,12 @@ def _approve_actions(broker, req):
             return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
                           f"Always for remote commands. {rule_hint}</small></p>")
         cname = req.client["name"]
-        return (row + block + "<div class=auto><label class=rscope>Option 2 applies to "
-                "<select name=rule_scope aria-label='Whom a standing approval applies to'>"
-                f"<option value=client selected>only this client ({e(cname)})</option>"
-                "<option value=any>any client (every machine)</option></select></label>"
+        sel = ("<label class=rscope>Option 2 applies to "
+               "<select name=rule_scope aria-label='Whom a standing approval applies to'>"
+               f"<option value=client selected>only this client ({e(cname)})</option>"
+               "<option value=any>any client (every machine)</option></select></label>"
+               if "exact" in broker.grant_kinds(req)[0] else "")      # option 4 ignores it (N2)
+        return (row + block + "<div class=auto>" + sel +
                 f"<p class=scope><small class=muted>Grants on a remote command are pinned to the server's host key "
                 f"and the login account; a host whose key changed asks again. {rule_hint}</small></p></div>")
     if req.mode == "sudo":          # Approve or Deny only: no Always, no timed grant
@@ -7772,11 +7791,12 @@ def _approve_actions(broker, req):
     if rule_chip:
         chips.append(sshrules_mod.chip_html(*rule_chip))
     cname = req.client["name"]
+    uses_scope = ok_a or rule_chip or (mins and "exact" in broker.grant_kinds(req)[0])   # option 4 ignores it (N2)
     out = ("<div class=auto><span class=lbl>Automatically approve...</span>"
-           "<label class=rscope>Applies to <select name=rule_scope aria-label='Whom a standing approval applies to'>"
-           f"<option value=client selected>only this client ({e(cname)})</option>"
-           "<option value=any>any client (every machine)</option></select></label>"
-           f"<div class=chips>{''.join(chips)}</div>")
+           + ("<label class=rscope>Applies to <select name=rule_scope aria-label='Whom a standing approval applies to'>"
+              f"<option value=client selected>only this client ({e(cname)})</option>"
+              "<option value=any>any client (every machine)</option></select></label>" if uses_scope else "")
+           + f"<div class=chips>{''.join(chips)}</div>")
     if mins and req.mode == "env":
         out += (f"<p class=scope><small class=muted>{names_html}: a grant on a run-with-secret request releases "
                 "the secret value to the requesting machine for the chosen time without asking. "
@@ -7843,8 +7863,7 @@ def _grant_options_html(broker, req):
         out.append(f"<fieldset class=gkinds><legend class=muted>Keep approving</legend>{radios}</fieldset>"
                    f"<div class=chips>{chips}</div>")
     if "any" in kinds:
-        hidden = req.mode == "env" and v["hidden"]
-        ask = aopts_mod.confirm_text("any", labels["any"], "the chosen time", hidden)
+        ask = aopts_mod.confirm_text("any", labels["any"], "the chosen time", not is_ssh)   # whatever this request is
         any_chips = "".join(
             f"<button class='btn sm approve' name=decision value='approve_grant_any_{m}' "
             f"aria-label='Approve {e(labels['any'])} for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"
@@ -9247,6 +9266,13 @@ def approval_handler(broker):
                 body += "<div class='card empty'>No policy covers more than one credential.</div>"
             if not broker.grants_cfg["enabled"]:
                 body += "<p><small class=muted>Time-boxed grants are turned off.</small></p>"
+            elif broker.active_grants():                    # the panic button (design 7.2)
+                n = len(broker.active_grants())
+                body += ("<div class=card><form method=post action='/grants/revoke_all' class=inline>"
+                         f"<input type=hidden name=csrf value='{html.escape(self._tok(user), quote=True)}'>"
+                         f"<button class='btn deny'>Revoke all {n} timed grant{'' if n == 1 else 's'}</button>"
+                         "</form> <small class=muted>Every client, every credential. Always approvals and rules "
+                         "stay.</small></div>")
             _page(self, status, f"<h1>Policies</h1>{note}{body}", script=_GRANTS_JS, tab="policies",
                   badge=broker.attention(), user=user)
 
@@ -9720,7 +9746,7 @@ def approval_handler(broker):
             form = urllib.parse.parse_qs(
                 self.rfile.read(min(int(self.headers.get("Content-Length", 0)), limit)).decode())
             link = path.startswith("/a/") and not broker.dest_guard.allow_loopback   # the notification link page
-            if (link or cred_edit or path in ("/decide", "/credential", "/request/retry", "/policies", "/policies/guidance", "/policies/guidance/suggest", "/policies/ssh_hosts", "/grants/revoke",
+            if (link or cred_edit or path in ("/decide", "/credential", "/request/retry", "/policies", "/policies/guidance", "/policies/guidance/suggest", "/policies/ssh_hosts", "/grants/revoke", "/grants/revoke_all",
                         "/enroll/decide", "/clients/rename", "/clients/revoke", "/clients/remove", "/clients/disable",
                         "/clients/enable", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
@@ -9778,6 +9804,12 @@ def approval_handler(broker):
                                                 self._ip, self._fwd())
                 return self._redirect("/?note=" + ("gretry" if code == 202 else
                                                    "gbusy" if code == 409 else "gstale"))
+            if path == "/grants/revoke_all":
+                cid = form.get("client", [""])[0][:64] or None          # none: every grant, for every client
+                n = broker.revoke_all_grants(user, self._ip, self._fwd(), client=cid)
+                if form.get("back", [""])[0] == "clients":
+                    return self._redirect("/clients?note=" + ("grantsrevoked" if n else "rulegone"))
+                return self._policies_page(user, f"<p>{n} timed grant{'' if n == 1 else 's'} revoked.</p>")
             if path == "/grants/revoke":
                 gid = form.get("grant", [""])[0][:16]
                 done = broker.revoke_grant(gid, user, self._ip, self._fwd())

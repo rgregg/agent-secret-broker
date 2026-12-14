@@ -24,7 +24,7 @@ from secret_broker import sshkey  # noqa: E402
 from secret_broker.backends import FileBackend  # noqa: E402
 from secret_broker.broker import Broker  # noqa: E402
 from secret_broker.notify import FakeNotifier  # noqa: E402
-from test_e2e import Harness, _Stub, req  # noqa: E402
+from test_e2e import KEY, Harness, _Stub, req  # noqa: E402
 from test_ssh import _openssh, userauth_blob  # noqa: E402
 
 H = {"X-authentik-username": "alice"}
@@ -33,6 +33,7 @@ H = {"X-authentik-username": "alice"}
 class Base(Harness):
     decision = None
     ttl = 600
+    enrolled_agent = True       # timed grants are never offered to the legacy shared key
     grants_cfg = None
     risk = "low"
 
@@ -297,6 +298,21 @@ class Using(Base):
         self.http(method="POST")                                                 # and another method
         self.assertEqual(len(self.notifier.sent), n + 2)
 
+    def test_a_skip_names_the_operator_cap_when_that_is_what_failed(self):
+        # review N1: an option 3 grant up to medium, then the operator lowers timed_grants.max_risk to low
+        self.broker.summarizer = _Stub("x", "medium")
+        self.grant_it(kind="ceiling")
+        self.assertEqual(self.broker.active_grants()[0]["max_risk"], "medium")
+        self.broker.grants_cfg["max_risk"] = "low"
+        rid = self.http(path="/again")
+        sk = self.events("grant_skipped")[-1]
+        self.assertEqual((sk["id"], sk["reason"], sk["max_risk"]), (rid, "risk", "low"))
+        self.broker.grants_cfg["max_risk"] = "high"                             # control: the grant's own ceiling
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.http(path="/high")
+        sk = self.events("grant_skipped")[-1]
+        self.assertEqual((sk["id"], sk["reason"], sk["max_risk"]), (rid, "risk", "medium"))
+
     def test_ceiling_grant_covers_web_calls_up_to_the_rating(self):
         self.grant_it(kind="ceiling")
         g = self.broker.active_grants()[0]
@@ -505,6 +521,36 @@ class Disabled(Base):
         self.assertEqual(b.grants.active(), [])                 # and never loaded into the store
 
 
+class SharedKey(Base):
+    """Review S3 / design 7.3: the legacy shared key may be on several machines, so it is never offered a timed grant
+    and no grant (an any-client one included) ever covers it."""
+
+    def test_the_shared_key_is_offered_no_grant_and_cannot_make_one(self):
+        rid = self.http()
+        legacy_rid = json.loads(self.api("POST", "/v1/requests", {
+            "mode": "http", "names": ["svc"], "method": "GET", "url": f"http://127.0.0.1:{self.up.server_address[1]}/x",
+            "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}}, key=KEY)[1])["id"]
+        req = self.broker._by_id[legacy_rid]
+        self.assertEqual(req.client["id"], "legacy")
+        kinds, why = self.broker.grant_kinds(req)
+        self.assertEqual(kinds, [])
+        self.assertIn("shared key", why)
+        self.assertEqual(self.approve(legacy_rid, "approve_grant_any_15"), 303)  # approved once, nothing granted
+        self.assertEqual([g for g in self.broker.active_grants() if g["request_id"] == legacy_rid], [])
+        self.broker._by_id[rid].status = "expired"
+
+    def test_no_grant_covers_the_shared_key_not_even_an_any_client_one(self):
+        self.broker.grants.add(["svc"], 15, "any", "*", "alice", "dashboard", "r", origin="http")
+        self.broker.grants.add(["svc"], 15, "any", "*", "alice", "dashboard", "r", origin="http",
+                               client=self.agent_id)
+        self.assertEqual(self.broker.grants.candidates(["svc"], client="legacy"), [])
+        self.assertEqual(len(self.broker.grants.candidates(["svc"], client=self.agent_id)), 2)
+        code, body = self.api("POST", "/v1/requests", {
+            "mode": "http", "names": ["svc"], "method": "GET", "url": f"http://127.0.0.1:{self.up.server_address[1]}/x",
+            "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}}, key=KEY)
+        self.assertEqual(self.status_of(json.loads(body)["id"]), "pending")      # asks: no grant applies
+
+
 class Persistence(Base):
     def reload(self):
         return Broker(dict(self.broker.cfg), self.broker.backend, FakeNotifier(), self.audit)
@@ -531,9 +577,10 @@ class Persistence(Base):
             data = json.load(f)
         self.assertEqual((data["version"], len(data["approval_grants"])), (6, 1))
         self.assertNotIn("grants", data)
-        # made from a shared-key request's card: for the legacy client, which is who asked
-        self.assertEqual([x["client"] for x in b.grants.candidates(["svc", "other"], client="legacy")], ["legacy"])
-        self.assertEqual(b.grants.candidates(["svc"], client="legacy"), [])
+        # made from this client's card: for this client, which is who asked
+        self.assertEqual([x["client"] for x in b.grants.candidates(["svc", "other"], client=self.agent_id)],
+                         [self.agent_id])
+        self.assertEqual(b.grants.candidates(["svc"], client=self.agent_id), [])
 
     def write_old(self, entries, version=4, key="grants"):
         with open(self.path(), "w") as f:
@@ -733,6 +780,20 @@ class CardLayout(Base):
             self.assertIn(f"value='approve_grant_any_{m}'", det)
         self.assertNotRegex(card.replace(det, ""), "approve_grant_any_")
 
+    def test_option_4_always_says_it_covers_scripts_the_broker_cannot_read(self):
+        # review S2: an option 4 grant made from a web call also covers env scripts the broker cannot read
+        self.http()
+        det = re.search(r"<details class='alw gany'>(.*?)</details>", self.card(self.get("/")[1]), re.S).group(1)
+        self.assertIn("commands whose script the broker cannot read", det)
+        self.grant_it()
+        self.assertTrue(self.events("grant_created")[-1]["grant_covers_hidden_scripts"])
+
+    def test_option_4_for_an_ssh_key_says_nothing_about_scripts(self):
+        self.sign()
+        card = self.card(self.get("/")[1])
+        self.assertIn("gany", card)
+        self.assertNotIn("cannot read", card)
+
     def test_high_risk_card_offers_no_ceiling(self):
         self.broker.summarizer = _Stub("x", "high")
         self.http()
@@ -751,6 +812,14 @@ class CardLayout(Base):
         self.assertTrue(m)
         self.assertIn("data-tip='Always not offered:", m.group(0))
         self.assertNotIn(" title=", card[card.index("<div class=decide-row>"):])
+        # review N2: no verified host, so only option 4 (always this client): nothing on the card uses Applies to
+        req = next(iter(self.broker._by_id.values()))
+        self.assertEqual(self.broker.grant_kinds(req)[0], ["any"])
+        self.assertNotIn("name=rule_scope", card)
+
+    def test_the_applies_to_select_shows_when_option_2_is_offered(self):
+        self.http()
+        self.assertIn("name=rule_scope", self.card(self.get("/")[1]))
 
     def test_env_has_grant_chips_with_release_wording(self):
         self.create_env()
@@ -786,6 +855,54 @@ class CardLayout(Base):
         out = _approve_actions(self.broker, r)
         self.assertNotIn("<b>x", out)
         self.assertIn("&lt;b&gt;x", out)
+
+
+class RevokeAll(Base):
+    """Review S7 (design 7.2): one button ends every timed grant, on the Policies tab and per client."""
+
+    def post(self, form, user="alice", follow=True):
+        class NoFollow(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        op = urllib.request.build_opener(*([] if follow else [NoFollow]))
+        try:
+            return op.open(urllib.request.Request(
+                self.abase + "/grants/revoke_all", data=urllib.parse.urlencode(form).encode(),
+                headers={"X-authentik-username": user}, method="POST"), timeout=10).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_the_policies_tab_revokes_every_grant_behind_csrf(self):
+        self.assertNotIn("/grants/revoke_all", self.get("/policies")[1])          # nothing to revoke: no button
+        self.grant_it()
+        self.grant_it(("svc", "other"), method="POST")
+        other_secret, other = self.enroll_agent("other-box")
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=other)
+        self.assertIn("Revoke all 3 timed grants", self.get("/policies")[1])
+        self.assertEqual(self.post({"csrf": "bad"}), 403)
+        self.assertEqual(len(self.broker.active_grants()), 3)
+        self.assertEqual(self.post({"csrf": self.broker.csrf_token("mallory")}, user="mallory"), 403)
+        self.assertEqual(len(self.broker.active_grants()), 3)
+        self.assertEqual(self.post({"csrf": self.broker.csrf_token("alice")}), 200)
+        self.assertEqual(self.broker.active_grants(), [])
+        self.assertEqual(len([e for e in self.events("grant_revoked") if e.get("revoke_all")]), 3)
+        (ev,) = self.events("grants_revoked_all")
+        self.assertEqual((ev["count"], ev["revoked_by"], ev.get("rule_client")), (3, "alice", None))
+        self.assertNotIn("/grants/revoke_all", self.get("/policies")[1])
+
+    def test_a_client_row_revokes_only_that_clients_grants(self):
+        self.grant_it()
+        _, other = self.enroll_agent("other-box")
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=other)
+        _, page = self.get("/clients")
+        self.assertIn("Revoke all 1 timed approval for test-agent", page)
+        self.assertIn("Revoke all 1 timed approval for other-box", page)
+        self.assertEqual(self.post({"client": self.agent_id, "back": "clients", "csrf": "bad"}), 403)
+        self.assertEqual(len(self.broker.active_grants()), 2)
+        self.assertEqual(self.post({"client": self.agent_id, "back": "clients",
+                                    "csrf": self.broker.csrf_token("alice")}, follow=False), 303)
+        self.assertEqual([g["client"] for g in self.broker.active_grants()], [other])
+        self.assertEqual(self.events("grants_revoked_all")[0]["rule_client"], self.agent_id)
 
 
 class Pages(Base):

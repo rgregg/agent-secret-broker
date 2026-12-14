@@ -35,6 +35,7 @@ def failing_fetch(url):
 
 
 class Base(t.Dashboard):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     approver_cfg = {"issuer": ISSUER, "client_id": "asb-app"}
     grants = None
     fetch = staticmethod(fake_fetch)
@@ -262,8 +263,9 @@ class Views(Base):
                     req.spec.update(kind="ws", scheme="wss")
                 self.broker._push(req)
                 self.broker.flush_notifications(10)
-                v = self.view(req)
-                self.assertEqual(v["actions"], ["deny", "approve"])     # the legacy key: no Always, never a grant
+                with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (False, "x")):
+                    v = self.view(req)
+                self.assertEqual(v["actions"], ["deny", "approve"])     # not eligible: no Always, never a grant
                 self.assertEqual(v["banner_actions"], ["deny", "approve"])
                 self.assertTrue(v["notified"])
                 with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (True, "")):

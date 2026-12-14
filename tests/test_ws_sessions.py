@@ -74,28 +74,28 @@ class WsBase(SBase):
     def wurl(self, path="/api/websocket", stub=None, host="127.0.0.1", scheme="ws"):
         return f"{scheme}://{host}:{(stub or self.stub).port}{path}"
 
-    def wask(self, key=KEY, expect=202, cred="ha", url=None, **kw):
+    def wask(self, key=None, expect=202, cred="ha", url=None, **kw):
         body = {"mode": "session", "kind": "ws", "names": [cred], "url": url or self.wurl(), "source": "t@box"}
         body.update(kw)
         code, text = self.as_client(key, "POST", "/v1/requests", body)
         self.assertEqual(code, expect, text)
         return json.loads(text)
 
-    def wopen(self, key=KEY, limits=None, cred="ha", url=None, **kw):
+    def wopen(self, key=None, limits=None, cred="ha", url=None, **kw):
         r = self.wask(key, cred=cred, url=url, **kw)
         self.approve(r["id"], **(limits or {}))
         res = self.result(r["id"], key)
         self.assertEqual(res["status"], "approved", res)
         return res["session"]["id"]
 
-    def wsend(self, sid, text, key=KEY):
+    def wsend(self, sid, text, key=None):
         return self.as_client(key, "POST", "/v1/ws/send", {"session": sid, "text": text})
 
-    def wrecv(self, sid, key=KEY, wait=5, mx=256):
+    def wrecv(self, sid, key=None, wait=5, mx=256):
         code, text = self.as_client(key, "POST", "/v1/ws/recv", {"session": sid, "wait": wait, "max": mx})
         return code, json.loads(text)
 
-    def frames_until(self, sid, n, key=KEY):
+    def frames_until(self, sid, n, key=None):
         """Texts of the first n frames the broker hands out (long-polling, no sleeping)."""
         out = []
         end = time.time() + 15
@@ -1723,6 +1723,7 @@ HA_READS = ["get_states", "get_config", "get_services", "config/entity_registry/
 
 
 class AllowSend(WsBase):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     """`ws.allow_send`: a listed message type is sent at once; any other plain type is HELD and becomes its own
     approval (mode `ws_message`: Send once, Always = add the type to the stored list, or Deny) while the session stays
     open; a frame that is not one strict-JSON object with a plain `type` is refused, fail closed; the deny list is a
@@ -1951,7 +1952,7 @@ class AllowSend(WsBase):
             rid = self.hold(sid)
             req = self.broker._by_id[rid]
             if end == "close":
-                self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+                self.as_client(None, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
             elif end == "expire":
                 self.advance(self.sess().expires - self.broker.sessions_clock() + 1)
                 self.broker.sweep_sessions()
@@ -2020,7 +2021,7 @@ class AllowSend(WsBase):
     def test_a_message_approved_after_its_session_ended_is_not_sent(self):
         sid = self.wopen(cred="haread")
         rid = self.hold(sid)
-        self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+        self.as_client(None, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
         res = self.decide(rid, "approve")
         self.assertEqual(res["status"], "failed", res)
         self.assertIn("message not sent", res["error"])
