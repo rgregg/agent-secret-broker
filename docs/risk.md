@@ -37,6 +37,18 @@ base64-looking.
 Most requests should be low or medium. The classifier rates the action, not the
 sensitivity of the service.
 
+### Ratings as a grant ceiling ("up to this rating")
+
+The approval card's option 3 ("Keep approving requests rated up to this one's rating", timed grant kind `ceiling`) uses
+the rating as its bound: the grant records the rating of the request it was made on as `max_risk`, and a later request
+of the same kind of use (web calls, run-with-secret or remote commands) is covered only when its own rating is at or
+below it. A request with no verdict (model down, invalid reply, not yet rated) counts as HIGH for this check, so it
+asks. Option 3 is not offered on a request rated HIGH (that would cover everything) and never covers an env script the
+broker could not read (whatever its rating). Options 2 (this exact request) and 4 (anything with this credential) do
+not read the rating at all; the operator cap `timed_grants.max_risk` applies to every kind. Guidance that lowers a
+rating therefore also widens what an existing option-3 grant covers, the same trust as for `auto_approve_max`. See
+reference.md, "Standing approvals".
+
 ## Providers
 
 `summary.type` selects the provider (see reference.md for all keys). The OpenRouter key

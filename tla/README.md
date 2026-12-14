@@ -23,6 +23,17 @@ Under the modeled assumptions, TLC also confirmed these critical properties held
 - **Plan use caps, in-flight slot accounting, download hand-off, and idempotent refund/release** (`UsesNeverExceedMax`, `SentNeverExceedsMax`, `InflightNeverExceedsMax`, `InflightMatchesActiveHolders`, `ExhaustedOnlyWhenDrained`, `NoLeakedSlotWhenDone` in `PlanStateMachine.tla` for both `MAX_INFLIGHT = 1` and `MAX_INFLIGHT = 2`).
 - **OIDC sign-out epoch protection** (`NoSignOutClobber` in `ApproverClientSync.tla`).
 
+### Approval options and unreachable exec hosts (not a model change)
+
+The approval options (`docs/proposals/approval-options.md`) change which standing approval is tried for a new
+request (exact, then ceiling, then any; this client's before an any-client one), not how a request is claimed: a grant
+is still consulted only in `_assess_and_route`, before the request is exposed, and a grant decision still goes through
+the single `decide_via` claim. A remote command answered `unreachable` before approval takes one more lock-checked
+transition from `pending` to its final state, the same shape as expiry: it runs only while the request is `checking`
+(hidden from every channel, and an approve is refused with 400 until the check is done), and it and a racing deny both
+test `status == "pending"` under `Broker._lock`, so exactly one wins. `NoDoubleExecution` and `NoDoubleDelivery` in
+`ApprovalLifecycle.tla` therefore cover it without a new action; the model was not changed.
+
 ## TLC Configurations
 
 Each module uses a boolean constant (`FIX_MODEL` or `FIX_PENDING_EXP`) so the same model can both verify the fixed design and reproduce the historical pre-fix counterexamples.
