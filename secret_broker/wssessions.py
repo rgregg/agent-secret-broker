@@ -1356,6 +1356,8 @@ class WsMixin:
         if dead:                                    # ended while we enqueued: settle it now, nothing is sent
             self._ws_settle_held(req)
             return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
+        if not self.client_never_auto(req.client["id"]) and self._grant_claim(req):
+            return {"status": "pending", "id": req.id, "type": mtype, "expires_in": int(ttl)}
         try:
             self._push(req)
         except Exception as e:  # noqa: BLE001 -- the card is on the page whatever the transport does

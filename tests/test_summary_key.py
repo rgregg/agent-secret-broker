@@ -445,7 +445,7 @@ class AgentPath(e2e.Harness):
 
     def test_standing_and_timed_approvals_do_not_apply(self):
         # the credential is approval: allow, and a timed grant exists for it: still refused
-        self.broker.grants.add([NAME], 15, "any", "alice", "web", "r0", mode="env")
+        self.broker.grants.add([NAME], 15, "any", "env", "alice", "web", "r0")
         self.refused({"mode": "env", "names": [NAME], "argv": ["echo"]})
         self.assertEqual(self.events("secret_read"), [])
 

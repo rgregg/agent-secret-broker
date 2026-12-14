@@ -206,11 +206,17 @@ def covers_label(mode, scope, scripts=None, target=None, max_risk=None):
     return "web reads only" if scope == "read" else "web any method"
 
 
-def decided_by(kind, minutes, mode, scope):
-    """History wording: 'standing approval (always, reads only)'."""
-    what = ("run-with-secret" if mode == "env" else "ssh" if mode == "ssh_sign" else
-            "remote commands" if mode == "exec" else
-            "reads only" if scope == "read" else "any method")
+GRANT_KIND_WORDS = {"exact": "this exact request", "ceiling": "up to its risk rating",
+                    "any": "anything with this credential"}
+
+
+def decided_by(kind, minutes, mode, scope, grant_kind=None):
+    """History wording: 'standing approval (always, reads only)', or for a timed grant made with approval
+    options, 'standing approval (15 min, this exact request)'."""
+    what = GRANT_KIND_WORDS.get(grant_kind) or (
+        "run-with-secret" if mode == "env" else "ssh" if mode == "ssh_sign" else
+        "remote commands" if mode == "exec" else
+        "reads only" if scope == "read" else "any method")
     how = "always" if kind == "always" else (f"{int(minutes)} min" if minutes else "timed")
     return f"standing approval ({how}, {what})"
 

@@ -944,7 +944,7 @@ class Approval(WsBase):
         self.assertEqual(r["status"], "pending")
         self.assertFalse(self.broker._auto_allowed("session", ["ha"], {}))
         # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session
-        for kw in ({"always": "script"}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
+        for kw in ({"always": "script"}, {"ssh_rule": {"days": None}}):
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)
             self.assertEqual(code, 400)
         for ch in ("push", "ha"):
@@ -1807,6 +1807,28 @@ class AllowSend(WsBase):
         ev = self.events("ws_allow_changed")[-1]
         self.assertEqual((ev["secret"], ev["op"], ev["types"], ev["request"]), ("haread", "add", ["subscribe_events"], rid))
         self.assertIn("ws_changed", self.events("credential_changed")[-1]["widened"])
+
+    def test_option_2_sends_the_same_message_again_and_option_4_any_message_without_asking(self):
+        sid = self.wopen(cred="haread")
+        frame_ = '{"id": 7, "type": "call_service", "domain": "light", "service": "turn_on"}'
+        res = self.decide(self.hold(sid, frame_), "approve_grant_15")              # option 2: this exact message
+        self.assertEqual(res["status"], "approved", res)
+        self.assertEqual(self.broker.active_grants()[0]["kind"], "exact")
+        n = len(self.notifier.sent)
+        code, text = self.wsend(sid, frame_)
+        self.assertIn(code, (200, 202), text)
+        self.assertEqual(len(self.notifier.sent), n)                                # sent, nobody asked
+        self.assertEqual(self.events("grant_used")[-1]["grant_kind"], "exact")
+        self.assertEqual(self.texts(2), ["call_service", "call_service"])
+        rid = self.hold(sid, '{"id": 9, "type": "subscribe_events"}')               # another message asks
+        res = self.decide(rid, "approve_grant_any_15")                             # option 4
+        self.assertEqual(res["status"], "approved", res)
+        n = len(self.notifier.sent)
+        code, text = self.wsend(sid, '{"id": 10, "type": "unsubscribe_events"}')
+        self.assertIn(code, (200, 202), text)
+        self.assertEqual(len(self.notifier.sent), n)
+        self.assertEqual(self.texts(4)[-1], "unsubscribe_events")
+        self.assertEqual(self.stored_allow(), HA_READS)                             # a grant never edits the list
 
     def test_a_ws_session_rule_pinned_to_the_list_stops_matching_once_always_grew_it(self):
         from secret_broker import autorules

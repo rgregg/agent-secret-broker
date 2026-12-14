@@ -1273,6 +1273,8 @@ class SessionsMixin:
                    **(ws_mod.target_audit(sp) if sp.get("kind") == "ws" else {}))
         if self._session_rule_claim(req):
             return req
+        if not self.client_never_auto(req.client["id"]) and self._grant_claim(req):
+            return req                  # a time-boxed grant (approval options 2 and 4)
         try:
             self._push(req)
         except Exception as e:  # noqa: BLE001 -- the card is on the page whatever the transport does

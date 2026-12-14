@@ -62,8 +62,8 @@ class Base(Harness):
     def get(self, path="/", user="alice"):
         return req(self.abase + path, headers={"X-authentik-username": user})
 
-    def decide(self, rid, decision, csrf="ok", user="alice", extra=None):
-        form = {"id": rid, "decision": decision}
+    def decide(self, rid, decision, csrf="ok", user="alice", extra=None, form_extra=None):
+        form = {"id": rid, "decision": decision, **(form_extra or {})}
         if csrf is not None:
             form["csrf"] = self.broker.csrf_token(user) if csrf == "ok" else csrf
         hdr = {"X-authentik-username": user, **(extra or {})}
@@ -101,21 +101,25 @@ class Base(Harness):
     def pending_id(self):
         return next(r.id for r in self.broker._by_id.values() if r.status == "pending")
 
-    def approve(self, rid, decision="approve_grant_15", via="dashboard"):
+    def approve(self, rid, decision="approve_grant_15", via="dashboard", kind=None):
+        extra = {"grant_kind": kind} if kind else {}
         if via == "link":
             nonce = self.broker._by_id[rid].nonce
             r = urllib.request.Request(
                 self.abase + f"/a/{nonce}", headers=H, method="POST",
-                data=urllib.parse.urlencode({"decision": decision}).encode())
+                data=urllib.parse.urlencode({"decision": decision, **extra}).encode())
             try:
                 return urllib.request.urlopen(r, timeout=10).status
             except urllib.error.HTTPError as e:
                 return e.code
-        return self.decide(rid, decision)[0]
+        return self.decide(rid, decision, form_extra=extra)[0]
 
-    def grant_it(self, names=("svc",), minutes=15, method="GET"):
+    def grant_it(self, names=("svc",), minutes=15, method="GET", kind="any"):
+        """Approve a request with a timed grant. The default is option 4 (anything with these credentials), the
+        one that covers the other requests these tests send; `kind` "exact" or "ceiling" picks options 2 or 3."""
         rid = self.http(names, method=method)
-        self.assertEqual(self.approve(rid, f"approve_grant_{minutes}"), 303)
+        decision = f"approve_grant_any_{minutes}" if kind == "any" else f"approve_grant_{minutes}"
+        self.assertEqual(self.approve(rid, decision, kind=None if kind == "any" else kind), 303)
         self.broker._by_id[rid].done.wait(10)
         return rid
 
@@ -202,12 +206,14 @@ class Creation(Base):
     def test_dashboard_card_has_the_chips_only_for_eligible_requests(self):
         self.http()
         _, page = self.get("/")
-        self.assertIn("Automatically approve...", page)
-        for m in (5, 15, 30):
+        self.assertIn("Keep approving for...", page)
+        for m in (5, 15, 30, 60):
             self.assertIn(f"name=decision value='approve_grant_{m}'", page)
-            self.assertIn(f">{m} min</button>", page)
-        self.assertNotIn("approve_grant_60", page)
-        self.assertNotIn("Approve for a while", page)
+            self.assertIn(f"name=decision value='approve_grant_any_{m}'", page)
+        self.assertIn(">1 hr</button>", page)
+        self.assertNotIn("approve_grant_120", page)
+        self.assertIn("value=exact checked>", page)          # option 2 is the default pick
+        self.assertIn("value=ceiling>", page)
         link_nonce = next(iter(self.broker._by_nonce))
         _, lp = self.get(f"/a/{link_nonce}")
         self.assertIn(">5 min</button>", lp)
@@ -245,7 +251,7 @@ class Using(Base):
         self.assertEqual(row["outcome"], "auto-approved")
         self.assertTrue(row["grant_id"])
         _, frag = self.get(f"/request/{rid}?fragment=1")
-        self.assertIn("standing approval (15 min, reads only)", frag)
+        self.assertIn("standing approval (15 min, anything with this credential)", frag)
         self.assertIn("min left when used", frag)
         first = [r for r in self.broker.history.rows() if r["outcome"] == "approved"][-1]
         _, frag2 = self.get(f"/request/{first['id']}?fragment=1")
@@ -274,34 +280,79 @@ class Using(Base):
         self.http(("svc", "other"))
         self.assertEqual(len(self.notifier.sent), n + 1)
 
-    def test_read_grant_does_not_cover_mutating_methods(self):
-        self.grant_it(method="GET")
+    def test_exact_grant_covers_only_the_same_request(self):
+        self.grant_it(kind="exact")
         g = self.broker.active_grants()[0]
-        self.assertEqual(g["scope"], "read")
-        self.assertEqual(self.events("grant_created")[0]["scope"], "read")
-        for m in ("HEAD", "OPTIONS", "GET"):
-            self.assertEqual(self.result(self.http(method=m, path="/" + m))["status"], "approved", m)
+        self.assertEqual((g["kind"], g["mode"]), ("exact", "http"))
+        self.assertTrue(g["match"].startswith("sha256:"))
+        ev = self.events("grant_created")[0]
+        self.assertEqual((ev["grant_kind"], ev["grant_match"]), ("exact", g["match"][7:19]))
         n = len(self.notifier.sent)
-        rid = self.http(method="DELETE", path="/d")
+        self.assertEqual(self.result(self.http())["status"], "approved")           # the same call again
+        self.assertEqual(len(self.notifier.sent), n)
+        rid = self.http(path="/other")                                           # another path asks
         self.assertEqual(len(self.notifier.sent), n + 1)
         sk = self.events("grant_skipped")[0]
-        self.assertEqual((sk["id"], sk["reason"], sk["scope"]), (rid, "method", "read"))
+        self.assertEqual((sk["id"], sk["reason"], sk["grant_kind"]), (rid, "fingerprint", "exact"))
+        self.http(method="POST")                                                 # and another method
+        self.assertEqual(len(self.notifier.sent), n + 2)
 
-    def test_write_grant_covers_get_and_other_methods(self):
-        self.grant_it(method="POST")
-        self.assertEqual(self.broker.active_grants()[0]["scope"], "any")
+    def test_ceiling_grant_covers_web_calls_up_to_the_rating(self):
+        self.grant_it(kind="ceiling")
+        g = self.broker.active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"], g["max_risk"]), ("ceiling", "http", "low"))
+        n = len(self.notifier.sent)
+        for m in ("GET", "DELETE", "PUT"):
+            self.assertEqual(self.result(self.http(method=m, path="/" + m))["status"], "approved", m)
+        self.assertEqual(len(self.notifier.sent), n)
+        self.broker.summarizer = _Stub("x", "medium")                           # rated above the grant asks
+        rid = self.http(path="/med")
+        self.assertEqual(len(self.notifier.sent), n + 1)
+        sk = self.events("grant_skipped")[0]
+        self.assertEqual((sk["id"], sk["reason"]), (rid, "risk"))
+        self.broker.summarizer = None                                            # no rating counts as high
+        self.http(path="/none")
+        self.assertEqual(len(self.notifier.sent), n + 2)
+
+    def test_ceiling_grant_does_not_cross_to_other_kinds_of_use(self):
+        self.grant_it(kind="ceiling")
+        n = len(self.notifier.sent)
+        self.sign()
+        self.assertEqual(len(self.notifier.sent), n + 1)
+
+    def test_any_grant_covers_every_method(self):
+        self.grant_it(method="GET")
+        g = self.broker.active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"]), ("any", "*"))
         n = len(self.notifier.sent)
         for m in ("GET", "DELETE", "PUT"):
             self.assertEqual(self.result(self.http(method=m, path="/" + m))["status"], "approved", m)
         self.assertEqual(len(self.notifier.sent), n)
 
-    def test_ssh_grant_scope_is_any(self):
-        rid = self.sign()
-        self.approve(rid, "approve_grant_5")
-        self.assertEqual(self.broker.active_grants()[0]["scope"], "any")
+    def test_any_needs_its_own_button_not_the_radio(self):
+        rid = self.http()
+        self.assertEqual(self.approve(rid, "approve_grant_15", kind="any"), 303)   # radio value any is ignored
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker.active_grants()[0]["kind"], "exact")
 
-    def test_env_and_store_always_ask(self):
-        self.grant_it()
+    def test_ssh_sign_offers_only_option_4(self):
+        rid = self.sign()
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["any"])
+        self.approve(rid, "approve_grant_any_5")
+        self.assertEqual(self.broker.active_grants()[0]["kind"], "any")
+        self.assertEqual(self.result(self.sign())["status"], "approved")
+
+    def test_a_kind_not_offered_approves_once(self):
+        rid = self.sign()
+        self.assertEqual(self.decide(rid, "approve_grant_5")[0], 303)              # exact: no server to pin to
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.status_of(rid), "approved")
+        self.assertEqual(self.broker.active_grants(), [])
+        ev = self.events("grant_refused")[0]
+        self.assertEqual((ev["grant_kind"], ev["reason"]), ("exact", "kind_not_offered"))
+
+    def test_env_asks_under_a_web_grant_and_store_always_asks(self):
+        self.grant_it(kind="ceiling")
         n = len(self.notifier.sent)
         self.create_env()
         self.assertEqual(len(self.notifier.sent), n + 1)
@@ -310,9 +361,18 @@ class Using(Base):
         self.assertTrue(all(r.status in ("pending", "failed") for r in self.broker._by_id.values()
                             if r.mode == "env"))
 
+    def test_any_grant_covers_run_with_secret_but_never_store(self):
+        self.grant_it()
+        n = len(self.notifier.sent)
+        rid = json.loads(self.create_env()[1])["id"]
+        self.assertEqual(self.result(rid)["status"], "approved")
+        self.assertEqual(len(self.notifier.sent), n)
+        self.api("POST", "/v1/requests", {"mode": "store", "names": ["svc"], "op": "update", "value": "v"})
+        self.assertEqual(len(self.notifier.sent), n + 1)
+
     def test_ssh_sign_uses_grant(self):
         rid = self.sign()
-        self.assertEqual(self.approve(rid, "approve_grant_5"), 303)
+        self.assertEqual(self.approve(rid, "approve_grant_any_5"), 303)
         self.broker._by_id[rid].done.wait(10)
         n = len(self.notifier.sent)
         rid2 = self.sign()
@@ -462,15 +522,47 @@ class Persistence(Base):
         b = self.reload()
         self.assertEqual([g["secrets"] for g in b.active_grants()], [["svc"]])
 
-    def test_scope_and_set_persist(self):
-        self.grant_it(("svc", "other"), method="GET")
+    def test_kind_and_set_persist(self):
+        self.grant_it(("svc", "other"), kind="exact")
         b = self.reload()
         g = b.active_grants()[0]
-        self.assertEqual((g["secrets"], g["scope"]), (["other", "svc"], "read"))
-        # made from a shared-key request's card: scoped to the legacy client, which is who asked
-        self.assertIsNotNone(b.grants.find(["svc", "other"], client="legacy"))
-        self.assertIsNone(b.grants.find(["svc", "other"]))
-        self.assertIsNone(b.grants.find(["svc"], client="legacy"))
+        self.assertEqual((g["secrets"], g["kind"]), (["other", "svc"], "exact"))
+        with open(self.path()) as f:
+            data = json.load(f)
+        self.assertEqual((data["version"], len(data["approval_grants"])), (6, 1))
+        self.assertNotIn("grants", data)
+        # made from a shared-key request's card: for the legacy client, which is who asked
+        self.assertEqual([x["client"] for x in b.grants.candidates(["svc", "other"], client="legacy")], ["legacy"])
+        self.assertEqual(b.grants.candidates(["svc"], client="legacy"), [])
+
+    def write_old(self, entries, version=4, key="grants"):
+        with open(self.path(), "w") as f:
+            json.dump({"version": version, key: entries}, f)
+
+    def old(self, **kw):
+        return {"id": "ab", "secrets": ["svc"], "scope": "read", "minutes": 5, "created_at": time.time(),
+                "expires_at": time.time() + 300, "created_by": "x", **kw}
+
+    def test_old_read_grant_migrates_to_reads_only_never_wider(self):
+        self.write_old([self.old(mode="http")], version=5, key="client_grants")
+        b = self.reload()
+        g = b.active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"], g["methods"]), ("any", "http", ["GET", "HEAD", "OPTIONS"]))
+        with open(self.path()) as f:
+            self.assertEqual(json.load(f)["version"], 6)                     # converted once, then saved
+        b.summarizer = _Stub("x", "low")
+        from secret_broker import approvalopts as aopts
+        v = aopts.view("http", {"method": "DELETE", "url": "http://x/", "headers": {}}, ["svc"], "*", "low",
+                       None, False)
+        self.assertFalse(aopts.covers(g, v)[0])
+        v = aopts.view("env", {"argv": ["echo"]}, ["svc"], "*", "low", None, False)
+        self.assertFalse(aopts.covers(g, v)[0])                               # a web grant never covers env
+
+    def test_old_exec_grant_on_an_unpinned_host_is_dropped(self):
+        self.write_old([self.old(scope="any", mode="exec", target=["nas", 22, "ryan"], max_risk="low")],
+                       version=5, key="exec_grants")
+        self.assertEqual(self.reload().active_grants(), [])
+        self.assertEqual(self.events("grant_dropped")[0]["reason"], "its host is no longer pinned")
 
     def test_expired_dropped_on_load_and_audited(self):
         self.grant_it(minutes=5)
@@ -486,17 +578,19 @@ class Persistence(Base):
         self.assertEqual(b.active_grants(), [])
         self.assertEqual(len(self.events("grants_file_corrupt")), 1)
 
-    def test_implausible_deadline_dropped(self):
-        def write(deadline):
-            with open(self.path(), "w") as f:
-                json.dump({"version": 4, "grants": [{
-                    "id": "ab", "secrets": ["svc"], "scope": "read", "minutes": 5, "created_at": time.time(),
-                    "expires_at": deadline, "created_by": "x"}]}, f)
-        write(time.time() + 300)                                   # the same entry with a sane deadline loads
+    def test_implausible_deadline_clipped_to_its_length(self):
+        self.write_old([self.old()])                                   # a sane deadline loads as it is
         self.assertEqual([g["secrets"] for g in self.reload().active_grants()], [["svc"]])
-        write(time.time() + 86400)
+        self.write_old([self.old(expires_at=time.time() + 86400)])
+        g = self.reload().active_grants()[0]
+        self.assertLessEqual(g["expires_at"], time.time() + 301)       # 5 minutes from when it was made, not a day
+        self.write_old([self.old(minutes=1440, expires_at=time.time() + 86400)])
+        g = self.reload().active_grants()[0]
+        self.assertEqual(g["minutes"], 60)                             # an old day-long grant: one hour at most
+        self.assertLessEqual(g["expires_at"], time.time() + 3601)
+        self.write_old([self.old(created_at=time.time() - 7200, minutes=1440, expires_at=time.time() + 86400)])
         self.assertEqual(self.reload().active_grants(), [])
-        self.assertEqual(len(self.events("grant_dropped")), 1)     # dropped for the deadline, not as malformed
+        self.assertEqual(len(self.events("grant_dropped")), 1)
 
     def test_revoke_persists(self):
         self.grant_it()
@@ -512,7 +606,8 @@ class Config(unittest.TestCase):
 
     def test_defaults(self):
         self.assertEqual(grants_mod.parse_config(None), {
-            "enabled": True, "durations": [5, 15, 30], "max_minutes": 60, "max_risk": "high"})
+            "enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
+            "kinds": ["exact", "ceiling", "any"]})
 
     def test_validation_names_fields(self):
         self.bad("x", "timed_grants must")
@@ -529,9 +624,15 @@ class Config(unittest.TestCase):
         self.bad({"max_risk": "extreme"}, "timed_grants.max_risk")
         self.bad({"bogus": 1}, "timed_grants.bogus")
 
-    def test_sorted_and_cap_raised(self):
+    def test_sorted_and_old_longer_durations_clipped_to_an_hour(self):
         c = grants_mod.parse_config({"durations": [120, 10], "max_minutes": 180})
-        self.assertEqual(c["durations"], [10, 120])
+        self.assertEqual((c["durations"], c["max_minutes"]), ([10], 60))
+        self.assertEqual(grants_mod.parse_config({"durations": [30, 5]})["durations"], [5, 30])
+
+    def test_kinds_validated(self):
+        self.assertEqual(grants_mod.parse_config({"kinds": ["exact"]})["kinds"], ["exact"])
+        self.bad({"kinds": ["everything"]}, "timed_grants.kinds")
+        self.bad({"kinds": []}, "timed_grants.kinds")
 
     def test_broker_refuses_bad_config(self):
         with self.assertRaises(ValueError):
@@ -566,13 +667,14 @@ class CardLayout(Base):
         card = self.card(page)
         self.assertLess(card.index("Approve</button>"), card.index("Automatically approve..."))
         self.assertLess(card.index(">5 min<"), card.index(">15 min<"))
-        self.assertLess(card.index(">30 min<"), card.index(">Always</summary>"))
+        self.assertLess(card.index(">1 hr<"), card.index(">Always</summary>"))
         # Always is behind a confirmation: the submit button lives inside the opened <details>
         det = re.search(r"<details class=alw>(.*?)</details>", card, re.S).group(1)
         self.assertIn("name=decision value=approve_always>Confirm", det)
         self.assertEqual(card.count("value=approve_always"), 1)
         self.assertNotRegex(card.replace(det, ""), "value=approve_always")
-        self.assertIn("Applies to exactly: svc. Reads only (GET, HEAD, OPTIONS).", _fast.unlink_names(card))
+        self.assertIn("this exact request again</label>", card)
+        self.assertLess(card.index("Keep approving for..."), card.index("Automatically approve..."))
         self.assertNotIn(" title=", card[card.index("<div class=decide-row>"):])
         for m in re.findall(r"<(?:button|summary|span) class=[^>]*>", card):
             if "chip" in m:
@@ -586,10 +688,23 @@ class CardLayout(Base):
     def card_link(self, lp):
         return lp[lp.index("<form"):lp.index("</form>")]
 
-    def test_non_read_method_says_any_method(self):
+    def test_option_4_is_a_separate_second_tap(self):
         self.http(method="POST")
-        _, page = self.get("/")
-        self.assertIn("Applies to exactly: svc. Any method.", _fast.unlink_names(page))
+        card = self.card(self.get("/")[1])
+        det = re.search(r"<details class='alw gany'>(.*?)</details>", card, re.S).group(1)
+        self.assertIn("Anything with this credential...</summary>", det)
+        self.assertIn("whatever its risk rating", det)
+        for m in (5, 15, 30, 60):
+            self.assertIn(f"value='approve_grant_any_{m}'", det)
+        self.assertNotRegex(card.replace(det, ""), "approve_grant_any_")
+
+    def test_high_risk_card_offers_no_ceiling(self):
+        self.broker.summarizer = _Stub("x", "high")
+        self.http()
+        card = self.card(self.get("/")[1])
+        self.assertIn("value=exact checked>", card)
+        self.assertNotIn("value=ceiling>", card)
+        self.assertIn("approve_grant_any_5", card)
 
     def test_ssh_sign_has_chips_and_a_disabled_always(self):
         self.sign()
@@ -609,7 +724,8 @@ class CardLayout(Base):
         self.assertIn("<div class=decide-row>", card)
         self.assertIn("Automatically approve", card)
         self.assertIn("approve_grant_5", card)
-        self.assertIn("released to the requesting machine for the chosen time", card)
+        self.assertIn("releases the secret value to the requesting machine for the chosen time", card)
+        self.assertIn("run-with-secret", card)
 
     def test_chip_values_are_the_old_contract(self):
         rid = self.http()
@@ -638,7 +754,7 @@ class CardLayout(Base):
 
 
 class Pages(Base):
-    grants_cfg = {"durations": [10, 60, 120], "max_minutes": 120}
+    grants_cfg = {"durations": [10, 60, 120], "max_minutes": 120}     # an older config: 120 is dropped
 
     def test_policies_empty_then_listed_with_revoke(self):
         _, pol = self.get("/credentials/svc?tab=policies")
@@ -646,20 +762,20 @@ class Pages(Base):
         self.assertIn("Standing approvals", pol)
         self.assertNotIn("Active grants", pol)
         self.assertNotIn("Always allowed", pol)
-        self.grant_it(minutes=60)
+        self.grant_it(minutes=60, kind="ceiling")
         _, pol = self.get("/credentials/svc?tab=policies")              # a one-credential grant lives on that page
         self.assertIn("data-gexp", pol)
         self.assertIn("/grants/revoke", pol)
-        self.assertIn("web reads only", pol)
+        self.assertIn("web calls with this credential rated low or lower", pol)
         self.assertRegex(pol, r"<time data-gexp='\d+'>in (59|60) min</time>")
         self.assertIn("No policy covers more than one credential.", self.get("/policies")[1])
-        self.grant_it(("svc", "other"), 10, method="POST")
+        self.grant_it(("svc", "other"), 10, method="POST", kind="any")
         _, tab = self.get("/policies")                                  # a two-credential grant lives on the Policies tab
         self.assertIn("<b><a class=clink href='/credentials/other?tab=policies'>other</a>, "
                       "<a class=clink href='/credentials/svc?tab=policies'>svc</a></b>", tab)
-        self.assertIn("web any method", tab)
-        self.assertNotIn("web any method", self.get("/credentials/svc?tab=policies")[1])
-        gid = next(g["id"] for g in self.broker.active_grants() if g["scope"] == "read")
+        self.assertIn("anything with these credentials", tab)
+        self.assertNotIn("anything with these credentials", self.get("/credentials/svc?tab=policies")[1])
+        gid = next(g["id"] for g in self.broker.active_grants() if g["kind"] == "ceiling")
         form = {"grant": gid, "csrf": "bad"}
         def post(form):
             try:
@@ -671,20 +787,23 @@ class Pages(Base):
         self.assertEqual(post(form), 403)
         self.assertEqual(len(self.broker.active_grants()), 2)
         self.assertEqual(post({"grant": gid, "csrf": self.broker.csrf_token("alice")}), 200)
-        self.assertEqual([g["scope"] for g in self.broker.active_grants()], ["any"])
+        self.assertEqual([g["kind"] for g in self.broker.active_grants()], ["any"])
         self.assertEqual(self.get("/policies", "mallory")[0], 403)
 
     def test_settings_line_and_card_durations(self):
         _, s = self.get("/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60/120 min; Always up to low risk", s)
+        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60 min (exact, ceiling, any); "
+                      "Always up to low risk", s)
         self.http()
         _, page = self.get("/")
-        self.assertIn(">2 hr</button>", page)
+        self.assertIn(">1 hr</button>", page)
+        self.assertNotIn(">2 hr</button>", page)
         self.assertIn(">10 min</button>", page)
 
     def test_creator_name_is_escaped(self):
-        self.broker.grants.add(["svc"], 5, "any", "<script>x</script>", "dashboard", "r")
-        self.broker.grants.add(["svc", "other"], 5, "read", "<script>x</script>", "dashboard", "r")
+        self.broker.grants.add(["svc"], 5, "any", "*", "<script>x</script>", "dashboard", "r", origin="http")
+        self.broker.grants.add(["svc", "other"], 5, "ceiling", "http", "<script>x</script>", "dashboard", "r",
+                               max_risk="low")
         for path in ("/credentials/svc?tab=policies", "/policies"):
             _, pol = self.get(path)
             self.assertNotIn("<script>x", pol, path)

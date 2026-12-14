@@ -317,18 +317,20 @@ class EnvGrants(tg.Base):
         self.assertEqual(code, 202, b)
         return json.loads(b)["id"]
 
-    def grant_env(self, names=("svc",), minutes=15):
+    def grant_env(self, names=("svc",), minutes=15, kind="ceiling"):
+        """Option 3 by default: run-with-secret with these credentials, up to the request's rating (low here)."""
         rid = self.env(names)
-        self.assertEqual(self.approve(rid, f"approve_grant_{minutes}"), 303)
+        self.assertEqual(self.approve(rid, f"approve_grant_any_{minutes}" if kind == "any" else
+                                      f"approve_grant_{minutes}", kind=None if kind == "any" else kind), 303)
         self.broker._by_id[rid].done.wait(10)
         return rid
 
     def test_creation_from_env_request(self):
         self.grant_env()
         g = self.broker.active_grants()[0]
-        self.assertEqual((g["secrets"], g["scope"], g["mode"]), (["svc"], "any", "env"))
+        self.assertEqual((g["secrets"], g["kind"], g["mode"], g["max_risk"]), (["svc"], "ceiling", "env", "low"))
         ev = self.events("grant_created")[0]
-        self.assertEqual((ev["mode"], ev["scope"]), ("env", "any"))
+        self.assertEqual((ev["mode"], ev["grant_kind"], ev["grant_max_risk"]), ("env", "ceiling", "low"))
         self.assertEqual(self.events("approved")[0]["via"], "user")
 
     def test_used_for_the_same_set_and_releases_value(self):
@@ -360,7 +362,7 @@ class EnvGrants(tg.Base):
         n = len(self.notifier.sent)
         self.http()
         self.assertEqual(len(self.notifier.sent), n + 1)       # env grant does not cover web
-        self.grant_it(("other",), method="POST")              # a web grant (scope any) ...
+        self.grant_it(("other",), method="POST", kind="ceiling")  # a web grant (option 3) ...
         n = len(self.notifier.sent)
         self.env(("other",))
         self.assertEqual(len(self.notifier.sent), n + 1)       # ... never covers env
@@ -368,7 +370,7 @@ class EnvGrants(tg.Base):
 
     def test_same_set_env_and_web_grants_coexist(self):
         self.grant_env()
-        self.grant_it()
+        self.grant_it(kind="ceiling")
         self.assertEqual(sorted(g["mode"] for g in self.broker.active_grants()), ["env", "http"])
 
     def test_unreadable_and_stdin_scripts_are_never_covered(self):
@@ -384,10 +386,22 @@ class EnvGrants(tg.Base):
 
     def test_grant_cannot_be_created_from_an_invisible_script(self):
         rid = self.env(scripts=[{"stdin": True}])
-        self.assertNotIn("approve_grant_", self.get("/")[1])
-        self.assertEqual(self.approve(rid, "approve_grant_15"), 303)
+        page = self.get("/")[1]
+        self.assertNotIn("value='approve_grant_15'", page)           # options 2 and 3 are not offered
+        self.assertIn("value='approve_grant_any_15'", page)          # option 4 is, and says what it includes
+        self.assertIn("commands whose script the broker cannot read", page)
+        self.assertEqual(self.approve(rid, "approve_grant_15", kind="ceiling"), 303)
         self.assertEqual(self.broker.active_grants(), [])
-        self.assertIn("not visible", self.events("grant_refused")[0]["reason"])
+        self.assertEqual(self.events("grant_refused")[0]["reason"], "kind_not_offered")
+
+    def test_option_4_covers_a_hidden_script_and_says_so(self):
+        rid = self.env(scripts=[{"stdin": True}])
+        self.assertEqual(self.approve(rid, "approve_grant_any_15"), 303)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertTrue(self.events("grant_created")[0]["grant_covers_hidden_scripts"])
+        n = len(self.notifier.sent)
+        self.assertEqual(self.result(self.env(scripts=[{"stdin": True}]))["status"], "approved")
+        self.assertEqual(len(self.notifier.sent), n)
 
     def test_expiry(self):
         self.grant_env(minutes=5)
@@ -416,11 +430,12 @@ class EnvGrants(tg.Base):
         self.assertNotIn(SECRET, raw)
         store = grants_mod.GrantStore(path, lambda *a, **k: None)
         store.load()
-        self.assertIsNotNone(store.find(["svc"], "env", "legacy"))     # scoped to the requesting (legacy) client
-        self.assertIsNone(store.find(["svc"], "http", "legacy"))
+        found = store.candidates(["svc"], "legacy")                     # for the requesting (legacy) client
+        self.assertEqual([(g["mode"], g["client"]) for g in found], [("env", "legacy")])
+        self.assertEqual(store.candidates(["svc"], "c-other"), [])
 
     def test_legacy_grant_without_mode_never_covers_env(self):
-        self.broker.grants.add(["svc"], 5, "any", "alice", "dashboard", "r")     # no mode recorded
+        self.broker.grants.add(["svc"], 5, "any", "legacy", "alice", "dashboard", "r")     # no mode recorded
         n = len(self.notifier.sent)
         self.env()
         self.assertEqual(len(self.notifier.sent), n + 1)
@@ -440,20 +455,21 @@ class EnvGrants(tg.Base):
         self.grant_it(("other",))
         svc = self.get("/credentials/svc?tab=policies")[1]
         other = self.get("/credentials/other?tab=policies")[1]
-        self.assertIn("<td data-label=Covers>run-with-secret</td>", svc)
-        self.assertIn("<td data-label=Covers>web reads only</td>", other)
-        self.assertNotIn("<td data-label=Covers>web reads only</td>", svc)                  # each on its own credential's page
-        self.assertNotIn("<td data-label=Covers>run-with-secret</td>", other)
+        self.assertIn("<td data-label=Covers>run-with-secret (the value is released to this machine) with this "
+                      "credential rated low", svc)
+        self.assertIn("<td data-label=Covers>anything with this credential", other)
+        self.assertNotIn("anything with this credential", svc)                # each on its own credential's page
+        self.assertNotIn("with this credential rated low", other)
 
     def test_history_wording(self):
         self.grant_env()
         rid = self.env()
         self.result(rid)
         _, frag = self.get(f"/request/{rid}?fragment=1")
-        self.assertIn("standing approval (15 min, run-with-secret) (auto-approved)", frag)
+        self.assertIn("standing approval (15 min, up to its risk rating) (auto-approved)", frag)
 
     def test_no_risk_ceiling_for_timed_env_grants(self):
-        self.grant_env()
+        self.grant_env(kind="any")
         self.broker.summarizer = _Stub("x", "high")
         n = len(self.notifier.sent)
         self.assertEqual(self.result(self.env())["status"], "approved")
@@ -583,7 +599,7 @@ class OmittedScripts(EnvAutoBase):
 class OmittedScriptsGrants(tg.Base):
     def grant_env(self):
         rid = self.post(["echo", "hi"])
-        self.assertEqual(self.approve(rid, "approve_grant_15"), 303)
+        self.assertEqual(self.approve(rid, "approve_grant_15", kind="ceiling"), 303)
         self.broker._by_id[rid].done.wait(10)
 
     def post(self, argv, scripts=None):
@@ -606,8 +622,10 @@ class OmittedScriptsGrants(tg.Base):
 
     def test_no_grant_chips_or_creation_when_omitted(self):
         rid = self.post(["python3", "x.py"])
-        self.assertNotIn("approve_grant_", self.get("/")[1])
-        self.approve(rid, "approve_grant_15")
+        page = self.get("/")[1]
+        self.assertIn("value=exact checked>", page)          # option 2: the same argv again (design 5.1)
+        self.assertNotIn("value=ceiling>", page)             # never option 3 over a script the broker cannot read
+        self.approve(rid, "approve_grant_15", kind="ceiling")
         self.assertEqual(self.broker.active_grants(), [])
 
     def test_grant_covers_inline_and_plain(self):

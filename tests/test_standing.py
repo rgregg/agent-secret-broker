@@ -48,7 +48,7 @@ class Base(tg.Base):
         """An Always and a timed grant for svc, made from two requests pending at once."""
         a, b = self.http(method=method, path="/ba"), self.http(method=method, path="/bb")
         self.assertEqual(self.approve(a, "approve_always"), 303)
-        self.assertEqual(self.approve(b, f"approve_grant_{minutes}"), 303)
+        self.assertEqual(self.approve(b, f"approve_grant_any_{minutes}"), 303)
         for r in (a, b):
             self.broker._by_id[r].done.wait(10)
         self.assertEqual((len(self.standing()), len(self.broker.active_grants())), (1, 1))
@@ -538,13 +538,13 @@ class Ceilings(Base):
         u = self.events("grant_used")[-1]
         self.assertEqual((u["kind"], u["grant_minutes"]), ("timed", 15))
 
-    def test_timed_still_skipped_for_method_and_invisible_script(self):
-        self.grant_it(("svc",), 15, method="GET")
+    def test_timed_still_skipped_for_another_request_and_invisible_script(self):
+        self.grant_it(("svc",), 15, method="GET", kind="exact")
         n = self.pushes()
         self.http(method="DELETE")
         self.assertEqual(self.pushes(), n + 1)
         sk = self.events("grant_skipped")[-1]
-        self.assertEqual((sk["kind"], sk["reason"]), ("timed", "method"))
+        self.assertEqual((sk["kind"], sk["reason"]), ("timed", "fingerprint"))
         rid = self.env()
         self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=15)
         n = self.pushes()
@@ -676,8 +676,8 @@ class TimedCeilingConfig(Base):
 
     def test_describe(self):
         self.assertEqual(grants_mod.describe(grants_mod.parse_config(None), "low"),
-                         "Standing approvals: timed grants (no ceiling) 5/15/30 min; Always up to low risk, "
-                         "or the level of the request it was chosen on")
+                         "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any); "
+                         "Always up to low risk, or the level of the request it was chosen on")
         self.assertIn("(up to medium risk)",
                       grants_mod.describe(grants_mod.parse_config({"max_risk": "medium"}), "low"))
         self.assertIn("timed grants off", grants_mod.describe(grants_mod.parse_config({"enabled": False}), "high"))
@@ -755,7 +755,7 @@ class Pages(Base):
             "svc", self.standing() + [{"id": "evil1234", "secrets": ["svc"], "mode": "env", "scope": "any",
                                        "expires_at": None, "created_by": evil,
                                        "created_at": "2026-10-19T12:00:00Z"}], evil)
-        self.broker.grants.add(["other"], 15, "any", evil, "dashboard", "r", mode="http")
+        self.broker.grants.add(["other"], 15, "any", "http", evil, "dashboard", "r")
         self.broker.set_approval("other", "allow", evil)
         svc = req_text(self, "/credentials/svc?tab=policies")           # two Always entries
         other = req_text(self, "/credentials/other?tab=policies")       # a timed grant and the legacy allow
@@ -780,7 +780,8 @@ class Pages(Base):
 
     def test_settings_line(self):
         s = req_text(self, "/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30 min; Always up to low risk", s)
+        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any); "
+                      "Always up to low risk", s)
         self.assertNotIn("Time-boxed grants", s)
 
     def test_history_wording(self):

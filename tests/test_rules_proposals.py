@@ -255,7 +255,7 @@ class Safety(Base):
         b = self.broker
         b._default_auto_modes = ["http", "env", "guidance", "rules"]
         b.cfg["secrets"]["alpha"]["approval"] = "allow"
-        b.grants.add(["alpha"], 60, "any", "alice", "dashboard", "r")
+        b.grants.add(["alpha"], 60, "any", "legacy", "alice", "dashboard", "r")
         with mock.patch.object(Broker, "_release", side_effect=AssertionError("released")), \
                 mock.patch.object(Broker, "_auto_allowed", side_effect=AssertionError("auto")), \
                 mock.patch.object(Broker, "_standing_claim", side_effect=AssertionError("standing")):

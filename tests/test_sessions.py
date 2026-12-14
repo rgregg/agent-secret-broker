@@ -1119,9 +1119,10 @@ class Approval(SBase):
         self.assertEqual(opened["max_calls"], 40)
         self.assertEqual(self.broker.active_grants(), [])
 
-    def test_no_always_no_grant_no_ssh_rule(self):
-        # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session
-        for kw in ({"always": "script"}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
+    def test_no_script_always_no_ssh_rule(self):
+        # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session.
+        # Timed grants are offered (approval options 2 and 4: SessionGrants below).
+        for kw in ({"always": "script"}, {"ssh_rule": {"days": None}}):
             r = self.ask(cred="unifi")
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)
             self.assertEqual(code, 400, kw)
@@ -1131,7 +1132,7 @@ class Approval(SBase):
         self.assertEqual(self.broker.active_grants(), [])
         self.assertEqual(self.broker.cfg["secrets"]["unifi"].get("standing"), None)
 
-    def test_the_card_shows_everything_and_offers_no_chips(self):
+    def test_the_card_shows_everything_and_offers_only_timed_grants(self):
         r = self.ask(purpose="update the n\u00e4me", methods=["GET", "DELETE"], ttl_s=1200, max_calls=40)
         status, page, _ = self.get("/")
         self.assertIn("HTTP session</b> with credential <b>unifi</b>", _fast.unlink_names(page))
@@ -1148,10 +1149,23 @@ class Approval(SBase):
         self.assertIn("name=decision value=approve", page)
         self.assertIn("name=decision value=deny", page)
         self.assertIn("name=session_ttl_min", page)
-        self.assertNotIn("approve_grant_", page)
+        self.assertIn("value='approve_grant_15'", page)             # option 2: sessions within these bounds
+        self.assertIn("value='approve_grant_any_15'", page)         # option 4
+        self.assertNotIn("value=ceiling", page)                     # never "up to this risk" for a session
         self.assertNotIn("approve_always", page)
         self.assertNotIn("Automatically approve", page)
         self.assertIn("never extended", page)
+
+    def test_an_exact_grant_covers_a_session_within_its_bounds_only(self):
+        r = self.ask()
+        code, _ = self.broker.decide_via("dashboard", r["id"], "approve", "alice", grant_minutes=15)
+        self.assertEqual(code, 200)
+        g = self.broker.active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"]), ("exact", "http_session"))
+        self.assertTrue(g.get("bounds"))
+        self.assertEqual(self.result(self.ask()["id"])["status"], "approved")              # the same session again
+        wider = self.ask(methods=["GET", "DELETE"])                                       # wider: asks
+        self.assertEqual(self.broker._by_id[wider["id"]].status, "pending")
 
     def test_the_link_page_can_approve_with_shortened_limits(self):
         r = self.ask(ttl_s=600)

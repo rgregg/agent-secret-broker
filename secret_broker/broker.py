@@ -54,6 +54,7 @@ from . import approver_api as approver_mod
 from . import presence as presence_mod
 from .notify import NotifyError  # noqa: F401 -- re-exported
 from . import grants as grants_mod
+from . import approvalopts as aopts_mod
 from . import icon as icon_mod
 from . import standing as standing_mod
 from . import guidance as guidance_mod
@@ -450,6 +451,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             except Exception as e:  # noqa: BLE001 -- start anyway; requests retry the load
                 self._backend_ok = False
                 self.log("catalog_error", error=str(e)[:200])
+            if self.grants_cfg["enabled"]:
+                # before the first request is served (they wait on _refreshing). If the catalog failed to load, an
+                # old-format exec grant cannot be converted and is dropped: it asks again, never widens.
+                self.grants.load()
             try:
                 if self._backend_ok:
                     self._check_summary_key_catalog()
@@ -3478,6 +3483,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if cls["state"] == "pinned":
                 sp.pop("host_state", None)
                 sp["probe"] = "ready"
+                sp["host_fp"] = cls["fingerprint"]     # what a grant on this command is pinned to
             else:
                 sp.update(host_state=cls["state"], probe="ready", presented_fp=key["fingerprint"],
                           presented_key=key["key"], presented_type=key["key_type"], pinned_fp=cls["pinned_fp"],
@@ -4705,7 +4711,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def decide_via(self, channel, rid, decision, actor, *, token=None, always=False,
                    nonce=None, peer=None, client_ip=None, grant_minutes=None, ssh_rule=None,
                    apply=None, credential=None, rule_scope="client", plan=None, session_limits=None,
-                   exec_host=None, confirm_replace=False, proposal=None, **audit_extra):
+                   exec_host=None, confirm_replace=False, proposal=None, grant_kind=None, **audit_extra):
         """The single entry for every decision. Returns (http_status, req):
         200 decided; 403 wrong/missing token; 404 unknown; 410 already decided,
         expired or token spent (no state change). `decision` is "approve" or
@@ -4737,6 +4743,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         grant_minutes = grant_minutes if (approve and ch.may_create_grant) else None
         if grant_minutes is not None and not self.grant_minutes_ok(grant_minutes):
             return 400, None            # unknown duration: nothing is claimed or changed
+        grant_kind = (grant_kind or "exact") if grant_minutes is not None else None
+        if grant_kind is not None and grant_kind not in aopts_mod.KINDS:
+            return 400, None
         if ssh_rule is not None and not (approve and ch.may_create_ssh_rule):
             self.log("ssh_rule_refused", reason="not_eligible", channel=channel, user=actor, peer=peer,
                      client_ip=client_ip, why="channel may not create rules")
@@ -4860,14 +4869,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing
                 if req is not None and req.mode == "ws_message" and (
-                        always not in (False, True) or grant_minutes is not None or ssh_rule is not None
+                        always not in (False, True) or ssh_rule is not None
                         or credential is not None or plan is not None or session_limits is not None):
                     req, code = None, 400   # sent once as shown, or with Always: its type added to the allow list
                 if req is not None and req.mode == "session":
                     # no grant or SSH rule; an Always stores a session rule bounded by this card
                     # (_session_always_create); the approver may only shorten the limits
                     fin = sessions_mod.check_limits(session_limits, req.spec) if approve else (0, 0)
-                    if always not in (False, True) or grant_minutes is not None or ssh_rule is not None or fin is None:
+                    if always not in (False, True) or ssh_rule is not None or fin is None:
                         req, code = None, 400   # nothing is claimed or changed
                     elif approve:
                         req.spec["final"] = fin
@@ -4906,6 +4915,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         who.update(audit_extra)
         if grant_minutes is not None:
             who["grant_minutes"] = grant_minutes
+            who["grant_kind"] = grant_kind
         req.approver = actor
         req.action_hash = None           # a push-button token dies with the decision
         # The decision itself is recorded and announced immediately.
@@ -4928,7 +4938,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         elif always:
             self._always_create(req, actor, channel, who, rscope, bound=always == "script")
         if grant_minutes is not None:
-            self._grant_create(req, grant_minutes, actor, channel, who, rscope)
+            self._grant_create(req, grant_minutes, actor, channel,
+                               {k: v for k, v in who.items() if k not in ("grant_minutes", "grant_kind")},
+                               rscope, kind=grant_kind)
         if ssh_rule is not None:
             req.ssh_rule = self._ssh_rule_create(req, ssh_rule["days"], actor, channel, who,
                                                  self._rule_client(req, rscope))
@@ -4949,9 +4961,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         apath = self._audit._path
         gpath = os.path.join(os.path.dirname(os.path.abspath(apath)), "grants.json") if apath else None
         self.grants = grants_mod.GrantStore(gpath, self.log, clock=clock_mod.now,
-                                            max_minutes=self.grants_cfg["max_minutes"])
+                                            max_minutes=self.grants_cfg["max_minutes"],
+                                            resolve_exec=self._pinned_host_fp)
         if self.grants_cfg["enabled"]:      # disabled: any persisted grants are ignored
-            self.grants.load()
+            # loaded by _initial_load, once the catalog is in: an exec grant saved before format 6 names its host,
+            # and converting it needs the host key that host is pinned to now (vault metadata)
             threading.Thread(target=self._grant_sweeper, daemon=True).start()
 
     def _grant_sweeper(self):
@@ -4972,27 +4986,86 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return list(self.grants_cfg["durations"]) if self.grants_cfg["enabled"] else []
 
     def grant_eligibility(self, req):
-        """(ok, reason): whether an approval of `req` may also create grants."""
+        """(ok, reason): whether an approval of `req` may also create a grant of any kind."""
+        kinds, why = self.grant_kinds(req)
+        return (True, "") if kinds else (False, why)
+
+    @staticmethod
+    def _pinned_fp_from(sc, host, port):
+        raw = ((sc.get("_meta") or {}).get("ssh_hosts") or {}).get("known_hosts") or []
+        allowed = (sc.get("ssh_hosts") or {}).get("allowed") or []
+        if not execprobe_mod.host_allowed(allowed, host):
+            return None
+        fps = sorted(sshkey.parse_known_hosts(sshkey.known_host_lines(raw, host, port)))
+        return fps[0] if len(fps) == 1 else None     # several pinned keys: which one a grant meant is unknown
+
+    def _pinned_host_fp(self, names, host, port, account):
+        """The host key a saved exec grant's (host, port) is pinned to now, or None (migration of old exec grants)."""
+        if len(names) != 1:
+            return None
+        sc = self.cfg["secrets"].get(names[0])
+        return self._pinned_fp_from(sc, host, port) if sc else None
+
+    def grant_target(self, req):
+        """(host key fp, account) an exec or ssh_sign grant from `req` is pinned to, or None."""
+        if req.mode == "exec":
+            return aopts_mod.exec_target(req.spec)
+        if req.mode == "ssh_sign":
+            fp, account, _ = sshrules_mod.identity(req.spec)
+            return (fp, account) if fp else None
+        return None
+
+    def grant_view(self, req):
+        """The request as grant matching sees it (approvalopts.view)."""
+        level = req.risk["level"] if req.risk else "high"
+        hidden = req.mode == "env" and self._script_not_visible(req.mode, req.spec)
+        return aopts_mod.view(req.mode, req.spec, req.names, req.client["id"], level, self.grant_target(req), hidden)
+
+    def grant_kinds(self, req):
+        """([kinds a card for `req` offers], reason when none): the approval options 2-4 this request can create.
+        Section 3.4 of docs/proposals/approval-options.md."""
         if not self.grants_cfg["enabled"]:
-            return False, "time-boxed grants are off"
+            return [], "time-boxed grants are off"
         if self._internal_hit(req.names) is not None:
-            return False, "this credential is internal"
+            return [], "this credential is internal"
         if self._ssh_ask(req):
-            return False, "this key asks for every ssh signature"
-        if req.mode not in grants_mod.ELIGIBLE_MODES or (req.mode == "http" and req.spec.get("store_as")):
-            return False, "storing a credential always needs a fresh approval"
-        if self._script_not_visible(req.mode, req.spec):
-            return False, "the script text is not visible, so env requests like this always prompt"
-        why = self._exec_grant_problem(req) if req.mode == "exec" else None
-        if why:
-            return False, why
-        return True, ""
+            return [], "this key asks for every ssh signature"
+        fam = aopts_mod.family(req.mode, req.spec)
+        if fam is None:
+            return [], ("storing a credential always needs a fresh approval" if req.mode in ("http", "store")
+                        else "this kind of request is approved once")
+        if self.client_never_auto(req.client["id"]):
+            return [], "this client is set to never auto-approve"
+        if req.mode == "exec":
+            why = self._exec_grant_problem(req)
+            if why:
+                return [], why
+        v = self.grant_view(req)
+        allowed = self.grants_cfg["kinds"]
+        out = []
+        if "exact" in allowed:
+            if fam in ("http_session", "ws_session"):
+                if aopts_mod.bounds(req.mode, req.spec) is not None:
+                    out.append("exact")
+            elif v["fp"] is not None:
+                out.append("exact")
+        if ("ceiling" in allowed and fam in ("http", "env", "exec") and not v["hidden"]
+                and v["level"] != "high"):
+            out.append("ceiling")       # a high (or unrated) request: option 3 would equal option 4
+        if "any" in allowed:
+            out.append("any")
+        if not out:
+            return [], ("the script text is not visible, so env requests like this always prompt"
+                        if v["hidden"] else "no grant can be made from this request")
+        return out, ""
 
     @staticmethod
     def _exec_grant_problem(req):
         """Why a timed grant cannot be made from this remote command (None when it can). Takes no lock, so
         decide_via may call it while it holds the request lock."""
         if req.spec.get("probe") != "ready" or req.spec.get("host_state"):
+            return "the host key is not pinned for this host, so every command on it asks"
+        if not req.spec.get("host_fp"):
             return "the host key is not pinned for this host, so every command on it asks"
         if not (req.risk and req.risk.get("level") in risk_mod.LEVELS):
             return "the command has no risk rating yet"
@@ -5003,6 +5076,34 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if not self.grants_cfg["enabled"]:
             return []
         return [{**g, "left_s": self.grants.left_s(g)} for g in self.grants.active()]
+
+    def host_names_by_fp(self):
+        """{host key fingerprint: [names]} from every SSH key's known_hosts lines (display only)."""
+        out = {}
+        with self._cfg_lock:
+            items = list(self.cfg["secrets"].values())
+        for sc in items:
+            raw = ((sc.get("_meta") or {}).get("ssh_hosts") or {}).get("known_hosts") or []
+            for fp, names in sshkey.parse_known_hosts(raw).items():
+                have = out.setdefault(fp, [])
+                have.extend(n for n in names if n not in have)
+        return out
+
+    def grant_covers_label(self, g):
+        """Plain words for what a time-boxed grant covers (Policies pages, Clients tab, apps)."""
+        kind, mode = g.get("kind", "any"), g["mode"]
+        where = aopts_mod.where_label(g.get("target"), self.host_names_by_fp()) if g.get("target") else None
+        if kind == "any" and mode not in (aopts_mod.ANY_FAMILY,):
+            # a grant migrated from before the approval options keeps its one mode (and, for web reads, its methods)
+            return standing_mod.covers_label(mode, "read" if g.get("methods") else "any")
+        with self._cfg_lock:
+            is_ssh = any((self.cfg["secrets"].get(n) or {}).get("ssh") for n in g["secrets"])
+        if kind == "exact" and g.get("bounds"):
+            return "sessions within this exact request's hosts, methods and limits"
+        if kind == "any":
+            return aopts_mod.covers_label(kind, g.get("origin"), g["secrets"], where=where, is_ssh_key=is_ssh,
+                                          target=g.get("target"))
+        return aopts_mod.covers_label(kind, mode, g["secrets"], level=g.get("max_risk"), where=where)
 
     def standing_by_credential(self):
         """(per_credential, shared): the standing approvals split by where they are shown. A row belongs to a
@@ -5041,9 +5142,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         for g in self.active_grants():
             rows.append({"kind": "timed", "id": g["id"], "secrets": g["secrets"], "names": list(g["secrets"]),
                          "mode": g["mode"],
-                         "client": g["client"], "scope": g["scope"],
-                         "covers": standing_mod.covers_label(g["mode"], g["scope"], target=g.get("target"),
-                                                             max_risk=g.get("max_risk")),
+                         "client": g["client"], "scope": g.get("kind", "any"), "grant_kind": g.get("kind"),
+                         "covers": self.grant_covers_label(g),
                          "expires_at": g["expires_at"], "left_s": g["left_s"],
                          "created_by": g["created_by"], "created_at": _utc(g["created_at"]),
                          "minutes": g["minutes"]})
@@ -5198,97 +5298,135 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                           if status == "cap" else "not applied: the vault backend cannot record this")
             self.audit("grant_refused", req, kind="always", reason=status, **who)
 
-    def _grant_create(self, req, minutes, actor, channel, who, rule_scope="client"):
-        ok, why = self.grant_eligibility(req)
-        if not ok:
-            self.audit("grant_refused", req, kind="timed", reason=why, **who)
+    def _grant_create(self, req, minutes, actor, channel, who, rule_scope="client", kind="exact"):
+        """Create the grant of `kind` (exact | ceiling | any) a human asked for on this request's card. Never raises;
+        the request is approved whatever happens here. Options 3 and 4 are for the requesting client only (decided);
+        option 2 may be for any client when the approver chose that."""
+        kinds, why = self.grant_kinds(req)
+        if kind not in kinds:
+            self.audit("grant_refused", req, kind="timed", grant_kind=kind,
+                       reason=why or "kind_not_offered", **who)
+            return
+        v = self.grant_view(req)
+        fam = v["family"]
+        client = self._rule_client(req, rule_scope) if kind == "exact" else req.client["id"]
+        fields = {"target": v["target"]}
+        if kind == "exact":
+            if fam in ("http_session", "ws_session"):
+                fields["bounds"] = aopts_mod.bounds_json(aopts_mod.bounds(req.mode, req.spec))
+            else:
+                fields["match"] = v["fp"]
+        elif kind == "ceiling":
+            fields["max_risk"] = v["level"]
+        mode = aopts_mod.ANY_FAMILY if kind == "any" else fam
+        g = self.grants.add(req.names, minutes, kind, mode, actor, channel, req.id, client=client, origin=fam,
+                            check=lambda: self.clients.is_active(req.client["id"]) and not self._is_cred_busy(req.names),
+                            **fields)
+        if g is None or g == "cap":
+            why = ("cap" if g == "cap" else "this client was revoked" if not self.clients.is_active(req.client["id"])
+                   else "credential is being modified")
+            self.audit("grant_refused", req, kind="timed", grant_kind=kind, reason=why, **who)
             return
         extra = {}
-        if req.mode == "exec":      # pinned to this host, port and account; covers up to this command's risk
-            extra = {"target": grants_mod.exec_target(req.spec), "max_risk": self._exec_grant_ceiling(req.risk["level"])}
-        g = self.grants.add(req.names, minutes, grants_mod.scope_for(req.mode, req.spec), actor,
-                            channel, req.id, mode=req.mode, client=self._rule_client(req, rule_scope),
-                            check=lambda: self.clients.is_active(req.client["id"]) and not self._is_cred_busy(req.names),
-                            **extra)
-        if g is None:
-            why = "this client was revoked" if not self.clients.is_active(req.client["id"]) else "credential is being modified"
-            self.audit("grant_refused", req, kind="timed", reason=why, **who)
-            return
-        if req.mode == "exec":
-            extra = {"grant_target": g["target"], "grant_max_risk": g["max_risk"]}
-        self.audit("grant_created", req, kind="timed", grant_id=g["id"], scope=g["scope"],
-                   rule_client=g["client"], **extra,
-                   grant_minutes=minutes, expires_at=g["expires_at"], created_by=actor, channel=channel,
+        if g.get("target"):
+            extra["grant_target"] = g["target"]
+        if g.get("max_risk"):
+            extra["grant_max_risk"] = g["max_risk"]
+        if g.get("match"):
+            extra["grant_match"] = g["match"][7:19]
+        if kind == "any" and req.mode == "env" and v["hidden"]:
+            extra["grant_covers_hidden_scripts"] = True
+        self.audit("grant_created", req, kind="timed", grant_kind=kind, grant_id=g["id"], scope=kind,
+                   rule_client=g["client"], grant_mode=g["mode"], **extra,
+                   grant_minutes=g["minutes"], expires_at=g["expires_at"], created_by=actor, channel=channel,
                    approver_peer=who.get("approver_peer"), approver_ip=who.get("approver_ip"))
 
-    def _exec_grant_ceiling(self, level):
-        """The risk ceiling of an exec grant made from a command rated `level`: that level, or
-        timed_grants.max_risk when the operator set that lower."""
-        mx = self.grants_cfg["max_risk"]
-        if mx in risk_mod.LEVELS and risk_mod.rank(mx) < risk_mod.rank(level):
-            return mx
-        return level
-
-    def _standing_claim(self, req):
-        """Approve `req` from a standing approval, in this order: an Always approval
-        (checked against risk.auto_approve_max, or its own higher max_risk; a missing verdict
-        counts as high),
-        then a timed grant (no risk ceiling). Called from create() for requests no
-        credential-wide policy already approved. Returns True when the request was
-        claimed and finished here. Checked and claimed under the decision lock, so a
-        human decision and a standing approval never both act. An approval that does
-        not apply is audited (grant_skipped) and the next kind is tried."""
-        if req.mode not in grants_mod.ELIGIBLE_MODES:
+    def _grant_claim(self, req):
+        """Approve `req` from a time-boxed grant (approval options 2-4), narrowest kind first: exact, ceiling, any;
+        this client's own before any-client ones. Checked and claimed under the decision lock, so a human decision
+        and a grant never both act. A grant that does not cover is audited `grant_skipped` with its reason. The
+        operator's `timed_grants.max_risk` caps every kind. Returns True when the request was finished here."""
+        if not self.grants_cfg["enabled"] or self._internal_hit(req.names) is not None:
             return False
-        level = req.risk["level"] if req.risk else "high"
-        hidden = self._script_not_visible(req.mode, req.spec)
-        cid = req.client["id"]
-        for kind in ("always", "timed"):
-            g = self._standing_find(req, kind)
-            if g is None:
+        if self.client_never_auto(req.client["id"]) or self._ssh_ask(req):
+            return False                # set after the grant was made: it asks, as its card would now
+        v = self.grant_view(req)
+        if v["family"] is None:
+            return False
+        cap = self.grants_cfg["max_risk"]
+        for g in self.grants.candidates(req.names, req.client["id"]):
+            ok, reason = aopts_mod.covers(g, v)
+            if ok and not risk_mod.auto_ok(v["level"], cap):
+                ok, reason = False, "risk"
+            if not ok:
+                if reason in ("names", "mode"):
+                    continue            # a grant for another kind of use: not worth a line per request
+                self.audit("grant_skipped", req, kind="timed", grant_kind=g.get("kind"), reason=reason,
+                           grant_id=g["id"], scope=g.get("kind"), grant_mode=g["mode"], risk_level=v["level"],
+                           **({"max_risk": g.get("max_risk") or cap} if reason == "risk" else {}))
                 continue
-            ceiling = self._always_ceiling(g, cid) if kind == "always" else self.grants_cfg["max_risk"]
-            if g.get("mode") == "exec" and ceiling != "none" and risk_mod.rank(g["max_risk"]) < risk_mod.rank(ceiling):
-                ceiling = g["max_risk"]     # an exec grant never covers a command rated above the one approved
-            skip = None
+            limits = None
+            if v["family"] in ("http_session", "ws_session"):
+                limits = (aopts_mod.grant_limits(g, v) if g.get("bounds") is not None
+                          else (req.spec["ttl_s"], req.spec["max_calls"]))
+                if limits is None:
+                    continue
             with self._lock:
-                if hidden:
-                    skip = "script_not_visible"
-                elif kind == "always" and req.mode not in self._effective_auto_modes(
-                        self.cfg["secrets"][req.names[0]], cid):
-                    skip = "auto_modes"
-                elif not grants_mod.covers(g, req.mode, req.spec):
-                    skip = "script" if g.get("scripts") is not None else "method"
-                elif not risk_mod.auto_ok(level, ceiling):
-                    skip = "risk"
-                elif req.status != "pending":
+                if req.status != "pending":
                     return False
-                else:
-                    req.status = "deciding"
-            if skip:
-                extra = {"max_risk": ceiling} if skip == "risk" else {}
-                self.audit("grant_skipped", req, kind=kind, reason=skip, grant_id=g["id"], scope=g["scope"],
-                           grant_mode=g.get("mode"), risk_level=level, **extra)
-                continue
-            left = self.grants.left_s(g) if kind == "timed" else None
-            self.audit("grant_used", req, kind=kind, grant_id=g["id"], scope=g["scope"],
-                       grant_minutes=g.get("minutes") if kind == "timed" else None, grant_left_s=left)
-            self._release_by_policy(req, grant_id=g["id"], grant_left_s=left)
+                req.status = "deciding"
+                if limits is not None:
+                    req.spec["final"] = limits
+            left = self.grants.left_s(g)
+            self.audit("grant_used", req, kind="timed", grant_kind=g.get("kind"), grant_id=g["id"],
+                       scope=g.get("kind"), grant_minutes=g.get("minutes"), grant_left_s=left)
+            if req.mode in ("session", "ws_message"):
+                self._release_and_finish(req, dict(via="policy", grant_id=g["id"], grant_left_s=left))
+            else:
+                self._release_by_policy(req, grant_id=g["id"], grant_left_s=left)
             return True
         return False
 
-    def _standing_find(self, req, kind):
-        """The standing approval of `kind` for exactly this request's secrets and
-        mode, preferring one that covers it by scope; None when there is none."""
-        if kind == "timed":
-            if not self.grants_cfg["enabled"]:
-                return None
-            # this client's grant and the any-client grant may differ in method scope: prefer
-            # one that covers this request
-            target = grants_mod.exec_target(req.spec) if req.mode == "exec" else None
-            found = self.grants.find_all(req.names, req.mode, req.client["id"], target)
-            return next((g for g in found if grants_mod.covers(g, req.mode, req.spec)),
-                        found[0] if found else None)
+    def _standing_claim(self, req):
+        """Approve `req` from a standing approval: an Always approval (checked against risk.auto_approve_max, or
+        its own higher max_risk; a missing verdict counts as high), then a time-boxed grant (_grant_claim). Called
+        from create() for requests no credential-wide policy already approved. Returns True when the request was
+        claimed and finished here. An Always that does not apply is audited (grant_skipped) and grants are tried."""
+        if req.mode in standing_mod.ALWAYS_MODES:
+            level = req.risk["level"] if req.risk else "high"
+            hidden = self._script_not_visible(req.mode, req.spec)
+            cid = req.client["id"]
+            g = self._standing_find(req)
+            if g is not None:
+                ceiling = self._always_ceiling(g, cid)
+                skip = None
+                with self._lock:
+                    if hidden:
+                        skip = "script_not_visible"
+                    elif req.mode not in self._effective_auto_modes(self.cfg["secrets"][req.names[0]], cid):
+                        skip = "auto_modes"
+                    elif not grants_mod.covers(g, req.mode, req.spec):
+                        skip = "script" if g.get("scripts") is not None else "method"
+                    elif not risk_mod.auto_ok(level, ceiling):
+                        skip = "risk"
+                    elif req.status != "pending":
+                        return False
+                    else:
+                        req.status = "deciding"
+                if skip:
+                    extra = {"max_risk": ceiling} if skip == "risk" else {}
+                    self.audit("grant_skipped", req, kind="always", reason=skip, grant_id=g["id"], scope=g["scope"],
+                               grant_mode=g.get("mode"), risk_level=level, **extra)
+                else:
+                    self.audit("grant_used", req, kind="always", grant_id=g["id"], scope=g["scope"],
+                               grant_minutes=None, grant_left_s=None)
+                    self._release_by_policy(req, grant_id=g["id"], grant_left_s=None)
+                    return True
+        return self._grant_claim(req)
+
+    def _standing_find(self, req):
+        """The Always approval for exactly this request's secret and mode, preferring one that covers it by scope
+        and by risk ceiling; None when there is none."""
         if len(req.names) != 1 or req.mode not in standing_mod.ALWAYS_MODES:
             return None
         sc = self.cfg["secrets"].get(req.names[0]) or {}
@@ -5297,8 +5435,6 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        if e["mode"] == req.mode
                        and e.get("client", clients_mod.ANY) in (req.client["id"], clients_mod.ANY)),
                       key=lambda e: e.get("client", clients_mod.ANY) == clients_mod.ANY)
-        # prefer one that covers it by scope and by risk ceiling, then by scope alone (two approvals for the
-        # same client may differ in scope and ceiling: a reads-only one at high beside an any-method one at low)
         level = req.risk["level"] if req.risk else "high"
         fits = [e for e in mine if grants_mod.covers(e, req.mode, req.spec)]
         return next((e for e in fits if risk_mod.auto_ok(level, self._always_ceiling(e, req.client["id"]))),
@@ -5318,8 +5454,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         an Always could not be removed."""
         g = self.grants.revoke(grant_id) if self.grants_cfg["enabled"] else None
         if g is not None:
-            self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g["scope"],
-                     mode=g["mode"], created_by=g["created_by"], revoked_by=user,
+            self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g.get("kind"),
+                     grant_kind=g.get("kind"), mode=g["mode"], created_by=g["created_by"], revoked_by=user,
                      left_s=max(0, int(g["expires_at"] - time.time())), peer=peer, client_ip=client_ip)
             return True
         with self._cfg_lock:
@@ -6305,7 +6441,7 @@ padding:.2rem .8rem;border-radius:99px;border:1px solid var(--line);background:v
 list-style:none}
 .chip:hover{background:var(--hov)}
 .chip::-webkit-details-marker{display:none}
-.chip.always{border-color:var(--warn);color:var(--wfg);background:var(--wbg)}
+.chip.always,.chip.loud{border-color:var(--warn);color:var(--wfg);background:var(--wbg)}
 .chip.off{opacity:.55;cursor:help;border-style:dashed}
 .chip[data-tip]:hover::after,.chip[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:30;
 margin-top:.3rem;width:max-content;max-width:min(16rem,70vw);padding:.4rem .6rem;border:1px solid var(--line);
@@ -7552,12 +7688,12 @@ def _approve_actions(broker, req):
         return credreq_mod.card_actions_html(req)
     if req.mode == "plan":          # duration, Approve (second step for a high plan), Deny
         return plans_mod.card_actions_html(req)
-    if req.mode == "session":       # shorten-only limits, Approve or Deny; no Always, no timed grant
-        return (ws_mod if req.spec.get("kind") == "ws" else sessions_mod).actions_html(broker, req)
-    if req.mode == "ws_message":    # Send once, Always (the type joins the allow list) or Deny
-        return ws_mod.held_actions_html(broker, req)
+    if req.mode == "session":       # shorten-only limits, Approve or Deny, Always (a session rule), timed grants
+        return ((ws_mod if req.spec.get("kind") == "ws" else sessions_mod).actions_html(broker, req)
+                + _grant_options_html(broker, req))
+    if req.mode == "ws_message":    # Send once, Always (the type joins the allow list), timed grants, or Deny
+        return ws_mod.held_actions_html(broker, req) + _grant_options_html(broker, req)
     e = html.escape
-    names = e(", ".join(req.names))                # for attributes (a link cannot sit in an attribute)
     names_html = credlinks_mod.links(req.names)    # for visible text
     revoke_hint = "Revoke any time on " + (        # where a standing approval for these secrets is listed and revoked
         credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
@@ -7573,29 +7709,17 @@ def _approve_actions(broker, req):
                "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>")
         rule_hint = ("To allow a kind of command without asking for longer, add an auto-approve rule on "
                      f"{revoke_hint[len('Revoke any time on '):]}")
-        ok_g, _ = broker.grant_eligibility(req)
-        mins = broker.grant_durations() if ok_g else []
-        if not mins:
+        block = _grant_options_html(broker, req)
+        if not block:
             return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
                           f"Always for remote commands. {rule_hint}</small></p>")
-        host, port, acct = grants_mod.exec_target(req.spec)
-        where = f"{acct}@{host}" + (f":{port}" if port != 22 else "")
-        level = broker._exec_grant_ceiling(req.risk["level"])
-        chips = "".join(
-            f"<button class=chip name=decision value='approve_grant_{m}' "
-            f"aria-label='Approve this command, and approve further remote commands with {names} on "
-            f"{e(where)} rated {level} or lower for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"
-            for m in mins)
         cname = req.client["name"]
-        return (row + "<div class=auto><span class=lbl>Automatically approve...</span>"
-                "<label class=rscope>Applies to <select name=rule_scope aria-label='Whom a standing approval applies to'>"
+        return (row + block + "<div class=auto><label class=rscope>Option 2 applies to "
+                "<select name=rule_scope aria-label='Whom a standing approval applies to'>"
                 f"<option value=client selected>only this client ({e(cname)})</option>"
                 "<option value=any>any client (every machine)</option></select></label>"
-                f"<div class=chips>{chips}</div>"
-                f"<p class=scope><small class=muted>Applies to exactly: remote commands with {names_html} on "
-                f"<b>{e(where)}</b> (its pinned host key) that are rated <b>{e(level.upper())}</b> or lower. "
-                "A command rated higher, another host, port or account, or a host whose key changed asks again. "
-                f"{revoke_hint} {rule_hint}</small></p></div>")
+                f"<p class=scope><small class=muted>Grants on a remote command are pinned to the server's host key "
+                f"and the login account; a host whose key changed asks again. {rule_hint}</small></p></div>")
     if req.mode == "sudo":          # Approve or Deny only: no Always, no timed grant
         return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
                 "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
@@ -7603,22 +7727,14 @@ def _approve_actions(broker, req):
                 "approval can cover a root command.</small></p>")
     row1 = ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
             "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>")
-    ok_g, _ = broker.grant_eligibility(req)
-    mins = broker.grant_durations() if ok_g else []
+    block = _grant_options_html(broker, req)
+    mins = bool(block)
     ok_a, why = broker.always_allow_eligibility(req)
     rule_chip = broker.ssh_rule_chip(req)      # (account, server, fp) when a host rule can be made
     if not mins and not ok_a and not rule_chip:
         return row1
     scope = grants_mod.scope_for(req.mode, req.spec)
     chips = []
-    env_note = (", releasing the secret value to the requesting machine without asking"
-                if req.mode == "env" else "")
-    for m in mins:
-        label = _fmt_minutes(m)
-        chips.append(
-            f"<button class=chip name=decision value='approve_grant_{m}' "
-            f"aria-label='Approve this request, and approve further requests for exactly {names} "
-            f"for {label}{env_note}'>{label}</button>")
     if ok_a:
         what = standing_mod.scope_phrase(req.mode, scope)
         lvl = req.risk["level"] if req.risk else None
@@ -7662,15 +7778,10 @@ def _approve_actions(broker, req):
            "<option value=any>any client (every machine)</option></select></label>"
            f"<div class=chips>{''.join(chips)}</div>")
     if mins and req.mode == "env":
-        out += (f"<p class=scope><small class=muted>Applies to exactly: {names_html}, run-with-secret "
-                "requests only. The secret value will be released to the requesting machine for "
-                "the chosen time without asking. Requests whose script text is not visible "
-                f"still ask. {revoke_hint}</small></p>")
-    if mins and req.mode != "env":
-        out += (f"<p class=scope><small class=muted>Applies to exactly: {names_html}. "
-                f"{'Reads only (GET, HEAD, OPTIONS)' if scope == 'read' else 'Any method'}. "
+        out += (f"<p class=scope><small class=muted>{names_html}: a grant on a run-with-secret request releases "
+                "the secret value to the requesting machine for the chosen time without asking. "
                 f"{revoke_hint}</small></p>")
-    return row1 + out + "</div>"
+    return row1 + block + out + "</div>"
 
 
 def _rule_scope(form):
@@ -7700,6 +7811,58 @@ def _fmt_minutes(m):
     return f"{m} min" if m < 60 or m % 60 else f"{m // 60} hr"
 
 
+def _offers_rule_scope(req):
+    """Whether the card shows the Applies to (this client / any client) select under the grant block."""
+    return req.mode not in ("session", "ws_message", "sudo")
+
+
+def _grant_options_html(broker, req):
+    """The "Keep approving for" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2): a
+    pick between this exact request and up to this rating, the duration chips that approve and make that grant, and
+    option 4 (anything with this credential, every kind of use) behind a second tap. Empty when no grant is offered."""
+    kinds, _why = broker.grant_kinds(req)
+    mins = broker.grant_durations() if kinds else []
+    if not mins:
+        return ""
+    e = html.escape
+    v = broker.grant_view(req)
+    where = aopts_mod.where_label(v["target"], broker.host_names_by_fp()) if v["target"] else None
+    is_ssh = any((broker.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names)
+    labels = {k: aopts_mod.covers_label(k, v["family"], req.names, level=v["level"], where=where, is_ssh_key=is_ssh,
+                                        target=v["target"]) for k in kinds}
+    picks = [k for k in ("exact", "ceiling") if k in kinds]
+    out = ["<div class='auto grants'><span class=lbl>Keep approving for...</span>"]
+    if picks:
+        radios = "".join(
+            f"<label class=gkind><input type=radio name=grant_kind value={k}{' checked' if i == 0 else ''}> "
+            f"{e(labels[k])}</label>" for i, k in enumerate(picks))
+        chips = "".join(
+            f"<button class=chip name=decision value='approve_grant_{m}' "
+            f"aria-label='Approve this request, and keep approving the option picked above for "
+            f"{_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>" for m in mins)
+        out.append(f"<fieldset class=gkinds><legend class=muted>Keep approving</legend>{radios}</fieldset>"
+                   f"<div class=chips>{chips}</div>")
+    if "any" in kinds:
+        hidden = req.mode == "env" and v["hidden"]
+        ask = aopts_mod.confirm_text("any", labels["any"], "the chosen time", hidden)
+        any_chips = "".join(
+            f"<button class='btn sm approve' name=decision value='approve_grant_any_{m}' "
+            f"aria-label='Approve {e(labels['any'])} for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"
+            for m in mins)
+        out.append(f"<details class='alw gany'><summary class='chip loud' aria-label='Option 4: {e(labels['any'])}. "
+                   f"Opens a second step to pick the minutes'>Anything with "
+                   f"{'this credential' if len(req.names) == 1 else 'these credentials'}"
+                   f"...</summary><div class=confirm><span>{e(ask)}</span>"
+                   f"{any_chips}<span class=muted>Click again to cancel.</span></div></details>")
+    out.append("<p class=scope><small class=muted>Only this machine"
+               + (" (\"this exact request\" follows the Applies to choice below)"
+                                         if "exact" in kinds and _offers_rule_scope(req) else "")
+               + ". At most 60 minutes. Revoke any time on "
+               + (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
+                  if len(req.names) == 1 else "the Policies page") + ".</small></p></div>")
+    return "".join(out)
+
+
 def _exec_host_choice(decision):
     """The host-key choice a form button stands for: "remember" or "replace", else None."""
     return {"approve_remember": "remember", "approve_replace": "replace"}.get(decision)
@@ -7713,9 +7876,21 @@ def _parse_decision(decision):
         return "approve", True, None
     if decision == "approve_always_script":
         return "approve", "script", None
+    if decision.startswith("approve_grant_any_"):
+        decision = "approve_grant_" + decision[18:]
     if decision.startswith("approve_grant_") and decision[14:].isascii() and decision[14:].isdigit() and len(decision) < 22:
         return "approve", False, int(decision[14:])
     return None
+
+
+def _grant_kind(decision, form):
+    """The approval option a card's duration chip stands for: `any` for the second-tap chips of option 4
+    (approve_grant_any_<minutes>), else the picked radio (`exact` or `ceiling`); a missing or unknown pick is
+    `exact`, the narrowest, so a page cached from before cannot make a wider grant than the human chose."""
+    if decision.startswith("approve_grant_any_"):
+        return "any"
+    pick = (form.get("grant_kind") or [""])[0]
+    return pick if pick in ("exact", "ceiling") else "exact"
 
 
 def _revoke_where(names):
@@ -7971,7 +8146,8 @@ def _detail_html(r, evs, retained=""):
         left = (final or {}).get("grant_left_s")
         used = first("grant_used") or {}
         add("Decided by", standing_mod.decided_by(used.get("kind") or "timed", used.get("grant_minutes"),
-                                                  r.get("mode"), used.get("scope"))
+                                                  r.get("mode"), used.get("scope"),
+                                                  used.get("grant_kind"))
             + " (auto-approved)"
             + ((f", {left // 60} min left when used" if left >= 60 else ", under a minute left when used")
                if isinstance(left, int) else "")
@@ -9581,6 +9757,7 @@ def approval_handler(broker):
                     return self._redirect("/?note=stale")
                 code, done = broker.decide_via(
                     "dashboard", rid, parsed[0], user, always=parsed[1], grant_minutes=parsed[2],
+                    grant_kind=_grant_kind(decision, form) if parsed[2] is not None else None,
                     exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
                     ssh_rule=rule, apply=_apply_set(form), proposal=_proposal_opts(form), rule_scope=_rule_scope(form),
                     session_limits=_session_limits(form, r),
@@ -9758,6 +9935,7 @@ def approval_handler(broker):
             approve = parsed[0] == "approve"
             code, req = (broker.decide_via("link", None, parsed[0], user, nonce=nonce,
                                            always=parsed[1], grant_minutes=parsed[2],
+                                           grant_kind=_grant_kind(decision, form) if parsed[2] is not None else None,
                                            ssh_rule=rule or None, apply=_apply_set(form), proposal=_proposal_opts(form),
                                            exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
                                            rule_scope=_rule_scope(form),

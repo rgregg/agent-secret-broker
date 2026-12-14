@@ -286,6 +286,8 @@ class Views(Base):
         self.assertEqual(high.risk["level"], "high")
         self.assertEqual(self.broker.always_allow_eligibility(high), (True, ""))  # a human may choose it at any risk
         self.assertIn("always", approver_api.offered_actions(self.broker, high))
+        # grant:<m> means option 3 (up to this rating), which a high request never offers
+        self.assertFalse([a for a in approver_api.offered_actions(self.broker, high) if a.startswith("grant:")])
         self.broker.grants_cfg["enabled"] = False
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req) if a.startswith("grant:")])
 
@@ -460,7 +462,8 @@ class Decide(Base):
         g, a = self.events("decided")
         self.assertEqual((g["grant_minutes"], g["channel"]), (15, "app"))
         self.assertTrue(a["always_requested"])
-        self.assertTrue(self.events("grant_created"))
+        made = self.events("grant_created")[0]
+        self.assertEqual((made["grant_kind"], made["grant_max_risk"]), ("ceiling", "low"))   # option 3 for API 1-2
         self.assertEqual(req2.always, "applied")
 
     def test_always_on_fresh_request(self):

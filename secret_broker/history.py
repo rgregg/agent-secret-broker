@@ -50,7 +50,9 @@ _EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "de
             "host", "port", "interpreter", "script_len", "script_digest", "exit_code", "stdout_bytes",
             "stderr_bytes", "truncated", "label",
             # held WebSocket messages: the type, size and a hash prefix; never the message
-            "message_type", "message_bytes", "message_sha256")
+            "message_type", "message_bytes", "message_sha256",
+            # approval options: which kind of timed grant, its pinned server, ceiling and a hash prefix of the request
+            "grant_kind", "grant_mode", "grant_target", "grant_max_risk", "grant_match", "grant_covers_hidden_scripts")
 _WORD_RE = re.compile(r"^[a-z_]{1,32}$")
 
 
