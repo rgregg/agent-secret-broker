@@ -282,10 +282,12 @@ def _grant_actions(broker, req, api):
     return [f"grant:{m}" for m in mins] if "ceiling" in kinds else []
 
 
-def offered_actions(broker, req, api=1, rv=None):
+def offered_actions(broker, req, api=1, rv=None, reviewed=True):
     """The decisions the app may offer (and `decide` accepts) for `req`, as action ids. At level 2 a kind with a
-    review offers Approve only while the review has text (`rv`: its Review, computed when not given)."""
-    if api >= 2 and req.mode in review_mod.KINDS:
+    review offers Approve only while the review has text (`rv`: its Review, computed when not given).
+    `reviewed` False: a decision that sent no `reviewed` digest, so a kind with a review is held to level 1 (a
+    level-3 `grant_kind` never stands in for the review; security review M1)."""
+    if api >= 2 and reviewed and req.mode in review_mod.KINDS:
         rv = review_mod.review(broker, req) if rv is None else rv
         if rv is None or rv.text is None:
             return ["deny"]
@@ -364,7 +366,7 @@ def request_view(broker, req, api=1):
 
 def _grant_view(broker, req, actions):
     """`grant_labels` and `grant_confirm` (level 3) for the kinds `actions` offers; plain text, cleaned."""
-    offered = {a.split(":")[1] for a in actions if a.count(":") == 2}
+    offered = {a.split(":")[1] for a in actions if a.startswith("grant:") and a.count(":") == 2}
     if not offered:
         return {"grant_labels": {}, "grant_confirm": {}}
     _kinds, labels, confirm = broker.grant_texts(req)
@@ -457,7 +459,7 @@ def decide(broker, rid, body, user, peer, token_id):
             if bad == 409 and broker.approver is not None:
                 broker.approver.feed.bump()
             return bad, {"ok": False}
-    elif confirmed or action not in offered_actions(broker, req, api):
+    elif confirmed or action not in offered_actions(broker, req, api, reviewed=False):
         return 400, {"ok": False}
     code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=always, grant_minutes=gm,
                                 grant_kind=gk or ("ceiling" if gm is not None else None), rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)

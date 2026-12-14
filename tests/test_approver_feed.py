@@ -578,6 +578,7 @@ class ApprovalOptions(Base):
         self.assertTrue(v["grant_labels"]["any"].startswith("anything with this credential: web calls"))
         self.assertEqual(set(v["grant_confirm"]), {"any"})
         self.assertIn("whatever its risk rating", v["grant_confirm"]["any"])
+        self.assertIn("script the broker cannot read", v["grant_confirm"]["any"])    # S2: on a web call too
         old = approver_api.request_view(self.broker, req, api=2)
         self.assertNotIn("grant_labels", old)
         self.assertEqual([a for a in old["actions"] if a.startswith("grant:")], ["grant:15", "grant:60"])
