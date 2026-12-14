@@ -40,6 +40,26 @@ They should work the same way in every request mode: `http`, HTTP sessions, WebS
 
 Options 2-4 fix all four with one time-boxed mechanism. Always, rules, SSH host rules and plans stay as they are.
 
+### Measured: what each option would have saved (step 0)
+
+`tools/replay_approval_options.py` replayed the broker's audit log for Dec 1-14 (run on the broker host, counts
+only). 572 requests reached a human. The table assumes the approver picked the same option on every approved
+prompt that had no grant yet, and counts how many later prompts that grant would have covered (same client, same
+credential set, inside the deadline). It is an estimate from what the log keeps: option 2 compares http method and
+URL only (the log has no body), and exec targets by host name.
+
+| Option | 5 min | 15 min | 30 min | 60 min |
+|---|---|---|---|---|
+| 1 once (today, no chip) | 572 | 572 | 572 | 572 |
+| 2 this exact request | 520 | 508 | 494 | 489 |
+| 3 up to this rating | 460 | 436 | 417 | 406 |
+| 4 anything (all kinds of use, decided) | 403 | 366 | **340** | 322 |
+
+Option 4 at 30 minutes would have removed 232 of the 572 prompts (41%): 85 remote commands, 63 run-with-secret,
+44 web calls, 33 session opens, 7 ssh logins. Option 3 alone removes 155, mostly exec (65) and env (57). Option 2 is
+modest (78) but is the safe default. What remains is mostly the first prompt of each burst, denials, and the modes
+no grant covers (stores, credential requests, proposals, unpinned hosts).
+
 ### What exists today, in these terms
 
 Today's "Approve for N min" chips are already close to option 4 for `http`, `env` and `ssh_sign` (no risk ceiling,
