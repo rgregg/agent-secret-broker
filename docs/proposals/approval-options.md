@@ -1,7 +1,11 @@
 # Approval options: once, this request for N minutes, up to this risk, anything
 
+(plus server names for SSH and remote commands, and unreachable remote hosts)
+
 Status: **design, for review**. Nothing here is implemented yet. Written against `main` at c677d4e (the deployed
-version). Open questions for Ryan are collected in [section 9](#9-open-questions-for-ryan).
+version). Sections 8 and 9 cover two related changes Ryan asked for: server names for `ssh_sign` and `exec`, and how
+an `exec` request for a server the broker cannot reach is answered. Open questions for Ryan are in
+[section 11](#11-open-questions-for-ryan).
 
 ## 1. The ask, and why
 
@@ -54,7 +58,7 @@ than 60 minutes. Option 1 creates nothing.
  "secrets": ["agent-ssh"],            // the exact credential set, sorted
  "mode": "exec",                      // the mode family it covers (table below)
  "client": "c-1a2b3c4d",              // or "*" when the approver chose any client
- "target": ["nas.lan", 22, "ryan"],   // exec and ssh_sign: what it is pinned to (else absent)
+ "target": ["SHA256:Xk9…", "ryan"],   // exec and ssh_sign: verified host key + account (else absent; section 8.6)
  "match": "sha256:…",                 // kind exact: the request fingerprint (else absent)
  "bounds": {…},                       // kind exact, session modes: the manifest bounds (else absent)
  "max_risk": "medium",                // kind ceiling: the ceiling (else absent)
@@ -68,7 +72,8 @@ A grant covers a later request when **all** of these hold:
 2. Its mode is in the grant's mode family (no grant crosses families; see section 3).
 3. Its client is `client`, or `client` is `*` and the requester is an enrolled client (never the legacy shared key;
    see section 7).
-4. For `exec` and `ssh_sign`: the request's verified target equals `target`.
+4. For `exec` and `ssh_sign`: the request's verified host key fingerprint and account equal `target` (never the
+   host name; see 8.6).
 5. Per kind:
    - `exact`: the request's fingerprint equals `match` (session modes: its manifest lies inside `bounds`).
    - `ceiling`: the request's rating is at or below `max_risk`. A missing verdict counts as **high**.
@@ -123,7 +128,7 @@ option 1 and option 4 only.
   question Q4).
 - **The mode family** (above).
 - **exec and ssh_sign: the server and account.** Recommended, and matches what Ryan said ("this server +
-  credential"):
+  credential"). "The server" means its verified host key, not the name the request used (section 8.6):
 
   | | Pinned to host + port + account (recommended) | Whole key, any pinned host |
   |---|---|---|
@@ -206,7 +211,9 @@ prompts without a wider stored rule.
     `ssh_sign` only, as today).
   - `http` `read` → kept as a kind-`any` grant with `methods: ["GET", "HEAD", "OPTIONS"]`. This is the only place
     a method filter survives, and it disappears when those grants expire.
-  - `exec` → kind `ceiling` with its `target` and `max_risk`.
+  - `exec` → kind `ceiling` with its `max_risk`; its (host, port, account) target becomes (pinned host key, account)
+    by looking up the key's pinned line for that host and port. A grant whose host is no longer pinned is dropped
+    (`grant_dropped`), never widened.
 
   It then writes only `approval_grants`. A grant whose deadline is further out than the new 60-minute cap is
   clipped to `created_at + 60 min` (audited `grant_dropped` if that is already past).
@@ -380,7 +387,314 @@ from the Policies and Clients tabs. Everything refused before a request exists (
 have effects that last (exec persistence, data sent elsewhere through an http credential, a value copied out of an
 env run). Revoking stops new requests, not what already happened.
 
-## 8. Implementation plan
+## 8. Server names for `ssh_sign` and `exec`
+
+Ryan: "when doing ssh auth, it's super ambiguous which server we're connecting with - we need the client to be able to
+provide a suggested name, and the server track the mapping between host key and actual name. If there isn't an existing
+mapping, the broker suggests storing the client-provided name/ip and the user can save that information (once verifying
+it). For exec we should do the same thing."
+
+### 8.1 What exists today
+
+- **`ssh_hosts.known_hosts`** (per SSH key, in the key's vault metadata) maps host key fingerprints to names. It is
+  the only source of a *known* name on an `ssh_sign` card ("Log in to openclaw-linux.lan (192.168.42.127) as 'ryan'").
+  It is also authority: `allowed_hosts` names resolve through it, and `exec` pins hosts with it.
+- **`ssh_sign` host identity** comes from a verified `session-bind@openssh.com` chain, or from the host key in a
+  host-bound login (`publickey-hostbound-v00`). Plain `publickey`, failed binds and SSHSIG have no verified server.
+  A forwarded chain carries one fingerprint per hop.
+- **`claimed_dest`**: `asb ssh-agent -- <command>` parses the destination from the command line and sends
+  `user@host:port` with each sign request. The card labels it "name given by the client, not verified". The
+  long-lived agent (`eval "$(asb ssh-agent)"`, the systemd socket) has no command, so it never claims anything.
+  That is the common setup, and it is why most SSH cards show only a fingerprint.
+- **`exec`**: the request names the host, and the broker connects to it itself. A background probe reads the
+  server's host key and sets `host_state` (`pinned`, `new`, `same_key_elsewhere`, `changed`). "Approve and remember"
+  writes a `known_hosts` line for *that name and port* (`exec_host_remembered`). A key already pinned under a
+  different name "counts for nothing", so `exec` to `192.168.1.5` asks again even when that is the same server as
+  `nas.lan`.
+
+So the mapping exists, but only per login key, only from names someone pasted or remembered through `exec`, and with
+no way for the long-lived agent to say where ssh is connecting.
+
+### 8.2 The client's suggested name
+
+- **`exec`**: the `HOST` argument is the suggestion (a name or an IP literal, as today). The broker resolves it and
+  records the address it actually connected to. Both come from the broker's own connection, so they are verified
+  against the host key the probe saw.
+- **`ssh_sign` with `asb ssh-agent -- <command>`**: `claimed_dest`, unchanged.
+- **`ssh_sign` from the long-lived agent (new)**: OpenSSH 8.5+ runs `KnownHostsCommand` before authenticating, with
+  the host name being connected to (`%H`), the port (`%p`) and the presented host key's fingerprint (`%f`). The
+  proposal adds `asb ssh-agent hint %H %p %f`, installed in `~/.ssh/config` by `asb ssh-agent --install-config` or
+  by hand:
+
+      Host *
+          IdentityAgent /run/user/1000/asb-agent.sock
+          KnownHostsCommand /home/ryan/.local/bin/asb ssh-agent hint %H %p %f
+
+  The `hint` subcommand prints nothing, so it never changes ssh's own host verification. It tells the running agent
+  over its socket: "a connection to `nas.lan:22` was offered host key `SHA256:…`". When a session-bind for that host
+  key arrives within a few seconds, the agent attaches `nas.lan:22` to the sign request as `suggested_dest`. The
+  suggestion is matched to the **verified** host key, not to "whatever connection came next", so two parallel
+  logins cannot swap names. The exact `%`-tokens need confirming against the OpenSSH version in use; an ssh without
+  `KnownHostsCommand` just sends no suggestion.
+- **No suggestion** (old ssh, SSHSIG, a client that sends nothing): the card shows the fingerprint, as today.
+
+### 8.3 The mapping the broker keeps: a server directory
+
+A broker-wide table, keyed by **host key fingerprint**, holding labels only:
+
+```json
+{"SHA256:Xk9…": {"names": ["nas.lan", "nas"], "addresses": ["192.168.1.5"],
+                 "key_type": "ssh-ed25519",
+                 "confirmed_by": "ryan", "confirmed_at": "2026-12-14T18:00:00Z", "channel": "link",
+                 "first_seen": "…", "last_seen": "…", "replaced_by": null}}
+```
+
+- **Keyed by host key, not by login key.** A server is the same server whichever SSH key logs in to it. The
+  per-key `known_hosts` lists stay as they are: they remain the authority for `allowed_hosts` and `exec` pinning.
+- **Names are labels.** The directory decides nothing. No rule, grant, `allowed_hosts` entry, `exec` pin or SSH
+  host rule reads it. It only changes what the card, the notification and the history say.
+- **Several names and addresses per key** (up to 10 of each). A server reached as `nas.lan`, `nas` and
+  `192.168.1.5` is one row. Addresses are tagged with where they came from: `exec` addresses are observed by the
+  broker; `ssh_sign` addresses are suggested by the client and confirmed by the human.
+- **One name on several keys** is allowed but flagged. It happens after a rekey or behind a load balancer. The
+  card says "nas.lan is also saved for SHA256:Ab3… (saved 2026-11-02)".
+- **Seeding.** On first start the directory is built from every key's `known_hosts` lines (fingerprint → names,
+  marked `source: known_hosts`), so cards that already show names keep showing them.
+- **Storage.** A state file, `servers.json`, beside the audit log (atomic write, mode 0600), like `grants.json` and
+  `ssh_rules_state.json`. Labels change often, and vault metadata writes are rate limited and tied to one credential
+  item. Losing the file loses labels only, never access. The trade-off: a vault rebuild or a new host keeps the
+  pins but not the extra labels, unless the file is backed up with the audit log. This is open question Q12.
+
+### 8.4 What the card shows
+
+Name resolution, strongest first:
+
+1. **Pinned names**: names a `known_hosts` line on *this* key gives the verified fingerprint. Shown plainly:
+   "Log in to **nas.lan** as ryan".
+2. **Saved names**: the directory entry for the verified fingerprint. Shown plainly, with "saved by ryan on 12-14"
+   in the technical details.
+3. **Suggested name** (`suggested_dest`, `claimed_dest`, or the `exec` HOST with no saved entry): shown in a
+   different style as "**nas.lan?** suggested by the client, not verified", with the fingerprint beside it.
+4. **Nothing**: "Unknown server SHA256:Xk9… (ssh-ed25519)".
+
+When a verified server has no saved name and the request carries a suggestion, the card adds **"Save this name"**:
+"This server's host key is SHA256:Xk9…. Compare it with the server (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+on the server) before saving." Saving takes a tick ("I compared the fingerprint"), happens only on the dashboard,
+the link page or an approver app row (never a notification button), works whether the request is approved or
+denied, and is audited `server_name_saved`. The approver may edit the name before saving (same character rules:
+ASCII letters, digits, `.`, `-`, `:`, or an IP literal; no lookalikes). A later card for that host key shows the
+name as known.
+
+**Name/key mismatches**, which matter more than unknown names:
+
+- **The suggestion names a server saved under a different key**: a red banner, the same pattern as an `exec`
+  `changed` host. "The client says nas.lan, but nas.lan is saved with host key SHA256:Ab3… and this server presents
+  SHA256:Xk9…. This is what a reinstalled server looks like, and also what a man-in-the-middle looks like." Buttons:
+  "This is nas.lan now (rekeyed)" (tick required; moves the name, marks the old entry `replaced_by`, audited
+  `server_name_replaced` with both fingerprints) or "Leave the saved name". Nothing in this choice changes
+  `allowed_hosts`, `exec` pins or rules: a rekeyed server those pin still fails exactly as today until the key's
+  Policies page is updated.
+- **The verified key has a saved name but the client suggests another**: show the saved name, and in small text
+  "client suggested backup.lan". Offer "Also call it backup.lan" (adds a name, same tick).
+
+**Unverified and forwarded connections.** No verified fingerprint means nothing to key on: the suggestion is shown
+as unverified and **no save is offered**. A forwarded chain shows the saved name of each hop. A suggestion is
+attached only to the final hop, and only if the hint's fingerprint matches that hop.
+
+### 8.5 `exec` naming
+
+- The probe's verified fingerprint is looked up in the directory. When `HOST` is unpinned but the key is pinned for
+  this login key under another name, or saved in the directory, the card says "**192.168.1.5** is the same server as
+  **nas.lan** (same host key SHA256:Xk9…)" instead of "First time seeing this key". It also offers "Approve and
+  remember 192.168.1.5 as another name for nas.lan", which adds the name to the existing pinned line.
+- Whether an exact host key match should count as pinned *without* asking is open question Q13. The recommendation
+  is to keep asking once per new name: `allowed_hosts` and exec rules are name-based, so a new name is a policy
+  change, even though the key proves it is the same machine.
+- "Approve and remember" also writes the directory entry (name, the address the broker connected to, the
+  fingerprint), so `ssh_sign` cards for that server show the name too.
+
+### 8.6 Grants and rules pin by key, not by name
+
+- **`ssh_sign`** grant targets are the verified fingerprint plus the account (as SSH host rules already are).
+- **`exec`** grant targets change from (host name, port, account) to (**pinned host key fingerprint**, account).
+  The request must still be on a pinned host (name and port pinned on this key, probe shows that key), and the run
+  still connects with exactly that key. A grant made on `nas.lan` therefore also covers `192.168.1.5` once that name
+  is pinned to the same key, and covers nothing after a rekey until a human replaces the pin. Section 3.3 and the
+  grant record in section 2 use this target.
+- `exec` `auto_approve` rules stay name-based (`host`, `port`), as today. Moving them to fingerprints is out of scope.
+- The directory is never consulted for any of these.
+
+### 8.7 Threat model for names
+
+| Attack | Result |
+|---|---|
+| The client suggests a trusted name (`nas.lan`) for an unknown server | The card shows "nas.lan? suggested by the client, not verified" in the unverified style, with the fingerprint. An unknown fingerprint is never shown as known, whatever the suggestion. |
+| The client suggests a name already saved for another key | The red mismatch banner (8.4). |
+| The human saves a wrong name without comparing the fingerprint | Later cards show a wrong *label*. Nothing grants on it: rules, grants, pins and `allowed_hosts` match fingerprints or pinned lines. The tick and the fingerprint on the card are the safeguard; the label is still marked "saved by you" in the technical details. |
+| The hint is replayed or raced (`KnownHostsCommand` for one host, a login to another) | The suggestion is attached only to a bind whose verified fingerprint equals the hint's fingerprint, so it cannot be moved to another server. |
+| Lookalike names (`nas.Ian`, Unicode) | Names are restricted to ASCII host characters and shown with non-ASCII as `<U+XXXX>`; a suggestion that fails the rule is shown as "(unreadable name)" and cannot be saved. |
+| A compromised agent fills the directory | It cannot. Only an approver action on a web or app channel writes it; the agent API has no write path, and the directory is not in `list`, `which`, `status` or the agent audit view. |
+
+### 8.8 Audit
+
+`server_name_saved`, `server_name_added`, `server_name_replaced` (fingerprints, names, approver, channel, request id),
+`server_name_removed` (from a new "Servers" table on the Policies tab, where names can be edited and removed), and
+`servers_file_corrupt` / `servers_file_write_failed`. All are hidden from the agent audit API. `requested` for
+`ssh_sign` gains `suggested_dest`.
+
+## 9. `exec` cannot reach the server: answered directly, never prompted
+
+Ryan: "if exec cannot access a server, we should send that information back in a different way from a denial and
+suggest using ssh_sign mode instead." **Decision (Ryan): the approver is not prompted at all for a server that cannot
+be reached, neither to approve nor to deny.**
+
+### 9.1 Requirement
+
+Before any approval card, notification or rule/grant claim exists for an `exec` request, the broker checks
+reachability: the destination guard, the TCP connection, the SSH host-key probe, and (new) whether the server
+accepts this key for this account (9.3). If any check fails, the broker answers the client directly with a distinct
+`unreachable` result carrying a reason class and the `ssh_sign` hint. It audits the result and does nothing else:
+no card, no notification, no denial, no denial cooldown.
+
+### 9.2 What changes from today
+
+Today the request is created at once and the probe runs in the background:
+
+- An **unpinned** host whose probe fails gets a Deny-only card, and no notification. The agent sees a pending
+  request, then a denial or expiry. That was deliberate: the agent could not learn whether an arbitrary host
+  answers.
+- A **pinned** host whose probe fails ends with `connect_failed` (no card), reported as `exec failed`, exit 3.
+- **`auth_failed`** is only known after approval, at run time.
+
+Ryan's decision drops the "agent cannot learn reachability" property for hosts the client names. The design keeps
+the scan bounded instead:
+
+- Only clients in `exec.clients` may use `exec` at all, for SSH keys they may use.
+- The destination guard and `exec.probe_allow_cidrs` still run first.
+- The probe rate limits stay (`probe_per_client` 30/min, `probe_overall` 120/min, 4 in flight per client, results
+  cached 30 s or 5 s for a failure).
+- The reason classes are coarse (below): "nothing answered" and "answered but not SSH" are one class.
+- Every unreachable answer is audited (`exec_unreachable`), and more than 10 a minute from one client is
+  audited `exec_probe_burst` and shown on the Clients tab.
+
+Open question Q15 asks whether to also require `exec.probe_allow_cidrs` before unpinned hosts get the direct answer.
+
+### 9.3 Checking the account before asking (auth pre-check)
+
+"Is this key accepted for this account?" can be learned without signing anything. SSH public-key authentication
+has a query step (RFC 4252, section 7): the client offers the public key without a signature, and the server
+answers `SSH_MSG_USERAUTH_PK_OK` only if that key is authorized for that user. Stock OpenSSH does this query before
+it asks its agent to sign.
+
+The pre-check runs `ssh` with the usual fixed options against the pinned key, through a private agent that lists
+the public key and **refuses every sign request**:
+
+- The agent receives a sign request → the server answered PK_OK → `accepted`. The agent refuses, so no signature
+  exists, no login happens and no command runs.
+- ssh ends with "Permission denied (publickey)" and no sign request ever reached the agent → `rejected`.
+- Anything else → `unknown` (the request goes on to the human; see 9.5).
+
+Costs and limits:
+
+- The server logs one failed publickey attempt per pre-check, which counts toward `MaxAuthTries` and tools such as
+  fail2ban. The result is cached per (host key, port, account, login key): `accepted` for 10 minutes, `rejected` for
+  1 minute.
+- It does not catch failures after key acceptance: an expired or locked account, PAM refusing the session,
+  `AllowUsers` evaluated late, `ForceCommand`, a full `MaxSessions`. Those surface at run time (9.5).
+- It is on by default, with `exec.auth_precheck: false` to turn it off for servers where failed attempts matter
+  more than prompts (Q16).
+
+### 9.4 The result the client gets
+
+A new terminal status, never `denied`:
+
+```json
+{"status": "unreachable", "stage": "before_approval",
+ "reason": "no_answer" | "not_allowed" | "host_key_changed" | "account_rejected" | "ssh_unavailable",
+ "host": "nas.lan", "port": 22, "account": "ryan",
+ "hint": "The broker could not reach this server. If your machine can, connect from it with: asb ssh-agent -- ssh ryan@nas.lan"}
+```
+
+| `reason` | When | Hint |
+|---|---|---|
+| `no_answer` | DNS failure, connection refused or timed out, the port does not speak SSH, the probe timed out | use `asb ssh-agent -- ssh …` from your machine (the broker's network may not reach it) |
+| `not_allowed` | the destination guard or `exec.probe_allow_cidrs` refused the address | the broker is not allowed to connect there; `asb ssh-agent` from your machine, if `ssh_hosts` allows the server |
+| `host_key_changed` | **pinned** host whose probe presents a different key | none: a human must check and replace the pin on the key's Policies page. **This still prompts today and should keep prompting** (see below) |
+| `account_rejected` | the auth pre-check says the server does not accept this key for this account | check the account name (`--user`), or the server's `authorized_keys`; `asb ssh-agent` uses the same key, so it will not help unless the account differs |
+| `ssh_unavailable` | the broker's `ssh` / `ssh-keyscan` is missing (broker misconfigured) | none; tell the human |
+
+`host_key_changed` is not reachability: the server answered and proved it is a different machine. It keeps today's
+red `changed` card, because a human must decide on a possible man-in-the-middle. It is listed here only to say it
+is **not** folded into `unreachable`. An unpinned host's first probe (`new`, `same_key_elsewhere`) also keeps its
+card: the server answered, and the question is trust, not reachability.
+
+The hint names the command form, never the hosts or keys `ssh_hosts` allows. The `ssh_sign` suggestion is skipped
+when the key has `ssh_agent: off`, and the hint says the key is exec-only.
+
+### 9.5 Failures that can only be known after approval
+
+Some failures only show once the broker logs in with the approved signature:
+
+- the host stops answering between the probe and the run;
+- the account fails after key acceptance (locked, expired, PAM, `AllowUsers` evaluated after the key check, a full
+  `MaxSessions`);
+- the auth pre-check said `unknown` or is turned off.
+
+These end in the same `unreachable` status with `"stage": "after_approval"` and the same reason classes. That adds
+`account_refused` (key accepted, login refused) and keeps `host_key_changed` for `host_key_mismatch` at run time.
+They are not denials: no denial cooldown, and the approver is not asked again. The approver sees the outcome in
+History ("approved; could not reach the server: no answer"), and the app and web cards close as for any finished
+request. No second notification is sent. A failed `account_rejected` or `account_refused` result also updates the
+pre-check cache, so the next request for that account is answered before the human is asked.
+
+Failures that are about the *command*, not the server (`timeout` of the remote command, `output_cap`, `internal`),
+stay `released` with a `label`, exit 3, as today.
+
+### 9.6 CLI
+
+| Case | stderr | Exit |
+|---|---|---|
+| unreachable, before approval | `asb: exec: cannot reach ryan@nas.lan:22 (no answer). Nothing ran and nobody was asked.` then the hint line | **10** (new) |
+| unreachable, after approval | `asb: exec: cannot reach ryan@nas.lan:22 after approval (account refused). Nothing ran.` then the hint line | **10** |
+| denied | unchanged | 4 |
+| command failed on the server | the remote exit code | the command's |
+| broker-side failure of the run (`timeout`, `output_cap`, `internal`) | `asb: exec failed: LABEL` | 3 (unchanged) |
+
+Exit 10 is new and documented in `cli.md` as "Could not reach the server (exec): nothing ran; try `asb ssh-agent`
+if your machine can reach it". `asb guide` and the CLAUDE.md snippet get one line. Older clients that do not know
+the `unreachable` status print `asb: exec failed: unreachable` and exit 3, because the result also carries
+`label: "unreachable"`.
+
+### 9.7 Audit
+
+- `exec_unreachable`: request id, client, host, port, account, `stage`, `reason`, probe or run detail label
+  (`timeout`, `dns`, `refused`, `not_ssh`, `rate_limited`, …), `auth_precheck` outcome.
+- `exec_probe` and `exec_host_checked` are unchanged.
+- `exec_auth_precheck`: host key, account, `accepted|rejected|unknown`, cached or not.
+- `exec_probe_burst`: as in 9.2.
+
+All are hidden from the agent audit API, but the client already received the `reason` class. History lists
+before-approval unreachable requests under a filter that is off by default ("show requests that never reached
+you"), so the main list stays the requests Ryan was actually asked about.
+
+### 9.8 Ordering in the request flow
+
+```
+POST /v1/requests (exec)
+  → intake checks (client in exec.clients, key, grammar)
+  → probe (guard, TCP, host key)        fail → unreachable (no_answer / not_allowed), stop
+  → host_state changed/new/same_key     → card as today (human trust decision)
+  → pinned: auth pre-check              rejected → unreachable (account_rejected), stop
+  → rate the command, rules, approval: allow, Always, grants
+  → human card / notification
+  → run                                 fail before the command starts → unreachable, after_approval
+```
+
+The agent waits on the same poll as today. `POST` still returns at once with a request id, and the request is
+`checking` (not `pending`) until the probe and pre-check finish. A `checking` request is not listed to the approver,
+not counted as pending for the human, and sends no notification.
+
+## 10. Implementation plan
 
 Each step is a separate PR with its tests; the broker keeps working between them.
 
@@ -414,11 +728,31 @@ Each step is a separate PR with its tests; the broker keeps working between them
 7. **Approver API level 3.** `grant:<kind>:<minutes>`, `grant_labels`, `grant_confirm`; level 1-2 mapping to
    option 3. Tests in `test_approver_api.py`, plus the fixture JSON the apps' tests read.
 8. **Linux app**, then **macOS app.** Model, parser and row UI; unit tests for the action ids and the decide body.
-9. **Docs.** `reference.md` (Standing approvals, Remote commands Approval, Decision channels, Approver app API),
+9. **Server directory** (section 8). `serverdir.py`: the `servers.json` store, seeding from every key's
+   `known_hosts`, name resolution (pinned > saved > suggested > none), the save / add / replace actions with their
+   tick, the Policies tab "Servers" table, and the audit events. Tests: an unknown fingerprint with a trusted-looking
+   suggestion is never rendered as known; a suggestion naming another key's server shows the mismatch banner;
+   lookalike and non-ASCII names are refused; token channels cannot save; a corrupt file loses labels only.
+10. **`asb ssh-agent hint`** (Rust CLI) and `--install-config`; the agent attaches `suggested_dest` only to a bind
+    whose verified fingerprint equals the hint's. Tests: two parallel logins keep their own names; a stale hint
+    (older than a few seconds) is dropped; an ssh without `KnownHostsCommand` sends nothing.
+11. **exec naming and key-pinned grants**: the "same server as nas.lan" card and "remember as another name";
+    grant targets become (host key, account). Tests: a grant on nas.lan covers 192.168.1.5 pinned to the same key,
+    and covers nothing after the pin is replaced.
+12. **Reachability before asking** (section 9): the `checking` state, the auth pre-check agent (lists the key,
+    refuses every sign), the `unreachable` status with `stage` and `reason`, the pre-check cache, `exec_unreachable`
+    / `exec_auth_precheck` / `exec_probe_burst`, and History's hidden-by-default filter. Tests (against
+    `tests/fake_ssh/` and the real-sshd e2e in `tests/e2e_remote_exec/`): no card and no notification for a host that
+    does not answer, a non-SSH port, a guard refusal or a rejected account; a pinned host with a changed key still
+    gets the red card; the pre-check never produces a signature (the fake agent asserts it); an after-approval failure
+    ends `unreachable`, not `denied`, with no cooldown; rate limits still apply to probes.
+13. **CLI exit 10** and messages, `cli.md`, `asb guide` and the agent instruction snippet; an old client shown the
+    new status falls back to exit 3.
+14. **Docs.** `reference.md` (Standing approvals, Remote commands Approval, Decision channels, Approver app API),
    `risk.md` (ceiling), `cli.md` nothing (agents see no change), and a TLA+ note if the claim ordering changes the
    `tla/` model.
 
-## 9. Open questions for Ryan
+## 11. Open questions for Ryan
 
 1. **Q1. Does "any request for this credential" cross modes?** Recommendation: no, one mode family per grant (a
    grant made on an `http` call does not release the value through `env` or run a command). If yes, it should be
@@ -442,3 +776,29 @@ Each step is a separate PR with its tests; the broker keeps working between them
    them bounded by time only?
 10. **Q10. Retire `read` scope.** Today a grant made from a GET covers only reads. This design drops that for new
     grants in favour of option 3. Keep a "reads only" option for http instead?
+
+Server names (section 8):
+
+11. **Q11. The `KnownHostsCommand` hint.** Is it acceptable for `asb ssh-agent --install-config` to add a
+    `KnownHostsCommand` line to `~/.ssh/config` on each agent machine? Without it, the long-lived agent (the common
+    setup) can still not suggest a name, and SSH cards keep showing only a fingerprint for unsaved servers.
+12. **Q12. Where the server directory lives.** Recommendation: a state file beside the audit log (labels only, no
+    vault write limits). The alternative is a dedicated vault item, which survives a rebuild but costs a vault
+    write per saved name.
+13. **Q13. A new name for an already-pinned key (exec).** When `192.168.1.5` presents the key pinned for `nas.lan`,
+    should that count as pinned without asking? Recommendation: ask once ("remember as another name for nas.lan"),
+    because `allowed_hosts` and exec rules are name-based.
+14. **Q14. Exec grants pinned by host key.** A grant made on `nas.lan` would also cover `192.168.1.5` once that name
+    is pinned to the same key, and nothing after a rekey. OK?
+
+Unreachable servers (section 9; prompting for an unreachable server is already decided: never):
+
+15. **Q15. Direct answers for unpinned hosts.** Answering `unreachable` at once lets an `exec` client learn whether
+    any host it names answers SSH (rate limited, audited, coarse). Accept that for every host, or only for addresses
+    inside `exec.probe_allow_cidrs` (and keep today's silent handling outside it)? Recommendation: every host,
+    and set `probe_allow_cidrs` to the home networks.
+16. **Q16. Auth pre-check on by default?** It catches a wrong `--user` or a missing `authorized_keys` entry before you
+    are asked, at the cost of one failed publickey attempt in the server's log per check (cached 10 min when
+    accepted). Recommendation: on, with `exec.auth_precheck: false` per broker.
+17. **Q17. History.** Should requests answered `unreachable` before approval show in History by default, or only
+    behind a filter? Recommendation: behind a filter, since you were never asked about them.
