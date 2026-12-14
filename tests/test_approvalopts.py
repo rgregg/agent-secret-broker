@@ -96,6 +96,38 @@ class Fingerprint(unittest.TestCase):
         self.assertIsNone(ao.family("plan", {}))
 
 
+class ReviewFindings(unittest.TestCase):
+    def test_env_script_with_crlf_and_a_scrubbed_token_keeps_its_exact_option(self):
+        # S1: the hash is checked against the text as sent; the stored text is cleaned and scrubbed for display
+        from secret_broker import scripts as scripts_mod
+        raw = "echo start\r\nexport token=abcd1234efgh5678ijkl9012mnop3456\r\nAKIAABCDEFGHIJKLMNOP\r\n"
+        sent = [{"path": "run.sh", "text": raw, "size": len(raw.encode()),
+                 "sha256": hashlib.sha256(raw.encode()).hexdigest(), "truncated": False}]
+        checked = scripts_mod.validate(sent)
+        self.assertNotEqual(checked[0]["text"], raw)                           # (premise) it was cleaned
+        self.assertTrue(checked[0]["hash_verified"])
+        spec = env(scripts=checked)
+        self.assertIsNotNone(ao.fingerprint("env", spec))
+        self.assertEqual(ao.covers(exact_from("env", spec), v("env", spec)), (True, None))
+        unverified = env(scripts=[{**checked[0], "hash_verified": False}])
+        self.assertIsNone(ao.fingerprint("env", unverified))
+
+    def test_a_held_websocket_message_matches_on_another_open_session(self):
+        # S4: design 3.2, the session is not part of "this exact message"
+        m1 = {"session": "s-one", "type": "call_service", "sha256": "ab" * 32}
+        m2 = {**m1, "session": "s-two"}
+        self.assertEqual(ao.fingerprint("ws_message", m1), ao.fingerprint("ws_message", m2))
+        self.assertEqual(ao.covers(exact_from("ws_message", m1), v("ws_message", m2)), (True, None))
+        self.assertNotEqual(ao.fingerprint("ws_message", m1), ao.fingerprint("ws_message", {**m1, "sha256": "cd" * 32}))
+
+    def test_an_any_grant_made_on_an_ssh_key_never_covers_other_families(self):
+        # S6: fail closed in covers itself, whatever intake does
+        for g in (grant("any", "*", origin="exec", target=list(T)), grant("any", "*", origin="ssh_sign")):
+            for mode, spec in (("http", http()), ("env", env()), ("ws_message", {"session": "s"}),
+                               ("session", {"hosts": ["x"], "methods": ["GET"], "ttl_s": 60, "max_calls": 1})):
+                self.assertEqual(ao.covers(g, v(mode, spec)), (False, "mode"), (g["origin"], mode))
+
+
 class Exact(unittest.TestCase):
     def test_covers_only_the_same_request(self):
         g = exact_from("http", http())
@@ -296,6 +328,16 @@ class StoreConversion(unittest.TestCase):
                          [("any", "*"), ("ceiling", "exec"), ("exact", "http"), ("exact", "http_session")])
         sess = next(g for g in back if g["mode"] == "http_session")
         self.assertEqual(ao.bounds_rule(sess["bounds"])["methods"], frozenset({"GET"}))
+
+    def test_two_exact_session_grants_on_different_bounds_both_stay(self):
+        # S5: the store key includes the bounds of an exact session grant
+        s = self.store()
+        for host in ("api-a.example", "api-b.example"):
+            rule = ao.bounds("session", {"hosts": [host], "methods": ["GET"], "ttl_s": 600, "max_calls": 5})
+            s.add(["svc"], 15, "exact", "http_session", "a", "dashboard", "r", bounds=ao.bounds_json(rule),
+                  client="c-0a1b2c3d")
+        self.assertEqual(len(s.active()), 2)
+        self.assertEqual(len(self.store().active()), 2)                       # and both persist
 
     def test_malformed_new_entries_are_skipped(self):
         good = {"id": "n1", "secrets": ["svc"], "kind": "ceiling", "mode": "http", "client": "*", "minutes": 15,

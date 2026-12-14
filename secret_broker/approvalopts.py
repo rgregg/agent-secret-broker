@@ -68,7 +68,12 @@ def _verified_hashes(spec):
     for s in spec.get("scripts") or []:
         if not s.get("sha256"):
             continue
-        if s.get("truncated") or "text" not in s or hashlib.sha256(s["text"].encode()).hexdigest() != s["sha256"]:
+        if "hash_verified" in s:
+            # scripts.validate checked the hash against the text as sent; the stored text is cleaned and scrubbed
+            # for display (CRLF, token-like strings), so it is not what the hash is of and must not be re-hashed
+            if s["hash_verified"] is not True:
+                return None
+        elif s.get("truncated") or "text" not in s or hashlib.sha256(s["text"].encode()).hexdigest() != s["sha256"]:
             return None
         out.append(s["sha256"])
     return sorted(set(out))
@@ -103,7 +108,9 @@ def fingerprint(mode, spec, target=None):
             return None
         obj = {"t": list(target)}
     elif fam == "ws_message":
-        obj = {"s": spec.get("session"), "y": spec.get("type"), "h": spec.get("sha256")}
+        # the message type and the frame's bytes; not which open session it is on (design 3.2): the grant is still
+        # for this credential set and client
+        obj = {"y": spec.get("type"), "h": spec.get("sha256")}
     else:
         return None
     return "sha256:" + _digest({"f": fam, **obj})
@@ -217,6 +224,9 @@ def covers(grant, v):
             return False, "risk"
         return True, None
     # kind any
+    ssh_made = tgt is not None or grant.get("origin") in SSH_FAMILIES or gmode in SSH_FAMILIES
+    if ssh_made and v["family"] not in SSH_FAMILIES:
+        return False, "mode"                    # made on an SSH key: never a web call, run-with-secret or session
     if gmode == "legacy":                       # saved before modes were recorded: web and ssh only
         if v["family"] not in ("http", "ssh_sign"):
             return False, "mode"

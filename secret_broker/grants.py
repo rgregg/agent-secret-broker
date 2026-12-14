@@ -32,6 +32,7 @@ Audit note for anything that exposes audit events to the agent side: the
 context. Treat them like policy events and show a grant-approved request as a
 plain "approved"; never reveal which secrets currently have a grant.
 """
+import hashlib
 import json
 import os
 import secrets
@@ -161,7 +162,10 @@ def describe(cfg, auto_max="low"):
 def store_key(g):
     """The store key of a grant: a grant made again with the same key replaces (and restarts) the old one."""
     t = tuple(g["target"]) if g.get("target") else None
-    return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, g.get("match"))
+    m = g.get("match")
+    if m is None and g.get("bounds") is not None:     # exact session grants differ by their bounds
+        m = "bounds:" + hashlib.sha256(json.dumps(g["bounds"], sort_keys=True).encode()).hexdigest()
+    return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, m)
 
 
 FAMILIES = ("http", "env", "exec", "ssh_sign", "http_session", "ws_session", "ws_message", "*", LEGACY)
