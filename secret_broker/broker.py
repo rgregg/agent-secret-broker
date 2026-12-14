@@ -81,6 +81,7 @@ from . import placeholders as placeholders_mod
 from . import sessions as sessions_mod
 from . import wssessions as ws_mod
 from . import sshhosts as sshhosts_mod
+from . import serverdir as serverdir_mod
 from . import crededitor as crededitor_mod
 from . import valueremoval as valueremoval_mod
 from . import aliases as aliases_mod
@@ -390,6 +391,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._init_sessions(config)
         self._init_ws(config)
         self._init_grants(config)
+        self._init_servers()
         self._init_plans(config)
         self._init_ssh_rules()
         apath = self._audit._path
@@ -451,6 +453,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             except Exception as e:  # noqa: BLE001 -- start anyway; requests retry the load
                 self._backend_ok = False
                 self.log("catalog_error", error=str(e)[:200])
+            try:
+                self.servers.load(seed=self._known_hosts_seed if self._backend_ok else None)
+            except Exception as e:  # noqa: BLE001 -- labels only: never stop the broker
+                self.log("servers_file_corrupt", warning="server names were not loaded", error=str(e)[:120])
             if self.grants_cfg["enabled"]:
                 # before the first request is served (they wait on _refreshing). If the catalog failed to load, an
                 # old-format exec grant cannot be converted and is dropped: it asks again, never widens.
@@ -1156,7 +1162,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return {}
         return {"host_bound": bool(host.get("bound")), "host_fp": host.get("fp"),
                 "host_type": host.get("type"), "host_name": ", ".join(host.get("names") or []) or None,
-                "claimed_dest": host.get("claimed"), "forwarding": bool(host.get("forwarding")),
+                "claimed_dest": host.get("claimed"), "suggested_dest": host.get("suggested"),
+                "forwarding": bool(host.get("forwarding")),
                 "host_lines": sshkey.host_lines(host)}
 
     # -- policy -----------------------------------------------------------
@@ -3389,6 +3396,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         spec["fingerprint"] = sshkey.fingerprint(sshkey.blob_from_line(sc["ssh_public_key"]))
         spec["host"] = host = self._ssh_host(data, spec.get("binds"), spec.get("claimed_dest"), sc,
                                   spec.get("bind_overflow"))
+        if host is not None:
+            self._ssh_host_names(host, spec.pop("suggested_dest", None))
+        spec.pop("suggested_dest", None)
         spec["ssh"] = sshkey.describe_data(data, host_known=bool(host and host.get("fp")))
         spec["ssh"]["headline"] = sshkey.headline(spec["ssh"], host)
         spec.pop("binds", None)
@@ -3757,6 +3767,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise SshRefused("this key is not approved for that server", "host_not_allowed",
                                  claimed_dest=claimed, host_fp=host["fp"], host_type=host["type"])
         return host
+
+    def _ssh_host_names(self, host, suggested):
+        """Labels from the server directory on an ssh_sign host dict (never authority: `names` stays the key's own
+        pinned known_hosts names, which is all a policy reads). `suggested` is the name `asb ssh-agent hint` matched
+        to this host key (sent only for the verified final hop)."""
+        host["suggested"] = suggested if isinstance(suggested, str) and _CLAIM_RE.fullmatch(suggested) else None
+        servers = getattr(self, "servers", None)
+        if servers is None:
+            return
+        for h in host.get("hops") or []:
+            h["saved"] = [n for n in servers.names(h["fp"]) if n not in (h.get("names") or [])]
+        if host.get("fp"):
+            host["saved"] = [n for n in servers.names(host["fp"]) if n not in (host.get("names") or [])]
+            naming = serverdir_mod.resolve(host, servers, host["suggested"] or host.get("claimed"))
+            host["mismatch"] = naming["mismatch"]
 
     def _hosts_problem(self, hosts):
         """ValueError (fixed text, nothing echoed) when a host in a credential an agent asks to have
@@ -4967,6 +4992,60 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             # loaded by _initial_load, once the catalog is in: an exec grant saved before format 6 names its host,
             # and converting it needs the host key that host is pinned to now (vault metadata)
             threading.Thread(target=self._grant_sweeper, daemon=True).start()
+
+    def _init_servers(self):
+        """The server directory (serverdir.py): labels for SSH servers by host key, loaded by _initial_load once
+        the catalog (and so every key's known_hosts, the seed) is in."""
+        apath = self._audit._path
+        spath = os.path.join(os.path.dirname(os.path.abspath(apath)), "servers.json") if apath else None
+        self.servers = serverdir_mod.ServerDir(spath, self.log, clock_mod.now)
+
+    def _known_hosts_seed(self):
+        """{fingerprint: [names]} from every SSH key's known_hosts (the directory's first-start seed)."""
+        out = {}
+        for sc in self.cfg["secrets"].values():
+            for fp, names in (((sc.get("ssh_hosts") or {}).get("known")) or {}).items():
+                out.setdefault(fp, [])
+                out[fp] += [n for n in names if n not in out[fp]]
+        return out
+
+    def server_naming(self, req):
+        """How a pending ssh_sign request's server is named (serverdir.resolve), from the directory as it is now."""
+        if req is None or req.mode != "ssh_sign":
+            return None
+        host = req.spec.get("host")
+        if not host:
+            return None
+        return serverdir_mod.resolve(host, self.servers, host.get("suggested") or host.get("claimed"))
+
+    def apply_server_name(self, req, choice, user, channel):
+        """The approver's "Save this name" choice on a card (dashboard or link page only), whatever the decision.
+        `choice` = {"action": save|add|replace, "name": text, "confirmed": bool}. -> an outcome word, audited."""
+        naming = self.server_naming(req)
+        if not choice or naming is None:
+            return None
+        if channel not in serverdir_mod.CHANNELS:
+            return "refused"
+        if not choice.get("confirmed"):
+            return "unconfirmed"
+        action, host = choice.get("action"), req.spec["host"]
+        name = serverdir_mod.clean_name(choice.get("name")) if choice.get("name") else naming["suggested"]
+        if action != naming["offer"] or not name:
+            self.log("server_name_refused", request_id=req.id, host_fp=host.get("fp"), action=str(action)[:16],
+                     user=user, channel=channel, reason="not offered" if name else "bad name")
+            return "refused"
+        if action == "replace":
+            if name != naming["suggested"]:
+                return "refused"        # only the name the banner is about can move
+            done = self.servers.replace(name, host["fp"], user, channel, key_type=host.get("type"),
+                                        request_id=req.id)
+        else:
+            if self.servers.keys_for(name) and name != naming["suggested"]:
+                return "refused"        # an edited name saved for another key needs the replace banner
+            addr = naming["suggested"] if serverdir_mod.is_ip(naming["suggested"] or "") else None
+            done = self.servers.save(host["fp"], name, user, channel, key_type=host.get("type"), address=addr,
+                                     request_id=req.id)
+        return "saved" if done else "refused"
 
     def _grant_sweeper(self):
         while True:
@@ -6476,6 +6555,9 @@ list-style:none}
 .chip:hover{background:var(--hov)}
 .chip::-webkit-details-marker{display:none}
 .chip.always,.chip.loud{border-color:var(--warn);color:var(--wfg);background:var(--wbg)}
+.sname{margin:.4rem 0;padding:.4rem .6rem;border:1px solid var(--line,#ccc);border-radius:6px;font-size:.9rem}
+.sname.bad{border-color:var(--bad,#b00020);background:var(--badbg,#fdecee)}
+.sname label{display:block;margin-top:.3rem}
 .chip.off{opacity:.55;cursor:help;border-style:dashed}
 .chip[data-tip]:hover::after,.chip[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:30;
 margin-top:.3rem;width:max-content;max-width:min(16rem,70vw);padding:.4rem .6rem;border:1px solid var(--line);
@@ -7710,6 +7792,97 @@ _AUTO_LABEL = {"none": "off (every request asks a human)", "low": "up to low ris
 
 
 def _approve_actions(broker, req):
+    """The decision controls of a pending request, with the server-name block of an SSH login first."""
+    return _server_name_html(broker, req) + _decision_controls(broker, req)
+
+
+def _server_name_html(broker, req):
+    """"Save this name" on an ssh_sign card (approval-options.md, 8.4): the server proved its host key and the client
+    suggested a name the directory does not have for it. A label only: it is saved, with its tick, whatever the
+    decision, and changes no rule, grant or pin. A suggestion naming a server saved under another key gets the red
+    mismatch banner and the "rekeyed" choice instead."""
+    naming = broker.server_naming(req)
+    if not naming or not naming["offer"]:
+        if naming and naming["unreadable"]:
+            return ("<p class=scope><small class=muted>The client suggested a name that cannot be saved: "
+                    f"{html.escape(naming['unreadable'])}</small></p>")
+        return ""
+    e = html.escape
+    host = req.spec["host"]
+    fp, sugg = host["fp"], naming["suggested"]
+    check = ("<small class=muted>Compare it with the server before saving: <code>ssh-keygen -lf "
+             "/etc/ssh/ssh_host_ed25519_key.pub</code> on the server (or the key file of this type).</small>")
+    if naming["offer"] == "replace":
+        olds = ", ".join(naming["mismatch"][:3])
+        return (f"<div class='sname bad' role=alert><strong>The client says {e(sugg)}, but {e(sugg)} is saved with "
+                f"host key <code>{e(olds)}</code> and this server presents <code>{e(fp)}</code>.</strong> "
+                "This is what a reinstalled server looks like, and also what a man-in-the-middle looks like. "
+                f"{check}<input type=hidden name=server_name_action value=replace>"
+                f"<input type=hidden name=server_name value='{e(sugg)}'>"
+                f"<label><input type=checkbox name=server_name_ok value=1> This is {e(sugg)} now (rekeyed): I "
+                "compared the fingerprint. Move the name to this key.</label> "
+                "<small class=muted>Leave it unticked to keep the saved name. Either way this changes no rule, "
+                "grant, pin or allowed server.</small></div>")
+    if naming["offer"] == "add":
+        shown = ", ".join(serverdir_mod.shown_names(naming))
+        return (f"<div class=sname><small class=muted>Known as {e(shown)}; the client suggested {e(sugg)}.</small>"
+                "<input type=hidden name=server_name_action value=add>"
+                f"<input type=hidden name=server_name value='{e(sugg)}'>"
+                f"<label><input type=checkbox name=server_name_ok value=1> Also call it {e(sugg)} "
+                "(I compared the fingerprint)</label></div>")
+    return (f"<div class=sname><strong>Save this name?</strong> This server's host key is <code>{e(fp)}</code>. "
+            f"{check}<input type=hidden name=server_name_action value=save>"
+            f"<label>Name <input name=server_name value='{e(sugg)}' maxlength=253 autocomplete=off "
+            "spellcheck=false aria-label='Name to save for this server'></label> "
+            "<label><input type=checkbox name=server_name_ok value=1> I compared the fingerprint: save the name "
+            "with my decision</label> <small class=muted>A label for cards and history only; it allows nothing."
+            "</small></div>")
+
+
+def _servers_section(entries, csrf):
+    """The Policies tab "Servers" table: names saved for SSH servers by host key (labels only)."""
+    e = html.escape
+    head = ("<h2>Servers</h2><p class=hint>Names for SSH servers, by host key. They are labels on approval cards "
+            "and in history only: no rule, grant, pin or allowed server reads them. A key's own known hosts (its "
+            "Policies page) stay the authority.</p>")
+    if not entries:
+        return head + "<div class='card empty'>No server names are saved.</div>"
+    rows = []
+    for fp, ent in entries:
+        who = ("from known hosts" if ent["source"] == "known_hosts" else
+               f"saved by {ent['confirmed_by'] or '?'}" + (f" on the {ent['channel']}" if ent.get("channel") else "")
+               + (" " + time.strftime("%Y-%m-%d", time.gmtime(ent["confirmed_at"])) if ent.get("confirmed_at") else ""))
+        addrs = ", ".join(a["address"] + (" (seen by the broker)" if a["from"] == "observed" else "")
+                          for a in ent["addresses"])
+        names = "".join(
+            f"<form method=post action='/policies/servers/remove' class=inline>"
+            f"<input type=hidden name=csrf value='{e(csrf)}'><input type=hidden name=fp value='{e(fp)}'>"
+            f"<input type=hidden name=server_name value='{e(n)}'><code>{e(n)}</code> "
+            f"<button class='btn sm' aria-label='Remove the name {e(n)}'>Remove</button></form>"
+            for n in ent["names"]) or "<span class=muted>(none)</span>"
+        rep = f"<br><small class=muted>replaced by {e(ent['replaced_by'])}</small>" if ent.get("replaced_by") else ""
+        rows.append(f"<tr><td data-label=Names>{names}</td><td data-label='Host key'><code>{e(fp)}</code>"
+                    f"{' (' + e(ent['key_type']) + ')' if ent.get('key_type') else ''}{rep}</td>"
+                    f"<td data-label=Addresses>{e(addrs) or '-'}</td><td data-label=Saved>{e(who)}</td></tr>")
+    return (head + "<table class=rules><thead><tr><th>Names</th><th>Host key</th><th>Addresses</th><th>Saved</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+
+
+_SNAME_NOTES = {"saved": "<p>The server name was saved. It is a label for cards and history only.</p>",
+                "unconfirmed": "<p>The server name was not saved: tick \"I compared the fingerprint\" to save it.</p>",
+                "refused": "<p>The server name was not saved (not a valid host name, or no longer offered).</p>"}
+
+
+def _server_name_choice(form):
+    """The server-name fields of a decision form -> {"action", "name", "confirmed"} or None."""
+    action = form.get("server_name_action", [""])[0]
+    if action not in serverdir_mod.ACTIONS:
+        return None
+    return {"action": action, "name": form.get("server_name", [""])[0][:300],
+            "confirmed": form.get("server_name_ok", [""])[0] == "1"}
+
+
+def _decision_controls(broker, req):
     """The decision controls of a pending request (dashboard card and approval
     link page): Approve and Deny side by side, then an 'Automatically approve...'
     row of timed-grant chips and a confirmed 'Always'. Chips are offered only
@@ -8470,6 +8643,7 @@ def client_handler(broker, client_key):
                 elif mode == "ssh_sign":
                     spec = {"data_b64": body.get("data_b64"), "flags": body.get("flags", 0),
                             "binds": body.get("binds"), "claimed_dest": body.get("claimed_dest"),
+                            "suggested_dest": body.get("suggested_dest"),
                             "bind_overflow": body.get("bind_overflow") is True}
                 else:
                     raise ValueError("bad mode")
@@ -8777,6 +8951,11 @@ def approval_handler(broker):
             n_ent = ((q or {}).get("n") or [""])[0]
             if note == "gapplied" and n_ent.isascii() and n_ent.isdigit() and len(n_ent) < 4:
                 msg = f"Applying {n_ent} entr{'y' if n_ent == '1' else 'ies'}... " + msg
+            sname = ((q or {}).get("sname") or [""])[0]
+            if sname in _SNAME_NOTES and msg:
+                msg += " " + {"saved": "The server name was saved (a label only).",
+                              "unconfirmed": "The server name was not saved: tick \"I compared the fingerprint\".",
+                              "refused": "The server name was not saved."}[sname]
             _page(self, 200,
                   f"<div id=flash class=flash{'' if msg else ' hidden'}>{html.escape(msg)}</div>"
                   "<div id=offline class='flash offline' hidden>Cannot reach the broker. "
@@ -9276,6 +9455,7 @@ def approval_handler(broker):
                 body += credpolicy_mod.shared_rules_section(rules, cnames)
             if not shared and not rules:
                 body += "<div class='card empty'>No policy covers more than one credential.</div>"
+            body += _servers_section(broker.servers.entries(), self._tok(user))
             if not broker.grants_cfg["enabled"]:
                 body += "<p><small class=muted>Time-boxed grants are turned off.</small></p>"
             elif broker.active_grants():                    # the panic button (design 7.2)
@@ -9763,7 +9943,7 @@ def approval_handler(broker):
                         "/clients/enable", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
                         "/policies/auto_rules/revoke", "/policies/exec_readonly/remove", "/policies/ws_allow",
-                        "/push/subscribe",
+                        "/policies/servers/remove", "/push/subscribe",
                         "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke")) and not (
                     self._csrf_ok(user, form.get("csrf", [""])[0]) and (not link or bool(self.headers.get("Origin")))):
                 broker.log("csrf_refused", path=path, peer=self._ip,
@@ -9803,6 +9983,7 @@ def approval_handler(broker):
                 if done is None:
                     return self._redirect("/?note=" + ("bad" if code == 400 else
                                                        "norule" if code in (403, 409) else "stale"))
+                named = broker.apply_server_name(done, _server_name_choice(form), user, "dashboard")
                 tag = ("denied" if decision == "deny" else
                        "gapplied" if done.mode in ("guidance", "rules") else
                        "sshrule" if done.ssh_rule in ("created", "exists") else
@@ -9810,6 +9991,8 @@ def approval_handler(broker):
                        "grant" if parsed[2] is not None else "approved")
                 if tag == "gapplied":
                     tag += f"&n={len(done.apply or ())}"
+                if named:
+                    tag += f"&sname={named}"
                 return self._redirect(f"/?note={tag}")
             if path == "/request/retry":
                 code, n = broker.retry_proposal(form.get("id", [""])[0][:64], user, "dashboard",
@@ -9860,6 +10043,11 @@ def approval_handler(broker):
                 return self._credential_policies(
                     user, name, f"<p>Could not add the SSH rule: {html.escape(name)}</p>",
                     status=400 if res["status"] == "refused" else 500, ssh_rules={"error": res["message"]})
+            if path == "/policies/servers/remove":
+                done = broker.servers.remove(form.get("fp", [""])[0][:60], form.get("server_name", [""])[0][:260],
+                                             user)
+                return self._policies_page(user, "<p>Server name removed.</p>" if done else
+                                           "<p>That server name is no longer saved.</p>")
             if path == "/policies/exec_readonly/remove":
                 name, entry = form.get("secret", [""])[0], form.get("entry", [""])[0][:300]
                 if name not in cfg["secrets"]:
@@ -10010,6 +10198,8 @@ def approval_handler(broker):
                              "It is still waiting: go back and approve it normally.</p>")
             if req is None:
                 return _page(self, 404, "<h1>Request not found or already handled</h1>")
+            named = broker.apply_server_name(req, _server_name_choice(form), user, "link")
+            named = _SNAME_NOTES.get(named, "")
             if req.mode == "session":
                 note = ""
                 if approve and req.always in ("applied", "exists"):
@@ -10043,8 +10233,8 @@ def approval_handler(broker):
                              "(vault writes are spaced and retried if the vault is busy). Entries you did not "
                              "tick were denied. You can close this page.</p>")
             if not approve:
-                return _page(self, 200, "<h1>Denied</h1>")
-            extra = ""
+                return _page(self, 200, "<h1>Denied</h1>" + named)
+            extra = named
             if req.always in ("applied", "exists"):
                 what = standing_mod.scope_phrase(req.mode, grants_mod.scope_for(req.mode, req.spec))
                 extra = (f"<p>Always allow saved for <b>{credlinks_mod.link(req.names[0], tab='policies')}</b> ({html.escape(what)}). "

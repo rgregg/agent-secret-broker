@@ -328,8 +328,8 @@ def known_host_lines(lines, host, port=22):
 
 def _hop(h):
     out = f"{h['fp']} ({h['type']})"
-    if h.get("names"):
-        out += " [" + ", ".join(h["names"]) + "]"
+    if h.get("names") or h.get("saved"):
+        out += " [" + ", ".join(list(h.get("names") or []) + list(h.get("saved") or [])) + "]"
     return out + (" (forwarding)" if h.get("forwarding") else "")
 
 
@@ -344,6 +344,8 @@ def host_lines(host):
         line = f"{label}: {host['fp']} ({host['type']})"
         if host.get("names"):
             line += " - known as " + ", ".join(host["names"])
+        if host.get("saved"):
+            line += (" - " if not host.get("names") else "; ") + "saved name " + ", ".join(host["saved"])
         out.append(line)
     else:
         why = (" (the connection sent an invalid session bind)" if host.get("bind_invalid") else
@@ -356,6 +358,8 @@ def host_lines(host):
         out.append("Bind chain: " + " -> ".join(_hop(h) for h in hops))
     if host.get("claimed"):
         out.append(f"Destination (claimed by the client): {host['claimed']}")
+    if host.get("suggested") and host.get("suggested") != host.get("claimed"):
+        out.append(f"Destination (suggested by ssh for this host key, not verified): {host['suggested']}")
     if host.get("forwarding"):
         out.append("Agent forwarding: this key may be used from the remote host")
     return out
@@ -385,21 +389,28 @@ def headline(ssh, host):
         return "Sign unrecognised data (not an SSH login)"
     user = ssh.get("user") or "an unknown account"
     host = host or {}
-    names = list(host.get("names") or []) if host.get("fp") else []
-    if names:
+    # pinned names (this key's known_hosts) first, else names saved in the server directory: both are tied to the
+    # VERIFIED host key. A destination the client sent is only ever a suggestion.
+    names = list(host.get("names") or host.get("saved") or []) if host.get("fp") else []
+    claimed = host.get("suggested") or host.get("claimed")
+    if host.get("fp") and claimed and host.get("mismatch"):
+        out = (f"Log in as {user} to a server whose host key does not match: the client says {claimed}, "
+               f"but that name is saved for a different host key")
+        if names:
+            out += f" (this key is known as {', '.join(names)})"
+    elif names:
         plain = [n for n in names if not _is_ip(n)]
         ips = [n for n in names if _is_ip(n)]
         target = ", ".join(plain or ips)
         if plain and ips:
             target += f" ({', '.join(ips)})"
         out = f"Log in to {target} as {user}"
-        claimed = host.get("claimed")
         if claimed:     # worth a line only when the client says it is going somewhere else than the verified server
             cname = claimed.rsplit("@", 1)[-1].rsplit(":", 1)[0].strip("[]").lower()
             if cname not in {n.lower() for n in names}:
                 out += f"; the client says it is connecting to {claimed}, which does not match"
-    elif host.get("claimed"):
-        out = (f"Log in to {host['claimed']} as {user} (name given by the client, not verified"
+    elif claimed:
+        out = (f"Log in to {claimed} as {user} (name given by the client, not verified"
                + ("" if not host.get("fp") else "; this server's key is not in the key's known hosts") + ")")
     elif host.get("fp"):
         out = f"Log in as {user} to a server this key has no name for (host key {host['fp'][:22]}...)"
