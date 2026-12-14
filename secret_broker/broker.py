@@ -378,6 +378,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.exec_probe = self._exec_prober.probe       # (host, port, client_id) -> keys or {"label"}; tests replace it
         self.exec_precheck = self._exec_precheck        # (req, fingerprint, address) -> (result, detail, cached)
         self._precheck_cache = {}                       # (host fp, port, account, key fp) -> (result, until)
+        # each uncached pre-check is one failed publickey attempt in the server's log (MaxAuthTries, fail2ban): at
+        # most PRECHECK_PER_SERVER per server per 10 minutes, whatever the account, so an agent cannot cycle account
+        # names to probe the server or get the broker banned; past it the human is asked as before
+        self._precheck_limiter = execprobe_mod.RateLimiter(self.PRECHECK_PER_SERVER, self.PRECHECK_OVERALL,
+                                                           window_s=600.0)
         self._unreachable_times = {}                    # client id -> recent exec_unreachable times (burst audit)
         if self.exec_cfg["enabled"] and self._exec_state_dir():
             execrun_mod.sweep(self._exec_state_dir())       # a crashed run may have left an agent and a directory
@@ -3498,6 +3503,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self.log("exec_probe_burst", count=len(times), window_s=60, **self._client_fields(client))
 
     PRECHECK_TTL = {"accepted": 600, "rejected": 60}
+    PRECHECK_PER_SERVER, PRECHECK_OVERALL = 5, 60     # uncached pre-checks per host key / in all, per 10 minutes
 
     def _exec_precheck(self, req, fp, address):
         """(result, detail, cached) of the auth pre-check for this request on the pinned host key `fp`."""
@@ -3509,6 +3515,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             hit = self._precheck_cache.get(ck)
             if hit and hit[1] > now:
                 return hit[0], "cached", True
+        if not (self._precheck_limiter.allow(fp) and self._exec_prober.limiter.allow(req.client["id"])):
+            return "unknown", "rate_limited", False     # the probe budget is shared: no free server contact
         raw = ((sc.get("_meta") or {}).get("ssh_hosts") or {}).get("known_hosts") or []
         res, detail = execprecheck_mod.check(sp, sshkey.blob_from_line(sc["ssh_public_key"]),
                                              sshkey.known_host_lines(raw, sp["host"], sp["port"]), self.exec_cfg,

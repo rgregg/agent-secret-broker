@@ -202,6 +202,16 @@ class Flow(FlowBase):
             self.assertEqual(got["status"], "pending")
             self.assertEqual(chk.call_count, 2)
 
+    def test_cycling_account_names_is_limited_per_server_and_then_the_human_is_asked(self):
+        self.broker.exec_precheck = self.broker._exec_precheck
+        with mock.patch.object(execprecheck, "check", return_value=("rejected", "permission_denied")) as chk:
+            got = [self.answer(user=f"guess{i}")[1] for i in range(7)]
+        n = self.broker.PRECHECK_PER_SERVER
+        self.assertEqual(chk.call_count, n)                         # one server contact per allowed check, no more
+        self.assertEqual([g["unreachable"]["reason"] for g in got[:n]], ["account_rejected"] * n)
+        self.assertEqual([g["status"] for g in got[n:]], ["pending"] * (7 - n))     # past the limit: asked as before
+        self.assertEqual([e["detail"] for e in self.events("exec_auth_precheck")][n:], ["rate_limited"] * (7 - n))
+
     def test_command_failures_are_not_unreachable(self):
         req = self.broker._by_id[self.pending()]
         for label in ("timeout", "output_cap", "internal", None):
