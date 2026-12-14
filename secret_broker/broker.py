@@ -3586,7 +3586,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if req.exec_choice == "replace" and any(k != sp["presented_fp"] for k in servers.keys_for(name)) \
                 and req.exec_channel in serverdir_mod.CHANNELS:
             servers.replace(name, sp["presented_fp"], req.approver, req.exec_channel,
-                            key_type=sp.get("presented_type"), request_id=req.id)
+                            key_type=sp.get("presented_type"), request_id=req.id, address=address,
+                            address_from="observed")     # the address too: save() below finds the name and stops (N6)
         servers.save(sp["presented_fp"], name, req.approver, req.exec_channel, key_type=sp.get("presented_type"),
                      address=address, address_from="observed", source="exec", request_id=req.id)
 

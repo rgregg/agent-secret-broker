@@ -88,6 +88,8 @@ class Remember(Run):
         self.assertEqual(self.poll(req.id)["exit_code"], 0)
         self.assertEqual(self.broker.servers.keys_for("nas.example.com"), [FP["fresh"]])
         self.assertEqual(self.broker.servers.entry(FP["nas"])["replaced_by"], FP["fresh"])
+        # review N6: the address the broker connected to is kept on a replace too
+        self.assertEqual([a["from"] for a in self.broker.servers.entry(FP["fresh"])["addresses"]], ["observed"])
 
 
 class KeyPinnedGrants(tg.ExecGrantBase):
