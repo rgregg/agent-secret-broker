@@ -7,7 +7,8 @@ files or hunt for API keys, and never ask for a secret in chat.
   never reaches you.
 - No credential covers the service: run `asb request-credential`. The human enters the
   value; you never see it.
-- To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`).
+- To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`;
+  exit 10: the broker cannot reach that server, nothing ran: follow the hint it prints).
 - Mint a key with `asb http MGMT ... --store-as NEW=json:$.key --hosts H` (stored unseen as NEW);
   copy a secret into another system with `asb SRC,DEST -- python3 -I script.py` that prints only
   a status. Never print, log or save a value (`asb guide`: "Minting a credential").

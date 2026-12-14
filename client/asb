@@ -74,6 +74,7 @@ EXIT_SCRIPT_CHANGED = 6
 EXIT_ENDED, EXIT_REFUSED, EXIT_SLOW_DOWN = 7, 8, 9
 EXIT_SESSION_ENDED, EXIT_SESSION_REFUSED = EXIT_ENDED, EXIT_REFUSED
 EXIT_PLAN_GONE, EXIT_OUTSIDE = EXIT_ENDED, EXIT_REFUSED
+EXIT_UNREACHABLE = 10      # exec: the broker could not reach the server; nothing ran
 EXIT_HTTP_ERROR = 22
 
 RELEASE_URL = "https://github.com/rgregg/agent-secret-broker/releases/latest"   # compiled in: never read from the broker
@@ -154,6 +155,7 @@ Remote commands (asb exec: instead of ssh)
   that text and returns stdout and stderr; the exit code is the remote command's. The human and the risk check
   see the command first and a plain read-only command can be auto-approved. After -- each word is one quoted
   argument; for a pipe or redirect use `sh -c '...'` or --script. See `asb help exec` for limits and exit codes.
+  Exit 10: the broker cannot reach that server (nothing ran, nobody was asked); stderr has the reason and a hint.
 
 HTTP sessions (multi-step flows; one human approval for a bounded unit of work)
   asb session open unifi --for "list clients and rename one" --host unifi.local:443 --methods GET,HEAD,POST,PUT
@@ -374,6 +376,8 @@ Exit codes
   8 refused by the approved scope: a session or plan call outside what was approved (reason printed); it is
     never turned into a prompt; do not retry it
   9 retry later: a plan call over its rate or in-flight limit; wait the printed retry_after_s
+  10 exec: the broker could not reach the server; nothing ran (and nobody was asked). Try
+    asb ssh-agent -- ssh USER@HOST if your machine can reach it
   22 http: the upstream answered with status >= 400 (body is still printed)
   other: env mode returns the wrapped command's own exit code
 """
@@ -567,8 +571,10 @@ Prints the command's stdout and stderr to the same streams and exits with its ex
 not run it, prints `asb: exec failed: LABEL` and exits 3; LABEL is one of host_key_mismatch, host_not_pinned,
 connect_failed, auth_failed, timeout, output_cap, ssh_unavailable, internal (any output captured before the
 failure is still printed). Output cut at the broker's cap prints `asb: output was truncated at the broker's cap` on stderr.
-Other exits: 2 usage, 3 refused (exec not enabled for this client, or the host's key could not be read) or broker error, 4 denied,
-5 expired unanswered. A remote exit code can equal one of these; stderr tells them apart. A denial or timeout is
+Exit 10: the broker could not reach the server (no answer, not allowed, the account does not accept the key,
+...): nothing ran and, before approval, nobody was asked; stderr says why and how (`asb ssh-agent -- ssh
+USER@HOST` if your machine can reach it). Do not retry it unchanged.
+Other exits: 2 usage, 3 refused (exec not enabled for this client) or broker error, 4 denied, 5 expired unanswered. A remote exit code can equal one of these; stderr tells them apart. A denial or timeout is
 final: stop and tell the human what you needed.
 example: asb exec agent-ssh nas --user ryan -- systemctl status nginx
          asb exec agent-ssh nas --script ./check.sh --interpreter bash""",
@@ -3187,7 +3193,7 @@ def mask(text, values):
 
 
 # -- agent-setup: instruction block for coding agents (local only) --------------
-AGENT_BLOCK_VERSION = 3
+AGENT_BLOCK_VERSION = 4
 AGENT_MARK = "asb:agent-setup"
 AGENT_BLOCK_BODY = """## Credentials (asb)
 
@@ -3198,7 +3204,8 @@ files or hunt for API keys, and never ask for a secret in chat.
   never reaches you.
 - No credential covers the service: run `asb request-credential`. The human enters the
   value; you never see it.
-- To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`).
+- To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh (`asb help exec`;
+  exit 10: the broker cannot reach that server, nothing ran: follow the hint it prints).
 - Mint a key with `asb http MGMT ... --store-as NEW=json:$.key --hosts H` (stored unseen as NEW);
   copy a secret into another system with `asb SRC,DEST -- python3 -I script.py` that prints only
   a status. Never print, log or save a value (`asb guide`: "Minting a credential").
@@ -3667,7 +3674,7 @@ EXEC_MAX_COMMAND = 4096            # characters of the text that is sent (secret
 EXEC_MAX_SCRIPT = 32 * 1024        # bytes
 EXEC_MAX_TIMEOUT = 600
 EXEC_LABELS = ("host_key_mismatch", "host_not_pinned", "connect_failed", "auth_failed", "timeout", "output_cap",
-               "ssh_unavailable", "internal")
+               "ssh_unavailable", "internal", "unreachable")
 _EXEC_SAFE = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")          # shlex.quote's safe set: such a word needs no quotes
 _EXEC_USER = re.compile(r"[\x21-\x7e]{1,64}")               # secret_broker/sshkey.ACCOUNT_RE
 # Characters a reviewer cannot see but a model reads. The broker checks more (secret_broker/guidance.hidden_problem);
@@ -3710,6 +3717,25 @@ def exec_number(text, what, lo, hi):
 def exec_label(label):
     """What to print for a failure label: only the broker's fixed words, as written; anything else is not echoed."""
     return label if label in EXEC_LABELS else "unknown"
+
+
+EXEC_UNREACHABLE_REASONS = ("no_answer", "not_allowed", "rate_limited", "account_rejected", "account_refused",
+                            "host_key_changed", "ssh_unavailable")
+
+
+def exec_unreachable_text(u):
+    """What to print when the broker could not reach the server: who, why (a fixed word), whether anyone was
+    asked, and the broker's one-line hint."""
+    reason = u.get("reason") if u.get("reason") in EXEC_UNREACHABLE_REASONS else "unknown"
+    port = u.get("port") if isinstance(u.get("port"), int) and not isinstance(u.get("port"), bool) else "?"
+    who = f"{_srv(u.get('account') or '?', 64)}@{_srv(u.get('host') or '?', 120)}:{port}"
+    if u.get("stage") == "after_approval":
+        text = f"exec: cannot reach {who} after approval ({reason.replace('_', ' ')}). Nothing ran."
+    else:
+        text = f"exec: cannot reach {who} ({reason.replace('_', ' ')}). Nothing ran and nobody was asked."
+    if isinstance(u.get("hint"), str) and u["hint"].strip():
+        text += "\nasb: " + _srv(u["hint"], 300)
+    return text
 
 
 def exec_wait(payload, timeout_s):
@@ -3811,6 +3837,9 @@ def run_exec(argv):
             stream.flush()
             stream.buffer.write(data.encode("utf-8", "replace"))
             stream.buffer.flush()
+    u = r.get("unreachable")
+    if isinstance(u, dict):
+        die(exec_unreachable_text(u), EXIT_UNREACHABLE)
     if r.get("label") is not None:
         die(f"exec failed: {exec_label(r['label'])}", EXIT_BROKER)
     code = r.get("exit_code")

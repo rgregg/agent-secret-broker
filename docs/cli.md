@@ -143,8 +143,13 @@ new features.
   server's key fingerprint and can approve once or remember it); the broker (not your machine) connects, runs exactly that text and
   returns the output, so a person, the risk check and an auto-approve rule see the command before it runs. stdout and
   stderr go to the same streams and the exit code is the remote command's. If the broker could not run it, `asb`
-  prints `asb: exec failed: LABEL` (`host_key_mismatch`, `host_not_pinned`, `connect_failed`, `auth_failed`,
-  `timeout`, `output_cap`, `ssh_unavailable` or `internal`) and exits 3; denial is 4 and expiry 5, as everywhere.
+  prints `asb: exec failed: LABEL` (`timeout`, `output_cap` or `internal`, and from an older broker
+  `host_key_mismatch`, `host_not_pinned`, `connect_failed`, `auth_failed` or `ssh_unavailable`) and exits 3; denial
+  is 4 and expiry 5, as everywhere. If the broker cannot reach the server (it does not answer, the broker may not
+  connect there, or the account does not accept the key), nobody is asked: `asb` prints
+  `asb: exec: cannot reach ryan@nas.lan:22 (no answer). Nothing ran and nobody was asked.` and a hint line
+  (usually `asb ssh-agent -- ssh ryan@nas.lan`, if your machine can reach it), and exits **10**. The same failure
+  found only after approval says `after approval (REASON). Nothing ran.` and also exits 10.
   Options: `--user` (default: your local `$USER`; with no usable `$USER` it is required), `--port` (default 22),
   `--timeout` (seconds, 1 to 600). Each word after `--` is one argument, joined with
   shell quoting (`-- echo 'a b'` passes one argument): a pipe, redirect or variable needs `-- sh -c '...'` or
@@ -431,6 +436,7 @@ header sign-in), limits and the threat model: [reference.md](reference.md#websoc
 | 7 | **Ended** (sessions and plans share this): the session or plan expired, was closed, revoked, used up, or is unknown (also: lost to a broker restart). `asb` prints the kind. Stop; a new one needs the human again |
 | 8 | **Refused by the approved scope** (sessions and plans share this): a call outside the session's hosts, methods or call cap, a missing `{{session.NAME}}`, or a plan call that matches no rule. Never turned into a prompt; do not retry it as is |
 | 9 | **Retry later** (plans): rate or in-flight limit; `asb` prints `retry_after_s` |
+| 10 | **Could not reach the server** (`exec`): nothing ran and, before approval, nobody was asked. `asb` prints the reason and a hint; try `asb ssh-agent -- ssh USER@HOST` if your machine can reach it |
 | 22 | `http`: the upstream answered with status 400 or more (body still printed) |
 | other | Env mode returns the wrapped command's own exit code |
 
@@ -450,7 +456,8 @@ tools. Do not put your broker's URL or key in a public repository.
     - `asb http NAME METHOD URL -H 'Authorization: Bearer {{VAR}}'` makes the call;
       the value never reaches you.
     - To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh
-      (`asb help exec`).
+      (`asb help exec`; exit 10: the broker cannot reach that server, nothing ran:
+      follow the hint it prints).
     - Every use asks the user to approve. A denial or timeout is final: stop and
       tell them what you needed.
     - Run `asb guide` for the full manual (store/update, exit codes).

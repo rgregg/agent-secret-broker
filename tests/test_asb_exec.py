@@ -196,6 +196,49 @@ class Result(Base):
                 self.assertEqual(p.returncode, 3)
                 self.assertIn(f"asb: exec failed: {label}\n", p.stderr)
 
+    def unreachable(self, **u):
+        base = {"stage": "before_approval", "reason": "no_answer", "host": "nas.lan", "port": 22, "account": "ryan",
+                "hint": "The broker could not reach this server. If your machine can reach it, connect from there "
+                        "with: asb ssh-agent -- ssh ryan@nas.lan"}
+        return {**released("", "", None, "unreachable"), "unreachable": {**base, **u}}
+
+    def test_an_unreachable_server_before_approval_is_exit_10_with_the_reason_and_the_hint(self):
+        s = self.stub([self.unreachable()], post=(202, {**PENDING, "status": "checking"}))
+        p = self.asb(s, "exec", "k", "nas.lan", "--user", "ryan", "--", "uptime")
+        self.assertEqual((p.returncode, p.stdout), (10, ""))
+        self.assertIn("asb: exec: cannot reach ryan@nas.lan:22 (no answer). Nothing ran and nobody was asked.\n"
+                      "asb: The broker could not reach this server. If your machine can reach it, connect from there "
+                      "with: asb ssh-agent -- ssh ryan@nas.lan\n", p.stderr)
+        self.assertNotIn("exec failed", p.stderr)
+
+    def test_an_unreachable_server_after_approval_says_so(self):
+        s, p = self.run_ok("k", "nas", "--", "x", gets=[RUNNING, self.unreachable(
+            stage="after_approval", reason="account_refused", port=2222, hint="check the account")])
+        self.assertEqual(p.returncode, 10)
+        self.assertIn("asb: exec: cannot reach ryan@nas.lan:2222 after approval (account refused). Nothing ran.\n"
+                      "asb: check the account\n", p.stderr)
+
+    def test_every_reason_is_printed_and_anything_else_is_not_echoed(self):
+        for reason in ("no_answer", "not_allowed", "rate_limited", "account_rejected", "account_refused",
+                       "host_key_changed", "ssh_unavailable"):
+            with self.subTest(reason=reason):
+                s, p = self.run_ok("k", "nas", "--", "x", gets=[self.unreachable(reason=reason)])
+                self.assertEqual(p.returncode, 10)
+                self.assertIn(f"({reason.replace('_', ' ')})", p.stderr)
+        s, p = self.run_ok("k", "nas", "--", "x", gets=[self.unreachable(
+            reason="evil\x1b[31m", host="h\x1b[2Jx", account="S3CR3T-" + "A" * 40, port="22", hint=None)])
+        self.assertEqual(p.returncode, 10)
+        self.assertNotIn("\x1b", p.stderr)
+        self.assertNotIn("S3CR3T-AAAA", p.stderr)
+        self.assertIn("(unknown)", p.stderr)
+        self.assertIn(":?", p.stderr)
+        self.assertTrue(p.stderr.splitlines()[-1].startswith("asb: exec: cannot reach ***@"))  # no hint line without one
+
+    def test_the_documented_labels_include_unreachable_for_an_answer_without_the_object(self):
+        s, p = self.run_ok("k", "nas", "--", "x", gets=[released("", "", None, "unreachable")])
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("asb: exec failed: unreachable\n", p.stderr)
+
     def test_a_label_that_is_not_a_fixed_word_is_never_echoed(self):
         s, p = self.run_ok("k", "nas", "--", "x", gets=[released("", "", None, "bad\x1b[31m token S3CR3T-" + "A" * 40)])
         self.assertEqual(p.returncode, 3)
