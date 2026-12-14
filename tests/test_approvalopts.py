@@ -135,6 +135,24 @@ class Exact(unittest.TestCase):
         self.assertEqual(ao.covers(grant("exact", "http_session", bounds={"mode": "x"}), v("session", spec)),
                          (False, "bounds"))
 
+    def test_a_websocket_session_grant_is_for_its_exact_path_and_query(self):
+        base = {"kind": "ws", "scheme": "wss", "host": "ha.example", "port": 443, "hosts": ["ha.example:443"],
+                "target": "/api/websocket", "ttl_s": 600, "max_calls": 100}
+        rule = ao.bounds("session", base)
+        stored = ao.bounds_json(rule)
+        self.assertEqual(stored["exact_target"], "/api/websocket")
+        g = grant("exact", "ws_session", bounds=json.loads(json.dumps(stored)))
+        self.assertEqual(ao.covers(g, v("session", base)), (True, None))
+        for target in ("/api/websocket/other", "/api/websocket?token=x", "/api"):
+            self.assertEqual(ao.covers(g, v("session", {**base, "target": target})), (False, "bounds"), target)
+        q = {**base, "target": "/api/websocket?a=1"}
+        gq = grant("exact", "ws_session", bounds=ao.bounds_json(ao.bounds("session", q)))
+        self.assertEqual(ao.covers(gq, v("session", q)), (True, None))
+        self.assertEqual(ao.covers(gq, v("session", {**q, "target": "/api/websocket?a=2"})), (False, "bounds"))
+        no_target = {k: x for k, x in stored.items() if k != "exact_target"}
+        with self.assertRaises(ValueError):
+            ao.bounds_rule(no_target)                       # a stored WebSocket grant without its target is refused
+
 
 class Ceiling(unittest.TestCase):
     def test_same_family_up_to_its_rating(self):
@@ -189,6 +207,9 @@ class Any(unittest.TestCase):
         self.assertEqual(ao.covers(legacy, v("http", http(method="POST"))), (True, None))
         self.assertEqual(ao.covers(legacy, v("ssh_sign", {})), (True, None))
         self.assertEqual(ao.covers(legacy, v("env", env())), (False, "mode"))
+        old_env = grant("any", "env")                       # an env grant saved before approval options
+        self.assertEqual(ao.covers(old_env, v("env", env())), (True, None))
+        self.assertEqual(ao.covers(old_env, v("env", env(), hidden=True)), (False, "script_not_visible"))
 
 
 class Words(unittest.TestCase):

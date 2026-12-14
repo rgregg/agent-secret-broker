@@ -128,12 +128,25 @@ def bounds(mode, spec):
         rule = {**sessionrules.parse(fam, f, "grant"), "mode": fam}
     except (ValueError, TypeError, KeyError):
         return None
-    return rule if sessionrules.within(rule, fam, sp) is not None else None
+    if fam == "ws_session":
+        rule["exact_target"] = str(sp.get("target") or "")   # this path and query only, not the paths below it
+    return rule if _within(rule, fam, sp) is not None else None
+
+
+def _within(rule, fam, spec):
+    """sessionrules.within, plus the exact WebSocket path and query an exact grant was made on."""
+    if "exact_target" in rule and str((spec or {}).get("target") or "") != rule["exact_target"]:
+        return None
+    return sessionrules.within({k: v for k, v in rule.items() if k != "exact_target"}, fam, spec)
 
 
 def bounds_json(rule):
-    """The stored (JSON) form of a bounds rule: its mode plus sessionrules.serialize."""
-    return {"mode": rule["mode"], **sessionrules.serialize(rule)}
+    """The stored (JSON) form of a bounds rule: its mode plus sessionrules.serialize (and a WebSocket grant's exact
+    target)."""
+    out = {"mode": rule["mode"], **sessionrules.serialize(rule)}
+    if "exact_target" in rule:
+        out["exact_target"] = rule["exact_target"]
+    return out
 
 
 def bounds_rule(stored):
@@ -141,10 +154,17 @@ def bounds_rule(stored):
     if not isinstance(stored, dict) or stored.get("mode") not in ("http_session", "ws_session"):
         raise ValueError("bad bounds")
     fam = stored["mode"]
+    exact = stored.get("exact_target")
+    if (fam == "ws_session") != isinstance(exact, str):
+        raise ValueError("bad bounds")          # a WebSocket grant is for one path and query, always
     try:
-        return {**sessionrules.parse(fam, {k: v for k, v in stored.items() if k != "mode"}, "grant"), "mode": fam}
+        rule = {**sessionrules.parse(fam, {k: v for k, v in stored.items() if k not in ("mode", "exact_target")},
+                                     "grant"), "mode": fam}
     except (TypeError, KeyError, AttributeError) as e:
         raise ValueError("bad bounds") from e
+    if exact is not None:
+        rule["exact_target"] = exact[:2048]
+    return rule
 
 
 def grant_limits(grant, v):
@@ -153,7 +173,7 @@ def grant_limits(grant, v):
         rule = bounds_rule(grant.get("bounds"))
     except ValueError:
         return None
-    return sessionrules.within(rule, v["family"], v["spec"])
+    return _within(rule, v["family"], v["spec"])
 
 
 def view(mode, spec, names, client_id, level, target=None, hidden=False):
@@ -213,6 +233,8 @@ def covers(grant, v):
             return False, "target"
     if grant.get("methods") and (v["family"] != "http" or v["method"] not in grant["methods"]):
         return False, "method"
+    if gmode != ANY_FAMILY and v["hidden"]:
+        return False, "script_not_visible"      # converted from before approval options: those never covered one
     return True, None
 
 
