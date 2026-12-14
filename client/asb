@@ -2129,6 +2129,11 @@ def agent_reply(msg, conn=None):
         if kind == AGENTC_EXTENSION:
             (name,), rest = _strings(body, 1)
             if name == HINT_EXT and conn is not None:
+                if conn["binds"]:
+                    # a forwarded connection starts with ssh's own session bind: a remote host using this agent
+                    # through forwarding cannot plant a name; `asb ssh-agent hint` opens a fresh connection
+                    return fail
+                conn["hint_only"] = True
                 (host, port, fp), rest = _strings(rest, 3)
                 hint = None if rest else _hint_parse(host.decode("ascii", "replace"), port.decode("ascii", "replace"),
                                                      fp.decode("ascii", "replace"))
@@ -2136,7 +2141,7 @@ def agent_reply(msg, conn=None):
                     return fail
                 _hint_add(*hint)
                 return bytes([AGENT_SUCCESS])
-            if name != BIND_EXT or conn is None:
+            if name != BIND_EXT or conn is None or conn.get("hint_only"):
                 return fail                 # OpenSSH carries on without the extension
             if len(conn["binds"]) >= MAX_BINDS:
                 conn["overflow"] = True     # the broker then treats the whole chain as invalid

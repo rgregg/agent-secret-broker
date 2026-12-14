@@ -256,9 +256,29 @@ class Hints(WireBase):
         for args in (("nas lan", "22", host.fp), ("nas.lan", "0", host.fp), ("nas.lan", "x", host.fp),
                      ("nas.lan", "22", "MD5:aa"), ("nas.lan", "22"), ("n\u0430s", "22", host.fp), ()):
             self.hint(*args)
-        self.assertEqual(framed(c, bytes([27]) + _s(b"asb-hint@agent-secret-broker") + _s(b"x")), bytes([FAIL]))
+        h = socket.socket(socket.AF_UNIX)
+        h.settimeout(30)
+        h.connect(self.sock)
+        self.addCleanup(h.close)
+        self.assertEqual(framed(h, bytes([27]) + _s(b"asb-hint@agent-secret-broker") + _s(b"x")), bytes([FAIL]))
         ev = self.login_via(c, host, th.SID_A)
         self.assertIsNone(ev.get("suggested_dest"))
+
+    def test_a_forwarded_connection_cannot_plant_a_hint(self):
+        # ssh opens a forwarded agent connection with its own session bind first: a hint after a bind is refused,
+        # and a hint connection cannot then carry a bind
+        c = self.connect()
+        jump, target = th.Host(), th.Host()
+        self.assertEqual(framed(c, jump.wire(th.SID_A, True)), bytes([SUCCESS]))
+        hint = (bytes([27]) + _s(b"asb-hint@agent-secret-broker") + _s(b"bank.lan") + _s(b"22")
+                + _s(target.fp.encode()))
+        self.assertEqual(framed(c, hint), bytes([FAIL]))
+        h = socket.socket(socket.AF_UNIX)
+        h.settimeout(30)
+        h.connect(self.sock)
+        self.addCleanup(h.close)
+        self.assertEqual(framed(h, hint), bytes([SUCCESS]))                     # positive control: a fresh connection
+        self.assertEqual(framed(h, target.wire(th.SID_B)), bytes([FAIL]))
 
     def test_no_agent_is_still_a_silent_success(self):
         self.hint("nas.lan", "22", th.Host().fp, sock=False)                 # no SSH_AUTH_SOCK

@@ -145,6 +145,7 @@ struct Conn {
     binds: Vec<Value>,
     claim: Option<String>,
     overflow: bool,
+    hint_only: bool, // sent a hint: never a session bind after it
 }
 
 fn identities(client: &Client) -> Option<Vec<(String, Vec<u8>)>> {
@@ -182,6 +183,12 @@ fn answer(client: &Client, msg: &[u8], conn: &mut Conn) -> Option<Vec<u8>> {
         AGENTC_EXTENSION => {
             let (name, rest) = strings(body, 1)?;
             if name[0] == HINT_EXT {
+                if !conn.binds.is_empty() {
+                    // a forwarded connection starts with ssh's own session bind: a remote host using this agent
+                    // through forwarding cannot plant a name; `asb ssh-agent hint` opens a fresh connection
+                    return fail;
+                }
+                conn.hint_only = true;
                 let (p, rest) = strings(rest, 3)?;
                 let txt = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
                 let hint = if rest.is_empty() {
@@ -195,7 +202,7 @@ fn answer(client: &Client, msg: &[u8], conn: &mut Conn) -> Option<Vec<u8>> {
                 hint_add(host, port, fp, Instant::now());
                 return Some(vec![AGENT_SUCCESS]);
             }
-            if name[0] != BIND_EXT {
+            if name[0] != BIND_EXT || conn.hint_only {
                 return fail; // OpenSSH carries on without the extension
             }
             if conn.binds.len() >= MAX_BINDS {
