@@ -218,6 +218,7 @@ class History:
             # hidden unless asked for); after approval the human's decision stands and the run's end is the error
             reason = rec.get("reason") if isinstance(rec.get("reason"), str) else "unknown"
             row["error"] = f"could not reach the server: {reason.replace('_', ' ')}"
+            row["unreachable"] = True
             if rec.get("stage") == "before_approval":
                 row["final_seq"], row["outcome"], row["never_asked"] = rec["seq"], "unreachable", True
                 row["latency_ms"] = rec.get("latency_ms")
@@ -230,7 +231,8 @@ class History:
             row["outcome"] = ev
             row["via"] = rec.get("via")
             row["approver"] = rec.get("approver")
-            row["error"] = rec.get("error")
+            if rec.get("error") is not None or not row.get("unreachable"):
+                row["error"] = rec.get("error")         # an after-approval unreachable note outlives "approved" (S11)
             row["latency_ms"] = rec.get("latency_ms")
             row["grant_id"] = rec.get("grant_id")
             row["rule_id"] = rec.get("rule_id")

@@ -3515,7 +3515,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             hit = self._precheck_cache.get(ck)
             if hit and hit[1] > now:
                 return hit[0], "cached", True
-        if not (self._precheck_limiter.allow(fp) and self._exec_prober.limiter.allow(req.client["id"])):
+        # the client's own budget first: a client past its limit never spends the server's shared one (N7)
+        if not (self._exec_prober.limiter.allow(req.client["id"]) and self._precheck_limiter.allow(fp)):
             return "unknown", "rate_limited", False     # the probe budget is shared: no free server contact
         raw = ((sc.get("_meta") or {}).get("ssh_hosts") or {}).get("known_hosts") or []
         res, detail = execprecheck_mod.check(sp, sshkey.blob_from_line(sc["ssh_public_key"]),
@@ -3556,8 +3557,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return
             if cls["state"] == "pinned":
                 sp.pop("host_state", None)
-                sp["probe"] = "ready"
                 sp["host_fp"] = cls["fingerprint"]     # what a grant on this command is pinned to
+                # "checking" stays until the account pre-check is done: no answer, card or decision before (S9)
             else:
                 sp.update(host_state=cls["state"], probe="ready", presented_fp=key["fingerprint"],
                           presented_key=key["key"], presented_type=key["key_type"], pinned_fp=cls["pinned_fp"],
@@ -3576,6 +3577,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if res_ == "rejected":
                     self._exec_unreachable(req, "before_approval", "account_rejected", detail, precheck=res_)
                     return
+            with self._lock:
+                if req.status != "pending":
+                    return
+                sp["probe"] = "ready"
             self._assess_and_route(req)
             return
         self.audit("exec_host_checked", req, host_state=cls["state"], presented_fp=key["fingerprint"],

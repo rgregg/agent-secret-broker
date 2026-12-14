@@ -28,6 +28,7 @@ from . import execrun
 RESULTS = ("accepted", "rejected", "unknown")
 _FAILURE, _REQUEST_IDENTITIES, _IDENTITIES_ANSWER, _SIGN_REQUEST, _SUCCESS, _EXTENSION = 5, 11, 12, 13, 6, 27
 WALL_TIMEOUT_S = 20
+STDERR_CAP = 16384          # what ssh may write to stderr before it is stopped: a hostile banner cannot fill memory
 
 
 def _s(b):
@@ -43,11 +44,10 @@ class RefusingAgent:
         self.sign_requested = threading.Event()
         self.signatures = 0                     # always 0: asserted by the tests
         self._sock = socket.socket(socket.AF_UNIX)
-        old = os.umask(0o177)
-        try:
-            self._sock.bind(path)
-        finally:
-            os.umask(old)
+        # never os.umask: it is process-wide, and other threads create files meanwhile (review M4). The socket is
+        # made inside a fresh 0700 directory, so nobody else can reach it before this chmod.
+        self._sock.bind(path)
+        os.chmod(path, 0o600)
         self._sock.listen(4)
         self._sock.settimeout(0.2)
         self._stop = threading.Event()
@@ -136,20 +136,25 @@ def check(spec, public_blob, known_hosts_lines, cfg, *, connect_ip=None, workdir
         argv = ([ssh] + [o.format(known_hosts=known) for o in execrun.FIXED_OPTIONS]
                 + (["-o", f"HostName={connect_ip}", "-o", f"HostKeyAlias={execrun._known_name(spec)}"]
                    if connect_ip else [])
-                + ["-l", spec["user"], "-p", str(spec["port"]), "--", spec["host"], "true"])
+                + ["-N", "-l", spec["user"], "-p", str(spec["port"]), "--", spec["host"]])   # -N: never a session
         try:
             proc = popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except FileNotFoundError:
             return "unknown", "no_ssh"
+        err = execrun._Capped(proc.stderr, STDERR_CAP, proc.kill)     # bounded, unlike communicate() (S10)
         try:
-            _, err = proc.communicate(timeout=wall_timeout)
+            proc.wait(timeout=wall_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate()
+            proc.wait(5)
+            err.thread.join(2)
             return ("accepted", "pk_ok") if agent.sign_requested.is_set() else ("unknown", "timeout")
+        err.thread.join(2)
         if agent.sign_requested.is_set():
             return "accepted", "pk_ok"
-        text = (err or b"").decode("utf-8", "replace")
+        if err.over:
+            return "unknown", "ssh_failed"
+        text = bytes(err.buf).decode("utf-8", "replace")
         if proc.returncode == 255 and execrun._AUTH.search(text) and not execrun._MISMATCH.search(text):
             return "rejected", "permission_denied"
         return "unknown", "ssh_failed"

@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_exec_intake as ti  # noqa: E402
 from test_exec_unpinned import NEW  # noqa: E402
-from secret_broker import audit_api, execmode, execprecheck, sshkey  # noqa: E402
+from secret_broker import audit_api, execmode, execprecheck, execrun, sshkey  # noqa: E402
 
 FAKE_SSH = r'''#!{python}
 """A stand-in ssh for the pre-check: speaks the agent protocol to SSH_AUTH_SOCK like OpenSSH does."""
@@ -82,7 +82,7 @@ class PreCheck(unittest.TestCase):
         self.assertIn(self.blob, ids)                                      # the PUBLIC key only
         self.assertEqual(bytes.fromhex(rec["sign_reply"]), b"\x00\x00\x00\x01\x05"[4:])     # SSH_AGENT_FAILURE
         argv = rec["argv"]
-        self.assertEqual(argv[-7:], ["-l", "ryan", "-p", "2222", "--", "nas.example.com", "true"])
+        self.assertEqual(argv[-7:], ["-N", "-l", "ryan", "-p", "2222", "--", "nas.example.com"])   # N7: no command
         for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "PreferredAuthentications=publickey",
                     "HostName=10.0.0.5", "HostKeyAlias=[nas.example.com]:2222", "IdentityFile=/dev/null"):
             self.assertIn(opt, argv)
@@ -102,6 +102,21 @@ class PreCheck(unittest.TestCase):
         (res, detail), _ = self.run_mode("sleep", wall=0.5)
         self.assertEqual((res, detail), ("unknown", "timeout"))
 
+    def test_stderr_is_read_into_a_bounded_buffer(self):
+        # review S10: a flood on stderr is capped (and stops ssh), never read whole into memory
+        seen, real = [], execrun._Capped
+
+        def capped(pipe, cap, on_over):
+            c = real(pipe, cap, on_over)
+            seen.append(c)
+            return c
+        with mock.patch.object(execrun, "_Capped", capped):
+            (res, detail), _ = self.run_mode("plain", stderr="x" * 400000 + "Permission denied (publickey).\n")
+        self.assertEqual((res, detail), ("unknown", "ssh_failed"))
+        (c,) = seen
+        self.assertTrue(c.over)
+        self.assertLessEqual(len(c.buf), execprecheck.STDERR_CAP)
+
     def test_no_ssh_or_no_pin_is_unknown_and_runs_nothing(self):
         self.assertEqual(execprecheck.check(self.spec, self.blob, self.lines, {"ssh_path": "/nonexistent"}),
                          ("unknown", "no_ssh"))
@@ -110,7 +125,8 @@ class PreCheck(unittest.TestCase):
     def test_the_agent_holds_no_private_key_and_its_socket_is_private(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
-        a = execprecheck.RefusingAgent(os.path.join(d, "a"), self.blob)
+        with mock.patch.object(os, "umask", side_effect=AssertionError("os.umask is process-wide (review M4)")):
+            a = execprecheck.RefusingAgent(os.path.join(d, "a"), self.blob)
         try:
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, "a")).st_mode) & 0o077, 0)
             self.assertEqual({k for k in vars(a) if "key" in k.lower() or "priv" in k.lower()}, set())
@@ -171,6 +187,32 @@ class Flow(FlowBase):
         self.answer()
         self.assertEqual(len(self.prechecked), 1)
 
+    def test_while_the_precheck_runs_the_request_is_checking_and_cannot_be_decided(self):
+        # review S9: the probe stays "checking" until the account pre-check is done
+        import threading
+        started, go = threading.Event(), threading.Event()
+
+        def slow(req, fp, addr):
+            started.set()
+            go.wait(10)
+            return "accepted", "pk_ok", False
+        self.broker.exec_precheck = slow
+        code, b = self.ask_raw()
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        self.assertTrue(started.wait(10))
+        req = self.broker._by_id[rid]
+        self.assertEqual(req.spec["probe"], "checking")
+        self.assertEqual(json.loads(self.api("GET", f"/v1/requests/{rid}?wait=0", key=self.agent.secret)[1])["status"],
+                         "checking")
+        self.assertNotEqual(self.broker.decide_via("dashboard", rid, "approve", "alice")[0], 200)
+        self.assertEqual(req.status, "pending")
+        go.set()
+        self.assertTrue(req.exec_settled.wait(10))
+        self.assertEqual(req.spec["probe"], "ready")
+        self.assertEqual(json.loads(self.api("GET", f"/v1/requests/{rid}?wait=0", key=self.agent.secret)[1])["status"],
+                         "pending")
+
     def test_a_precheck_that_raises_is_unknown(self):
         def boom(req, fp, addr):
             raise RuntimeError("S3CR3T")
@@ -212,6 +254,17 @@ class Flow(FlowBase):
         self.assertEqual([g["status"] for g in got[n:]], ["pending"] * (7 - n))     # past the limit: asked as before
         self.assertEqual([e["detail"] for e in self.events("exec_auth_precheck")][n:], ["rate_limited"] * (7 - n))
 
+    def test_a_client_past_its_limit_does_not_spend_the_servers_budget(self):
+        # review N7: the client limiter is checked first
+        self.broker.exec_precheck = self.broker._exec_precheck
+        with mock.patch.object(self.broker._exec_prober.limiter, "allow", return_value=False), \
+                mock.patch.object(self.broker._precheck_limiter, "allow", return_value=True) as server, \
+                mock.patch.object(execprecheck, "check") as chk:
+            _, got = self.answer()
+        self.assertEqual(got["status"], "pending")
+        self.assertEqual((server.call_count, chk.call_count), (0, 0))
+        self.assertEqual(self.events("exec_auth_precheck")[-1]["detail"], "rate_limited")
+
     def test_command_failures_are_not_unreachable(self):
         req = self.broker._by_id[self.pending()]
         for label in ("timeout", "output_cap", "internal", None):
@@ -248,6 +301,21 @@ class History(FlowBase):
         self.assertIn("show requests that never reached you", page)
         self.assertNotIn(f"data-id='{rid}'", page)
         self.assertIn(f"data-id='{rid}'", self.get("/?view=all&unasked=1")[1])
+
+    def test_a_server_unreachable_after_approval_keeps_its_error_on_the_approved_row(self):
+        # review S11: the "approved" line that follows exec_unreachable (after_approval) must not clear the error
+        def run(req):
+            req.spec["host_fp"] = ti.probe_result(ti.NAS)["fingerprint"]
+            return self.broker._exec_after_approval(req, {"exit_code": None, "stdout": "", "stderr": "",
+                                                          "truncated": False, "label": "auth_failed"})
+        self.broker._exec_run = run
+        rid = self.pending()
+        self.broker.decide_via("dashboard", rid, "approve", "alice")
+        self.broker._by_id[rid].done.wait(10)
+        self.assertTrue(self.events("exec_unreachable"))
+        row = next(r for r in self.broker.history.rows() if r["id"] == rid)
+        self.assertEqual(row["outcome"], "approved")
+        self.assertEqual(row["error"], "could not reach the server: account refused")
 
 
 if __name__ == "__main__":
