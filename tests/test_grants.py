@@ -558,6 +558,41 @@ class Persistence(Base):
         v = aopts.view("env", {"argv": ["echo"]}, ["svc"], "*", "low", None, False)
         self.assertFalse(aopts.covers(g, v)[0])                               # a web grant never covers env
 
+    def test_old_modeless_read_grant_stays_web_reads_only(self):
+        # review M2: a grant saved before grants recorded a mode, with scope read, covered web GET/HEAD/OPTIONS only
+        self.write_old([self.old()])
+        g = self.reload().active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"], g["methods"]), ("any", "http", ["GET", "HEAD", "OPTIONS"]))
+        from secret_broker import approvalopts as aopts
+        get = aopts.view("http", {"method": "GET", "url": "http://x/", "headers": {}}, ["svc"], "*", "low", None,
+                         False)
+        self.assertTrue(aopts.covers(g, get)[0])
+        for method in ("POST", "PUT", "DELETE"):
+            v = aopts.view("http", {"method": method, "url": "http://x/", "headers": {}}, ["svc"], "*", "low",
+                           None, False)
+            self.assertEqual(aopts.covers(g, v), (False, "method"), method)
+        v = aopts.view("ssh_sign", {}, ["svc"], "*", "high", None, False)
+        self.assertFalse(aopts.covers(g, v)[0])
+
+    def test_old_read_grant_for_another_mode_covered_nothing_and_is_dropped(self):
+        for mode in ("env", "ssh_sign"):
+            self.write_old([self.old(mode=mode)], version=5, key="client_grants")
+            self.assertEqual(self.reload().active_grants(), [], mode)
+        self.assertEqual([e["reason"] for e in self.events("grant_dropped")],
+                         ["a reads-only grant for this mode covered nothing"] * 2)
+
+    def test_a_grant_created_in_the_future_is_dropped(self):
+        # review M3: clipping from its own creation would leave it active for a day
+        now = time.time()
+        self.write_old([{**self.old(scope="any", mode="http"), "created_at": now + 86400, "minutes": 60,
+                         "expires_at": now + 90000}], version=5, key="client_grants")
+        self.assertEqual(self.reload().active_grants(), [])
+        self.assertEqual(self.events("grant_dropped")[-1]["reason"], "created in the future or past the cap from now")
+        self.write_old([{"id": "cd", "kind": "any", "mode": "http", "secrets": ["svc"], "client": "*",
+                         "minutes": 60, "created_at": now + 86400, "expires_at": now + 90000, "created_by": "x"}],
+                       version=6, key="approval_grants")
+        self.assertEqual(self.reload().active_grants(), [])
+
     def test_old_exec_grant_on_an_unpinned_host_is_dropped(self):
         self.write_old([self.old(scope="any", mode="exec", target=["nas", 22, "ryan"], max_risk="low")],
                        version=5, key="exec_grants")

@@ -213,10 +213,14 @@ class GrantStore:
             if not fp:
                 return None             # its host is no longer pinned: dropped, never widened to a name
             g.update(kind="ceiling", mode="exec", target=[fp, t[2][:64]], max_risk=raw_g["max_risk"])
+        elif raw_g["scope"] == "read":
+            # a reads-only grant only ever covered web GET/HEAD/OPTIONS, whatever mode it recorded (a mode-less one
+            # included): it stays exactly that. One recorded for another mode covered nothing, so it is dropped.
+            if mode not in ("http", LEGACY):
+                return "a reads-only grant for this mode covered nothing"
+            g.update(kind="any", mode="http", origin="http", methods=list(READ_METHODS))
         else:
             g.update(kind="any", mode=mode)
-            if mode == "http" and raw_g["scope"] == "read":
-                g["methods"] = list(READ_METHODS)
         return g
 
     @staticmethod
@@ -290,9 +294,9 @@ class GrantStore:
                         self._log("grants_file_corrupt", warning="skipped a malformed grant entry")
                         continue
                     migrated = migrated or key != "approval_grants"
-                    if g is None:
+                    if g is None or isinstance(g, str):
                         self._log("grant_dropped", grant_id=str(raw_g.get("id"))[:16],
-                                  secrets=raw_g.get("secrets"), reason="its host is no longer pinned")
+                                  secrets=raw_g.get("secrets"), reason=g or "its host is no longer pinned")
                         continue
                     if g["expires_at"] <= now:
                         self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"],
@@ -309,6 +313,12 @@ class GrantStore:
                             self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
                                       reason="deadline is further out than max_minutes allows")
                             continue
+                    if g["created_at"] > now + 60 or g["expires_at"] > now + self._max_s + 60:
+                        # made "in the future" (a clock that went back, or an edited file): clipping from its own
+                        # creation would still leave it longer than the cap from now, so it is not kept at all
+                        self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
+                                  reason="created in the future or past the cap from now")
+                        continue
                     self._by_key[store_key(g)] = g
             if migrated:
                 self._save_locked()
