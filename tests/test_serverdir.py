@@ -115,6 +115,25 @@ class Store(unittest.TestCase):
         self.assertEqual((rep["host_fp"], rep["old_fps"], rep["request_id"]), (FP2, [FP1], "r2"))
         self.assertIsNone(self.store.replace("x.lan", FP2, "alice", "push"))
 
+    def test_replace_moves_and_writes_under_one_lock(self):
+        # review S8: the move and the write happen in one critical section, so the file never has half of it
+        self.store.load()
+        self.store.save(FP1, "nas.lan", "alice", "dashboard")
+        seen, real = [], self.store._save_locked
+
+        def save_locked():
+            seen.append((self.store._lock.locked(), list(self.store._by_fp[FP1]["names"]),
+                         list((self.store._by_fp.get(FP2) or {}).get("names") or [])))
+            real()
+        self.store._save_locked = save_locked
+        self.assertEqual(self.store.replace("nas.lan", FP2, "alice", "dashboard", address="10.0.0.9",
+                                            address_from="observed"), [FP1])
+        self.assertEqual(seen, [(True, [], ["nas.lan"])])          # one write, holding the lock, with both halves
+        again = self.make()
+        again.load()
+        self.assertEqual((again.names(FP2), again.entry(FP1)["replaced_by"]), (["nas.lan"], FP2))
+        self.assertEqual(again.entry(FP2)["addresses"], [{"address": "10.0.0.9", "from": "observed"}])
+
     def test_remove(self):
         self.store.load()
         self.store.save(FP1, "nas.lan", "alice", "dashboard")
@@ -365,6 +384,39 @@ class CardPinnedAndSeeded(_Card):
         self.assertEqual(code, 202, body)
         card = unshield(self.card(body))
         self.assertIn(f"{jump.fp} (ssh-ed25519) [jump.lan]", card)
+
+
+class CardPinnedElsewhere(_Card):
+    """Review M5: a name pinned in a key's known hosts after servers.json exists is still a mismatch."""
+    decision = None
+    real = Host()
+    ssh_hosts = {"known_hosts": [real.line("prod.lan")]}
+
+    def test_a_name_pinned_to_another_key_gets_the_banner_and_cannot_be_saved(self):
+        self.ask(claimed="deploy@prod.lan:22")
+        self.broker.servers.remove(self.real.fp, "prod.lan", "alice")    # as if pinned after the directory existed
+        self.assertEqual(self.broker.servers.keys_for("prod.lan"), [])
+        rid = self.ask(claimed="deploy@prod.lan:22")
+        naming = self.broker.server_naming(self.broker._by_id[rid])
+        self.assertEqual((naming["pinned_mismatch"], naming["offer"]), ([self.real.fp], None))
+        card = unshield(self.page(rid))
+        self.assertIn("role=alert", card)
+        self.assertIn("a man-in-the-middle", card)
+        self.assertIn(self.real.fp, card)
+        self.assertNotIn("Save this name?", card)
+        self.assertTrue(self.notifier.sent[-1]["message"].startswith(
+            "Log in as 'deploy' to a server whose host key does not match"))
+        for action in ("save", "replace", "add"):                         # no form gets it saved
+            self.post(rid, "deny", server_name_action=action, server_name="prod.lan", server_name_ok="1")
+            rid = self.ask(claimed="deploy@prod.lan:22")
+        self.assertEqual(self.broker.servers.keys_for("prod.lan"), [])
+
+    def test_an_edited_name_pinned_elsewhere_is_refused(self):
+        rid = self.ask(claimed="deploy@10.0.0.5:22")
+        self.broker.servers.remove(self.real.fp, "prod.lan", "alice")
+        self.post(rid, "deny", server_name_action="save", server_name="prod.lan", server_name_ok="1")
+        self.assertEqual(self.broker.servers.keys_for("prod.lan"), [])
+        self.assertEqual(self.events("server_name_refused")[-1]["reason"], "pinned to another host key")
 
 
 class ServersTab(_Card):

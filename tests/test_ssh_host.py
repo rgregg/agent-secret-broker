@@ -142,6 +142,9 @@ class HostBound(unittest.TestCase):
         self.assertIn(fp[:22], unnamed)
         self.assertEqual(sshkey.headline(ua, None), "Log in as 'bob'; the broker could not verify which server this is")
         self.assertIn("agent forwarding", sshkey.headline(ua, dict(named, forwarding=True)))
+        # review N4: a bare IPv6 literal the server is known by matches whole, not cut at its last colon
+        v6 = {"fp": fp, "names": ["2001:db8::1"], "suggested": "2001:db8::1"}
+        self.assertEqual(sshkey.headline(ua, v6), "Log in to 2001:db8::1 as 'bob'")
         # a claim that agrees with the verified server adds nothing; one that does not is called out
         self.assertEqual(sshkey.headline(ua, dict(named, claimed="deploy@web.example.com:22")),
                          "Log in to web.example.com (10.0.0.5) as 'bob'")

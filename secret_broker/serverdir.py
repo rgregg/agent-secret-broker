@@ -201,39 +201,48 @@ class ServerDir:
         if not n or not _valid_fp(fp) or (source == "approver" and channel not in CHANNELS):
             return None
         with self._lock:
-            e = self._by_fp.get(fp)
-            created = e is None
-            if created:
-                if len(self._by_fp) >= MAX_ENTRIES:
-                    return None
-                e = self._new(fp, key_type, self._clock(), source)
-            if n in e["names"]:
-                return "exists"
-            if len(e["names"]) >= MAX_NAMES:
-                return None
-            e["names"].append(n)
-            if key_type and not e["key_type"] and _KEYTYPE_RE.fullmatch(key_type):
-                e["key_type"] = key_type
-            a = clean_name(address) if address else None
-            if a and is_ip(a) and a not in {x["address"] for x in e["addresses"]} and \
-                    len(e["addresses"]) < MAX_ADDRESSES:
-                e["addresses"].append({"address": a, "from": "observed" if address_from == "observed" else "suggested"})
-            e.update(confirmed_by=str(user)[:120], confirmed_at=self._clock(), channel=channel
-                     if channel in CHANNELS else None, replaced_by=None)
-            self._by_fp[fp] = e
-            others = sorted(k for k, v in self._by_fp.items() if k != fp and n in v["names"])
+            out = self._save_name_locked(fp, n, user, channel, key_type, address, address_from, source)
+            if out is None or out[0] == "exists":
+                return None if out is None else "exists"
+            created, others = out
             self._save_locked()
         self._log("server_name_saved" if created else "server_name_added", host_fp=fp, server_name=n,
                   user=user, channel=channel, request_id=request_id, also_saved_for=others or None, source=source)
         return "saved" if created else "added"
 
-    def replace(self, name, fp, user, channel, key_type=None, request_id=None):
+    def _save_name_locked(self, fp, n, user, channel, key_type, address, address_from, source):
+        """save()'s change in memory, under the lock: -> (created, other fps with the name), ("exists", None), or
+        None when refused before anything changed. The caller writes the file."""
+        e = self._by_fp.get(fp)
+        created = e is None
+        if created:
+            if len(self._by_fp) >= MAX_ENTRIES:
+                return None
+            e = self._new(fp, key_type, self._clock(), source)
+        if n in e["names"]:
+            return "exists", None
+        if len(e["names"]) >= MAX_NAMES:
+            return None
+        e["names"].append(n)
+        if key_type and not e["key_type"] and _KEYTYPE_RE.fullmatch(key_type):
+            e["key_type"] = key_type
+        a = clean_name(address) if address else None
+        if a and is_ip(a) and a not in {x["address"] for x in e["addresses"]} and \
+                len(e["addresses"]) < MAX_ADDRESSES:
+            e["addresses"].append({"address": a, "from": "observed" if address_from == "observed" else "suggested"})
+        e.update(confirmed_by=str(user)[:120], confirmed_at=self._clock(), channel=channel
+                 if channel in CHANNELS else None, replaced_by=None)
+        self._by_fp[fp] = e
+        return created, sorted(k for k, v in self._by_fp.items() if k != fp and n in v["names"])
+
+    def replace(self, name, fp, user, channel, key_type=None, request_id=None, address=None,
+                address_from="suggested"):
         """"This is nas.lan now (rekeyed)": move `name` from every other key to `fp`; an old entry left without a
         name is marked replaced_by. -> the old fingerprints, or None when refused."""
         n = clean_name(name)
         if not n or not _valid_fp(fp) or channel not in CHANNELS:
             return None
-        with self._lock:
+        with self._lock:        # one lock for the move and the write: the file never holds half of it (review S8)
             old = sorted(k for k, v in self._by_fp.items() if k != fp and n in v["names"])
             target = self._by_fp.get(fp)
             if not old or (target is not None and len(target["names"]) >= MAX_NAMES) or (
@@ -243,8 +252,11 @@ class ServerDir:
                 self._by_fp[k]["names"].remove(n)
                 if not self._by_fp[k]["names"]:
                     self._by_fp[k]["replaced_by"] = fp
-        if self.save(fp, n, user, channel, key_type=key_type, request_id=request_id) is None:
-            return None
+            created = self._save_name_locked(fp, n, user, channel, key_type, address, address_from, "approver")[0]
+            self._save_locked()
+        if created != "exists":
+            self._log("server_name_saved" if created else "server_name_added", host_fp=fp, server_name=n,
+                      user=user, channel=channel, request_id=request_id, also_saved_for=None, source="approver")
         self._log("server_name_replaced", host_fp=fp, server_name=n, old_fps=old, user=user, channel=channel,
                   request_id=request_id)
         return old
@@ -265,12 +277,14 @@ class ServerDir:
 
 
 # -- what a card says about the server ------------------------------------------------------------------------
-def resolve(host, store, suggestion=None):
+def resolve(host, store, suggestion=None, pinned_fps=None):
     """Naming for one server on a card. `host` is the request's spec["host"] (an ssh_sign host dict: `fp`, `type`,
     `names` = pinned on this key, `hops`), `suggestion` the destination the client sent (or None).
 
     -> {"pinned": [...], "saved": [...], "suggested": name|None, "unreadable": text|None, "mismatch": [fp, ...],
-        "offer": "save"|"add"|"replace"|None, "also_saved": [fp, ...]}. Nothing here is trusted for any decision."""
+        "offer": "save"|"add"|"replace"|None, "also_saved": [fp, ...], "pinned_mismatch": [fp, ...]}. `pinned_fps`
+    (name -> [fp]) reads every key's known hosts: a suggestion pinned there for another key is a mismatch that no
+    label can move (review M5). Nothing here is trusted for any decision."""
     host = host or {}
     fp = host.get("fp")
     pinned = list(host.get("names") or []) if fp else []
@@ -278,16 +292,19 @@ def resolve(host, store, suggestion=None):
     raw = dest_host(suggestion) if suggestion else ""
     sugg = clean_name(raw) if raw else None
     out = {"pinned": pinned, "saved": saved, "suggested": sugg, "unreadable": shown(raw) if raw and not sugg else None,
-           "mismatch": [], "offer": None, "also_saved": []}
+           "mismatch": [], "offer": None, "also_saved": [], "pinned_mismatch": []}
     if not fp or not store:
         return out          # no verified server: a suggestion is only ever shown as unverified, and nothing is offered
     known = set(pinned) | set(saved)
     for n in saved:
         out["also_saved"] += [k for k in store.keys_for(n) if k != fp and k not in out["also_saved"]]
     if sugg and sugg not in known:
-        out["mismatch"] = [k for k in store.keys_for(sugg) if k != fp]
-        # a forwarded login: the suggestion belongs to the last hop only, and a broken chain gets nothing
-        if not (host.get("chain_mismatch") or host.get("bind_invalid")):
+        pins = sorted({k for k in (pinned_fps(sugg) if pinned_fps else []) if k != fp})
+        out["pinned_mismatch"] = pins
+        out["mismatch"] = sorted({k for k in store.keys_for(sugg) if k != fp} | set(pins))
+        # a forwarded login: the suggestion belongs to the last hop only, and a broken chain gets nothing; a name a
+        # key pins to another host key is never offered (only that key's known hosts can change it)
+        if not (host.get("chain_mismatch") or host.get("bind_invalid") or pins):
             out["offer"] = "replace" if out["mismatch"] else ("add" if known else "save")
     return out
 

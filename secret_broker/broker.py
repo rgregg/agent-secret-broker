@@ -3780,7 +3780,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             h["saved"] = [n for n in servers.names(h["fp"]) if n not in (h.get("names") or [])]
         if host.get("fp"):
             host["saved"] = [n for n in servers.names(host["fp"]) if n not in (host.get("names") or [])]
-            naming = serverdir_mod.resolve(host, servers, host["suggested"] or host.get("claimed"))
+            naming = serverdir_mod.resolve(host, servers, host["suggested"] or host.get("claimed"), self._pinned_fps)
             host["mismatch"] = naming["mismatch"]
 
     def _hosts_problem(self, hosts):
@@ -5016,7 +5016,18 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         host = req.spec.get("host")
         if not host:
             return None
-        return serverdir_mod.resolve(host, self.servers, host.get("suggested") or host.get("claimed"))
+        return serverdir_mod.resolve(host, self.servers, host.get("suggested") or host.get("claimed"),
+                                     self._pinned_fps)
+
+    def _pinned_fps(self, name):
+        """Host keys any SSH key's known hosts pin `name` to (the authority a saved label must never contradict)."""
+        n = serverdir_mod.clean_name(name)
+        out = set()
+        for sc in list(self.cfg["secrets"].values()):   # no lock: callers may hold _cfg_lock (a snapshot, as the seed)
+            for fp, names in list((((sc.get("ssh_hosts") or {}).get("known")) or {}).items()):
+                if n and any(serverdir_mod.clean_name(serverdir_mod.dest_host(x)) == n for x in names):
+                    out.add(fp)
+        return sorted(out)
 
     def apply_server_name(self, req, choice, user, channel):
         """The approver's "Save this name" choice on a card (dashboard or link page only), whatever the decision.
@@ -5042,6 +5053,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         else:
             if self.servers.keys_for(name) and name != naming["suggested"]:
                 return "refused"        # an edited name saved for another key needs the replace banner
+            if any(k != host["fp"] for k in self._pinned_fps(name)):
+                self.log("server_name_refused", request_id=req.id, host_fp=host.get("fp"), action=str(action)[:16],
+                         user=user, channel=channel, reason="pinned to another host key")
+                return "refused"        # a key's known hosts pin it elsewhere: a label never contradicts a pin
             addr = naming["suggested"] if serverdir_mod.is_ip(naming["suggested"] or "") else None
             done = self.servers.save(host["fp"], name, user, channel, key_type=host.get("type"), address=addr,
                                      request_id=req.id)
@@ -7802,6 +7817,13 @@ def _server_name_html(broker, req):
     decision, and changes no rule, grant or pin. A suggestion naming a server saved under another key gets the red
     mismatch banner and the "rekeyed" choice instead."""
     naming = broker.server_naming(req)
+    if naming and naming.get("pinned_mismatch") and naming["suggested"]:
+        e = html.escape
+        return (f"<div class='sname bad' role=alert><strong>The client says {e(naming['suggested'])}, but a key's known "
+                f"hosts pin {e(naming['suggested'])} to host key <code>{e(', '.join(naming['pinned_mismatch'][:3]))}"
+                f"</code> and this server presents <code>{e(req.spec['host']['fp'])}</code>.</strong> This is what a "
+                "man-in-the-middle looks like (or a reinstalled server whose pin was not updated). The name cannot be "
+                "saved here: if the server was reinstalled, change the pin on the credential's Policies page.</div>")
     if not naming or not naming["offer"]:
         if naming and naming["unreadable"]:
             return ("<p class=scope><small class=muted>The client suggested a name that cannot be saved: "
@@ -10237,10 +10259,10 @@ def approval_handler(broker):
             extra = named
             if req.always in ("applied", "exists"):
                 what = standing_mod.scope_phrase(req.mode, grants_mod.scope_for(req.mode, req.spec))
-                extra = (f"<p>Always allow saved for <b>{credlinks_mod.link(req.names[0], tab='policies')}</b> ({html.escape(what)}). "
+                extra += (f"<p>Always allow saved for <b>{credlinks_mod.link(req.names[0], tab='policies')}</b> ({html.escape(what)}). "
                          f"Revoke it on {_revoke_where(req.names)}.</p>")
             elif req.always:
-                extra = f"<p><small>Always allow {html.escape(req.always)}.</small></p>"
+                extra += f"<p><small>Always allow {html.escape(req.always)}.</small></p>"
             if req.ssh_rule in ("created", "exists"):
                 extra += ("<p>Always approved for this account on this server with this key. Revoke it on "
                           f"{_revoke_where(req.names)}.</p>")

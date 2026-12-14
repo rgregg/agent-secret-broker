@@ -406,7 +406,8 @@ def headline(ssh, host):
             target += f" ({', '.join(ips)})"
         out = f"Log in to {target} as {user}"
         if claimed:     # worth a line only when the client says it is going somewhere else than the verified server
-            cname = claimed.rsplit("@", 1)[-1].rsplit(":", 1)[0].strip("[]").lower()
+            from . import serverdir     # a bare IPv6 literal keeps its colons (review N4)
+            cname = serverdir.dest_host(claimed).lower()
             if cname not in {n.lower() for n in names}:
                 out += f"; the client says it is connecting to {claimed}, which does not match"
     elif claimed:
