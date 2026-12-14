@@ -77,6 +77,21 @@ class E2E:
         self.sshds = {}
         self.sshd, self.port = self.spawn_sshd("hostkey")
 
+    def penalty_line(self, conf):
+        """OpenSSH 9.8+ refuses a source for a few seconds after an auth failure (PerSourcePenalties). A rejected
+        auth pre-check is such a failure, so the next connection from the broker would be refused; a real server
+        behaves so too (the pre-check then says `unknown` and the human is asked: reference.md). Here every
+        connection is from 127.0.0.1 and the scenarios run back to back, so the test sshd exempts loopback, when
+        its version knows the option."""
+        if getattr(self, "_penalty", None) is None:
+            probe = conf + ".probe"
+            with open(probe, "w") as f:
+                f.write(f"HostKey {self.dir}/hostkey\nPerSourcePenalties no\n")
+            ok = subprocess.run([self.sshd_bin, "-t", "-f", probe], capture_output=True).returncode == 0
+            os.remove(probe)
+            self._penalty = "PerSourcePenalties no\n" if ok else ""
+        return self._penalty
+
     def spawn_sshd(self, hostkey, port=None):
         """A real unprivileged sshd on a loopback port presenting `hostkey` (a file name in the work directory)."""
         import socket
@@ -90,7 +105,8 @@ class E2E:
         with open(conf, "w") as f:
             f.write(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/{hostkey}\n"
                     f"AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd_{port}.pid\nUsePAM no\n"
-                    "PasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nLogLevel ERROR\n")
+                    "PasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nLogLevel ERROR\n"
+                    + self.penalty_line(conf))
         # an absolute -f: sshd re-executes itself for every connection
         proc = subprocess.Popen([self.sshd_bin, "-D", "-f", conf, "-E", f"{d}/sshd_{port}.log"])
         self.sshds[port] = proc
