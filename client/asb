@@ -3745,7 +3745,7 @@ def exec_wait(payload, timeout_s):
     code, r = call(base, key, "/v1/requests", payload)
     if code != 202:
         die(_srv(r.get("error") or f"broker returned {code}"), EXIT_BROKER)
-    rid, first, running = r.get("id"), True, False
+    rid, first, running, said = r.get("id"), True, False, False
     expires = r.get("expires_in")
     deadline = time.monotonic() + (min(expires, 86400) if isinstance(expires, (int, float)) and expires > 0 else 300) + 15
     while True:
@@ -3756,8 +3756,9 @@ def exec_wait(payload, timeout_s):
             if first:
                 die(_srv(r.get("error") or status), status_exit(status))
             die(f"request {status}" + (f": {_srv(r['error'])}" if r.get("error") else ""), status_exit(status))
-        if first and status not in ("approved", "running"):     # approved by policy: nobody is being waited for
+        if status == "pending" and not said:    # only once a human is asked: not while the server is checked
             print("asb: waiting for approval...", file=sys.stderr)
+            said = True
         if status in ("approved", "running") and not running:                 # the human has answered: now the command's own time
             running, deadline = True, max(deadline, time.monotonic() + timeout_s + 60)
         if time.monotonic() >= deadline or not isinstance(rid, str):

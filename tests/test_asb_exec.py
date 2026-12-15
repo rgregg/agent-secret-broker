@@ -210,6 +210,17 @@ class Result(Base):
                       "asb: The broker could not reach this server. If your machine can reach it, connect from there "
                       "with: asb ssh-agent -- ssh ryan@nas.lan\n", p.stderr)
         self.assertNotIn("exec failed", p.stderr)
+        self.assertNotIn("waiting for approval", p.stderr)          # review N8: nobody was being waited for
+
+    def test_waiting_is_said_once_a_human_is_asked_and_not_while_checking(self):
+        checking = {**PENDING, "status": "checking"}
+        for gets, said in (([checking, RUNNING, released("ok\n")], 0),             # policy approved it after the check
+                           ([checking, PENDING, PENDING, RUNNING, released("ok\n")], 1)):
+            with self.subTest(said=said):
+                s = self.stub(gets, post=(202, checking))
+                p = self.asb(s, "exec", "k", "nas.lan", "--", "uptime")
+                self.assertEqual((p.returncode, p.stdout), (0, "ok\n"))
+                self.assertEqual(p.stderr.count("asb: waiting for approval..."), said)
 
     def test_an_unreachable_server_after_approval_says_so(self):
         s, p = self.run_ok("k", "nas", "--", "x", gets=[RUNNING, self.unreachable(

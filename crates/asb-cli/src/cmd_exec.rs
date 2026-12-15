@@ -158,7 +158,7 @@ fn wait(mut payload: Map<String, Value>, timeout_s: u64) -> Result<Value, Die> {
         .map(|e| e.min(86400.0))
         .unwrap_or(300.0);
     let mut deadline = Instant::now() + Duration::from_secs_f64(expires + 15.0);
-    let (mut first, mut running) = (true, false);
+    let (mut first, mut running, mut said) = (true, false, false);
     loop {
         let status = r.get("status").map(py_str).unwrap_or_default();
         if status == "released" {
@@ -175,9 +175,10 @@ fn wait(mut payload: Map<String, Value>, timeout_s: u64) -> Result<Value, Die> {
             };
             return Err(die(why, status_exit(&status)));
         }
-        if first && status != "approved" && status != "running" {
-            // a request the broker approved by policy is not waiting for anyone
+        if status == "pending" && !said {
+            // only once a human is asked: not while the server is checked, nor when policy approved it
             eprintln!("asb: waiting for approval...");
+            said = true;
         }
         if (status == "running" || status == "approved") && !running {
             // the human has answered: now the command's own time
