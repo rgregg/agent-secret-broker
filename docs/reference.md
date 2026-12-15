@@ -3437,7 +3437,12 @@ finishes there are four states:
 - `pinned`: a line pins this name and port, the key is on it and the name is allowed. An ordinary request (the rest of this
   section: rules, `approval: allow` and the risk rating work as before).
 - `new`: no pinned line for this name and port (or a line whose name is not on a set `allowed_hosts`), and the key matches nothing
-  pinned for this name on another port. A key pinned only under a **different** name counts for nothing.
+  pinned for this name on another port. A key pinned only under a **different** name does not make the host pinned: it
+  still asks, because `allowed_hosts` and exec rules are name-based and a new name is a policy change. The card then says
+  "**192.168.1.5** is the same server as **nas.lan** (same host key)" instead of "First time seeing this key", and offers
+  "Approve and remember 192.168.1.5 as another name for nas.lan". A key the server directory has a name for (see Server
+  names) is shown the same way, marked as a label this key has not pinned. Audited in `exec_host_checked` as
+  `same_server` / `same_server_pinned`.
 - `same_key_elsewhere`: no line for this port, but the presented key is pinned for the **same name** on another port; the card
   says "same key as nas:22".
 - `changed`: a line pins this name and port and none of the keys the server presents is on it. This is also what a
@@ -3464,6 +3469,8 @@ the presented and the pinned fingerprints and the man-in-the-middle caution abov
   path as the Policies editor; vault first; never duplicated; revocable there). A key with no list gets only the `known_hosts`
   line: remember never creates a list, because that would start restricting the key's ordinary ssh signing to the listed
   hosts. Always offered unless the vault cannot write metadata or the lists are full (the card then says why).
+  It also names the server in the server directory: the host name under the key the probe saw, with the address the
+  broker connected to (`server_name_saved` / `server_name_added`, `source: exec`). A replace moves that name to the new key.
 - **Approve and replace the pinned key** (`changed` only, instead of remember): needs an extra tick, replaces the old line
   for that name and port in place (other names on a shared line stay) and audits both fingerprints. It never adds the
   host to `allowed_hosts` (a changed host is allowed already); if the list was edited between the card and the click so that the
@@ -3549,7 +3556,8 @@ problem again): lasting permission is a rule, which is specific. A form post ask
 **Timed grants for `exec`** ("Standing approvals" above) are offered only on a command to a **pinned** host whose check
 has finished and which has a rating. Every kind is pinned to the server's host key fingerprint (the one the probe saw
 match the pin) and the login account, never a host name: another server, account or key asks again (`grant_skipped`,
-`reason: target`), and so does a host whose key is new or changed (its card offers no grant; a grant asked for on one is
+`reason: target`). A grant made on `nas.lan` therefore also covers `192.168.1.5` once that name is pinned to the same key,
+and covers nothing after a rekey, even under the same name, until a new grant is made. A host whose key is new or changed asks again (its card offers no grant; a grant asked for on one is
 refused with 400 and claims nothing). Option 2 covers exactly this command (or this script, by hash and interpreter)
 again; option 3 covers commands on that server rated at or below this one (no model verdict counts as high); option 4
 covers any command on that server and SSH logins to it, at any rating, so a grant made there covers anything on that

@@ -672,14 +672,24 @@ def host_html(sp):
                 f"<b style='font-size:1.25rem'>HOST KEY CHANGED</b> for {where}<br>"
                 f"Presented now: {fp_html(sp.get('presented_fp'))}{_type_html(sp)}<br>"
                 f"Pinned: {fp_html(sp.get('pinned_fp'))}<br>{html.escape(CHANGED_TEXT)}</div>")
+    note = FIRST_USE
+    same = [str(n) for n in sp.get("same_server") or []]
     if st == "same_key_elsewhere":
         head = (f"A host and port this key has not pinned: {where}. Same key as "
                 f"{html.escape(str(sp.get('same_as') or '?'))}")
+    elif same:
+        # the same machine under another name: still a new name for this key's policy, so it still asks
+        head = (f"{html.escape(sp['host'])} is the same server as {html.escape(', '.join(same))} (same host key; "
+                f"port {int(sp['port'])})")
+        note = (f"This key already trusts that server as {', '.join(same)}. Approving and remembering adds "
+                f"{sp['host']} as another name for it." if sp.get("same_server_pinned") else
+                f"The server directory calls this server {', '.join(same)} (a label: this key has not pinned it). "
+                "Compare the fingerprint with the host before approving.")
     else:
         head = f"A host this key has not pinned: {where}"
     return ("<div class=hostban style='border:2px solid var(--warn);border-radius:.5rem;padding:.5rem .8rem;"
             f"margin:.4rem 0'><b>{head}.</b><br>Key presented: {fp_html(sp.get('presented_fp'))}{_type_html(sp)}<br>"
-            f"{html.escape(FIRST_USE)}</div>")
+            f"{html.escape(note)}</div>")
 
 
 def host_actions_html(sp, remember_why=None, restricts=True):
@@ -700,8 +710,11 @@ def host_actions_html(sp, remember_why=None, restricts=True):
                  "<button class='btn sm approve' name=decision value=approve_replace>Approve and replace the pinned "
                  "key</button></div>")
     else:
-        extra = ("<div class=scope><button class='btn sm approve' name=decision value=approve_remember>Approve and "
-                 "remember</button> <small class=muted>also pins this key for this host and port on the credential "
+        same = [str(n) for n in sp.get("same_server") or []] if sp.get("same_server_pinned") else []
+        label = (f"Approve and remember {html.escape(sp['host'])} as another name for {html.escape(same[0])}"
+                 if same else "Approve and remember")
+        extra = (f"<div class=scope><button class='btn sm approve' name=decision value=approve_remember>{label}"
+                 "</button> <small class=muted>also pins this key for this host and port on the credential "
                  + ("(and lets ssh signing with it accept this server)" if restricts else "(the key's ssh signing is "
                     "not restricted by this)") + "; revoke it in the credential editor.</small></div>")
     return (row + extra + "<p class=scope><small class=muted>Approves this one command, as shown, connecting only to "

@@ -3498,12 +3498,26 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 sp.update(host_state=cls["state"], probe="ready", presented_fp=key["fingerprint"],
                           presented_key=key["key"], presented_type=key["key_type"], pinned_fp=cls["pinned_fp"],
                           same_as=cls["matches"], probe_address=res.get("address"))
+                if cls["state"] == "new":
+                    sp.update(self._exec_same_server(raw, host, port, key["fingerprint"]))
         if cls["state"] == "pinned":
             self._assess_and_route(req)
             return
         self.audit("exec_host_checked", req, host_state=cls["state"], presented_fp=key["fingerprint"],
-                   pinned_fp=cls["pinned_fp"], same_as=cls["matches"])
+                   pinned_fp=cls["pinned_fp"], same_as=cls["matches"], same_server=sp.get("same_server") or None,
+                   same_server_pinned=sp.get("same_server_pinned"))
         self._exec_unpinned_pending(req)
+
+    def _exec_same_server(self, known_lines, host, port, fp):
+        """A host this key has not pinned whose server presents a key the login key already pins under other names
+        (`same_server_pinned`), or that the server directory has names for: "192.168.1.5 is the same server as
+        nas.lan". Names only, for the card: it still asks (a new name is a policy change, design Q13)."""
+        here = {host, f"{host}:{port}"}
+        pinned = [n for n in sshkey.parse_known_hosts(list(known_lines or [])).get(fp, []) if n not in here]
+        servers = getattr(self, "servers", None)
+        saved = [n for n in (servers.names(fp) if servers else []) if n not in here and n not in pinned]
+        names = (pinned + saved)[:5]
+        return {"same_server": names, "same_server_pinned": bool(pinned)} if names else {}
 
     @property
     def exec_cfg(self):
@@ -3561,6 +3575,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                            req.spec["host"])):
             return "replace needs a changed key, its confirmation, a writable policy and a host the key still allows"
         return None
+
+    def _exec_name_server(self, req, address):
+        """"Approve and remember" also names the server in the directory (labels only): the HOST under the key the
+        broker's own probe saw, with the address it connected to (observed, not suggested). A rekey moves the name."""
+        servers, sp = getattr(self, "servers", None), req.spec
+        if servers is None or serverdir_mod.clean_name(sp["host"]) is None:
+            return
+        name = serverdir_mod.clean_name(sp["host"])
+        if req.exec_choice == "replace" and any(k != sp["presented_fp"] for k in servers.keys_for(name)) \
+                and req.exec_channel in serverdir_mod.CHANNELS:
+            servers.replace(name, sp["presented_fp"], req.approver, req.exec_channel,
+                            key_type=sp.get("presented_type"), request_id=req.id, address=address,
+                            address_from="observed")     # the address too: save() below finds the name and stops (N6)
+        servers.save(sp["presented_fp"], name, req.approver, req.exec_channel, key_type=sp.get("presented_type"),
+                     address=address, address_from="observed", source="exec", request_id=req.id)
 
     def _remember_host(self, name, host, port, presented, user, replace=False, expect_fp=None):
         """Pin `presented` ({"key": "type base64", "fingerprint"}) for `host`:`port` on credential `name` and allow
@@ -3644,6 +3673,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                            port=sp["port"], fingerprint=sp["presented_fp"],
                            replaced_fingerprint=",".join(removed) if replace else None,
                            approver=req.approver, channel=req.exec_channel, changed=changed is not None)
+                self._exec_name_server(req, connect_ip)
         with self._exec_slots:
             (var, ref), = sc["vars"].items()
             pem = self.backend.get(ref["item"], ref.get("field") or "auto")
