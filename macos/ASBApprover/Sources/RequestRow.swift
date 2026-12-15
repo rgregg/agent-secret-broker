@@ -21,6 +21,15 @@ struct RequestRow: View {
         let digest: String
     }
 
+    /// A grant whose kind asks first (option 4, anything with this credential), while it is being asked.
+    @State private var pendingGrant: PendingGrant?
+
+    struct PendingGrant: Equatable {
+        let decision: Decision
+        let duration: String
+        let question: String
+    }
+
     private var expanded: Bool { model.expandedIDs.contains(request.id) }
     private var busy: Bool { model.busyIDs.contains(request.id) }
 
@@ -71,6 +80,23 @@ struct RequestRow: View {
             }
             Button("Cancel", role: .cancel) {
                 pendingConfirm = nil
+            }
+        } message: { asked in
+            Text(verbatim: asked.question)
+        }
+        .confirmationDialog(Text("Keep approving?"),
+                            isPresented: Binding(get: { pendingGrant != nil },
+                                                 set: { if !$0 { pendingGrant = nil } }),
+                            titleVisibility: .visible,
+                            presenting: pendingGrant) { asked in
+            Button(role: .destructive) {
+                model.decide(request, asked.decision)
+                pendingGrant = nil
+            } label: {
+                Text(verbatim: "Approve for \(asked.duration)")
+            }
+            Button("Cancel", role: .cancel) {
+                pendingGrant = nil
             }
         } message: { asked in
             Text(verbatim: asked.question)
@@ -180,7 +206,7 @@ struct RequestRow: View {
         let actions = request.actions
         // A request with a review offers nothing that approves until the review is on screen.
         let reviewHidden = request.review != nil && !expanded
-        let grants = reviewHidden ? [] : Self.grantMinutes(actions)
+        let grants: [GrantOption] = reviewHidden ? [] : request.grantOptions
         return HStack(spacing: 6) {
             if actions.contains(.deny) {
                 Button("Deny", role: .destructive) {
@@ -215,10 +241,25 @@ struct RequestRow: View {
                 }
             }
             if !grants.isEmpty {
+                // "Keep approving for…": one section per option (the broker's words), its minutes as items;
+                // option 4 (anything with this credential) asks its question first.
                 Menu("For…") {
-                    ForEach(grants, id: \.self) { minutes in
-                        Button(Self.durationLabel(minutes)) {
-                            model.decide(request, .grant(minutes: minutes))
+                    ForEach(grants) { option in
+                        Section {
+                            ForEach(option.minutes, id: \.self) { minutes in
+                                Button(Self.durationLabel(minutes)) {
+                                    let decision = Decision.grant(kind: option.kind, minutes: minutes)
+                                    if let question = option.confirm {
+                                        pendingGrant = PendingGrant(decision: decision,
+                                                                    duration: Self.durationLabel(minutes),
+                                                                    question: question)
+                                    } else {
+                                        model.decide(request, decision)
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text(verbatim: option.label)
                         }
                     }
                 }
@@ -255,15 +296,6 @@ struct RequestRow: View {
 
     static func clientName(_ r: PendingRequest) -> String {
         r.client.name ?? r.client.id ?? "an unknown client"
-    }
-
-    static func grantMinutes(_ actions: [Decision]) -> [Int] {
-        actions.compactMap { d -> Int? in
-            if case .grant(let minutes) = d {
-                return minutes
-            }
-            return nil
-        }
     }
 
     static func durationLabel(_ minutes: Int) -> String {

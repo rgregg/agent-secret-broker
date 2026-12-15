@@ -3,7 +3,7 @@
 //! target or details.
 
 use crate::error::Error;
-use crate::models::{Decision, PendingRequest};
+use crate::models::{Decision, GrantKind, PendingRequest};
 use serde_json::Value;
 
 /// Shown on the sign-in screen (docs/reference.md, "Approver app API", Security).
@@ -100,12 +100,64 @@ pub fn approve_label(r: &PendingRequest) -> String {
         .unwrap_or_else(|| "Approve".into())
 }
 
-pub fn grant_minutes(actions: &[Decision]) -> Vec<u32> {
-    actions
-        .iter()
-        .filter_map(|d| match d {
-            Decision::Grant(m) => Some(*m),
-            _ => None,
+/// One way to keep approving that a request offers: its kind (`None`: a level 1-2 "up to this rating"), what it
+/// covers in the broker's words, the minutes offered and, for `any`, the question to ask first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantOption {
+    pub kind: Option<GrantKind>,
+    pub label: String,
+    pub minutes: Vec<u32>,
+    pub confirm: Option<String>,
+}
+
+/// The grant options of `r`, narrowest first, from its `actions` (and the level-3 `grant_labels` /
+/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any` always asks first.
+pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
+    let mut kinds: Vec<Option<GrantKind>> = vec![None];
+    kinds.extend(GrantKind::ALL.into_iter().map(Some));
+    kinds
+        .into_iter()
+        .filter_map(|kind| {
+            let minutes: Vec<u32> = r
+                .actions
+                .iter()
+                .filter_map(|d| match d {
+                    Decision::Grant(k, m) if *k == kind => Some(*m),
+                    _ => None,
+                })
+                .collect();
+            if minutes.is_empty() {
+                return None;
+            }
+            let key = kind.map(|k| k.as_str()).unwrap_or("ceiling");
+            let label = r
+                .grant_labels
+                .get(key)
+                .cloned()
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| {
+                    match kind {
+                        Some(GrantKind::Exact) => "this exact request again",
+                        Some(GrantKind::Any) => "anything with this credential",
+                        _ => "requests like this, up to this risk rating",
+                    }
+                    .into()
+                });
+            let confirm = match kind {
+                Some(GrantKind::Any) => Some(r.grant_confirm.get("any").cloned().unwrap_or_else(|| {
+                    format!(
+                        "Approve {label} for the chosen time? Every matching request from this machine is \
+                         approved without asking until then, whatever its risk rating."
+                    )
+                })),
+                _ => r.grant_confirm.get(key).cloned(),
+            };
+            Some(GrantOption {
+                kind,
+                label,
+                minutes,
+                confirm,
+            })
         })
         .collect()
 }
@@ -408,6 +460,60 @@ mod tests {
         r.credentials.clear();
         r.client.name = None;
         assert_eq!(banner_body(&r), "http from an unknown client");
+    }
+
+    #[test]
+    fn grant_options_group_by_kind_with_the_brokers_words() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![
+            Decision::Deny,
+            Decision::Approve,
+            Decision::Grant(Some(GrantKind::Any), 15),
+            Decision::Grant(Some(GrantKind::Exact), 15),
+            Decision::Grant(Some(GrantKind::Exact), 60),
+            Decision::Grant(Some(GrantKind::Any), 60),
+        ];
+        r.grant_labels
+            .insert("exact".into(), "this exact request again".into());
+        r.grant_labels.insert(
+            "any".into(),
+            "anything with this credential: web calls".into(),
+        );
+        r.grant_confirm
+            .insert("any".into(), "Approve anything? Really.".into());
+        let o = grant_options(&r);
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            (o[0].kind, o[0].label.as_str(), &o[0].minutes, &o[0].confirm),
+            (
+                Some(GrantKind::Exact),
+                "this exact request again",
+                &vec![15, 60],
+                &None
+            )
+        );
+        assert_eq!(o[1].kind, Some(GrantKind::Any));
+        assert_eq!(o[1].confirm.as_deref(), Some("Approve anything? Really."));
+    }
+
+    #[test]
+    fn grant_options_from_an_older_broker_and_any_always_asks() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![
+            Decision::Grant(None, 15),
+            Decision::Grant(Some(GrantKind::Any), 5),
+        ];
+        let o = grant_options(&r);
+        assert_eq!(o[0].kind, None);
+        assert_eq!(o[0].label, "requests like this, up to this risk rating");
+        assert_eq!(o[0].confirm, None);
+        assert!(o[1]
+            .confirm
+            .as_deref()
+            .unwrap()
+            .contains("whatever its risk rating"));
+        r.actions = vec![Decision::Approve];
+        assert!(grant_options(&r).is_empty());
     }
 
     #[test]

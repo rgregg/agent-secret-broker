@@ -15,6 +15,11 @@
   the page shows (see approver_review), and are approvable only with that review's `digest` echoed back as
   `reviewed`. Level 1 (an older app, which cannot show it) still sees them as deny-only. A credential request
   whose value is typed on the page gets `entry_url` and stays deny-only: only that page can take a value.
+- API level 3 (`/pending?api=3`): the approval options of docs/proposals/approval-options.md. Timed grants are offered
+  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`) with `grant_labels` ({kind: what it covers}) and
+  `grant_confirm` ({kind: the second-tap question}, for `any`), the same words as the card, so the app composes no
+  policy text; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
+  option 3 (`ceiling`) and is offered only where option 3 is.
 
 `handle` answers the `/v1/approver/*` routes on the client listener (dispatched before the client
 key check). Every route but `config` needs the approver's OIDC bearer token; the agent's client key
@@ -41,15 +46,17 @@ TEXT_MAX = 2000             # target lines, risk reasons
 MAX_REASONS = 10
 MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forgotten at once)
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
-_KEYS = frozenset({"id", "decision", "grant_minutes", "always", "rule_scope", "device", "reviewed", "confirmed"})
+_KEYS = frozenset({"id", "decision", "grant_minutes", "grant_kind", "always", "rule_scope", "device", "reviewed",
+                   "confirmed"})
+GRANT_KINDS = ("exact", "ceiling", "any")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
 WAIT_MAX = 25               # seconds a long poll may block
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 2               # 2: reviews (see the module docstring)
-API_LEVELS = (1, 2)
+API_VERSION = 3               # 2: reviews; 3: approval options (see the module docstring)
+API_LEVELS = (1, 2, 3)
 _PRESENCE_KEYS = frozenset({"active", "device"})
 _TAB_BAD = re.compile(r"[^A-Za-z0-9_-]")
 _QINT = re.compile(r"^[0-9]{1,12}$")
@@ -266,16 +273,27 @@ def _exec_hidden_at_level_1(req):
     return len(text) > 200 or exec_mod.scrub(text) != text
 
 
-def offered_actions(broker, req, api=1, rv=None):
+def _grant_actions(broker, req, api):
+    """The timed-grant action ids for `req` at API level `api` (see the module docstring)."""
+    kinds = broker.grant_kinds(req)[0]
+    mins = broker.grant_durations()
+    if api >= 3:
+        return [f"grant:{k}:{m}" for k in GRANT_KINDS if k in kinds for m in mins]
+    return [f"grant:{m}" for m in mins] if "ceiling" in kinds else []
+
+
+def offered_actions(broker, req, api=1, rv=None, reviewed=True):
     """The decisions the app may offer (and `decide` accepts) for `req`, as action ids. At level 2 a kind with a
-    review offers Approve only while the review has text (`rv`: its Review, computed when not given)."""
-    if api >= 2 and req.mode in review_mod.KINDS:
+    review offers Approve only while the review has text (`rv`: its Review, computed when not given).
+    `reviewed` False: a decision that sent no `reviewed` digest, so a kind with a review is held to level 1 (a
+    level-3 `grant_kind` never stands in for the review; security review M1)."""
+    if api >= 2 and reviewed and req.mode in review_mod.KINDS:
         rv = review_mod.review(broker, req) if rv is None else rv
         if rv is None or rv.text is None:
             return ["deny"]
         out = ["deny", "approve"]
-        if req.mode == "exec" and not req.spec.get("host_state") and _old_grant_ok(broker, req):
-            out += [f"grant:{m}" for m in broker.grant_durations()]
+        if not (req.mode == "exec" and req.spec.get("host_state")):
+            out += _grant_actions(broker, req, api)
         return out
     if browser_only(req):
         return ["deny"]
@@ -283,21 +301,15 @@ def offered_actions(broker, req, api=1, rv=None):
     if req.mode == "exec" and req.spec.get("probe") != "ready":
         return out                      # the host check is unfinished or failed: deny only
     out.append("approve")
-    if req.mode == "session":       # never a grant; Always stores a session rule bounded by this request
-        return out + (["always"] if broker.session_always_eligibility(req)[0] else [])
-    if _old_grant_ok(broker, req):
-        out += [f"grant:{m}" for m in broker.grant_durations()]
+    if req.mode == "session":       # Always stores a session rule bounded by this request; grants from level 3
+        return (out + (["always"] if broker.session_always_eligibility(req)[0] else [])
+                + (_grant_actions(broker, req, api) if api >= 3 else []))
+    out += _grant_actions(broker, req, api)
     if broker.always_allow_eligibility(req)[0]:
         out.append("always")
         if req.mode == "env" and _script_binding(req):
             out.append("always_script")
     return out
-
-
-def _old_grant_ok(broker, req):
-    """Whether `grant:<minutes>` (API levels 1-2) is offered: it means approval option 3 (up to this request's
-    rating, this kind of use only; docs/proposals/approval-options.md 6.3), so only where option 3 is offered."""
-    return "ceiling" in broker.grant_kinds(req)[0]
 
 
 def _script_binding(req):
@@ -344,11 +356,22 @@ def request_view(broker, req, api=1):
         # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
         "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
                          else None),
+        **(_grant_view(broker, req, actions) if api >= 3 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
            if api >= 2 else {}),
     }
+
+
+def _grant_view(broker, req, actions):
+    """`grant_labels` and `grant_confirm` (level 3) for the kinds `actions` offers; plain text, cleaned."""
+    offered = {a.split(":")[1] for a in actions if a.startswith("grant:") and a.count(":") == 2}
+    if not offered:
+        return {"grant_labels": {}, "grant_confirm": {}}
+    _kinds, labels, confirm = broker.grant_texts(req)
+    return {"grant_labels": {k: clean(labels[k], TEXT_MAX) for k in GRANT_KINDS if k in offered and k in labels},
+            "grant_confirm": {k: clean(confirm[k], TEXT_MAX) for k in GRANT_KINDS if k in offered and k in confirm}}
 
 
 def fingerprint(broker):
@@ -373,7 +396,7 @@ def _parse(body):
     if not isinstance(body, dict) or set(body) - _KEYS:
         return None
     decision = body.get("decision")
-    gm, always = body.get("grant_minutes"), body.get("always", False)
+    gm, gk, always = body.get("grant_minutes"), body.get("grant_kind"), body.get("always", False)
     scope, device = body.get("rule_scope", "client"), body.get("device")
     reviewed, confirmed = body.get("reviewed"), body.get("confirmed", False)
     if decision not in ("approve", "deny"):
@@ -383,6 +406,8 @@ def _parse(body):
     if not isinstance(confirmed, bool) or ((reviewed is not None or confirmed) and decision != "approve"):
         return None
     if gm is not None and (isinstance(gm, bool) or not isinstance(gm, int)):
+        return None
+    if gk is not None and (gk not in GRANT_KINDS or gm is None):
         return None
     if always not in (False, True, "script"):
         return None
@@ -394,9 +419,9 @@ def _parse(body):
         return None
     if gm is not None and always:
         return None
-    action = (f"grant:{gm}" if gm is not None else "always_script" if always == "script"
-              else "always" if always else decision)
-    return decision, gm, always, scope, device, action, reviewed, confirmed
+    action = (f"grant:{gk}:{gm}" if gk is not None else f"grant:{gm}" if gm is not None
+              else "always_script" if always == "script" else "always" if always else decision)
+    return decision, gm, gk, always, scope, device, action, reviewed, confirmed
 
 
 def decide(broker, rid, body, user, peer, token_id):
@@ -407,7 +432,8 @@ def decide(broker, rid, body, user, peer, token_id):
     p = _parse(body)
     if p is None or not isinstance(rid, str) or (isinstance(body, dict) and body.get("id", rid) != rid):
         return 400, {"ok": False}
-    decision, gm, always, scope, device, action, reviewed, confirmed = p
+    decision, gm, gk, always, scope, device, action, reviewed, confirmed = p
+    api = 3 if gk is not None else 1       # `grant_kind` is a level-3 decision; without it grant:<m> is option 3
     with broker._lock:
         broker._expire_locked()             # an expired request is 410, whatever else is wrong with the decision
         req = broker._by_id.get(rid)
@@ -426,17 +452,17 @@ def decide(broker, rid, body, user, peer, token_id):
             return 409, {"ok": False}           # changed or no longer approvable since the app showed it
         if rv.confirm is not None and not confirmed:
             return 400, {"ok": False}
-        if action not in offered_actions(broker, req, 2, rv):
+        if action not in offered_actions(broker, req, max(api, 2), rv):
             return 400, {"ok": False}
         extra, bad = review_mod.decide_kwargs(broker, req, confirmed)
         if bad is not None:
             if bad == 409 and broker.approver is not None:
                 broker.approver.feed.bump()
             return bad, {"ok": False}
-    elif confirmed or action not in offered_actions(broker, req):
+    elif confirmed or action not in offered_actions(broker, req, api, reviewed=False):
         return 400, {"ok": False}
     code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=always, grant_minutes=gm,
-                                grant_kind="ceiling" if gm is not None else None, rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
+                                grant_kind=gk or ("ceiling" if gm is not None else None), rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
     if code == 200:
         return 200, {"ok": True}
     return (code if code in (404, 409, 410) else 400), {"ok": False}

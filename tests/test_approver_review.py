@@ -77,6 +77,17 @@ class AppMixin:
         self.assertEqual([e for e in self.events("decided") if e.get("id") == rid], [])
         return v
 
+    def assert_no_grant_without_review(self, rid):
+        """Review M1: a level-3 grant_kind never stands in for the `reviewed` digest."""
+        offered = [a for a in self.view(rid, 3)["actions"] if a.startswith("grant:")]
+        self.assertTrue(offered)                                    # it is offered, with a review
+        for a in offered:
+            _, kind, m = a.split(":")
+            body = {"decision": "approve", "grant_minutes": int(m), "grant_kind": kind}
+            self.assertEqual(self.app(rid, body), (400, {"ok": False}), body)
+        self.assertEqual(self.req_(rid).status, "pending")
+        self.assertEqual(self.broker.active_grants(), [])
+
 
 class Units(unittest.TestCase):
     def test_shown_makes_every_hidden_character_visible_and_keeps_lines(self):
@@ -203,6 +214,10 @@ class Exec(AppMixin, bare(tu.Unpinned)):
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.req_(rid).done.wait(10)
         self.assertEqual(self.ran, [rid])
+
+    def test_a_script_grant_needs_the_review(self):
+        rid = self.pending(command=None, script={"interpreter": "sh", "text": "#!/bin/sh\necho hi\n"})
+        self.assert_no_grant_without_review(rid)
 
     def test_unpinned_hosts_are_approved_once(self):
         for state in ("new", "same_key_elsewhere", "changed"):
@@ -484,6 +499,11 @@ class WsMessage(AppMixin, bare(tws.AllowSend)):
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.req_(rid).done.wait(10)
         self.assertEqual([d for op, d in self.stub.wait_frames(1) if op == tws.wsproto.OP_TEXT], [FRAME.encode()])
+
+
+    def test_a_message_grant_needs_the_review(self):
+        sid = self.wopen(cred="haread")
+        self.assert_no_grant_without_review(self.hold(sid, FRAME))
 
 
 class OtherKinds(AppMixin, bare(tsm.SudoBase)):

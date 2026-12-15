@@ -667,20 +667,38 @@ fn request_row(
     let grants = if reviewed_hidden {
         vec![]
     } else {
-        text::grant_minutes(&r.actions)
+        text::grant_options(r)
     };
     if !grants.is_empty() {
+        // "Keep approving for…": one section per option (the broker's words), its minutes as buttons;
+        // option 4 (anything with this credential) asks its question first.
         let popover = gtk::Popover::new();
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        for m in grants {
-            let b = gtk::Button::with_label(&text::duration_label(m));
-            b.add_css_class("flat");
-            let (a, id, p) = (app.clone(), r.id.clone(), popover.clone());
-            b.connect_clicked(move |_| {
-                p.popdown();
-                a.decide(&id, Decision::Grant(m));
-            });
-            list.append(&b);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for opt in grants {
+            let head = gtk::Label::new(Some(&opt.label));
+            head.set_wrap(true);
+            head.set_max_width_chars(48);
+            head.set_xalign(0.0);
+            head.add_css_class("caption-heading");
+            list.append(&head);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            for m in opt.minutes {
+                let label = text::duration_label(m);
+                let b = gtk::Button::with_label(&label);
+                b.add_css_class("flat");
+                let d = Decision::Grant(opt.kind, m);
+                let (a, req, p, w) = (app.clone(), r.clone(), popover.clone(), window.clone());
+                let confirm = opt.confirm.clone();
+                b.connect_clicked(move |_| {
+                    p.popdown();
+                    match &confirm {
+                        Some(q) => confirm_grant(&a, &w, &req, d, &label, q),
+                        None => a.decide(&req.id, d),
+                    }
+                });
+                row.append(&b);
+            }
+            list.append(&row);
         }
         popover.set_child(Some(&list));
         let mb = gtk::MenuButton::builder()
@@ -731,6 +749,30 @@ fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest
     dialog.connect_response(None, move |_, response| {
         if response == "approve" {
             a.approve_confirmed(&id, &digest);
+        }
+    });
+    dialog.present(Some(window));
+}
+
+/// A grant whose kind needs a second tap (option 4, anything with this credential) asks the broker's question.
+fn confirm_grant(
+    app: &App,
+    window: &adw::ApplicationWindow,
+    r: &PendingRequest,
+    d: Decision,
+    duration: &str,
+    question: &str,
+) {
+    let dialog = adw::AlertDialog::new(Some(&format!("Approve for {duration}?")), Some(question));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("grant", &format!("Approve for {duration}"));
+    dialog.set_response_appearance("grant", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let (a, id) = (app.clone(), r.id.clone());
+    dialog.connect_response(None, move |_, response| {
+        if response == "grant" {
+            a.decide(&id, d);
         }
     });
     dialog.present(Some(window));
