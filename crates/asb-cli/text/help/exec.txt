@@ -23,8 +23,10 @@ Prints the command's stdout and stderr to the same streams and exits with its ex
 not run it, prints `asb: exec failed: LABEL` and exits 3; LABEL is one of host_key_mismatch, host_not_pinned,
 connect_failed, auth_failed, timeout, output_cap, ssh_unavailable, internal (any output captured before the
 failure is still printed). Output cut at the broker's cap prints `asb: output was truncated at the broker's cap` on stderr.
-Other exits: 2 usage, 3 refused (exec not enabled for this client, or the host's key could not be read) or broker error, 4 denied,
-5 expired unanswered. A remote exit code can equal one of these; stderr tells them apart. A denial or timeout is
+Exit 10: the broker could not reach the server (no answer, not allowed, the account does not accept the key,
+...): nothing ran and, before approval, nobody was asked; stderr says why and how (`asb ssh-agent -- ssh
+USER@HOST` if your machine can reach it). Do not retry it unchanged.
+Other exits: 2 usage, 3 refused (exec not enabled for this client) or broker error, 4 denied, 5 expired unanswered. A remote exit code can equal one of these; stderr tells them apart. A denial or timeout is
 final: stop and tell the human what you needed.
 example: asb exec agent-ssh nas --user ryan -- systemctl status nginx
          asb exec agent-ssh nas --script ./check.sh --interpreter bash

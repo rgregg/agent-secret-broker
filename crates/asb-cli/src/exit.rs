@@ -15,6 +15,8 @@ pub const ENDED: i32 = 7;
 pub const REFUSED: i32 = 8;
 #[allow(dead_code)]
 pub const SLOW_DOWN: i32 = 9;
+/// `exec`: the broker could not reach the server; nothing ran.
+pub const UNREACHABLE: i32 = 10;
 #[allow(dead_code)]
 pub const HTTP_ERROR: i32 = 22;
 

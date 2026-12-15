@@ -6,7 +6,7 @@
 
 use crate::approval::status_exit;
 use crate::broker;
-use crate::exit::{die, Die, BROKER, EXPIRED, R, USAGE};
+use crate::exit::{die, Die, BROKER, EXPIRED, R, UNREACHABLE, USAGE};
 use crate::pyfmt::{py_str, srv, truthy};
 use crate::util::{check_name, die_help, os_error, parse_flags, source, strerror};
 use serde_json::{json, Map, Value};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const MAX_COMMAND: usize = 4096; // characters of the text that is sent
 const MAX_SCRIPT: usize = 32 * 1024; // bytes
 const MAX_TIMEOUT: u64 = 600;
-const LABELS: [&str; 8] = [
+const LABELS: [&str; 9] = [
     "host_key_mismatch",
     "host_not_pinned",
     "connect_failed",
@@ -25,7 +25,51 @@ const LABELS: [&str; 8] = [
     "output_cap",
     "ssh_unavailable",
     "internal",
+    "unreachable",
 ];
+const UNREACHABLE_REASONS: [&str; 7] = [
+    "no_answer",
+    "not_allowed",
+    "rate_limited",
+    "account_rejected",
+    "account_refused",
+    "host_key_changed",
+    "ssh_unavailable",
+];
+
+/// What to print when the broker could not reach the server (`exec_unreachable_text` in client/asb): who, why (a
+/// fixed word), whether anyone was asked, and the broker's one-line hint.
+pub fn unreachable_text(u: &Map<String, Value>) -> String {
+    let reason = u
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|r| UNREACHABLE_REASONS.contains(r))
+        .unwrap_or("unknown")
+        .replace('_', " ");
+    let port = match u.get("port") {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+        _ => "?".to_string(),
+    };
+    let text_of = |k: &str, n: usize| match u.get(k) {
+        Some(v) if truthy(v) => srv(&py_str(v), n),
+        _ => "?".to_string(),
+    };
+    let who = format!("{}@{}:{port}", text_of("account", 64), text_of("host", 120));
+    let mut text = if u.get("stage").and_then(Value::as_str) == Some("after_approval") {
+        format!("exec: cannot reach {who} after approval ({reason}). Nothing ran.")
+    } else {
+        format!("exec: cannot reach {who} ({reason}). Nothing ran and nobody was asked.")
+    };
+    if let Some(h) = u
+        .get("hint")
+        .and_then(Value::as_str)
+        .filter(|h| !h.trim().is_empty())
+    {
+        text.push_str("\nasb: ");
+        text.push_str(&srv(h, 300));
+    }
+    text
+}
 
 /// Characters a reviewer cannot see but a model reads (the same list as `_EXEC_HIDDEN` in client/asb).
 const HIDDEN: [(u32, u32); 20] = [
@@ -114,7 +158,7 @@ fn wait(mut payload: Map<String, Value>, timeout_s: u64) -> Result<Value, Die> {
         .map(|e| e.min(86400.0))
         .unwrap_or(300.0);
     let mut deadline = Instant::now() + Duration::from_secs_f64(expires + 15.0);
-    let (mut first, mut running) = (true, false);
+    let (mut first, mut running, mut said) = (true, false, false);
     loop {
         let status = r.get("status").map(py_str).unwrap_or_default();
         if status == "released" {
@@ -131,9 +175,10 @@ fn wait(mut payload: Map<String, Value>, timeout_s: u64) -> Result<Value, Die> {
             };
             return Err(die(why, status_exit(&status)));
         }
-        if first && status != "approved" && status != "running" {
-            // a request the broker approved by policy is not waiting for anyone
+        if status == "pending" && !said {
+            // only once a human is asked: not while the server is checked, nor when policy approved it
             eprintln!("asb: waiting for approval...");
+            said = true;
         }
         if (status == "running" || status == "approved") && !running {
             // the human has answered: now the command's own time
@@ -280,6 +325,9 @@ pub fn run(argv: &[String]) -> R {
     {
         let _ = err.write_all(s.as_bytes());
         let _ = err.flush();
+    }
+    if let Some(u) = r.get("unreachable").and_then(Value::as_object) {
+        return Err(die(unreachable_text(u), UNREACHABLE));
     }
     if let Some(label) = r.get("label").filter(|l| !l.is_null()) {
         let shown = label
