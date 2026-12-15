@@ -277,7 +277,10 @@ entry or SSH host rule reads it, and losing the file loses names, never access.
   man-in-the-middle looks like") and the headline says the host key does not match.
   Ticking "This is NAME now (rekeyed)" moves the name to this key and marks the old entry
   `replaced_by`. Leaving it unticked keeps the saved name. Neither changes a pin, rule or
-  allowed server.
+  allowed server. A suggestion that any key's known hosts **pin** to a different host key gets
+  the red banner too, with nothing to tick: a label never contradicts a pin (change the pin on
+  the credential's Policies page if the server was reinstalled), and an edited name pinned
+  elsewhere is refused (`server_name_refused`).
 - **Policies tab, Servers.** Lists every saved name with its host key, addresses and who
   saved it; each name can be removed (`POST /policies/servers/remove`, CSRF and SSO
   checked).
@@ -1401,7 +1404,7 @@ token=None, always=False, nonce=None, peer=None, client_ip=None, grant_minutes=N
 **audit_extra)` -> `(http_status, request)`; `decision` is `approve|deny`. It alone enforces the
 single-decision claim, the constant-time token check (spent on match; any
 decision kills it), whether `always` may create an Always standing approval and `grant_minutes` (with `grant_kind`
-`exact`, `ceiling` or `any`; `ceiling` when absent) a timed one (400 for a duration that is not on offer, nothing
+`exact`, `ceiling` or `any`; `exact` when absent; the approver API maps a level 1-2 `grant:<minutes>` to `ceiling`) a timed one (400 for a duration that is not on offer, nothing
 claimed; a kind the request does not offer approves it once and is audited `grant_refused`, `reason:
 kind_not_offered`, so a card or app a step behind never blocks an approval), and the
 audit fields (`channel`, `approver`, `approver_peer`, `approver_ip`, plus
@@ -2703,7 +2706,7 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 
 | Option | `kind` | Covers until the deadline | Offered when |
 | --- | --- | --- | --- |
-| 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its session, type and bytes). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
+| 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
 | 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
 | 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (the confirmation says so) | always, behind a second tap whose text names everything it covers |
 
@@ -2711,7 +2714,12 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
   verified **host key fingerprint and login account** (never a host name): another server or account asks again. An
   SSH login whose server was not verified can make only option 4, and it then covers SSH signing for that key only.
 - **Client.** Options 3 and 4 are for the requesting client only. Option 2 follows the card's "Applies to" choice
-  (this client or any client).
+  (this client or any client); the select shows only when option 2, an Always or an SSH rule is on the card.
+- **The legacy shared key** gets no option 2-4 (it cannot be told apart from another machine with the same key: the
+  card says to enroll the machine), and no grant covers it, not even an any-client one.
+- **Revoke all.** The Policies tab has **Revoke all N timed grants**, and a client's rules dialog on the Clients tab
+  **Revoke all N timed approvals for <client>** (`POST /grants/revoke_all`, CSRF and sign-in guarded; audited
+  `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`).
 - **Never covered by any kind:** storing a credential (`store`, `http` with `store_as`), root commands, plans, policy
   and guidance proposals, enrollment.
 - **The operator cap** `timed_grants.max_risk` (default `high` = none) applies to every kind: a request rated above
@@ -2719,7 +2727,8 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 - A choice the card did not offer for this request (for example option 3 on a high request) approves the request once
   and is audited `grant_refused` (`reason: kind_not_offered`).
 - The ASB Approver apps (API levels 1-2) send `grant:<minutes>`, which means option 3, and is offered only where
-  option 3 is.
+  option 3 is. At level 3 a `grant_kind` never stands in for the review: a kind with a review (a held WebSocket
+  message, a script or clipped remote command) needs `reviewed` for any approval, grant or not.
 
 ### What a standing approval covers
 
@@ -3465,10 +3474,13 @@ refuses every sign request. OpenSSH first offers the key without a signature (RF
 PK_OK only for an authorized key, and only then does `ssh` ask the agent to sign. A sign request means `accepted` (the
 agent refuses it: it holds no private key, no signature exists, nothing logs in or runs); "Permission denied" with no sign
 request means `rejected`, answered `account_rejected` before anyone is asked; anything else is `unknown` and the human is
-asked as before. Each uncached check is one failed publickey attempt in the server's log (it counts toward `MaxAuthTries`
+asked as before. The request stays `checking` until this is done (nothing is shown or can be decided before). It runs
+`ssh -N` (never a session or command), its stderr is capped at 16 KiB, and its agent socket is made 0600 inside a fresh
+0700 directory. Each uncached check is one failed publickey attempt in the server's log (it counts toward `MaxAuthTries`
 and fail2ban), so results are cached per host key, port, account and key (accepted 10 minutes, rejected 1 minute), at most
 5 uncached checks run per server per 10 minutes (past that the human is asked as before, so an agent cannot cycle account
-names against a server) and they count against the client's probe budget. A login refused after approval
+names against a server) and they count against the client's probe budget (checked first, so a client past its own
+limit spends nothing of the server's). A login refused after approval
 (`account_refused`) updates the cache too. OpenSSH 9.8 and later penalize a source address for a few seconds after an
 authentication failure (`PerSourcePenalties`), so for a short time after a `rejected` check that server may refuse the
 broker's next connection: a pre-check then says `unknown` (the human is asked), and a run approved in that window ends

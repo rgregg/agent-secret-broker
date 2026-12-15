@@ -234,8 +234,11 @@ prompts without a wider stored rule.
   `grants`, `client_grants` and `exec_grants` and converts each, never wider than it was:
   - `http` `any`, `env`, `ssh_sign`, legacy (no mode) → kind `any` in its mode (legacy keeps covering `http` and
     `ssh_sign` only, as today).
-  - `http` `read` → kept as a kind-`any` grant with `methods: ["GET", "HEAD", "OPTIONS"]`. This is the only place
-    a method filter survives, and it disappears when those grants expire.
+  - `http` `read`, or a legacy (no mode) `read` → kept as a web-calls-only kind-`any` grant with
+    `methods: ["GET", "HEAD", "OPTIONS"]` (a `read` grant for any other mode covered nothing and is dropped). This
+    is the only place a method filter survives, and it disappears when those grants expire.
+  - A grant whose `created_at` is in the future, or whose deadline is past the cap from now, is dropped
+    (`grant_dropped`).
   - `exec` → kind `ceiling` with its `max_risk`; its (host, port, account) target becomes (pinned host key, account)
     by looking up the key's pinned line for that host and port. A grant whose host is no longer pinned is dropped
     (`grant_dropped`), never widened.
@@ -368,9 +371,11 @@ History wording: "standing approval (30 min, this exact request)", "(30 min, up 
 
 - A credential's **Policies** page lists its grants (kind, covers line, client, time left, Revoke), as today.
 - The **Policies** tab lists grants for credential sets and missing credentials, as today.
-- The **Clients** tab gains a "Grants" column per client with **Revoke all grants** for that client
-  (`GrantStore.revoke_client` already exists). Revoking a client revokes its grants (unchanged).
-- New: **Revoke all grants** on the Policies tab, one button, for "something looks wrong".
+- The **Clients** tab: a client's rules dialog has **Revoke all N timed approvals for <client>** when it has any.
+  Revoking a client revokes its grants (unchanged).
+- New: **Revoke all N timed grants** on the Policies tab, one button, for "something looks wrong".
+- Both post to `POST /grants/revoke_all` (CSRF and sign-in guarded, optional `client`); each grant is audited
+  `grant_revoked` with `revoke_all: true`, then one `grants_revoked_all` (`count`, `rule_client`).
 - The app gets no revoke UI in this change (Q7).
 
 ### 7.3 Caps
@@ -381,11 +386,9 @@ History wording: "standing approval (30 min, this exact request)", "(30 min, up 
   remove a narrower one; lookup tries narrowest first.
 - At most 20 active grants per credential set and 50 per client; over the cap the request is still approved and
   `grant_refused` (`reason: cap`) is audited.
-- The legacy shared key: the goal is that options 2-4 are not offered to it (it cannot be told apart from another
-  machine holding the same key) and an any-client grant never matches it. **Not in the first release:** the broker
-  core keeps today's behaviour (a grant made on a legacy-key card is for the legacy client, and any-client grants
-  apply to it, as Always does), because every grant test drives the legacy key. Follow-up: bead
-  `agent-secret-broker-k3k`.
+- The legacy shared key: options 2-4 are not offered to it (it cannot be told apart from another machine holding
+  the same key: the card says "enroll this machine to keep approving") and no grant matches it, not even an
+  any-client one. Its requests are approved once, or by Always and rules, as before.
 
 ### 7.4 Threat model: what a compromised agent on that client can do inside a grant
 
