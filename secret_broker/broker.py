@@ -6824,7 +6824,7 @@ background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
 .gopts .gk-any:checked~.gwarn{display:block}
 .gopts .ggo .go{display:none;width:100%;min-height:3rem;flex-direction:column;align-items:center;gap:.1rem;text-align:center}
 .gopts .ggo .go small{color:inherit;opacity:.9;font-weight:400;font-size:.78rem;overflow-wrap:anywhere}
-.gopts .ggo .go.loud{background:var(--wfg);border-color:var(--wfg)}
+.gopts .ggo .go.loud{background:var(--wfg);border-color:var(--wfg);color:var(--card)}
 .gopts .gpick{margin:0;color:var(--muted);font-size:.85rem}
 .gopts .gk:checked~.ggo .gpick{display:none}
 .gopts .scope{margin:.5rem 0 0}
