@@ -93,6 +93,9 @@ class ExecBase(ClientMixin, tg.Base):
         self.broker.summarizer = self.model
         self.servers = Servers()
         self.broker.exec_probe = self.servers
+        # the account check before asking (execprecheck) runs ssh: here it says "accepted" unless a test sets it
+        self.precheck = ["accepted", "test"]
+        self.broker.exec_precheck = lambda req, fp, addr: (self.precheck[0], self.precheck[1], False)
         self.ran = []
         self.broker._exec_run = lambda req: self.ran.append(req.id) or {
             "exit_code": 0, "stdout": "ok\n", "stderr": "", "truncated": False, "label": None}

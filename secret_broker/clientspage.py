@@ -47,6 +47,7 @@ _ICONS = {
 }
 _STATE_TONE = {"active": "ok", "approved": "ok", "disabled": "warn", "pending": "warn", "revoked": "bad",
                "denied": "bad", "expired": "mute"}
+BURST_SHOWN_S = 24 * 3600      # an exec_probe_burst shows on the client's row for a day (held in memory)
 STATE_LABEL = {"active": "Active", "disabled": "Disabled (requests are refused)", "revoked": "Revoked",
                "pending": "Pending", "denied": "Denied", "expired": "Expired", "approved": "Approved"}
 
@@ -217,7 +218,13 @@ def _row_and_dialogs(broker, cid, name, state, legacy, seen, seen_abs, source, v
     elif state == "revoked":
         acts.append(_form("/clients/remove", csrf, {"id": cid}, ctl_button("trash", f"Remove {name} from the list")))
     seen_txt = f"seen <time title='{esc(seen_abs, quote=True)}'>{esc(seen)}</time>" if seen_abs else "never seen"
-    meta = (f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>"
+    burst = getattr(broker, "probe_bursts", {}).get(cid)
+    burst_txt = ""
+    if burst and time.time() - burst[0] < BURST_SHOWN_S:
+        burst_txt = (f"<span class=burst>{icon('info', 'More than 10 exec requests a minute for servers that did not '
+                                            'answer (audited exec_probe_burst)', 'warn')}"
+                     f" exec probe burst {esc(_ago(burst[0], time.time()))}</span>")
+    meta = (f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>{burst_txt}"
             + (f"<span>{'allowed' if state == 'active' else 'denied'} by configuration</span>" if legacy else ""))
     row = (f"<li class='crow st-{esc(state)}' id='{row_id}'>"
            f"<span class=cstat>{st}</span>"

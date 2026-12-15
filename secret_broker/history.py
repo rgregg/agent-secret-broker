@@ -14,7 +14,7 @@ from collections import OrderedDict
 
 from . import sessionrules
 
-OUTCOMES = ("pending", "approved", "auto-approved", "denied", "expired", "failed")
+OUTCOMES = ("pending", "approved", "auto-approved", "denied", "expired", "failed", "unreachable")
 _FINAL = ("approved", "denied", "expired", "failed")
 
 # Fields kept per event for the detail view. A whitelist, not a copy: anything
@@ -26,7 +26,7 @@ _EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "de
             "item", "field", "key", "hosts", "hosts_added", "hosts_removed", "grant_id", "scope", "secrets", "grant_minutes",
             "grant_left_s", "expires_at", "created_by", "max_risk", "risk_level",
             "host_bound", "host_fp", "host_type", "host_name", "claimed_dest", "suggested_dest", "forwarding", "host_lines",
-            "server_name", "server_name_outcome", "old_fps",
+            "server_name", "server_name_outcome", "old_fps", "stage", "label", "auth_precheck",
             "always_bound", "script_command", "late_level", "rule_id", "rule_name", "account", "rule_host", "ssh_rule_requested", "decision_source",
             # guidance proposals: names, counts, lengths and hash prefixes; never text
             "entry_names", "entry_lengths", "entry_sha256", "applied", "denied", "failed",
@@ -213,6 +213,15 @@ class History:
         if ev == "requested" and row["mode"] == "ws_message":     # the type only (a plain name); never the message
             mt = rec.get("message_type")
             row["message_type"] = mt if isinstance(mt, str) and sessionrules._WS_TYPE.fullmatch(mt) else None
+        if ev == "exec_unreachable" and rec["seq"] > row["final_seq"]:
+            # a remote command whose server could not be reached: before approval nobody was asked (the row is
+            # hidden unless asked for); after approval the human's decision stands and the run's end is the error
+            reason = rec.get("reason") if isinstance(rec.get("reason"), str) else "unknown"
+            row["error"] = f"could not reach the server: {reason.replace('_', ' ')}"
+            row["unreachable"] = True
+            if rec.get("stage") == "before_approval":
+                row["final_seq"], row["outcome"], row["never_asked"] = rec["seq"], "unreachable", True
+                row["latency_ms"] = rec.get("latency_ms")
         if ev == "escalated":
             row["escalated"] = True
         elif ev == "delivered":
@@ -222,7 +231,8 @@ class History:
             row["outcome"] = ev
             row["via"] = rec.get("via")
             row["approver"] = rec.get("approver")
-            row["error"] = rec.get("error")
+            if rec.get("error") is not None or not row.get("unreachable"):
+                row["error"] = rec.get("error")         # an after-approval unreachable note outlives "approved" (S11)
             row["latency_ms"] = rec.get("latency_ms")
             row["grant_id"] = rec.get("grant_id")
             row["rule_id"] = rec.get("rule_id")
@@ -248,9 +258,11 @@ class History:
             row["outcome"] = "unknown"
         return row, evs
 
-    def rows(self, pending_ids=(), outcome=None, secret=None, mode=None, q=None):
+    def rows(self, pending_ids=(), outcome=None, secret=None, mode=None, q=None, unasked=False):
         """Newest first. `pending_ids` are requests the broker still holds open;
-        a row with no final event that is not among them ended without a record."""
+        a row with no final event that is not among them ended without a record. Requests answered before anyone
+        was asked (a remote command whose server could not be reached) are left out unless `unasked` or the
+        `unreachable` outcome is asked for: the list is what the human was asked about."""
         self.refresh()
         with self._lock:
             rows = [dict(r) for r in self._rows.values()]
@@ -258,6 +270,8 @@ class History:
             if r["outcome"] == "pending" and r["id"] not in pending_ids:
                 r["outcome"] = "unknown"           # e.g. the broker restarted mid-request
         rows.reverse()
+        if not unasked and outcome != "unreachable":
+            rows = [r for r in rows if not r.get("never_asked")]
         if outcome:
             rows = [r for r in rows if r["outcome"] == outcome]
         if secret:

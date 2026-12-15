@@ -505,9 +505,25 @@ class Brokered(ti.ExecBase):
         self.conf["ssh"] = {"rc": 255, "stderr": "Permission denied (publickey).\n"}
         self.write_conf()
         req = self.run_once()
-        self.assertEqual(self.poll(req.id), {"status": "released", "exit_code": None, "stdout": "", "stderr": "",
-                                             "truncated": False, "label": "auth_failed"})
+        # the server refused the login after approval: `unreachable`, stage after_approval (design section 9.5)
+        got = self.poll(req.id)
+        u = got.pop("unreachable")
+        self.assertEqual(got, {"status": "released", "exit_code": None, "stdout": "", "stderr": "",
+                               "truncated": False, "label": "unreachable"})
+        self.assertEqual((u["stage"], u["reason"], u["account"]), ("after_approval", "account_refused", "ryan"))
         self.assertEqual(self.events("exec_finished")[-1]["label"], "auth_failed")
+        self.assertEqual(self.events("exec_unreachable")[-1]["label"], "auth_failed")
+        self.conf["ssh"] = {"rc": 0, "stdout": "ok\n"}
+        self.write_conf()
+        self.assertEqual(self.poll(self.run_once().id)["exit_code"], 0)            # a command failure is no denial
+        self.assertEqual(self.events("denied"), [])
+
+    def test_a_command_failure_is_not_unreachable(self):
+        self.conf["ssh"] = {"rc": 255, "stderr": "something the remote command printed\n"}
+        self.write_conf()
+        got = self.poll(self.run_once().id)
+        self.assertEqual((got["label"], got["exit_code"]), (None, 255))
+        self.assertNotIn("unreachable", got)
 
     def test_the_pin_is_checked_again_when_it_runs(self):
         req = self.pending_for_run()
