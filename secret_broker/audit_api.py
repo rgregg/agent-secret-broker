@@ -59,7 +59,7 @@ WHITELIST = {
                   "script_paths": ("script_paths", _L), "script_sha256": ("script_sha256", _L),
                   "script_sizes": ("script_sizes", _IL), "script_markers": ("script_markers", _L),
                   "host_fp": ("host_fp", _S), "host_name": ("host_name", _S),
-                  "claimed_dest": ("claimed_dest", _S),
+                  "claimed_dest": ("claimed_dest", _S), "suggested_dest": ("suggested_dest", _S),
                   # remote commands (the agent's own request: where, as whom, a script's size and hash)
                   "host": ("host", _S), "account": ("account", _S), "script_len": ("script_len", _I),
                   "script_digest": ("script_digest", _S),
@@ -165,6 +165,9 @@ HIDDEN = frozenset({
     # time-boxed grants are approval policy context: a grant-approved request shows as plain "approved"
     "grant_created", "grant_refused", "grant_used", "grant_skipped", "grant_revoked", "grant_expired",
     "grant_dropped", "grants_revoked_all", "grants_file_corrupt", "grants_file_write_failed", "standing_change_failed",
+    # the server directory (labels for SSH servers): approver actions and its file
+    "server_name_saved", "server_name_added", "server_name_replaced", "server_name_removed", "server_name_refused",
+    "servers_seeded", "servers_file_corrupt", "servers_file_write_failed",
     "client_event",
     "request_details_store_error",
     # exist only when a human was asked to decide (policy / presence by absence)

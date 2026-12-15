@@ -234,6 +234,40 @@ socket, and every signature ssh asks for becomes a broker request (mode
   vault item yourself. To allow ONE server without that, use a standing host rule
   (next).
 
+#### Server names (the server directory)
+
+An SSH card names the server from, strongest first: the **pinned** names (a known_hosts
+line on this key gives the verified host key), the **saved** names in the broker's server
+directory, a **suggestion** from the client (`claimed_dest` from `asb ssh-agent -- CMD`,
+or `suggested_dest`), shown as "name given by the client, not verified", and otherwise the
+fingerprint. The directory is a broker-wide table keyed by host key fingerprint
+(`servers.json` beside the audit log, mode 0600). On first start it is seeded from every
+key's known_hosts lines. It holds **labels only**: no rule, grant, pin, `allowed_hosts`
+entry or SSH host rule reads it, and losing the file loses names, never access.
+
+- **Save this name.** When the server proved its host key and the client suggested a name
+  the directory does not have for it, the card (dashboard or link page only, never a
+  notification button or app) offers to save it with the decision, approve or deny. The
+  name can be edited. Saving needs the tick "I compared the fingerprint". Names are ASCII
+  host names (letters, digits, `.`, `-`) or IP literals, lower case; anything else (Unicode
+  lookalikes, `_`, wildcards, a port) cannot be saved, and a suggestion that fails is shown
+  with non-ASCII spelled out as `<U+XXXX>`. A verified server with a name already gets
+  "Also call it NAME". No verified host key (plain publickey, SSHSIG, a broken bind
+  chain) means nothing is offered.
+- **Mismatch.** A suggestion naming a server saved under a different host key gets a red
+  banner ("this is what a reinstalled server looks like, and also what a
+  man-in-the-middle looks like") and the headline says the host key does not match.
+  Ticking "This is NAME now (rekeyed)" moves the name to this key and marks the old entry
+  `replaced_by`. Leaving it unticked keeps the saved name. Neither changes a pin, rule or
+  allowed server.
+- **Policies tab, Servers.** Lists every saved name with its host key, addresses and who
+  saved it; each name can be removed (`POST /policies/servers/remove`, CSRF and SSO
+  checked).
+- **Audit** (all hidden from the agent audit API): `server_name_saved`,
+  `server_name_added`, `server_name_replaced` (`old_fps`), `server_name_removed`,
+  `server_name_refused`, `servers_seeded`, `servers_file_corrupt`,
+  `servers_file_write_failed`. `requested` for `ssh_sign` gains `suggested_dest`.
+
 #### Standing per-host rules: `ssh_rules`
 
 A rule says "this key may log in to this server as this account without asking".
