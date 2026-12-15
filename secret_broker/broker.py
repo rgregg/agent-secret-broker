@@ -6814,10 +6814,11 @@ overflow:hidden}
 /* the "Keep approving" picker (_grant_options_html): radios hidden, chips are their labels, one button shows */
 .gopts{display:block;margin:.9rem 0 0;padding:.75rem;border:1px solid var(--line);border-radius:.7rem;background:var(--bg)}
 .gopts>.lbl{display:block;margin:0 0 .45rem;font-weight:600;color:var(--fg)}
-.gopts .gk,.gopts .gm{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+.gopts .gk,.gopts .gm,.gopts .gw,.gwho .gw{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
 .gopts .seg{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .5rem}
-.gopts .seg .chip{display:flex;align-items:center;margin:0;min-height:2.75rem;padding:.3rem .9rem;justify-content:center;font-size:.9rem;max-width:100%}
-.gopts .gscope .chip{flex:1 1 auto}.gopts .gdur .chip{flex:1 1 0;min-width:3.6rem;padding:.3rem .4rem;white-space:nowrap}
+.gwho{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .5rem;flex-basis:100%}
+.gopts .seg .chip,.gwho .chip{display:flex;align-items:center;margin:0;min-height:2.75rem;padding:.3rem .9rem;justify-content:center;font-size:.9rem;max-width:100%}
+.gopts .gscope .chip,.gwho .chip{flex:1 1 auto}.gopts .gdur .chip{flex:1 1 0;min-width:3.6rem;padding:.3rem .4rem;white-space:nowrap}
 .gopts .gl span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gopts .gwarn{display:none;margin:0 0 .5rem;padding:.45rem .6rem;border-left:.25rem solid var(--warn);border-radius:.3rem;
 background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
@@ -6831,6 +6832,10 @@ background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
 """
 
 
+# whom a card's standing approval applies to: the form's rule_scope values, as the card says them
+WHO_TEXT = {"client": "this client only", "any": "any client"}
+
+
 def _grant_picker_css():
     """The state rules of the Keep approving picker: a checked chip is filled, and only the button for the checked
     (scope, minutes) pair shows. Generated for every kind and every duration slot a config can have."""
@@ -6838,7 +6843,11 @@ def _grant_picker_css():
     on = ",".join([f".gk-{k}:checked~.seg .gl-{k}" for k in ks] + [f".gm-{i}:checked~.seg .ml-{i}" for i in ns])
     focus = ",".join([f".gk-{k}:focus-visible~.seg .gl-{k}" for k in ks]
                      + [f".gm-{i}:focus-visible~.seg .ml-{i}" for i in ns])
-    show = ",".join(f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}" for k in ks for i in ns)
+    on += "," + ",".join(f".gw-{w}:checked~.seg .wl-{w}" for w in WHO_TEXT) + ",.gwho.solo .gw:checked+.chip"
+    focus += "," + ",".join(f".gw-{w}:focus-visible~.seg .wl-{w}" for w in WHO_TEXT) + ",.gwho.solo .gw:focus-visible+.chip"
+    show = ",".join([f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}" for k in ks for i in ns]
+                    + [f".gk-exact:checked~.gm-{i}:checked~.gw-{w}:checked~.ggo .go-exact-{w}-{i}"
+                       for w in WHO_TEXT for i in ns])
     return (f"{on}{{background:var(--accent);border-color:var(--accent);color:#fff}}\n"
             ".gk-any:checked~.seg .gl-any{background:var(--wfg);border-color:var(--wfg);color:var(--card)}\n"
             f"{focus}{{outline:2px solid var(--accent);outline-offset:2px}}\n{show}{{display:flex}}\n")
@@ -8110,18 +8119,12 @@ def _decision_controls(broker, req):
     if req.mode == "exec":          # Approve, Deny and timed grants pinned to this host and capped at this risk
         rule_hint = ("To allow a kind of command without asking for longer, add an auto-approve rule on "
                      f"{revoke_hint[len('Revoke any time on '):]}")
-        block = _grant_options_html(broker, req)
+        block = _grant_options_html(broker, req, who=True)     # the who chips: option 2 only (N2)
         row = _decide_row(bool(block))
         if not block:
             return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
                           f"Always for remote commands. {rule_hint}</small></p>")
-        cname = req.client["name"]
-        sel = ("<label class=rscope>\"This request\" applies to "
-               "<select name=rule_scope aria-label='Whom a standing approval applies to'>"
-               f"<option value=client selected>only this client ({e(cname)})</option>"
-               "<option value=any>any client (every machine)</option></select></label>"
-               if "exact" in broker.grant_kinds(req)[0] else "")      # option 4 ignores it (N2)
-        return (row + block + "<div class=auto>" + sel +
+        return (row + block + "<div class=auto>" +
                 f"<p class=scope><small class=muted>Grants on a remote command are pinned to the server's host key "
                 f"and the login account; a host whose key changed asks again. {rule_hint}</small></p></div>")
     if req.mode == "sudo":          # Approve or Deny only: no Always, no timed grant
@@ -8129,11 +8132,11 @@ def _decision_controls(broker, req):
                 "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
                 "<p class=scope><small class=muted>Approves this one command, as shown. No standing "
                 "approval can cover a root command.</small></p>")
-    block = _grant_options_html(broker, req)
-    row1 = _decide_row(bool(block))
-    mins = bool(block)
     ok_a, why = broker.always_allow_eligibility(req)
     rule_chip = broker.ssh_rule_chip(req)      # (account, server, fp) when a host rule can be made
+    block = _grant_options_html(broker, req, who=True)
+    row1 = _decide_row(bool(block))
+    mins = bool(block)
     if not mins and not ok_a and not rule_chip:
         return row1
     scope = grants_mod.scope_for(req.mode, req.spec)
@@ -8174,12 +8177,9 @@ def _decision_controls(broker, req):
                      f"aria-label='{e(tip)}'>Always</span>")
     if rule_chip:
         chips.append(sshrules_mod.chip_html(*rule_chip))
-    cname = req.client["name"]
-    uses_scope = ok_a or rule_chip or (mins and "exact" in broker.grant_kinds(req)[0])   # option 4 ignores it (N2)
+    in_block = "name=rule_scope" in block          # the who chips are in the Keep approving block above
     out = ("<div class=auto><span class=lbl>Automatically approve...</span>"
-           + ("<label class=rscope>Applies to <select name=rule_scope aria-label='Whom a standing approval applies to'>"
-              f"<option value=client selected>only this client ({e(cname)})</option>"
-              "<option value=any>any client (every machine)</option></select></label>" if uses_scope else "")
+           + (_who_row(req) if (ok_a or rule_chip) and not in_block else "")
            + f"<div class=chips>{''.join(chips)}</div>")
     if mins and req.mode == "env":
         out += (f"<p class=scope><small class=muted>{names_html}: a grant on a run-with-secret request releases "
@@ -8220,14 +8220,16 @@ def _offers_rule_scope(req):
     return req.mode not in ("session", "ws_message", "sudo")
 
 
-def _grant_options_html(broker, req):
+def _grant_options_html(broker, req, who=False):
     """The "Keep approving" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2), one level
     deep so it works with a thumb: a row of scope chips (this request / up to this rating / anything on this
-    credential), a row of duration chips, and ONE submit button whose label spells out what it grants. The chips are
-    radios the server never reads: every (scope, minutes) pair has its own button, value
-    approve_grant_<kind>_<minutes>, and CSS shows only the one for the checked pair, so the button pressed always names
-    exactly the grant it makes, with or without script. Option 4 is never picked by default (its chip is a deliberate
-    first tap) and its short warning shows while it is picked. Empty when no grant is offered."""
+    credential), a row of duration chips, when `who` a row saying whom it applies to (this client only / any client),
+    and ONE submit button whose label spells out what it grants and to whom. The chips are radios the server never reads
+    for a grant: every (scope, minutes, who) choice has its own button, value approve_grant_<kind>_<who>_<minutes>, and
+    CSS shows only the one for the checked chips, so the button pressed always names exactly the grant it makes, with
+    or without script. The who radios are the form's `rule_scope`, which an Always or SSH rule on the same card still
+    reads. Options 3 and 4 are always this client only (N2). Option 4 is never picked by default (its chip is a
+    deliberate first tap) and its short warning shows while it is picked. Empty when no grant is offered."""
     kinds, labels, _confirm = broker.grant_texts(req)
     mins = broker.grant_durations() if kinds else []
     if not mins:
@@ -8239,7 +8241,8 @@ def _grant_options_html(broker, req):
     cred = "this credential" if one else "these credentials"     # a name shown on a page is a link, never in a label
     chip_text = {"exact": "This request", "ceiling": f"Up to {e(level)}", "any": f"Anything on {cred}"}
     default = next((k for k in ("exact", "ceiling") if k in kinds), None)   # never option 4 (N: a deliberate tap)
-    radios, scope, dur, go = [], [], [], []
+    who = bool(who) and "exact" in kinds
+    radios, scope, dur, whos, go = [], [], [], [], []
     for k in kinds:
         radios.append(f"<input type=radio class='gk gk-{k}' name=gk_pick id={uid}-k-{k} value={k}"
                       f"{' checked' if k == default else ''} aria-label='{e(labels[k])}'>")
@@ -8249,12 +8252,21 @@ def _grant_options_html(broker, req):
         radios.append(f"<input type=radio class='gm gm-{i}' name=gm_pick id={uid}-m-{i} value={m}"
                       f"{' checked' if i == 0 else ''} aria-label='{_fmt_minutes(m)}'>")
         dur.append(f"<label class='chip ml ml-{i}' for={uid}-m-{i}>{_fmt_minutes(m)}</label>")
+    if who:
+        for w in ("client", "any"):
+            radios.append(f"<input type=radio class='gw gw-{w}' name=rule_scope id={uid}-w-{w} value={w}"
+                          f"{' checked' if w == 'client' else ''} aria-label='{WHO_TEXT[w]}'>")
+            whos.append(f"<label class='chip wl wl-{w}' for={uid}-w-{w}>{WHO_TEXT[w].capitalize()}</label>")
+    for i, m in enumerate(mins):
         for k in kinds:
             what = "anything" if k == "any" else "this request"
-            go.append(f"<button class='btn approve go go-{k}-{i}{' loud' if k == 'any' else ''}' name=decision "
-                      f"value='approve_grant_{k}_{m}' aria-label='Approve this request, and keep approving "
-                      f"{e(labels[k])} for {_fmt_minutes(m)}'><b>Approve {what} for {_fmt_minutes(m)}</b>"
-                      f"<small>{e(labels[k])}</small></button>")
+            for w in (("client", "any") if who and k == "exact" else ("client",)):
+                gate = f" go-{k}-{w}-{i}" if who and k == "exact" else f" go-{k}-{i}"
+                go.append(f"<button class='btn approve go{gate}{' loud' if k == 'any' else ''}' name=decision "
+                          f"value='approve_grant_{k}_{w}_{m}' aria-label='Approve this request, and keep approving "
+                          f"{e(labels[k])} for {_fmt_minutes(m)}, {WHO_TEXT[w]}'>"
+                          f"<b>Approve {what} for {_fmt_minutes(m)}, {WHO_TEXT[w]}</b>"
+                          f"<small>{e(labels[k])}</small></button>")
     warn = ""
     if "any" in kinds:
         hidden = (", including commands whose script the broker cannot read"     # review S2
@@ -8264,14 +8276,23 @@ def _grant_options_html(broker, req):
     return ("<div class='auto grants gopts'><span class=lbl>Keep approving for...</span>" + "".join(radios)
             + f"<div class='seg gscope' role=group aria-label='What to keep approving'>{''.join(scope)}</div>"
             + f"<div class='seg gdur' role=group aria-label='For how long'>{''.join(dur)}</div>"
+            + (f"<div class='seg gwho' role=group aria-label='Whom it applies to'>{''.join(whos)}</div>" if who else "")
             + warn
             + f"<div class=ggo><p class=gpick>Pick what to keep approving.</p>{''.join(go)}</div>"
             + "<p class=scope><small class=muted>Only this machine"
-            + (" (\"This request\" follows the Applies to choice below)"
-               if "exact" in kinds and _offers_rule_scope(req) else "")
+            + (", unless you pick \"Any client\" for \"This request\"" if who else "")
             + ". Revoke any time on "
             + (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
                if one else "the Policies page") + ".</small></p></div>")
+
+
+def _who_row(req):
+    """The whom-it-applies-to chips for an Always or SSH rule on a card with no Keep approving block to hold them:
+    the form's `rule_scope` radios, this client only by default."""
+    uid = "w" + re.sub(r"[^A-Za-z0-9_-]", "", str(req.id))[:40]
+    return ("<div class='seg gwho solo' role=group aria-label='Whom an Always applies to'>" + "".join(
+        f"<input type=radio class=gw name=rule_scope id={uid}-{w} value={w}{' checked' if w == 'client' else ''}>"
+        f"<label class=chip for={uid}-{w}>{WHO_TEXT[w].capitalize()}</label>" for w in ("client", "any")) + "</div>")
 
 
 def _exec_host_choice(decision):
@@ -8287,25 +8308,50 @@ def _parse_decision(decision):
         return "approve", True, None
     if decision == "approve_always_script":
         return "approve", "script", None
-    for k in aopts_mod.KINDS:              # approve_grant_<kind>_<minutes>: the kind is in the button itself
-        if decision.startswith(f"approve_grant_{k}_"):
-            decision = "approve_grant_" + decision[len(f"approve_grant_{k}_"):]
-            break
+    picked = _grant_button(decision)      # approve_grant_<kind>_<who>_<minutes>: all of it is in the button itself
+    if picked:
+        return "approve", False, picked[2]
+    if decision.startswith("approve_grant_any_"):       # option 4 from a page before the one-level picker
+        decision = "approve_grant_" + decision[18:]
     if decision.startswith("approve_grant_") and decision[14:].isascii() and decision[14:].isdigit() and len(decision) < 22:
         return "approve", False, int(decision[14:])
     return None
 
 
+def _grant_button(decision):
+    """(kind, who, minutes) for a current card's grant button, approve_grant_<kind>_<who>_<minutes>, else None. A
+    wider `who` than the kind allows (options 3 and 4 are this client only) is not a button any card shows: None."""
+    parts = decision.split("_")
+    if len(parts) != 5 or parts[:2] != ["approve", "grant"]:
+        return None
+    kind, who, m = parts[2:]
+    if kind not in aopts_mod.KINDS or who not in WHO_TEXT or (who == "any" and kind != "exact"):
+        return None
+    if not (m.isascii() and m.isdigit() and 0 < len(m) <= 6):
+        return None
+    return kind, who, int(m)
+
+
 def _grant_kind(decision, form):
     """The approval option a card's button stands for. A current card names it in the button's own value
-    (approve_grant_<kind>_<minutes>), so the grant is exactly what the pressed button said. A page from before that
-    sent approve_grant_<minutes> with a grant_kind radio: `exact` or `ceiling` from the radio, and a missing or unknown
-    pick is `exact`, the narrowest, so a cached page cannot make a wider grant than the human chose."""
-    for k in aopts_mod.KINDS:
-        if decision.startswith(f"approve_grant_{k}_"):
-            return k
+    (approve_grant_<kind>_<who>_<minutes>), so the grant is exactly what the pressed button said. A page from before
+    sent approve_grant_any_<minutes> (option 4) or approve_grant_<minutes> with a grant_kind radio: `exact` or
+    `ceiling` from the radio, and a missing or unknown pick is `exact`, the narrowest, so a cached page cannot make a
+    wider grant than the human chose."""
+    picked = _grant_button(decision)
+    if picked:
+        return picked[0]
+    if decision.startswith("approve_grant_any_"):
+        return "any"
     pick = (form.get("grant_kind") or [""])[0]
     return pick if pick in ("exact", "ceiling") else "exact"
+
+
+def _decision_scope(decision, form):
+    """Whom the standing approval a decision makes applies to. A current grant button says it in its value (the who
+    chips never decide a grant); anything else (Always, an SSH rule, an older page) reads the form's rule_scope."""
+    picked = _grant_button(decision)
+    return picked[1] if picked else _rule_scope(form)
 
 
 def _revoke_where(names):
@@ -10193,7 +10239,7 @@ def approval_handler(broker):
                     "dashboard", rid, parsed[0], user, always=parsed[1], grant_minutes=parsed[2],
                     grant_kind=_grant_kind(decision, form) if parsed[2] is not None else None,
                     exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
-                    ssh_rule=rule, apply=_apply_set(form), proposal=_proposal_opts(form), rule_scope=_rule_scope(form),
+                    ssh_rule=rule, apply=_apply_set(form), proposal=_proposal_opts(form), rule_scope=_decision_scope(decision, form),
                     session_limits=_session_limits(form, r),
                     peer=self._ip, client_ip=self._fwd())
                 if done is None:
@@ -10386,7 +10432,7 @@ def approval_handler(broker):
                                            grant_kind=_grant_kind(decision, form) if parsed[2] is not None else None,
                                            ssh_rule=rule or None, apply=_apply_set(form), proposal=_proposal_opts(form),
                                            exec_host=exec_host, confirm_replace=form.get("confirm_replace", [""])[0] == "1",
-                                           rule_scope=_rule_scope(form),
+                                           rule_scope=_decision_scope(decision, form),
                                            session_limits=_session_limits(form, broker._by_nonce.get(nonce)),
                                            peer=self._ip, client_ip=self._fwd())
                          if nonce and rule is not False else (404, None))

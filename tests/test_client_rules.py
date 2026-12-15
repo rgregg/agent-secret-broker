@@ -305,11 +305,14 @@ class StandingScope(ClientMixin, tg.Base):
         rid = self.http_as(a)
         page = self.get("/")[1]
         self.assertIn("name=rule_scope", page)
-        self.assertIn("<option value=client selected>only this client (alpha)</option>", page)
-        self.assertIn("<option value=any>any client (every machine)</option>", page)
-        self.assertNotIn("<option value=any selected", page)
+        self.assertIn("Client: <b>alpha</b>", page)                             # the card names the client
+        self.assertRegex(page, r"name=rule_scope id=[^ ]+ value=client checked")  # this client only, by default
+        self.assertRegex(page, r"name=rule_scope id=[^ ]+ value=any aria-label='any client'>")
+        self.assertIn(">This client only</label>", page)
+        self.assertIn(">Any client</label>", page)
+        self.assertIn("this request for 5 min, any client</b>", page)
         link = t.req(self.abase + f"/a/{self.broker._by_id[rid].nonce}", headers={"X-authentik-username": "alice"})[1]
-        self.assertIn("only this client (alpha)", link)
+        self.assertIn(">This client only</label>", link)
 
     def test_clients_page_lists_each_clients_own_rules(self):
         a = self.mk("alpha")

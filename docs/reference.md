@@ -2698,13 +2698,17 @@ A **standing approval** lets later requests for a secret through without a tap. 
 offered) and **timed grants** (the "Keep approving for..." block, at most 60 minutes). Choosing one approves the
 current request as usual and creates the approval. The big **Approve once** and **Deny** come first; the "Keep
 approving for..." block below them is one level deep, made for a thumb: a row of scope chips (**This request**, **Up
-to <rating>**, **Anything on this credential**), a row of duration chips, and one **Approve ... for N min** button
-whose second line is the exact wording of what it grants. Option 4 is never the default pick (its chip is a
-deliberate first tap, the button the second) and its short warning shows while it is picked. The chips are radios the
-server ignores: each (scope, minutes) pair has its own button, value `approve_grant_<kind>_<minutes>` (`kind` =
-`exact`, `ceiling` or `any`), and CSS shows only the one for the checked pair, so what is granted is always what the
-pressed button said, with no script. `approve_always` is the Always confirm. A page from before still sends
-`approve_grant_<minutes>` (with the radio `grant_kind`; missing means `exact`) or `approve_grant_any_<minutes>`; both
+to <rating>**, **Anything on this credential**), a row of duration chips, when option 2 is offered a row saying whom
+it applies to (**This client only**, **Any client**), and one **Approve ... for N min, <who>** button whose second
+line is the exact wording of what it grants. Options 3 and 4 are always this client only, and their buttons say so.
+Option 4 is never the default pick (its chip is a deliberate first tap, the button the second) and its short warning
+shows while it is picked. The chips are radios the server ignores for a grant: each (scope, minutes, who) choice has
+its own button, value `approve_grant_<kind>_<who>_<minutes>` (`kind` = `exact`, `ceiling` or `any`; `who` =
+`client`, or `any` for `exact` only), and CSS shows only the one for the checked chips, so what is granted, and to
+whom, is always what the pressed button said, with no script. The who chips are the form's `rule_scope`, which
+**Always** and an SSH rule on the same card read (a card with an Always but no timed grants shows the same chip row
+on its own). `approve_always` is the Always confirm. A page from before still sends `approve_grant_<minutes>` (with
+the radio `grant_kind`, missing means `exact`, and the form's `rule_scope`) or `approve_grant_any_<minutes>`; both
 are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
 
 ### Timed grants: what to keep approving

@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import grants as grants_mod  # noqa: E402
+from secret_broker.clients import ANY  # noqa: E402
 from secret_broker import sshkey  # noqa: E402
 from secret_broker.backends import FileBackend  # noqa: E402
 from secret_broker.broker import Broker  # noqa: E402
@@ -209,9 +210,11 @@ class Creation(Base):
         self.http()
         _, page = self.get("/")
         self.assertIn("Keep approving for...", page)
-        for m in (5, 15, 30, 60):          # one button per (scope, minutes): the kind is in the value itself
-            for k in ("exact", "ceiling", "any"):
-                self.assertIn(f"name=decision value='approve_grant_{k}_{m}'", page)
+        for m in (5, 15, 30, 60):          # one button per choice: the kind and whom it is for are in the value
+            for k, w in (("exact", "client"), ("exact", "any"), ("ceiling", "client"), ("any", "client")):
+                self.assertIn(f"name=decision value='approve_grant_{k}_{w}_{m}'", page)
+            for k in ("ceiling", "any"):                    # options 3 and 4 are this client only (N2)
+                self.assertNotIn(f"approve_grant_{k}_any_{m}", page)
         self.assertIn(">1 hr</label>", page)
         self.assertNotIn("approve_grant_120", page)
         self.assertNotIn("approve_grant_any_120", page)
@@ -783,9 +786,9 @@ class CardLayout(Base):
         warn = re.search(r"<p class=gwarn>(.*?)</p>", card, re.S).group(1)
         self.assertIn("whatever its risk rating", warn)
         for m in (5, 15, 30, 60):
-            b = re.search(rf"<button class='btn approve go go-any-\d loud' name=decision value='approve_grant_any_{m}'"
-                          r"[^>]*>(.*?)</button>", card).group(1)
-            self.assertIn(f"Approve anything for {'1 hr' if m == 60 else f'{m} min'}", b)
+            b = re.search(rf"<button class='btn approve go go-any-\d loud' name=decision "
+                          rf"value='approve_grant_any_client_{m}'[^>]*>(.*?)</button>", card).group(1)
+            self.assertIn(f"Approve anything for {'1 hr' if m == 60 else f'{m} min'}, this client only", b)
             self.assertIn("<small>anything with this credential: web calls", b)
         self.assertRegex(self.get("/")[1], r"\.gk-any:checked~\.gwarn\{display:block\}")
 
@@ -811,7 +814,7 @@ class CardLayout(Base):
         self.assertIn("value=exact checked", card)
         self.assertNotIn("value=ceiling", card)
         self.assertNotIn("approve_grant_ceiling_", card)
-        self.assertIn("approve_grant_any_5", card)
+        self.assertIn("approve_grant_any_client_5", card)
 
     def test_ssh_sign_has_chips_and_a_disabled_always(self):
         self.sign()
@@ -828,9 +831,34 @@ class CardLayout(Base):
         self.assertEqual(self.broker.grant_kinds(req)[0], ["any"])
         self.assertNotIn("name=rule_scope", card)
 
-    def test_the_applies_to_select_shows_when_option_2_is_offered(self):
+    def test_the_who_chips_show_when_option_2_is_offered(self):
         self.http()
-        self.assertIn("name=rule_scope", self.card(self.get("/")[1]))
+        card = self.card(self.get("/")[1])
+        who = re.search(r"<div class='seg gwho' role=group aria-label='Whom it applies to'>(.*?)</div>", card).group(1)
+        self.assertIn(">This client only</label>", who)
+        self.assertIn(">Any client</label>", who)
+        self.assertRegex(card, r"class='gw gw-client' name=rule_scope id=[^ ]+ value=client checked")
+        self.assertRegex(card, r"class='gw gw-any' name=rule_scope id=[^ ]+ value=any aria")   # never the default
+        self.assertNotIn("<select", card)                                     # no dropdown on the card
+        self.assertEqual(card.count("name=rule_scope"), 2)                    # one row, inside the block
+
+    def test_always_without_grants_still_gets_the_who_chips(self):
+        # timed grants off: the Always confirm still reads rule_scope, now from a chip row, never a dropdown
+        self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
+        self.http()
+        card = self.card(self.get("/")[1])
+        self.assertNotIn("gopts", card)
+        self.assertIn("<div class='seg gwho solo'", card)
+        self.assertRegex(card, r"name=rule_scope id=[^ ]+ value=client checked>")
+        self.assertIn("value=approve_always>Confirm", card)
+        self.assertNotIn("<select", card)
+
+    def test_no_who_chips_when_only_this_client_is_possible(self):
+        self.sign()                         # option 4 only: always this client, so there is nothing to choose
+        card = self.card(self.get("/")[1])
+        self.assertNotIn("gwho", card)
+        self.assertIn("approve_grant_any_client_5", card)
+        self.assertNotIn("approve_grant_any_any_", card)
 
     def test_env_has_grant_chips_with_release_wording(self):
         self.create_env()
@@ -838,7 +866,7 @@ class CardLayout(Base):
         card = self.card(page)
         self.assertIn("<div class=decide-row>", card)
         self.assertIn("Automatically approve", card)
-        self.assertIn("approve_grant_any_5", card)
+        self.assertIn("approve_grant_any_client_5", card)
         self.assertIn("releases the secret value to the requesting machine for the chosen time", card)
         self.assertIn("run-with-secret", card)
 
@@ -851,43 +879,65 @@ class CardLayout(Base):
         self.assertEqual((g["minutes"], g["kind"]), (30, "exact"))
 
     def test_the_button_value_alone_names_the_grant(self):
-        # the picker's radios (gk_pick, gm_pick) and an old grant_kind field never change what a button grants
-        for kind in ("exact", "ceiling", "any"):
+        # the picker's radios (gk_pick, gm_pick, and rule_scope for who) and an old grant_kind field never change what
+        # a grant button grants: kind, minutes and whom it is for all come from the pressed button's value
+        for kind, who in (("exact", "client"), ("exact", "any"), ("ceiling", "client"), ("any", "client")):
             self.broker.grants.revoke_all()          # so the last grant does not cover this request
-            rid = self.http(path=f"/{kind}")
+            rid = self.http(path=f"/{kind}-{who}")
             noise = {"gk_pick": "any" if kind != "any" else "exact", "gm_pick": "60",
-                     "grant_kind": "any" if kind == "exact" else "exact"}
-            self.assertEqual(self.decide(rid, f"approve_grant_{kind}_15", form_extra=noise)[0], 303)
+                     "grant_kind": "any" if kind == "exact" else "exact",
+                     "rule_scope": "client" if who == "any" else "any"}
+            self.assertEqual(self.decide(rid, f"approve_grant_{kind}_{who}_15", form_extra=noise)[0], 303)
             self.broker._by_id[rid].done.wait(10)
             made = self.events("grant_created")[-1]
             self.assertEqual((made["id"], made["grant_kind"], made["grant_minutes"]), (rid, kind, 15))
+            [g] = self.broker.active_grants()
+            want = ANY if who == "any" else self.broker._by_id[rid].client["id"]
+            self.assertEqual(g["client"], want, (kind, who))
+
+    def test_a_wider_who_than_the_kind_allows_is_refused(self):
+        # options 3 and 4 are this client only; no card shows such a button, and the server never reads one
+        rid = self.http()
+        for bad in ("approve_grant_ceiling_any_15", "approve_grant_any_any_15", "approve_grant_exact_all_15",
+                    "approve_grant_exact_client_7", "approve_grant_bogus_client_15", "approve_grant_exact_client_"):
+            self.assertIn(self.decide(rid, bad, form_extra={"rule_scope": "any"})[1], ("/?note=stale", "/?note=bad"), bad)
+            self.assertEqual(self.broker._by_id[rid].status, "pending", bad)
+        self.assertEqual(self.broker.active_grants(), [])
 
     def test_every_button_label_says_exactly_what_its_value_grants(self):
         rid = self.http()
         card = self.card(self.get("/")[1])
         kinds, labels, _ = self.broker.grant_texts(self.broker._by_id[rid])
         mins = self.broker.grant_durations()
-        buttons = re.findall(r"<button class='btn approve go go-(\w+)-(\d)[^']*' name=decision "
-                             r"value='approve_grant_(\w+)_(\d+)'[^>]*>(.*?)</button>", card)
-        self.assertEqual(len(buttons), len(kinds) * len(mins))
-        for ck, slot, vk, vm, body in buttons:
+        buttons = re.findall(r"<button class='btn approve go go-(\w+?)(?:-(client|any))?-(\d)[^']*' name=decision "
+                             r"value='approve_grant_(\w+?)_(client|any)_(\d+)'[^>]*>(.*?)</button>", card)
+        self.assertEqual(len(buttons), (len(kinds) + 1) * len(mins))   # option 2 twice: this client, any client
+        words = {"client": "this client only", "any": "any client"}
+        for ck, cw, slot, vk, vw, vm, body in buttons:
             vm = int(vm)
-            self.assertEqual((ck, mins[int(slot)]), (vk, vm))     # the CSS slot shows the button whose value it is
+            # the CSS slot that shows a button is the button's own value
+            self.assertEqual((ck, cw or "client", mins[int(slot)]), (vk, vw, vm))
+            self.assertEqual(bool(cw), vk == "exact")
             when = "1 hr" if vm == 60 else f"{vm} min"
-            self.assertIn(f"<b>Approve {'anything' if vk == 'any' else 'this request'} for {when}</b>", body)
+            self.assertIn(f"<b>Approve {'anything' if vk == 'any' else 'this request'} for {when}, {words[vw]}</b>",
+                          body)
             self.assertIn(f"<small>{html.escape(labels[vk])}</small>", body)
         # the radios precede the rows and the buttons, so the sibling selectors that pick the one button work
-        last_radio = max(m.end() for m in re.finditer(r"<input type=radio class='g[km] ", card))
+        last_radio = max(m.end() for m in re.finditer(r"<input type=radio class='g[kmw] ", card))
         self.assertLess(last_radio, card.index("<div class='seg gscope'"))
-        self.assertLess(card.index("<div class='seg gdur'"), card.index("<div class=ggo>"))
+        self.assertLess(card.index("<div class='seg gwho'"), card.index("<div class=ggo>"))
         page = self.get("/")[1]
         for k in kinds:
             for i in range(len(mins)):
-                self.assertIn(f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}", page)
+                if k == "exact":
+                    for w in ("client", "any"):
+                        self.assertIn(f".gk-exact:checked~.gm-{i}:checked~.gw-{w}:checked~.ggo .go-exact-{w}-{i}", page)
+                else:
+                    self.assertIn(f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}", page)
 
     def test_touch_targets_are_at_least_44px(self):
         page = self.get("/")[1]
-        self.assertRegex(page, r"\.gopts \.seg \.chip\{[^}]*min-height:2\.75rem")
+        self.assertRegex(page, r"\.gopts \.seg \.chip,\.gwho \.chip\{[^}]*min-height:2\.75rem")
         self.assertRegex(page, r"\.gopts \.ggo \.go\{[^}]*min-height:3rem")
         self.assertRegex(page, r"\.decide-row \.btn\{[^}]*min-height:3rem")
 

@@ -346,7 +346,7 @@ class Surfaces(ExecBase):
         card = self.card(rid)
         self.assertIn("value=approve>", card)
         self.assertIn("value=deny>", card)
-        self.assertIn("approve_grant_ceiling_5", card)                  # timed, pinned to this host and risk
+        self.assertIn("approve_grant_ceiling_client_5", card)                  # timed, pinned to this host and risk
         self.assertIn("ryan@nas.example.com", card)
         self.assertIn("remote commands with this credential on ", card)    # option 3, pinned to this server
         self.assertIn(" rated low or lower</small>", card)

@@ -534,7 +534,7 @@ def section_html(store, config_entries, csrf, secret):
 # ---------------------------------------------------------------- card
 CSS = """
 .rprop h3{margin:.8rem 0 .3rem;font-size:.95rem}
-.rscope{font:.85rem/1.4 ui-monospace,monospace;overflow-wrap:anywhere;margin:.2rem 0}
+.rpscope{font:.85rem/1.4 ui-monospace,monospace;overflow-wrap:anywhere;margin:.2rem 0}
 .rnotes{margin:.3rem 0 0 1.1rem;padding:0;font-size:.85rem}
 .ragent{margin:.4rem 0 0;padding:.3rem .5rem;border-left:3px solid var(--line);font-size:.85rem;color:var(--muted)}
 .rall{display:flex;align-items:center;gap:.5rem;min-height:2.5rem;margin:.6rem 0;font-weight:600}
@@ -582,9 +582,9 @@ def _rule_html(i, ent):
     raw = json.dumps({"secret": ent["cred"], **ent["raw"]}, sort_keys=True)
     return (f"<details class=gentry><summary><b>{e(ent['cred'])}</b> <span class='pill plain'>{e(ent['mode'])}</span> "
             f"{proposals_mod._esc(ent['name'])}</summary><div class=gbody>"
-            f"<p class=rscope>{proposals_mod._esc(ent['scope'])}</p><ul class=rnotes>{notes}</ul>"
+            f"<p class=rpscope>{proposals_mod._esc(ent['scope'])}</p><ul class=rnotes>{notes}</ul>"
             f"<p><small class=muted>Proposed: {e(exp)}. Stored as:</small></p>"
-            f"<p class=rscope><small>{proposals_mod._esc(raw)}</small></p>"
+            f"<p class=rpscope><small>{proposals_mod._esc(raw)}</small></p>"
             f"{_agent_note(ent['note'])}{_pick(i)}</div></details>")
 
 

@@ -341,11 +341,12 @@ One compact block under the request, replacing today's "Automatically approve...
 **As built (one-level picker).** The first version above put the kinds in a radio list and option 4 behind its own
 disclosure with its own chips; on a narrow screen that was too many branches. The card now has: **Approve once** and
 **Deny** (big, first); a row of scope chips (This request / Up to <rating> / Anything on this credential); a row of
-duration chips; one **Approve ... for N min** button whose second line is the `covers_label` text. Every choice is at
+duration chips; when option 2 is offered, a row saying whom it applies to (This client only / Any client: the
+former Applies to dropdown); one **Approve ... for N min, <who>** button whose second line is the `covers_label` text. Every choice is at
 most two taps (scope or duration, then the button). Option 4 is never preselected, so it is still two deliberate taps,
 and its warning (one short paragraph, naming scripts the broker cannot read where that applies) shows while it is
-picked. The chips are radios the server ignores; each (kind, minutes) pair renders its own button with value
-`approve_grant_<kind>_<minutes>`, and CSS sibling selectors show only the checked pair's button, so the grant made is
+picked. The chips are radios the server ignores for a grant; each (kind, minutes, who) choice renders its own button
+with value `approve_grant_<kind>_<who>_<minutes>`, and CSS sibling selectors show only the checked choice's button, so the grant made is
 exactly the pressed button's label, without script. The old values above stay accepted for cached pages.
 
 ### 6.3 ASB Approver apps
