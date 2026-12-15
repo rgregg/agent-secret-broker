@@ -277,7 +277,10 @@ entry or SSH host rule reads it, and losing the file loses names, never access.
   man-in-the-middle looks like") and the headline says the host key does not match.
   Ticking "This is NAME now (rekeyed)" moves the name to this key and marks the old entry
   `replaced_by`. Leaving it unticked keeps the saved name. Neither changes a pin, rule or
-  allowed server.
+  allowed server. A suggestion that any key's known hosts **pin** to a different host key gets
+  the red banner too, with nothing to tick: a label never contradicts a pin (change the pin on
+  the credential's Policies page if the server was reinstalled), and an edited name pinned
+  elsewhere is refused (`server_name_refused`).
 - **Policies tab, Servers.** Lists every saved name with its host key, addresses and who
   saved it; each name can be removed (`POST /policies/servers/remove`, CSRF and SSO
   checked).
@@ -1397,10 +1400,13 @@ state, so bad-key floods cannot lock out Home Assistant.
 
 Every decision (dashboard `/decide`, approval-link page, `/push/decide`,
 `/v1/hooks/ha/decide`) goes through `Broker.decide_via(channel, rid, decision, actor, *,
-token=None, always=False, nonce=None, peer=None, client_ip=None, grant_minutes=None, ssh_rule=None, **audit_extra)`
--> `(http_status, request)`; `decision` is `approve|deny`. It alone enforces the
+token=None, always=False, nonce=None, peer=None, client_ip=None, grant_minutes=None, grant_kind=None, ssh_rule=None, ...,
+**audit_extra)` -> `(http_status, request)`; `decision` is `approve|deny`. It alone enforces the
 single-decision claim, the constant-time token check (spent on match; any
-decision kills it), whether `always` may create an Always standing approval and `grant_minutes` a timed one (400 for a duration that is not on offer, nothing claimed), and the
+decision kills it), whether `always` may create an Always standing approval and `grant_minutes` (with `grant_kind`
+`exact`, `ceiling` or `any`; `exact` when absent; the approver API maps a level 1-2 `grant:<minutes>` to `ceiling`) a timed one (400 for a duration that is not on offer, nothing
+claimed; a kind the request does not offer approves it once and is audited `grant_refused`, `reason:
+kind_not_offered`, so a card or app a step behind never blocks an approval), and the
 audit fields (`channel`, `approver`, `approver_peer`, `approver_ip`, plus
 `audit_extra`). Status: 200 decided, 403 bad/missing token, 404 unknown, 410
 already decided/expired/token spent. Channels are registered in
@@ -2700,7 +2706,7 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 
 | Option | `kind` | Covers until the deadline | Offered when |
 | --- | --- | --- | --- |
-| 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its session, type and bytes). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
+| 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
 | 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
 | 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (the confirmation says so) | always, behind a second tap whose text names everything it covers |
 
@@ -2708,7 +2714,12 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
   verified **host key fingerprint and login account** (never a host name): another server or account asks again. An
   SSH login whose server was not verified can make only option 4, and it then covers SSH signing for that key only.
 - **Client.** Options 3 and 4 are for the requesting client only. Option 2 follows the card's "Applies to" choice
-  (this client or any client).
+  (this client or any client); the select shows only when option 2, an Always or an SSH rule is on the card.
+- **The legacy shared key** gets no option 2-4 (it cannot be told apart from another machine with the same key: the
+  card says to enroll the machine), and no grant covers it, not even an any-client one.
+- **Revoke all.** The Policies tab has **Revoke all N timed grants**, and a client's rules dialog on the Clients tab
+  **Revoke all N timed approvals for <client>** (`POST /grants/revoke_all`, CSRF and sign-in guarded; audited
+  `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`).
 - **Never covered by any kind:** storing a credential (`store`, `http` with `store_as`), root commands, plans, policy
   and guidance proposals, enrollment.
 - **The operator cap** `timed_grants.max_risk` (default `high` = none) applies to every kind: a request rated above
@@ -2716,7 +2727,8 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 - A choice the card did not offer for this request (for example option 3 on a high request) approves the request once
   and is audited `grant_refused` (`reason: kind_not_offered`).
 - The ASB Approver apps (API levels 1-2) send `grant:<minutes>`, which means option 3, and is offered only where
-  option 3 is.
+  option 3 is. At level 3 a `grant_kind` never stands in for the review: a kind with a review (a held WebSocket
+  message, a script or clipped remote command) needs `reviewed` for any approval, grant or not.
 
 ### What a standing approval covers
 
@@ -3429,10 +3441,9 @@ git over ssh, port or agent forwarding, jump hosts. Output is returned when the 
 **The request exists first; the host key is read in the background.** `POST /v1/requests` creates the request and returns at
 once, the same answer and the same time whatever the host does (no probe runs on the request thread). A background check then
 reads the server's host key (an SSH handshake, no authentication, no command; the OpenSSH `ssh-keyscan` from `exec.ssh_path`)
-and compares it with what the key pins. Until it is done the card says "Checking the host key..." and has a **Deny** button
-and nothing else; a decision to approve (once, remember or replace) is 400 and claims nothing, for a pinned host as well. Both
-are counted against `exec.max_pending_per_client` (the refusal when it is full does not depend on the host). When the check
-finishes there are four states:
+and compares it with what the key pins. Until it is done the request is `checking` for the agent and nobody sees a card or
+gets a notification; a decision sent for it is 400 and claims nothing. It counts against `exec.max_pending_per_client`.
+When the check finishes there are four states (or the server could not be reached: below):
 
 - `pinned`: a line pins this name and port, the key is on it and the name is allowed. An ordinary request (the rest of this
   section: rules, `approval: allow` and the risk rating work as before).
@@ -3448,13 +3459,64 @@ finishes there are four states:
 - `changed`: a line pins this name and port and none of the keys the server presents is on it. This is also what a
   man-in-the-middle looks like; it is what a rekeyed or reinstalled server looks like too.
 
-If the check **fails** (any label: `unreachable`, `not_ssh`, `timeout`, `refused_destination` which also covers
-`exec.probe_allow_cidrs`, `rate_limited`, `ssh_unavailable`), an unpinned host's card says plainly what happened ("Could not
-reach that host.", "That destination is not allowed." ...; fixed sentences, no exception text), offers **Deny** only, and sends no
-notification; the agent still sees a pending request, then a denial or an expiry, exactly as for a host that answered. A pinned
-host whose check fails ends with the label `connect_failed`, as an unreachable pinned host always did. A pinned request is
-rated, rule-approved or sent to the human only after its check shows the pinned key; if the check finds a different key it
-becomes a `changed` card instead.
+#### A server that cannot be reached is answered, never prompted
+
+If the check **fails** (probe label `unreachable`, `not_ssh`, `timeout`, `refused_destination` which also covers
+`exec.probe_allow_cidrs`, `rate_limited`, `ssh_unavailable`), for a pinned host or not, nobody is asked, not even to deny:
+no card, no notification, no denial and no denial cooldown. The agent's next poll gets the answer directly (below). A pinned
+request is rated, rule-approved or sent to the human only after its check shows the pinned key; if the check finds a
+different key it becomes the red `changed` card instead (a changed key is a trust question, never "unreachable").
+
+**Auth pre-check** (pinned hosts, `exec.auth_precheck`, default on). Before the request is rated or shown, the broker asks
+the server whether it accepts this key for this account, without logging in: it runs the same `ssh` (same fixed options,
+the pinned `known_hosts` line, the validated address) through a private agent that lists the key's **public** half and
+refuses every sign request. OpenSSH first offers the key without a signature (RFC 4252, section 7); the server answers
+PK_OK only for an authorized key, and only then does `ssh` ask the agent to sign. A sign request means `accepted` (the
+agent refuses it: it holds no private key, no signature exists, nothing logs in or runs); "Permission denied" with no sign
+request means `rejected`, answered `account_rejected` before anyone is asked; anything else is `unknown` and the human is
+asked as before. The request stays `checking` until this is done (nothing is shown or can be decided before). It runs
+`ssh -N` (never a session or command), its stderr is capped at 16 KiB, and its agent socket is made 0600 inside a fresh
+0700 directory. Each uncached check is one failed publickey attempt in the server's log (it counts toward `MaxAuthTries`
+and fail2ban), so results are cached per host key, port, account and key (accepted 10 minutes, rejected 1 minute), at most
+5 uncached checks run per server per 10 minutes (past that the human is asked as before, so an agent cannot cycle account
+names against a server) and they count against the client's probe budget (checked first, so a client past its own
+limit spends nothing of the server's). A login refused after approval
+(`account_refused`) updates the cache too. OpenSSH 9.8 and later penalize a source address for a few seconds after an
+authentication failure (`PerSourcePenalties`), so for a short time after a `rejected` check that server may refuse the
+broker's next connection: a pre-check then says `unknown` (the human is asked), and a run approved in that window ends
+`unreachable` (`no_answer`, after approval). Add the broker's address to the server's `PerSourcePenaltyExemptList`, or
+set `exec.auth_precheck: false`, if that matters.
+
+**The answer.** The request ends `released`, like any run, with `exit_code: null`, `label: "unreachable"` (so an older
+client prints `exec failed: unreachable` and exits 3) and:
+
+    "unreachable": {"stage": "before_approval", "reason": "no_answer", "host": "nas.lan", "port": 22,
+                    "account": "ryan", "hint": "The broker could not reach this server. If your machine can reach it,
+                    connect from there with: asb ssh-agent -- ssh ryan@nas.lan"}
+
+| `reason` | When |
+|---|---|
+| `no_answer` | DNS failure, connection refused or timed out, the port does not speak SSH, the probe timed out |
+| `not_allowed` | the destination guard or `exec.probe_allow_cidrs` refused the address |
+| `rate_limited` | the probe limits below |
+| `account_rejected` | the auth pre-check: the server does not accept this key for this account |
+| `ssh_unavailable` | the broker cannot run `ssh` / `ssh-keyscan` (misconfigured) |
+| `account_refused` | after approval only: the key was accepted but the login refused (locked or expired account, PAM, `AllowUsers`, `MaxSessions`) |
+| `host_key_changed` | after approval only: the key changed between the card and the connection (fails closed) |
+
+The hint names the command form, never what `ssh_hosts` allows; for a key with `ssh_agent: off` it says the key is
+exec-only instead. A failure that only shows once the approved run connects (the server stopped answering, the login was
+refused, the key changed, no `ssh`) ends the same way with `"stage": "after_approval"`: not a denial, no cooldown, the
+approver is not asked again and gets no second notification; History shows "could not reach the server: REASON" on the
+approved row. Command failures (`timeout`, `output_cap`, `internal`) keep their label as before. `asb exec` prints the
+reason and the hint and exits 10 (`docs/cli.md`).
+
+Audit (all hidden from the agent audit API; the client already has the reason class): `exec_unreachable` (`stage`,
+`reason`, the probe or run label, `auth_precheck`, host, port, account, `latency_ms`), `exec_auth_precheck` (host key,
+account, `accepted|rejected|unknown`, a fixed detail word, cached or not) and `exec_probe_burst` (more than 10 unreachable
+answers in a minute from one client, once per burst; the client's row on the Clients tab says "exec probe burst"
+for a day, until the broker restarts). History leaves requests that never reached the human out of its
+list unless "show requests that never reached you" is ticked (or the `unreachable` outcome is chosen).
 
 The three non-pinned states are **always a human decision**, rated high by code: no auto-approve rule (config or stored),
 `approval: allow`, grant, Always or SSH-rule chip is consulted, a decision carrying one is 400 and claims nothing, there is no
@@ -3479,7 +3541,8 @@ the presented and the pinned fingerprints and the man-in-the-middle caution abov
 The connection that runs the command pins the key on the card: the runner is given one `known_hosts` line for that request
 and nothing from the catalog, connects to an address the destination guard validates **again** at run time
 (`-o HostName=IP` with `HostKeyAlias` spelled `name` or `[name]:port`, since ssh's alias does not add the port), and a server
-whose key changed since the card fails closed with `host_key_mismatch` (`connect_failed` when the guard now refuses the name).
+whose key changed since the card fails closed: the request ends `unreachable` with `stage: after_approval` and reason
+`host_key_changed` (`not_allowed` or `no_answer` when the guard now refuses the name).
 
 **Probe limits.** An enrolled client can make the broker open a connection to a host and port it names, so: only clients in
 `exec.clients`, only for an SSH key it may use; the destination goes through the destination guard first (loopback, link-local,
@@ -3493,18 +3556,18 @@ covers the connection and the banner however slowly a server drips, at most 3 ad
 have at most 4 probes running or waiting, and a caller waiting on another's probe gives up after 25 s (all shown as a
 `rate_limited` card). The banner and everything but the public keys are dropped. **Cost for pinned hosts:** every exec request
 probes (cached 30 s): one banner connection plus `ssh-keyscan` (one connection per key type), so the target sees a few extra
-pre-auth connections; a pinned host that is down, that resolves to a loopback, link-local, own or denied address, or a
-`ssh_path` without `ssh-keyscan` ends with `connect_failed` instead of failing later. The label of a failure is in the hidden
+pre-auth connections, plus the auth pre-check (cached) for a pinned host; a pinned host that is down, that resolves to a
+loopback, link-local, own or denied address, or a `ssh_path` without `ssh-keyscan` is answered `unreachable` before anyone
+is asked. The label of a failure is in the hidden
 `exec_probe` event, and `exec_host_checked` records the outcome (state and fingerprints, or the failure label) once the check is done.
 
-**What the agent can and cannot learn.** For an UNPINNED host nothing in the status, the body or the timing of any call depends
-on whether anything answers: the POST is the same, the request is pending, and the agent then sees a denial or an expiry whichever
-way the check went. It never sees a fingerprint or a probe detail. What remains: (1) the agent can tell a pinned host from an
-unpinned one (a pinned host is auto-approved or asks, and an unreachable pinned host ends with `connect_failed`; this is inherent,
-the key's owner pinned it); (2) a human who denies a failed card quickly but leaves a reachable one waiting shows through the
-timing of the denial, and the broker's per-credential denial cooldown ("denied recently") is visible to the agent; (3) the
-broker's rate and pending limits are shared by hosts that answer and hosts that do not, which is a covert channel of at most a
-few bits per window, not a scan. `ssh_path` must also hold `ssh-keyscan`.
+**What the agent can and cannot learn.** By design (so that an unreachable server never interrupts the human) an exec
+client learns, for any host and port it names, the reason class of a failure: it does not answer, the broker may not connect
+there, or this key is not accepted for that account. That is a rate-limited reachability check from the broker's network, the
+same few classes `asb ssh-agent` would show from the client's own machine. It is bounded by `exec.clients`, the destination
+guard (and `exec.probe_allow_cidrs`: set it to the home networks to keep the check inside them), the probe rate limits, the
+per-server pre-check limit, and the audited `exec_probe_burst`. The agent never sees a fingerprint, a banner, an address or
+any probe or `ssh` text. `ssh_path` must also hold `ssh-keyscan`.
 
 Rules: `host` may be a name or a list of up to 20 names and `port` a number or a list of up to 20 (every combination listed
 matches; one entry behaves exactly as the single value, and is stored as the bare value). The Policies form takes
@@ -3512,7 +3575,7 @@ comma-separated lists. A listed host that the key does not pin still goes to a h
 
 - Off by default. `"exec": {"enabled": true, "clients": ["c-1a2b3c4d"], "max_concurrent": 4, "max_output_bytes": 262144,
   "max_seconds": 600, "max_pending_per_client": 3, "readonly": [...], "ssh_path": null, "probe_per_client": 30,
-  "probe_overall": 120, "probe_allow_cidrs": null}` (validated at startup). Only the
+  "probe_overall": 120, "probe_allow_cidrs": null, "auth_precheck": true}` (validated at startup). Only the
   listed client ids may ask (others, and the legacy shared key, get 403). `GET /v1/status` shows `features.exec`.
   `max_concurrent` bounds how many ssh runs go at once (the rest wait for a slot). `ssh_path` is a directory holding
   `ssh`, `ssh-agent`, `ssh-add` and `ssh-keyscan` (default: the `PATH`; the container image installs `openssh-client`); tests point it at stubs.
@@ -3590,9 +3653,10 @@ At start-up the broker ends any ssh-agent a crashed run left behind and removes 
 
 On its own thread after approval: the agent polls `GET /v1/requests/<id>?wait=S` and sees `{"status": "running"}`, then once
 `{"status": "released", "exit_code": 0, "stdout": "...", "stderr": "...", "truncated": false, "label": null}` (then
-`{"status": "released"}`). On a broker-side failure `exit_code` is `null` and `label` is one of `host_key_mismatch`,
-`host_not_pinned`, `connect_failed`, `auth_failed`, `timeout`, `output_cap`, `ssh_unavailable`, `internal` (a closed set, never
-exception or `ssh` text). Denial and expiry are final as for every mode.
+`{"status": "released"}`). While the host check runs the status is `checking`. On a broker-side failure `exit_code` is `null`
+and `label` is one of `timeout`, `output_cap`, `internal`, or `unreachable` with the `unreachable` object above (`host_not_pinned`
+and the run labels `connect_failed`, `auth_failed`, `host_key_mismatch` and `ssh_unavailable` are what an older broker sent;
+a closed set, never exception or `ssh` text). Denial and expiry are final as for every mode.
 
 Per call the broker makes a private directory (0700, `exec/` beside the audit log), writes a `known_hosts` file generated from
 the key's pinned lines for that host only, starts a private `ssh-agent` serving one socket, loads the key with `ssh-add -` from a

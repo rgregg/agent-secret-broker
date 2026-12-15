@@ -234,8 +234,11 @@ prompts without a wider stored rule.
   `grants`, `client_grants` and `exec_grants` and converts each, never wider than it was:
   - `http` `any`, `env`, `ssh_sign`, legacy (no mode) → kind `any` in its mode (legacy keeps covering `http` and
     `ssh_sign` only, as today).
-  - `http` `read` → kept as a kind-`any` grant with `methods: ["GET", "HEAD", "OPTIONS"]`. This is the only place
-    a method filter survives, and it disappears when those grants expire.
+  - `http` `read`, or a legacy (no mode) `read` → kept as a web-calls-only kind-`any` grant with
+    `methods: ["GET", "HEAD", "OPTIONS"]` (a `read` grant for any other mode covered nothing and is dropped). This
+    is the only place a method filter survives, and it disappears when those grants expire.
+  - A grant whose `created_at` is in the future, or whose deadline is past the cap from now, is dropped
+    (`grant_dropped`).
   - `exec` → kind `ceiling` with its `max_risk`; its (host, port, account) target becomes (pinned host key, account)
     by looking up the key's pinned line for that host and port. A grant whose host is no longer pinned is dropped
     (`grant_dropped`), never widened.
@@ -368,9 +371,11 @@ History wording: "standing approval (30 min, this exact request)", "(30 min, up 
 
 - A credential's **Policies** page lists its grants (kind, covers line, client, time left, Revoke), as today.
 - The **Policies** tab lists grants for credential sets and missing credentials, as today.
-- The **Clients** tab gains a "Grants" column per client with **Revoke all grants** for that client
-  (`GrantStore.revoke_client` already exists). Revoking a client revokes its grants (unchanged).
-- New: **Revoke all grants** on the Policies tab, one button, for "something looks wrong".
+- The **Clients** tab: a client's rules dialog has **Revoke all N timed approvals for <client>** when it has any.
+  Revoking a client revokes its grants (unchanged).
+- New: **Revoke all N timed grants** on the Policies tab, one button, for "something looks wrong".
+- Both post to `POST /grants/revoke_all` (CSRF and sign-in guarded, optional `client`); each grant is audited
+  `grant_revoked` with `revoke_all: true`, then one `grants_revoked_all` (`count`, `rule_client`).
 - The app gets no revoke UI in this change (Q7).
 
 ### 7.3 Caps
@@ -381,11 +386,9 @@ History wording: "standing approval (30 min, this exact request)", "(30 min, up 
   remove a narrower one; lookup tries narrowest first.
 - At most 20 active grants per credential set and 50 per client; over the cap the request is still approved and
   `grant_refused` (`reason: cap`) is audited.
-- The legacy shared key: the goal is that options 2-4 are not offered to it (it cannot be told apart from another
-  machine holding the same key) and an any-client grant never matches it. **Not in the first release:** the broker
-  core keeps today's behaviour (a grant made on a legacy-key card is for the legacy client, and any-client grants
-  apply to it, as Always does), because every grant test drives the legacy key. Follow-up: bead
-  `agent-secret-broker-k3k`.
+- The legacy shared key: options 2-4 are not offered to it (it cannot be told apart from another machine holding
+  the same key: the card says "enroll this machine to keep approving") and no grant matches it, not even an
+  any-client one. Its requests are approved once, or by Always and rules, as before.
 
 ### 7.4 Threat model: what a compromised agent on that client can do inside a grant
 
@@ -625,7 +628,11 @@ Costs and limits:
 
 - The server logs one failed publickey attempt per pre-check, which counts toward `MaxAuthTries` and tools such as
   fail2ban. The result is cached per (host key, port, account, login key): `accepted` for 10 minutes, `rejected` for
-  1 minute.
+  1 minute. At most 5 uncached pre-checks run per server (host key) per 10 minutes, whatever the account, and each
+  counts against the client's probe budget; past either, the pre-check is `unknown` and the human is asked. So an
+  agent cannot cycle account names to map which accounts the key opens, or get the broker banned (added after the
+  security review of step 12). OpenSSH 9.8+ also penalizes the broker's address for a few seconds after a
+  rejected check (`PerSourcePenalties`); in that window a pre-check is `unknown` and a run may end `unreachable`.
 - It does not catch failures after key acceptance: an expired or locked account, PAM refusing the session,
   `AllowUsers` evaluated late, `ForceCommand`, a full `MaxSessions`. Those surface at run time (9.5).
 - It is on by default, with `exec.auth_precheck: false` to turn it off for servers where failed attempts matter
@@ -633,14 +640,19 @@ Costs and limits:
 
 ### 9.4 The result the client gets
 
-A new terminal status, never `denied`:
+Never `denied`. As built (step 12), it is not a new status word but the ordinary end of a run, so that a client that
+does not know it still stops polling. The request is `released` with `label: "unreachable"`, and the reason sits in
+an `unreachable` object. While the host check runs, the status is `checking`.
 
 ```json
-{"status": "unreachable", "stage": "before_approval",
- "reason": "no_answer" | "not_allowed" | "host_key_changed" | "account_rejected" | "ssh_unavailable",
- "host": "nas.lan", "port": 22, "account": "ryan",
- "hint": "The broker could not reach this server. If your machine can, connect from it with: asb ssh-agent -- ssh ryan@nas.lan"}
+{"status": "released", "exit_code": null, "stdout": "", "stderr": "", "truncated": false, "label": "unreachable",
+ "unreachable": {"stage": "before_approval",
+                 "reason": "no_answer" | "not_allowed" | "rate_limited" | "account_rejected" | "ssh_unavailable",
+                 "host": "nas.lan", "port": 22, "account": "ryan",
+                 "hint": "The broker could not reach this server. If your machine can reach it, connect from there with: asb ssh-agent -- ssh ryan@nas.lan"}}
 ```
+
+`rate_limited` (the probe limits of 9.2) was added to the reason list while building it.
 
 | `reason` | When | Hint |
 |---|---|---|
@@ -690,7 +702,7 @@ stay `released` with a `label`, exit 3, as today.
 Exit 10 is new and documented in `cli.md` as "Could not reach the server (exec): nothing ran; try `asb ssh-agent`
 if your machine can reach it". `asb guide` and the CLAUDE.md snippet get one line. Older clients that do not know
 the `unreachable` status print `asb: exec failed: unreachable` and exit 3, because the result also carries
-`label: "unreachable"`.
+`label: "unreachable"` (built as described: step 13).
 
 ### 9.7 Audit
 
@@ -724,6 +736,10 @@ not counted as pending for the human, and sends no notification.
 ## 10. Implementation plan
 
 Each step is a separate PR with its tests; the broker keeps working between them.
+
+Status (2026-12-14): built as stacked draft PRs, each on the one before: step 0 in #110 (with this design); steps
+1-6 (broker core, dashboard and link page) in #111; steps 7-8 (approver API level 3, Linux and macOS apps) in #112;
+step 9 in #113; step 10 in #114; step 11 in #115; step 12 in #116; step 13 in #117; step 14 (these docs) in #118.
 
 0. **Measure first.** A script in `tools/` that replays an audit log through the new matcher and reports, for the
    557 prompts of Dec 1-14, how many each option would have covered had Ryan chosen it on the first request of a
