@@ -102,7 +102,7 @@ class ByStanding(SlowRelease):
         self.assertEqual(self.events("approved")[-1]["via"], "policy")
 
     def test_a_timed_grant_returns_at_once(self):
-        self.broker.grants.add(["svc"], 5, "any", "alice", "dashboard", "r", mode="http")
+        self.broker.grants.add(["svc"], 5, "any", "http", "alice", "dashboard", "r")
         self.check_returns_at_once_and_delivers_later()
         self.assertEqual(self.events("grant_used")[-1]["kind"], "timed")
 

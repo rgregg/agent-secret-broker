@@ -16,7 +16,7 @@ BOX = "c-0a0b0c0d"
 
 class Placement(tg.Base):
     def grant(self, names, client="*"):
-        return self.broker.grants.add(names, 5, "any", "alice", "dashboard", "r", client=client)["id"]
+        return self.broker.grants.add(names, 5, "any", "legacy", "alice", "dashboard", "r", client=client)["id"]
 
     def ids(self, rows):
         return sorted(r["id"] for r in rows)

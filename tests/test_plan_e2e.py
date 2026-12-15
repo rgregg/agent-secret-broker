@@ -189,7 +189,7 @@ class Lifecycle(PBase):
     def test_an_off_manifest_call_never_falls_through_to_standing_approvals_or_policy(self):
         # approval: allow on the credential, and a timed grant for it: a plan call that misses is still refused
         self.broker.cfg["secrets"]["ledger"]["approval"] = "allow"
-        self.broker.grants.add(["ledger"], 30, "any", "alice", "dashboard", "r1", mode="http", client="*")
+        self.broker.grants.add(["ledger"], 30, "any", "http", "alice", "dashboard", "r1", client="*")
         pid = self.approve()
         code, r = self.call(pid, path="/v1/other", body=self.ok_note())
         self.assertEqual((code, r["reason"]), (403, "no_rule"))

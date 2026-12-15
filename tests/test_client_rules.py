@@ -38,6 +38,7 @@ ANY = clients_mod.ANY
 
 class ClientMixin:
     """Enroll clients directly through the broker API (the HTTP path is covered in test_clients)."""
+    enrolled_agent = False      # these tests make and count their own clients
 
     def mk(self, name):
         secret = "asbc1_" + pysecrets.token_urlsafe(32)
@@ -161,7 +162,7 @@ class StandingScope(ClientMixin, tg.Base):
     def test_timed_grants_are_scoped_the_same_way(self):
         a, b = self.mk("alpha"), self.mk("bravo")
         rid = self.http_as(a)
-        self.assertEqual(self.card(rid, "approve_grant_15"), 303)
+        self.assertEqual(self.card(rid, "approve_grant_any_15"), 303)      # option 4: always this client only
         self.settle(rid)
         (g,) = self.broker.active_grants()
         self.assertEqual(g["client"], a.id)
@@ -169,30 +170,35 @@ class StandingScope(ClientMixin, tg.Base):
         self.assert_asked(b)
         self.assert_asked(Legacy)
         rid = self.http_as(b, path="/z")
-        self.assertEqual(self.card(rid, "approve_grant_15", scope="any"), 303)
+        self.assertEqual(self.card(rid, "approve_grant_15", scope="any"), 303)   # option 2 may be for any client
         self.settle(rid)
         self.assertEqual(sorted(g["client"] for g in self.broker.active_grants()), [ANY, a.id])
-        self.assert_auto(Legacy)
-        self.assert_auto(b)
+        self.assert_asked(Legacy, path="/z")                             # never the shared key (design 7.3)
+        self.assert_auto(b, path="/z")
+        rid = self.http_as(b, path="/w")
+        self.assertEqual(self.card(rid, "approve_grant_any_15", scope="any"), 303)   # option 4 ignores the scope
+        self.settle(rid)
+        self.assertEqual(next(g for g in self.broker.active_grants() if g["kind"] == "any" and g["client"] != a.id)
+                         ["client"], b.id)
 
     def test_scoped_and_global_grants_for_one_set_coexist(self):
         a = self.mk("alpha")
-        self.broker.grants.add(["svc"], 15, "read", "alice", "dashboard", "r", mode="http", client=a.id)
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http")
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r")
         self.assertEqual(len(self.broker.active_grants()), 2)
-        self.assertEqual(self.broker.grants.find(["svc"], "http", a.id)["client"], a.id)    # its own wins
-        self.assertEqual(self.broker.grants.find(["svc"], "http", "c-ffffffff")["client"], ANY)
-        self.assertEqual(self.broker.grants.find(["svc"], "http")["client"], ANY)
+        self.assertEqual(self.broker.grants.candidates(["svc"], a.id)[0]["client"], a.id)    # its own wins
+        self.assertEqual(self.broker.grants.candidates(["svc"], "c-ffffffff")[0]["client"], ANY)
+        self.assertEqual(self.broker.grants.candidates(["svc"], None)[0]["client"], ANY)
         # a read-only client grant plus a global any-method grant: a POST from A is covered by the global one
         self.assert_auto(a, method="POST", path="/p")
 
     def test_a_grant_for_one_client_does_not_cover_another_even_for_the_same_set(self):
         a, b = self.mk("alpha"), self.mk("bravo")
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http", client=a.id)
-        self.assertIsNone(self.broker.grants.find(["svc"], "http", b.id))
-        self.assertIsNone(self.broker.grants.find(["svc"], "http", "legacy"))
-        self.assertIsNone(self.broker.grants.find(["svc"], "http"))
-        self.assertIsNotNone(self.broker.grants.find(["svc"], "http", a.id))
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
+        self.assertEqual(self.broker.grants.candidates(["svc"], b.id), [])
+        self.assertEqual(self.broker.grants.candidates(["svc"], "legacy"), [])
+        self.assertEqual(self.broker.grants.candidates(["svc"], None), [])
+        self.assertTrue(self.broker.grants.candidates(["svc"], a.id))
 
     def test_resolution_order_for_always(self):
         a, b = self.mk("alpha"), self.mk("bravo")
@@ -237,9 +243,9 @@ class StandingScope(ClientMixin, tg.Base):
         self.broker._add_always("svc", "http", "any", "alice", a.id)
         self.broker._add_always("svc", "env", "any", "alice", b.id)
         self.broker._add_always("other", "http", "any", "alice", ANY)
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http", client=a.id)
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="env", client=b.id)
-        self.broker.grants.add(["other"], 15, "any", "alice", "dashboard", "r", mode="http")
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
+        self.broker.grants.add(["svc"], 15, "any", "env", "alice", "dashboard", "r", client=b.id)
+        self.broker.grants.add(["other"], 15, "any", "http", "alice", "dashboard", "r")
         self.assertEqual(self.broker.revoke_client(a.id, "alice"), "revoked")
         self.assertEqual([e.get("client") for e in self.live_standing()], [b.id])
         self.assertEqual([e.get("client") for e in self.stored_standing()], [b.id])         # in the vault too
@@ -283,7 +289,7 @@ class StandingScope(ClientMixin, tg.Base):
         a = self.mk("alpha")
         self.broker._add_always("svc", "http", "any", "alice", a.id)
         self.broker._add_always("svc", "env", "any", "alice", ANY)
-        self.broker.grants.add(["other"], 15, "any", "alice", "dashboard", "r", mode="http", client="legacy")
+        self.broker.grants.add(["other"], 15, "any", "http", "alice", "dashboard", "r", client="legacy")
         pol = self.get("/credentials/svc?tab=policies")[1]                      # svc's two Always entries
         self.assertIn("<th>Applies to</th>", pol)
         self.assertIn("<td data-label='Applies to'>alpha</td>", pol)
@@ -308,7 +314,7 @@ class StandingScope(ClientMixin, tg.Base):
     def test_clients_page_lists_each_clients_own_rules(self):
         a = self.mk("alpha")
         self.broker._add_always("svc", "http", "any", "alice", a.id)
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http", client=a.id)
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
         page = self.get("/clients")[1]
         self.assertIn("aria-label='2 rules for alpha: view'", page)
         dlg = re.search(r"<dialog id='cr-%s'.*?</dialog>" % a.id, page, re.S).group(0)
@@ -369,17 +375,16 @@ class Migration(ClientMixin, tg.Base):
         (g,) = b.active_grants()
         self.assertEqual(g["client"], ANY)
         a = self.mk("alpha")
-        self.assertEqual(b.grants.find(["svc"], "http", a.id)["id"], "g1")
-        self.assertEqual(b.grants.find(["svc"], "http", "legacy")["id"], "g1")
+        self.assertEqual(b.grants.candidates(["svc"], a.id)[0]["id"], "g1")
+        self.assertEqual(b.grants.candidates(["svc"], "legacy"), [])    # never the shared key (design 7.3)
 
     def test_client_grants_are_stored_where_an_older_broker_will_not_read_them(self):
         a = self.mk("alpha")
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http", client=a.id)
-        self.broker.grants.add(["other"], 15, "any", "alice", "dashboard", "r", mode="http")
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
+        self.broker.grants.add(["other"], 15, "any", "http", "alice", "dashboard", "r")
         data = json.load(open(os.path.join(os.path.dirname(self.audit), "grants.json")))
-        self.assertEqual([g["secrets"] for g in data["grants"]], [["other"]])
-        self.assertEqual([g["client"] for g in data["client_grants"]], [a.id])
-        self.assertNotIn("client", data["grants"][0])
+        self.assertEqual(sorted(data), ["approval_grants", "version"])          # a key no older broker reads
+        self.assertEqual(sorted(g["client"] for g in data["approval_grants"]), sorted([ANY, a.id]))
         b = Broker(dict(self.broker.cfg), self.broker.backend, FakeNotifier(), self.audit)
         self.assertEqual(sorted(g["client"] for g in b.active_grants()), [ANY, a.id])
 
@@ -430,7 +435,7 @@ class Ceilings(ClientMixin, tg.Base):
         self.override(a, auto_approve_max="none")
         self.assert_asked(a)                                   # the global Always no longer applies to A
         self.assert_auto(b)
-        self.broker.grants.add(["svc"], 15, "any", "alice", "dashboard", "r", mode="http", client=a.id)
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
         self.broker.revoke_grant(next(e["id"] for e in self.live_standing()), "alice")
         self.assert_asked(a)
         self.assertEqual(self.broker.auto_max_for(a.id), "none")

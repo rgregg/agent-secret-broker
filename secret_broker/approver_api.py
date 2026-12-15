@@ -274,7 +274,7 @@ def offered_actions(broker, req, api=1, rv=None):
         if rv is None or rv.text is None:
             return ["deny"]
         out = ["deny", "approve"]
-        if req.mode == "exec" and not req.spec.get("host_state") and broker.grant_eligibility(req)[0]:
+        if req.mode == "exec" and not req.spec.get("host_state") and _old_grant_ok(broker, req):
             out += [f"grant:{m}" for m in broker.grant_durations()]
         return out
     if browser_only(req):
@@ -285,13 +285,19 @@ def offered_actions(broker, req, api=1, rv=None):
     out.append("approve")
     if req.mode == "session":       # never a grant; Always stores a session rule bounded by this request
         return out + (["always"] if broker.session_always_eligibility(req)[0] else [])
-    if broker.grant_eligibility(req)[0]:
+    if _old_grant_ok(broker, req):
         out += [f"grant:{m}" for m in broker.grant_durations()]
     if broker.always_allow_eligibility(req)[0]:
         out.append("always")
         if req.mode == "env" and _script_binding(req):
             out.append("always_script")
     return out
+
+
+def _old_grant_ok(broker, req):
+    """Whether `grant:<minutes>` (API levels 1-2) is offered: it means approval option 3 (up to this request's
+    rating, this kind of use only; docs/proposals/approval-options.md 6.3), so only where option 3 is offered."""
+    return "ceiling" in broker.grant_kinds(req)[0]
 
 
 def _script_binding(req):
@@ -430,7 +436,7 @@ def decide(broker, rid, body, user, peer, token_id):
     elif confirmed or action not in offered_actions(broker, req):
         return 400, {"ok": False}
     code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=always, grant_minutes=gm,
-                                rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
+                                grant_kind="ceiling" if gm is not None else None, rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
     if code == 200:
         return 200, {"ok": True}
     return (code if code in (404, 409, 410) else 400), {"ok": False}

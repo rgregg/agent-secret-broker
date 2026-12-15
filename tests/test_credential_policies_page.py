@@ -37,7 +37,7 @@ class PostBase(ManageBase):
             return e.code, e.read().decode()
 
     def grant(self, names=("svc",), client="*"):
-        return self.broker.grants.add(list(names), 5, "any", "alice", "dashboard", "r", client=client)["id"]
+        return self.broker.grants.add(list(names), 5, "any", "legacy", "alice", "dashboard", "r", client=client)["id"]
 
     def assert_credential_policies_page(self, body, name):
         self.assertIn(f"<h1>Edit {name}</h1>", body)

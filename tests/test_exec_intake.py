@@ -345,7 +345,8 @@ class Surfaces(ExecBase):
         self.assertIn("value=deny>", card)
         self.assertIn("approve_grant_5", card)                          # timed, pinned to this host and risk
         self.assertIn("ryan@nas.example.com", card)
-        self.assertIn("rated <b>LOW</b> or lower", card)
+        self.assertIn("remote commands with this credential on ", card)    # option 3, pinned to this server
+        self.assertIn(" rated low or lower</label>", card)
         for chip in ("approve_always", "ssh_rule", "chip always"):
             self.assertNotIn(chip, card, chip)
         self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}

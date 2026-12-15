@@ -102,7 +102,7 @@ class Combined(Base):
         self.assertEqual(self.approve(rid, "approve_grant_15"), 303)
         self.broker._by_id[rid].done.wait(10)
         g = self.broker.active_grants()
-        self.assertEqual(g[0]["scope"], "any")
+        self.assertEqual((g[0]["kind"], g[0]["mode"]), ("exact", "ssh_sign"))   # option 2: this server and account
         rid2 = json.loads(self.sign_to(HOST))["id"]
         self.assertEqual(self.broker._by_id[rid2].status, "approved")
         self.assertEqual(len(self.events("grant_used")), 1)

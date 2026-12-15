@@ -419,10 +419,10 @@ class ForcedReview(Base):
         sc = b.cfg["secrets"]["svc"]
         self.assertEqual(sc["approval"], "allow")                       # legacy allow
         self.assertEqual(b.auto_approve_max(), "high")                  # most permissive ceiling
-        b.grants.add(["svc"], 60, "any", "alice", "dashboard", "r", mode="guidance")
-        b.grants.add(["svc"], 60, "any", "alice", "dashboard", "r", mode="env")
-        b.grants.add(["svc"], 60, "any", "alice", "dashboard", "r", mode="http")
-        b.grants.add(["svc"], 60, "any", "alice", "dashboard", "r")     # legacy, no mode
+        b.grants.add(["svc"], 60, "any", "*", "alice", "dashboard", "r", origin="http")
+        b.grants.add(["svc"], 60, "any", "env", "alice", "dashboard", "r")
+        b.grants.add(["svc"], 60, "any", "http", "alice", "dashboard", "r")
+        b.grants.add(["svc"], 60, "any", "legacy", "alice", "dashboard", "r")     # legacy, no mode
         sc["standing"] = [{"id": f"s{m}", "mode": m, "scope": "any", "created_by": "alice",
                            "created_at": "2026-01-01T00:00:00Z"} for m in ("guidance", "env", "http")]
         sc["auto_modes"] = ["http", "env", "guidance", "ssh_sign"]       # even a hostile per-secret list

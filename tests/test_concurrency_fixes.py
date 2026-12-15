@@ -792,6 +792,7 @@ class F5SessionOpenDisableRaceTests(t.Harness):
 
 
 class F6F7CatalogGenAndBindingsTests(t.Harness):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     """F6 & F7: _cfg_gen bumps on credential CRUD and credential_bindings TOCTOU closure."""
 
     decision = None
@@ -1045,9 +1046,10 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
 
         # Build valid requests before marking credentials busy so we test each guarded entry point.
         who = {"via": "user", "approver": "alice", "channel": "dashboard"}
+        agent, _ = b.clients.authenticate(self.agent_key, None)   # enrolled: the shared key gets no grant
         req_http = b.create("http", ["svc"], {
             "method": "GET", "url": "https://127.0.0.1/ok", "headers": {},
-        }, "agent@host")
+        }, "agent@host", client=agent)
         req_http.risk = {"level": "low", "model": "stub", "reasons": []}
         req_sess = b.create("session", ["svc"], {
             "hosts": ["127.0.0.1"], "methods": ["GET"], "ttl_s": 120, "max_calls": 5, "purpose": "t",

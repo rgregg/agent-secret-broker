@@ -1,22 +1,23 @@
-"""Time-boxed grants: "approve for the next N minutes".
+"""Time-boxed grants: approval options 2-4, "keep approving for the next N minutes".
 
-When the human approves a request they may choose "Approve for N minutes".
-For that window, further requests for exactly the same SET of secret names in
-the same mode (`http`, `ssh_sign` or `env`) are approved without a tap. An env
-grant releases the value to the requesting machine; it never covers a request
-whose script text is not visible, and a grant made in one mode never covers
-another. A grant made from a read-only http request (GET/HEAD/OPTIONS)
-covers only such methods; one made from any other method covers all.
-The grant expires at an absolute deadline (no sliding extension) and can be
-revoked early. Grants are persisted (names, times and creator only; no values,
-no tokens) so a broker restart does not drop them.
+When the human approves a request on the dashboard or the approval link page they may also keep approving, for
+N minutes (at most 60), one of (docs/proposals/approval-options.md):
 
-A remote-command (`exec`) grant is narrower: it is pinned to the key, the host, the port and the
-login account of the approved command, and it records the risk level that command was rated. A later
-command is covered only on that same pinned host, port and account, and only while it is rated at or
-below that level (a command rated higher asks again); a host the key does not pin never reaches it.
-Exec grants are saved under their own key (`exec_grants`) so a broker from before them drops them
-instead of reading them as a grant on the whole key.
+- `exact`: this exact request again (a fingerprint of what the card showed; a session: within its bounds);
+- `ceiling`: any request of this kind of use (mode family) rated at or below this request's rating;
+- `any`: anything with this credential set, every kind of use (a separate, confirmed choice on the card).
+
+Every kind is for exactly the same SET of secret names. Options 3 and 4 are for the requesting client only;
+option 2 may be for any client when the approver chooses that. A remote command (`exec`) or an SSH signature
+(`ssh_sign`) grant is pinned to the server's verified host key and the login account, never a host name. A grant
+never covers storing a credential, and options 2-3 never cover a script the broker cannot read (option 4 does,
+and its confirmation says so). Matching is approvalopts.covers.
+
+A grant expires at an absolute deadline (no sliding extension) and can be revoked early. Grants are persisted
+(names, times, the creator and a request fingerprint; no values, no tokens) under `approval_grants`, so a broker
+restart does not drop them and a broker from before this format ignores them. Grants saved in the older keys
+(`grants`, `client_grants`, `exec_grants`) are converted once on load, never wider: an old exec grant is pinned to
+the host key its host is pinned to now, or dropped.
 
 A timed grant has no risk ceiling by default (the human chose it explicitly for
 a short time; `timed_grants.max_risk` defaults to `high`, and an operator may set
@@ -24,13 +25,14 @@ it lower to cap them); the no-expiry kind, "Always", lives in the credential's v
 and is checked against risk.auto_approve_max, or the higher level it was chosen at (see standing.py).
 
 This module holds the store, config validation and persistence. The decision
-hooks live in broker.py (`Broker.create`, `Broker.decide_via`).
+hooks live in broker.py (`Broker._grant_create`, `Broker._grant_claim`, `Broker.decide_via`).
 
 Audit note for anything that exposes audit events to the agent side: the
 `grant_*` events and the `grant_id` / `grant_left_s` fields describe approval
 context. Treat them like policy events and show a grant-approved request as a
 plain "approved"; never reveal which secrets currently have a grant.
 """
+import hashlib
 import json
 import os
 import secrets
@@ -90,10 +92,15 @@ def covers(grant, mode, spec):
     if grant["scope"] == "any":
         return True
     return mode == "http" and str((spec or {}).get("method", "")).upper() in READ_METHODS
-DEFAULTS = {"enabled": True, "durations": [5, 15, 30], "max_minutes": 60, "max_risk": "high"}
+DEFAULTS = {"enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
+            "kinds": ["exact", "ceiling", "any"]}
 MAX_DURATIONS = 6
-HARD_MAX_MINUTES = 24 * 60
+HARD_MAX_MINUTES = 60                       # the approval options' hard cap (decided: Q5)
+LEGACY_MAX_MINUTES = 24 * 60                # still accepted in the config, clipped to HARD_MAX_MINUTES
 RISK_CEILINGS = risk_mod.AUTO_MAX          # none|low|medium|high
+GRANT_KINDS = ("exact", "ceiling", "any")
+MAX_PER_SET = 20                            # active grants per credential set
+MAX_PER_CLIENT = 50                         # active grants per client
 
 
 def parse_config(raw, field="timed_grants"):
@@ -114,8 +121,8 @@ def parse_config(raw, field="timed_grants"):
     def whole(v):
         return isinstance(v, int) and not isinstance(v, bool)
     mm = out["max_minutes"]
-    if not whole(mm) or not 1 <= mm <= HARD_MAX_MINUTES:
-        raise ValueError(f"{field}.max_minutes must be a whole number of minutes, 1-{HARD_MAX_MINUTES}")
+    if not whole(mm) or not 1 <= mm <= LEGACY_MAX_MINUTES:
+        raise ValueError(f"{field}.max_minutes must be a whole number of minutes, 1-{LEGACY_MAX_MINUTES}")
     d = out["durations"]
     if not isinstance(d, list) or not 1 <= len(d) <= MAX_DURATIONS:
         raise ValueError(f"{field}.durations must be a list of 1-{MAX_DURATIONS} minute values")
@@ -125,9 +132,15 @@ def parse_config(raw, field="timed_grants"):
         raise ValueError(f"{field}.durations must not exceed {field}.max_minutes ({mm})")
     if len(set(d)) != len(d):
         raise ValueError(f"{field}.durations must not repeat a value")
-    out["durations"] = sorted(d)
+    # a grant never lasts longer than HARD_MAX_MINUTES: a config written for the old 24 h limit still loads, clipped
+    out["max_minutes"] = min(mm, HARD_MAX_MINUTES)
+    out["durations"] = sorted(x for x in d if x <= out["max_minutes"]) or [out["max_minutes"]]
     if out["max_risk"] not in RISK_CEILINGS:
         raise ValueError(f"{field}.max_risk must be one of {', '.join(RISK_CEILINGS)}")
+    k = out["kinds"]
+    if (not isinstance(k, list) or not k or any(x not in GRANT_KINDS for x in k) or len(set(k)) != len(k)):
+        raise ValueError(f"{field}.kinds must be a non-empty list of {', '.join(GRANT_KINDS)}")
+    out["kinds"] = [x for x in GRANT_KINDS if x in k]
     return out
 
 
@@ -139,101 +152,185 @@ def describe(cfg, auto_max="low"):
     else:
         lim = ("(no ceiling)" if ceil == "high" else "(never used)" if ceil == "none"
                else f"(up to {ceil} risk)")
-        timed = f"timed grants {lim} " + "/".join(str(m) for m in cfg["durations"]) + " min"
+        timed = (f"timed grants {lim} " + "/".join(str(m) for m in cfg["durations"]) + " min ("
+                 + ", ".join(cfg.get("kinds", GRANT_KINDS)) + ")")
     always = ("Always off (risk.auto_approve_max none)" if auto_max == "none"
               else f"Always up to {auto_max} risk, or the level of the request it was chosen on")
     return f"Standing approvals: {timed}; {always}"
 
 
+def store_key(g):
+    """The store key of a grant: a grant made again with the same key replaces (and restarts) the old one."""
+    t = tuple(g["target"]) if g.get("target") else None
+    m = g.get("match")
+    if m is None and g.get("bounds") is not None:     # exact session grants differ by their bounds
+        m = "bounds:" + hashlib.sha256(json.dumps(g["bounds"], sort_keys=True).encode()).hexdigest()
+    return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, m)
+
+
+FAMILIES = ("http", "env", "exec", "ssh_sign", "http_session", "ws_session", "ws_message", "*", LEGACY)
+
+
 class GrantStore:
-    """In-memory grants keyed by the exact SET of secret names, the mode and the CLIENT
-    scope (`*` = any client, else one client id), mirrored to a small JSON file. A request
-    is covered only by a grant whose set equals its own (a subset or superset does not
-    match) and whose client scope is the requesting client or `*`. Granting again for the
-    same set, mode and client replaces (and so restarts) the grant, whatever its scope was.
+    """Time-boxed grants (approval options 2-4: kinds exact, ceiling and any), mirrored to a small JSON file.
+
+    A grant: {id, kind, secrets (exact set), mode (a family, `*` for kind any, `legacy`), client (an id or `*`),
+    target ([host key fp, account] for exec / ssh, else absent), match (exact: the request fingerprint), bounds
+    (exact sessions: a parsed session rule), max_risk (ceiling), methods (migrated reads-only grants), origin (the
+    family it was made on), minutes, created_at, expires_at, created_by, channel, request_id}. Matching is
+    approvalopts.covers; this class only keeps, expires, persists and lists them. Saved under `approval_grants`
+    (format 6), which a broker from before this ignores, so a downgrade drops them instead of widening them; the
+    older keys are read once and converted (never wider, see _migrate).
     `on_event(name, **fields)` receives audit records; it must not call back in.
     """
 
-    def __init__(self, path, on_event, clock=time.time, max_minutes=60):
+    def __init__(self, path, on_event, clock=time.time, max_minutes=60, resolve_exec=None):
         self._path = path
         self._log = on_event
         self._clock = clock
-        self._max_s = max_minutes * 60
+        self._max_s = min(max_minutes, HARD_MAX_MINUTES) * 60
         self._lock = threading.Lock()
-        self._by_set = {}       # (frozenset(names), mode, client) -> grant
+        self._by_key = {}
+        # (secret names, host, port, account) -> pinned host key fingerprint or None: converts a saved exec grant
+        self._resolve_exec = resolve_exec
 
     # -- persistence -------------------------------------------------------
+    def _migrate(self, raw_g, source):
+        """An entry from the pre-format-6 keys -> the new shape, never wider than it was; raises ValueError."""
+        names = sorted({str(n)[:80] for n in raw_g["secrets"]})
+        if not names or raw_g["scope"] not in ("read", "any"):
+            raise ValueError("bad entry")
+        mode = raw_g.get("mode") if raw_g.get("mode") in ELIGIBLE_MODES else LEGACY
+        g = {"id": str(raw_g["id"])[:16], "secrets": names, "minutes": int(raw_g["minutes"]),
+             "created_at": float(raw_g["created_at"]), "expires_at": float(raw_g["expires_at"]),
+             "created_by": str(raw_g["created_by"])[:120], "channel": str(raw_g.get("channel") or "")[:20],
+             "request_id": str(raw_g.get("request_id") or "")[:64],
+             "client": clients_mod.parse_scope(raw_g.get("client")) if source != "grants" else clients_mod.ANY,
+             "origin": mode if mode != LEGACY else "http"}
+        if mode == "exec":
+            t = raw_g["target"]
+            if (not isinstance(t, list) or len(t) != 3 or not isinstance(t[0], str) or not t[0]
+                    or not isinstance(t[2], str) or not t[2] or isinstance(t[1], bool)
+                    or not isinstance(t[1], int) or not 0 < t[1] < 65536 or raw_g["max_risk"] not in RISK_LEVELS):
+                raise ValueError("bad exec grant")
+            fp = self._resolve_exec(names, t[0].lower(), t[1], t[2]) if self._resolve_exec else None
+            if not fp:
+                return None             # its host is no longer pinned: dropped, never widened to a name
+            g.update(kind="ceiling", mode="exec", target=[fp, t[2][:64]], max_risk=raw_g["max_risk"])
+        elif raw_g["scope"] == "read":
+            # a reads-only grant only ever covered web GET/HEAD/OPTIONS, whatever mode it recorded (a mode-less one
+            # included): it stays exactly that. One recorded for another mode covered nothing, so it is dropped.
+            if mode not in ("http", LEGACY):
+                return "a reads-only grant for this mode covered nothing"
+            g.update(kind="any", mode="http", origin="http", methods=list(READ_METHODS))
+        else:
+            g.update(kind="any", mode=mode)
+        return g
+
+    @staticmethod
+    def _parse_new(raw_g):
+        names = sorted({str(n)[:80] for n in raw_g["secrets"]})
+        kind, mode = raw_g["kind"], raw_g["mode"]
+        if not names or kind not in GRANT_KINDS or mode not in FAMILIES:
+            raise ValueError("bad entry")
+        g = {"id": str(raw_g["id"])[:16], "secrets": names, "kind": kind, "mode": mode,
+             "client": clients_mod.parse_scope(raw_g.get("client")), "minutes": int(raw_g["minutes"]),
+             "created_at": float(raw_g["created_at"]), "expires_at": float(raw_g["expires_at"]),
+             "created_by": str(raw_g["created_by"])[:120], "channel": str(raw_g.get("channel") or "")[:20],
+             "request_id": str(raw_g.get("request_id") or "")[:64],
+             "origin": str(raw_g.get("origin") or mode)[:20]}
+        t = raw_g.get("target")
+        if t is not None:
+            if (not isinstance(t, list) or len(t) != 2 or not all(isinstance(x, str) and x for x in t)):
+                raise ValueError("bad target")
+            g["target"] = [t[0][:100], t[1][:64]]
+        if kind == "exact":
+            if raw_g.get("bounds") is not None:
+                from . import approvalopts      # late: approvalopts is the matcher, this module only stores
+                rule = approvalopts.bounds_rule(raw_g["bounds"])
+                if rule["mode"] != mode:
+                    raise ValueError("bad bounds")
+                g["bounds"] = approvalopts.bounds_json(rule)
+            elif not (isinstance(raw_g.get("match"), str) and raw_g["match"].startswith("sha256:")):
+                raise ValueError("bad match")
+            else:
+                g["match"] = raw_g["match"][:80]
+        if kind == "ceiling":
+            if raw_g.get("max_risk") not in RISK_LEVELS:
+                raise ValueError("bad ceiling")
+            g["max_risk"] = raw_g["max_risk"]
+        if raw_g.get("methods") is not None:
+            if not isinstance(raw_g["methods"], list) or any(m not in READ_METHODS for m in raw_g["methods"]):
+                raise ValueError("bad methods")
+            g["methods"] = list(raw_g["methods"])
+        if mode in ("exec",) and not g.get("target"):
+            raise ValueError("an exec grant needs a target")
+        return g
+
     def load(self):
-        """Read the file, dropping expired or implausible entries. A corrupt file
-        fails closed: no grants, and an audit warning."""
+        """Read the file, dropping expired or implausible entries. A corrupt file fails closed: no grants, and an
+        audit warning."""
         if not self._path or not os.path.exists(self._path):
             return
         try:
             with open(self._path) as f:
                 data = json.load(f)
-            items = data["grants"]
-            if not isinstance(items, list):
-                raise ValueError("grants is not a list")
-            # client-scoped grants live under their own key, so a broker from before client
-            # scoping (which reads only "grants") drops them instead of widening them to everyone
-            scoped = data.get("client_grants", [])
-            if not isinstance(scoped, list):
-                raise ValueError("client_grants is not a list")
-            ex = data.get("exec_grants", [])
-            if not isinstance(ex, list):
-                raise ValueError("exec_grants is not a list")
-            items = items + scoped + ex
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            parts = []
+            for key in ("grants", "client_grants", "exec_grants", "approval_grants"):
+                items = data.get(key, [])
+                if not isinstance(items, list):
+                    raise ValueError(f"{key} is not a list")
+                parts.append((key, items))
         except (OSError, ValueError, KeyError, TypeError) as e:
             self._log("grants_file_corrupt", warning="grants file ignored: no grants loaded",
                       error=str(e)[:120])
             return
         now = self._clock()
+        migrated = False
         with self._lock:
-            for raw_g in items:
-                g = raw_g
-                try:
-                    names = sorted({str(n)[:80] for n in g["secrets"]})
-                    if not names or g["scope"] not in ("read", "any"):
-                        raise ValueError("bad entry")
-                    g = {"id": str(g["id"])[:16], "secrets": names, "scope": g["scope"],
-                         "minutes": int(g["minutes"]), "created_at": float(g["created_at"]),
-                         "expires_at": float(g["expires_at"]), "created_by": str(g["created_by"])[:120],
-                         "channel": str(g.get("channel") or "")[:20],
-                         "request_id": str(g.get("request_id") or "")[:64],
-                         "mode": g.get("mode") if g.get("mode") in ELIGIBLE_MODES else LEGACY,
-                         "client": clients_mod.parse_scope(g.get("client"))}
-                    if g["mode"] == "exec":
-                        t = raw_g["target"]
-                        if (not isinstance(t, list) or len(t) != 3 or not isinstance(t[0], str) or not t[0]
-                                or not isinstance(t[2], str) or not t[2] or isinstance(t[1], bool)
-                                or not isinstance(t[1], int) or not 0 < t[1] < 65536
-                                or raw_g["max_risk"] not in RISK_LEVELS or g["scope"] != "any"):
-                            raise ValueError("bad exec grant")
-                        g["target"] = [t[0][:253].lower(), t[1], t[2][:64]]
-                        g["max_risk"] = raw_g["max_risk"]
-                except (KeyError, TypeError, ValueError):
-                    self._log("grants_file_corrupt", warning="skipped a malformed grant entry")
-                    continue
-                if g["expires_at"] <= now:
-                    self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"],
-                              expires_at=g["expires_at"], created_by=g["created_by"],
-                              note="expired while the broker was down")
-                elif g["expires_at"] - now > self._max_s + 60:
-                    self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
-                              reason="deadline is further out than max_minutes allows")
-                else:
-                    self._by_set[key_of(g)] = g
+            for key, items in parts:
+                for raw_g in items:
+                    try:
+                        g = self._parse_new(raw_g) if key == "approval_grants" else self._migrate(raw_g, key)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        self._log("grants_file_corrupt", warning="skipped a malformed grant entry")
+                        continue
+                    migrated = migrated or key != "approval_grants"
+                    if g is None or isinstance(g, str):
+                        self._log("grant_dropped", grant_id=str(raw_g.get("id"))[:16],
+                                  secrets=raw_g.get("secrets"), reason=g or "its host is no longer pinned")
+                        continue
+                    if g["expires_at"] <= now:
+                        self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"],
+                                  expires_at=g["expires_at"], created_by=g["created_by"],
+                                  note="expired while the broker was down")
+                        continue
+                    longest = min(self._max_s, max(0, g["minutes"]) * 60)
+                    if g["expires_at"] - g["created_at"] > longest + 60 or g["expires_at"] - now > self._max_s + 60:
+                        # clipped to its own length and the hard cap, from its creation (an old grant may have been
+                        # made for longer; a deadline past its own length was not written by this broker)
+                        g["expires_at"] = min(g["expires_at"], g["created_at"] + longest)
+                        g["minutes"] = min(g["minutes"], self._max_s // 60)
+                        if g["expires_at"] <= now:
+                            self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
+                                      reason="deadline is further out than max_minutes allows")
+                            continue
+                    if g["created_at"] > now + 60 or g["expires_at"] > now + self._max_s + 60:
+                        # made "in the future" (a clock that went back, or an edited file): clipping from its own
+                        # creation would still leave it longer than the cap from now, so it is not kept at all
+                        self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
+                                  reason="created in the future or past the cap from now")
+                        continue
+                    self._by_key[store_key(g)] = g
+            if migrated:
+                self._save_locked()
 
     def _save_locked(self):
         if not self._path:
             return
-        every = sorted(self._by_set.values(), key=lambda g: g["id"])
-        rest = [g for g in every if g["mode"] != "exec"]
-        data = {"version": 5,
-                "grants": [{k: v for k, v in g.items() if k != "client"}
-                           for g in rest if g["client"] == clients_mod.ANY],
-                "client_grants": [g for g in rest if g["client"] != clients_mod.ANY],
-                "exec_grants": [g for g in every if g["mode"] == "exec"]}
+        data = {"version": 6, "approval_grants": sorted(self._by_key.values(), key=lambda g: g["id"])}
         tmp = f"{self._path}.tmp"
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -247,11 +344,11 @@ class GrantStore:
     # -- operations --------------------------------------------------------
     def _expire_locked(self):
         now = self._clock()
-        gone = [g for g in self._by_set.values() if g["expires_at"] <= now]
+        gone = [g for g in self._by_key.values() if g["expires_at"] <= now]
         for g in gone:
-            del self._by_set[key_of(g)]
+            del self._by_key[store_key(g)]
             self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"], mode=g["mode"],
-                      client_id=g["client"],
+                      grant_kind=g.get("kind"), client_id=g["client"],
                       expires_at=g["expires_at"], created_by=g["created_by"])
         if gone:
             self._save_locked()
@@ -261,71 +358,81 @@ class GrantStore:
         with self._lock:
             return self._expire_locked()
 
-    def add(self, names, minutes, scope, created_by, channel, request_id, mode=None, client=clients_mod.ANY,
-            target=None, max_risk=None, check=None):
-        """`target` ((host, port, account)) and `max_risk` (low|medium|high) are required for an exec
-        grant and ignored for any other mode. If `check` is given it is called under the store lock;
-        returning False refuses to record the grant and returns None."""
+    def add(self, names, minutes, kind, mode, created_by, channel, request_id, client=clients_mod.ANY,
+            target=None, match=None, bounds=None, max_risk=None, origin=None, check=None):
+        """Record a grant. Returns the new grant (a copy), None when `check` (called under the store lock) refused,
+        or the string "cap" when a cap is reached. Raises ValueError for a malformed grant."""
+        if kind not in GRANT_KINDS:
+            raise ValueError("unknown grant kind")
+        if mode not in FAMILIES:
+            raise ValueError("unknown grant mode")
+        if kind == "exact" and match is None and bounds is None:
+            raise ValueError("an exact grant needs a fingerprint or bounds")
+        if kind == "ceiling" and max_risk not in RISK_LEVELS:
+            raise ValueError("a ceiling grant needs a risk level")
+        if mode == "exec" and not target:
+            raise ValueError("an exec grant needs a target")
         now = self._clock()
-        mode = mode or LEGACY
-        g = {"id": secrets.token_hex(4), "secrets": sorted(frozenset(names)), "scope": scope, "mode": mode,
-             "client": client,
-             "minutes": int(minutes), "created_at": now, "expires_at": now + minutes * 60,
-             "created_by": created_by, "channel": channel, "request_id": request_id or ""}
-        if mode == "exec":
-            if target is None or max_risk not in RISK_LEVELS:
-                raise ValueError("an exec grant needs a target and a risk ceiling")
-            g.update(scope="any", target=list(target), max_risk=max_risk)
-        key = key_of(g)
+        minutes = min(int(minutes), self._max_s // 60)
+        g = {"id": secrets.token_hex(4), "kind": kind, "secrets": sorted(frozenset(names)), "mode": mode,
+             "client": client, "minutes": minutes, "created_at": now, "expires_at": now + minutes * 60,
+             "created_by": created_by, "channel": channel, "request_id": request_id or "",
+             "origin": origin or mode}
+        if target:
+            g["target"] = list(target)
+        if match is not None:
+            g["match"] = match
+        if bounds is not None:
+            g["bounds"] = bounds
+        if max_risk is not None and kind == "ceiling":
+            g["max_risk"] = max_risk
+        key = store_key(g)
         with self._lock:
             self._expire_locked()
             if check is not None and not check():
                 return None
-            self._by_set[key] = g
+            if key not in self._by_key:
+                same_set = sum(frozenset(x["secrets"]) == key[0] for x in self._by_key.values())
+                same_client = sum(x["client"] == client for x in self._by_key.values())
+                if same_set >= MAX_PER_SET or same_client >= MAX_PER_CLIENT:
+                    return "cap"
+            self._by_key[key] = g
             self._save_locked()
         return dict(g)
 
-    def find_all(self, names, mode=None, client=None, target=None):
-        """The active grants for exactly this set of names and mode that apply to `client`,
-        this client's own first, then any for every client. A grant scoped to another client
-        never applies. With no client, only grants for any client.
-        With no mode, any grant for the set (a legacy grant has no mode). For mode exec,
-        only grants pinned to `target` ((host, port, account))."""
-        scopes = [client, clients_mod.ANY] if client and client != clients_mod.ANY else [clients_mod.ANY]
-        out = []
+    def candidates(self, names, client):
+        """Active grants for exactly this set of names that apply to `client` (its own, then any-client ones; never
+        another client's), narrowest kind first. With no client, only any-client grants."""
+        if client == clients_mod.LEGACY_ID:
+            return []           # the shared key may be on several machines: no timed grant covers it (design 7.3)
+        order = {k: i for i, k in enumerate(GRANT_KINDS)}
+        want = frozenset(names)
         with self._lock:
             self._expire_locked()
-            for sc in scopes:
-                if mode is None:
-                    g = next((g for (k, _, c, _t), g in self._by_set.items()
-                              if k == frozenset(names) and c == sc), None)
-                else:
-                    t = tuple(target) if mode == "exec" and target is not None else None
-                    if mode == "exec" and t is None:
-                        continue
-                    g = self._by_set.get((frozenset(names), mode, sc, t))
-                    if g is None and mode in ("http", "ssh_sign"):
-                        g = self._by_set.get((frozenset(names), LEGACY, sc, None))
-                if g:
-                    out.append(dict(g))
-        return out
-
-    def find(self, names, mode=None, client=None):
-        """The first of find_all(), or None."""
-        found = self.find_all(names, mode, client)
-        return found[0] if found else None
+            found = [dict(g) for g in self._by_key.values() if frozenset(g["secrets"]) == want
+                     and g["client"] in (client, clients_mod.ANY)]
+        return sorted(found, key=lambda g: (order.get(g.get("kind"), 9), g["client"] == clients_mod.ANY))
 
     def active(self):
         with self._lock:
             self._expire_locked()
-            return sorted((dict(g) for g in self._by_set.values()), key=lambda g: g["expires_at"])
+            return sorted((dict(g) for g in self._by_key.values()), key=lambda g: g["expires_at"])
 
     def revoke_client(self, client):
         """Remove every grant scoped to one client; returns them."""
         with self._lock:
-            gone = [g for g in self._by_set.values() if g["client"] == client]
+            gone = [g for g in self._by_key.values() if g["client"] == client]
             for g in gone:
-                del self._by_set[key_of(g)]
+                del self._by_key[store_key(g)]
+            if gone:
+                self._save_locked()
+            return [dict(g) for g in gone]
+
+    def revoke_all(self, client=None):
+        """Remove every grant (or every grant made for client id `client`); returns them."""
+        with self._lock:
+            keys = [k for k, g in self._by_key.items() if client is None or g["client"] == client]
+            gone = [self._by_key.pop(k) for k in keys]
             if gone:
                 self._save_locked()
             return [dict(g) for g in gone]
@@ -334,9 +441,9 @@ class GrantStore:
         """Remove a grant by id; returns it, or None when not active."""
         with self._lock:
             self._expire_locked()
-            for key, g in list(self._by_set.items()):
+            for key, g in list(self._by_key.items()):
                 if g["id"] == grant_id:
-                    del self._by_set[key]
+                    del self._by_key[key]
                     self._save_locked()
                     return dict(g)
         return None

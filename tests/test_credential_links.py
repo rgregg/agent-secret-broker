@@ -45,8 +45,8 @@ class Pages(tg.Base):
     def setUp(self):
         super().setUp()
         self.pending = self.http()                         # a request waiting for a decision
-        self.grant_it(minutes=15)                          # a timed approval (a standing row on svc's page and the Clients tab)
-        self.settled = self.http(path="/x2")               # approved by that grant: a settled history row
+        self.grant_it(minutes=15, kind="exact")            # a timed approval (a standing row on svc's page and the Clients tab)
+        self.settled = self.http()                         # the same request, approved by that grant: a settled history row
 
     def page(self, path):
         code, body = t.req(self.abase + path, headers=H)[:2]
@@ -60,10 +60,10 @@ class Pages(tg.Base):
         return body
 
     def test_dashboard_card_chip_and_history_row(self):
-        self.assert_linked("/", 3)
+        self.assert_linked("/", 2)        # the card title and the history row (grant labels say "this credential")
 
     def test_history_list(self):
-        self.assert_linked("/?view=all", 3)
+        self.assert_linked("/?view=all", 2)
 
     def test_request_detail(self):
         self.assert_linked(f"/request/{self.settled}?fragment=1", 1)
@@ -75,7 +75,7 @@ class Pages(tg.Base):
         self.assert_linked("/clients", 1, tab="policies")
 
     def test_policies_tab_shared_names(self):
-        self.broker.grants.add(["svc", "other"], 10, "any", "alice", "dashboard", "r")
+        self.broker.grants.add(["svc", "other"], 10, "any", "legacy", "alice", "dashboard", "r")
         body = self.page("/policies")
         self.assertIn("Timed approvals covering several credentials", body)                # the premise: the shared row is there
         self.assertGreaterEqual(anchors(body, "svc", "policies"), 1)
@@ -95,7 +95,7 @@ class Pages(tg.Base):
         body = self.page("/")
         self.assertNotIn("under Policies", body)                                         # the old wording is gone everywhere
         self.assertIn("Revoke any time on the credential&#x27;s Policies page", body)     # the Always chip's tooltip (an attribute)
-        note = body.split("Applies to exactly:")[1].split("</small>")[0]                  # the visible note under the chips
+        note = body.split("Only this machine")[1].split("</small>")[0]                  # the visible note under the chips
         self.assertIn("href='/credentials/svc?tab=policies'>the credential&#x27;s Policies page</a>", note)
         card = self.page(f"/a/{self.broker._by_id[self.pending].nonce}")
         self.assertNotIn("under Policies", card)
@@ -103,7 +103,7 @@ class Pages(tg.Base):
     def test_a_note_for_several_credentials_names_the_policies_tab(self):
         rid = self.http(("svc", "other"), path="/pair")
         body = self.page(f"/a/{self.broker._by_id[rid].nonce}")
-        note = body.split("Applies to exactly:")[1].split("</small>")[0]
+        note = body.split("Only this machine")[1].split("</small>")[0]
         self.assertIn("Revoke any time on the Policies page", note)
         self.assertNotIn("href='/credentials/svc?tab=policies'>the credential", note)    # no single credential to point at
 

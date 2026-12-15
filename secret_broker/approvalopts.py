@@ -1,0 +1,304 @@
+"""Approval options: what a grant made from a request's card covers (docs/proposals/approval-options.md).
+
+The card offers: approve once; approve THIS request again for N minutes (kind `exact`); approve any request in this
+mode family rated at or below this one's rating for N minutes (kind `ceiling`); approve anything with this credential,
+every kind of use, for N minutes (kind `any`). The grant record and its store are in grants.py; the decision hooks are
+in broker.py (`Broker._standing_claim`, `Broker._grant_create`). This module is pure: it reads validated request specs
+and grant dicts, never the catalog, the clock or the network.
+
+What binds every kind: the exact credential set, and the client (options 3 and 4: the requesting client only).
+For `exec` and `ssh_sign` a grant is also pinned to the server's verified host key and the login account, never a host
+name. `exact` and `ceiling` stay in one mode family; `any` crosses families (decided: Q1), still pinned to its target for
+`exec` / `ssh_sign`.
+"""
+import hashlib
+import json
+
+from . import risk as risk_mod
+from . import scripts as scripts_mod
+from . import sessionrules
+
+KINDS = ("exact", "ceiling", "any")
+ANY_FAMILY = "*"
+SSH_FAMILIES = ("exec", "ssh_sign")
+LABEL = {"exact": "this exact request", "ceiling": "up to this rating", "any": "anything with this credential"}
+FAMILY_LABEL = {"http": "web calls", "env": "run-with-secret (the value is released to this machine)",
+                "exec": "remote commands", "ssh_sign": "SSH logins", "http_session": "HTTP sessions",
+                "ws_session": "WebSocket sessions", "ws_message": "held WebSocket messages"}
+# what the `any` kind covers for a credential that is not an SSH key, and for one that is
+PLAIN_FAMILIES = ("http", "env", "http_session", "ws_session", "ws_message")
+
+
+def family(mode, spec):
+    """The mode family a request belongs to, or None for a mode no grant ever covers."""
+    if mode == "session":
+        return "ws_session" if (spec or {}).get("kind") == "ws" else "http_session"
+    if mode in ("http", "env", "exec", "ssh_sign", "ws_message"):
+        if mode == "http" and (spec or {}).get("store_as"):
+            return None         # creates a credential: a human, every time
+        return mode
+    return None
+
+
+def _digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _body_digest(spec):
+    if spec.get("body_b64") is not None:
+        return "b64:" + hashlib.sha256(str(spec["body_b64"]).encode()).hexdigest()
+    if spec.get("body") is not None:
+        return "text:" + hashlib.sha256(str(spec["body"]).encode()).hexdigest()
+    return None
+
+
+def code_from_stdin(spec):
+    """True when an env command reads code from standard input (a `-` operand or a stdin marker): what it runs is in
+    no argument and no file, so not even an exact repeat can be covered."""
+    spec = spec or {}
+    if any(s.get("stdin") for s in spec.get("scripts") or []):
+        return True
+    return any(p == "-" for p in scripts_mod.argv_runs_script(spec.get("argv") or []))
+
+
+def _verified_hashes(spec):
+    """The script hashes of an env request whose text the broker verified itself; None when an entry that was sent
+    does not verify (so an exact grant is never keyed on a hash the client merely claimed)."""
+    out = []
+    for s in spec.get("scripts") or []:
+        if not s.get("sha256"):
+            continue
+        if "hash_verified" in s:
+            # scripts.validate checked the hash against the text as sent; the stored text is cleaned and scrubbed
+            # for display (CRLF, token-like strings), so it is not what the hash is of and must not be re-hashed
+            if s["hash_verified"] is not True:
+                return None
+        elif s.get("truncated") or "text" not in s or hashlib.sha256(s["text"].encode()).hexdigest() != s["sha256"]:
+            return None
+        out.append(s["sha256"])
+    return sorted(set(out))
+
+
+def fingerprint(mode, spec, target=None):
+    """'sha256:<hex>' naming "this exact request" (option 2), or None when the request has none. Computed from the
+    validated spec the card shows, never from a hash a client sent. Session modes have bounds instead (bounds())."""
+    spec = spec or {}
+    fam = family(mode, spec)
+    if fam == "http":
+        obj = {"m": str(spec.get("method", "")).upper(), "u": spec.get("url"), "b": _body_digest(spec),
+               "h": sorted((str(k).lower(), str(v)) for k, v in (spec.get("headers") or {}).items())}
+    elif fam == "env":
+        if code_from_stdin(spec):
+            return None
+        hashes = _verified_hashes(spec)
+        if hashes is None:
+            return None
+        obj = {"a": list(spec.get("argv") or []), "c": spec.get("cwd"), "s": hashes}
+    elif fam == "exec":
+        if target is None:
+            return None
+        if "script" in spec:
+            text = spec["script"].get("text") or ""
+            obj = {"t": list(target), "s": hashlib.sha256(text.encode()).hexdigest(),
+                   "i": spec["script"].get("interpreter")}
+        else:
+            obj = {"t": list(target), "c": spec.get("command")}
+    elif fam == "ssh_sign":
+        if target is None:
+            return None
+        obj = {"t": list(target)}
+    elif fam == "ws_message":
+        # the message type and the frame's bytes; not which open session it is on (design 3.2): the grant is still
+        # for this credential set and client
+        obj = {"y": spec.get("type"), "h": spec.get("sha256")}
+    else:
+        return None
+    return "sha256:" + _digest({"f": fam, **obj})
+
+
+def bounds(mode, spec):
+    """For a session open request: the parsed session rule that bounds "this exact request" (its hosts and methods, or
+    its WebSocket url; the card's final limits). None when the manifest cannot be described exactly."""
+    fam = family(mode, spec)
+    if fam not in ("http_session", "ws_session"):
+        return None
+    sp = spec or {}
+    ttl, calls = sp.get("final") or (sp.get("ttl_s"), sp.get("max_calls"))
+    if sp.get("kind") == "ws":
+        path, qmark, _ = str(sp.get("target") or "").partition("?")
+        f = {"host": sp.get("host"), "scheme": sp.get("scheme"), "port": sp.get("port"), "path_prefix": path,
+             "allow_query": bool(qmark), "max_ttl_s": ttl, "max_frames": calls}
+    else:
+        f = {"hosts": list(sp.get("hosts") or []), "methods": list(sp.get("methods") or []), "max_ttl_s": ttl,
+             "max_calls": calls}
+    try:
+        rule = {**sessionrules.parse(fam, f, "grant"), "mode": fam}
+    except (ValueError, TypeError, KeyError):
+        return None
+    if fam == "ws_session":
+        rule["exact_target"] = str(sp.get("target") or "")   # this path and query only, not the paths below it
+    return rule if _within(rule, fam, sp) is not None else None
+
+
+def _within(rule, fam, spec):
+    """sessionrules.within, plus the exact WebSocket path and query an exact grant was made on."""
+    if "exact_target" in rule and str((spec or {}).get("target") or "") != rule["exact_target"]:
+        return None
+    return sessionrules.within({k: v for k, v in rule.items() if k != "exact_target"}, fam, spec)
+
+
+def bounds_json(rule):
+    """The stored (JSON) form of a bounds rule: its mode plus sessionrules.serialize (and a WebSocket grant's exact
+    target)."""
+    out = {"mode": rule["mode"], **sessionrules.serialize(rule)}
+    if "exact_target" in rule:
+        out["exact_target"] = rule["exact_target"]
+    return out
+
+
+def bounds_rule(stored):
+    """A stored bounds object -> the parsed rule sessionrules.within takes; ValueError when malformed."""
+    if not isinstance(stored, dict) or stored.get("mode") not in ("http_session", "ws_session"):
+        raise ValueError("bad bounds")
+    fam = stored["mode"]
+    exact = stored.get("exact_target")
+    if (fam == "ws_session") != isinstance(exact, str):
+        raise ValueError("bad bounds")          # a WebSocket grant is for one path and query, always
+    try:
+        rule = {**sessionrules.parse(fam, {k: v for k, v in stored.items() if k not in ("mode", "exact_target")},
+                                     "grant"), "mode": fam}
+    except (TypeError, KeyError, AttributeError) as e:
+        raise ValueError("bad bounds") from e
+    if exact is not None:
+        rule["exact_target"] = exact[:2048]
+    return rule
+
+
+def grant_limits(grant, v):
+    """The final (ttl_s, calls) a session covered by an exact grant runs under, or None when it is not within."""
+    try:
+        rule = bounds_rule(grant.get("bounds"))
+    except ValueError:
+        return None
+    return _within(rule, v["family"], v["spec"])
+
+
+def view(mode, spec, names, client_id, level, target=None, hidden=False):
+    """Everything a grant is matched against, computed once per request."""
+    fam = family(mode, spec)
+    return {"family": fam, "mode": mode, "names": frozenset(names), "client": client_id,
+            "level": level if level in risk_mod.LEVELS else "high", "target": tuple(target) if target else None,
+            "fp": fingerprint(mode, spec, target), "spec": spec or {}, "hidden": bool(hidden),
+            "method": str((spec or {}).get("method", "")).upper()}
+
+
+def covers(grant, v):
+    """(True, None) when grant `grant` covers request view `v`, else (False, reason) with reason one of
+    names, client, mode, target, fingerprint, bounds, method, script_not_visible, risk. The caller checks the
+    deadline (the store drops expired grants) and the operator's timed_grants.max_risk cap."""
+    if frozenset(grant["secrets"]) != v["names"]:
+        return False, "names"
+    if v["family"] is None:
+        return False, "mode"
+    kind, gmode = grant.get("kind", "any"), grant["mode"]
+    tgt = tuple(grant["target"]) if grant.get("target") else None
+    if kind == "exact":
+        if gmode != v["family"]:
+            return False, "mode"
+        if v["family"] in ("http_session", "ws_session"):
+            ok = grant.get("bounds") is not None and grant_limits(grant, v) is not None
+            return (True, None) if ok else (False, "bounds")
+        if v["family"] in SSH_FAMILIES and tgt != v["target"]:
+            return False, "target"
+        if v["fp"] is None and v["family"] == "env":
+            return False, "script_not_visible"  # a script from stdin, or one the broker could not read
+        return (True, None) if v["fp"] is not None and v["fp"] == grant.get("match") else (False, "fingerprint")
+    if kind == "ceiling":
+        if gmode != v["family"]:
+            return False, "mode"
+        if v["family"] in SSH_FAMILIES and (tgt is None or tgt != v["target"]):
+            return False, "target"
+        if v["hidden"]:
+            return False, "script_not_visible"
+        if risk_mod.rank(v["level"]) > risk_mod.rank(grant.get("max_risk") or "low"):
+            return False, "risk"
+        return True, None
+    # kind any
+    ssh_made = tgt is not None or grant.get("origin") in SSH_FAMILIES or gmode in SSH_FAMILIES
+    if ssh_made and v["family"] not in SSH_FAMILIES:
+        return False, "mode"                    # made on an SSH key: never a web call, run-with-secret or session
+    if gmode == "legacy":                       # saved before modes were recorded: web and ssh only
+        if v["family"] not in ("http", "ssh_sign"):
+            return False, "mode"
+    elif gmode != ANY_FAMILY and gmode != v["family"]:
+        return False, "mode"                    # a migrated grant keeps its one mode
+    if v["family"] in SSH_FAMILIES:
+        if tgt is None:
+            # made on an ssh login with no verified server (or saved before servers were pinned): ssh signing for
+            # any server, never a remote command
+            made_on_ssh = grant.get("origin") == "ssh_sign" or gmode in ("legacy", "ssh_sign")
+            if v["family"] != "ssh_sign" or not made_on_ssh:
+                return False, "target"
+        elif tgt != v["target"]:
+            return False, "target"
+    if grant.get("methods") and (v["family"] != "http" or v["method"] not in grant["methods"]):
+        return False, "method"
+    if gmode != ANY_FAMILY and v["hidden"]:
+        return False, "script_not_visible"      # converted from before approval options: those never covered one
+    return True, None
+
+
+def any_families(is_ssh_key, target):
+    """The families an `any` grant covers, for the card's wording."""
+    if is_ssh_key:
+        return ("exec", "ssh_sign") if target else ("ssh_sign",)
+    return PLAIN_FAMILIES
+
+
+def covers_label(kind, family_name, names, level=None, where=None, is_ssh_key=False, target=None):
+    """Plain words for what a grant of `kind` made from this request covers: the card, the Policies page and the apps
+    all show this text. It never repeats the credential names (every page links a name where it shows one)."""
+    cred = "this credential" if len(names) == 1 else "these credentials"   # the card and the row already name them
+    at = f" on {where}" if where else ""
+    if kind == "exact":
+        return f"this exact request again{at}"
+    if kind == "ceiling":
+        lvl = level if level in risk_mod.LEVELS else "high"
+        what = FAMILY_LABEL.get(family_name, family_name)
+        return f"{what} with {cred}{at} rated {lvl} or lower"
+    kinds = ", ".join(FAMILY_LABEL[f] for f in any_families(is_ssh_key, target))
+    return f"anything with {cred}{at}: {kinds}"
+
+
+def confirm_text(kind, label, minutes, hidden_scripts=False):
+    """The second tap's question for kinds that need one (`any`), else None."""
+    if kind != "any":
+        return None
+    extra = " This includes commands whose script the broker cannot read." if hidden_scripts else ""
+    when = f"{minutes} minutes" if isinstance(minutes, int) else str(minutes)
+    return (f"Approve {label} for {when}? Every matching request from this machine is approved without "
+            f"asking until then, whatever its risk rating. What it changes stays after the grant ends.{extra}")
+
+
+def exec_target(spec):
+    """(pinned host key fingerprint, account) of a remote command on a pinned host, or None."""
+    sp = spec or {}
+    if sp.get("probe") != "ready" or sp.get("host_state") or not sp.get("host_fp"):
+        return None
+    return (sp["host_fp"], str(sp.get("user") or ""))
+
+
+def env_hidden(spec):
+    sp = spec or {}
+    return scripts_mod.script_not_visible(sp.get("argv"), sp.get("scripts"), sp.get("cwd"))
+
+
+def where_label(target, names_for_fp=None):
+    """'ryan@nas.lan' for a target, using a known name for the host key when there is one."""
+    if not target:
+        return None
+    fp, account = target
+    names = (names_for_fp or {}).get(fp) or []
+    host = names[0] if names else (fp[:19] + "…" if len(fp) > 20 else fp)
+    return f"{account}@{host}"
+

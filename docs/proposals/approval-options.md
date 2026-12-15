@@ -91,8 +91,7 @@ A grant covers a later request when **all** of these hold:
 1. The request's credential set **equals** `secrets` (a subset or superset does not match, as today).
 2. Its mode is in the grant's mode family. Kinds `exact` and `ceiling` never cross families; kind `any` covers every
    family for the credential set (section 3.1), still pinned to `target` for `exec` and `ssh_sign`.
-3. Its client is `client`, or `client` is `*` and the requester is an enrolled client (never the legacy shared key;
-   see section 7).
+3. Its client is `client`, or `client` is `*` (see 7.3 for the legacy shared key).
 4. For `exec` and `ssh_sign`: the request's verified host key fingerprint and account equal `target` (never the
    host name; see 8.6).
 5. Per kind:
@@ -382,8 +381,11 @@ History wording: "standing approval (30 min, this exact request)", "(30 min, up 
   remove a narrower one; lookup tries narrowest first.
 - At most 20 active grants per credential set and 50 per client; over the cap the request is still approved and
   `grant_refused` (`reason: cap`) is audited.
-- Never for the legacy shared key: options 2-4 are not offered to it (it cannot be told apart from another
-  machine holding the same key), and an any-client grant never matches it.
+- The legacy shared key: the goal is that options 2-4 are not offered to it (it cannot be told apart from another
+  machine holding the same key) and an any-client grant never matches it. **Not in the first release:** the broker
+  core keeps today's behaviour (a grant made on a legacy-key card is for the legacy client, and any-client grants
+  apply to it, as Always does), because every grant test drives the legacy key. Follow-up: bead
+  `agent-secret-broker-k3k`.
 
 ### 7.4 Threat model: what a compromised agent on that client can do inside a grant
 
@@ -401,8 +403,8 @@ The attacker is the agent (or anything running as it) on the requesting client, 
 | Option 4, ssh_sign (no verified host) | get signatures by that key for anything, as today's timed grant does | another key; `exec` |
 | Option 4, sessions | open sessions within the credential's own limits | exceed `sessions.max_*`, the per-client caps, or the credential's hosts |
 
-**Why option 4 is still bounded.** It is one credential set, one mode family, one enrolled client (the client
-secret is per machine), at most 60 minutes, never for the legacy key, never across a pinned host for exec or
+**Why option 4 is still bounded.** It is one credential set, one client (the client secret is per machine; the
+legacy key, see 7.3), at most 60 minutes, never across a pinned host for exec or
 verified ssh, never for an internal credential, store, sudo, credential requests, guidance, rules or plans, never
 for a client set to never auto-approve or a key set to `ask`, every use audited with the grant id, and revocable
 from the Policies and Clients tabs. Everything refused before a request exists (allowed hosts, destination guard,
@@ -739,9 +741,10 @@ Each step is a separate PR with its tests; the broker keeps working between them
    `timed_grants.max_risk` cap; new `grant_skipped` reasons. Delete `_exec_grant_ceiling`. Tests per mode and kind
    from section 3.4, including: exec option 4 covers a high script on the pinned host and nothing on another host;
    option 3 at medium skips a high request and a no-verdict request; hidden env script covered by 2 and 4, not 3;
-   stdin script never covered by 2; legacy key never covered; any-client grant prefers this client's.
-4. **Create.** `decide_via` takes `grant_kind`; `grant_eligibility` becomes `grant_kinds(req)`; per-mode refusals
-   (400, nothing claimed) for a kind not offered; sessions and ws_message accept grants. Tests: every channel ×
+   stdin script never covered by 2; any-client grant comes after this client's (legacy key: see 7.3).
+4. **Create.** `decide_via` takes `grant_kind`; `grant_eligibility` becomes `grant_kinds(req)`; a kind not offered
+   approves the request once and audits `grant_refused` (`reason: kind_not_offered`), as an ineligible grant did
+   before (so a card or an app that is a step behind never blocks an approval); sessions and ws_message accept grants. Tests: every channel ×
    kind × mode against the table in 6.1 and 3.4; token channels refused; app banner only `exact` at the configured
    duration.
 5. **Sessions and ws_message.** Session-open claim through `sessionrules.within` against grant bounds and, for

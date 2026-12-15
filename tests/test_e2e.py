@@ -120,6 +120,27 @@ class Harness(unittest.TestCase):
         # and the stubs listen on 127.0.0.1 only): `localhost` is 127.0.0.1 here
         real_resolver = self.broker.dest_guard._resolver
         self.broker.dest_guard._resolver = lambda h, p: ["127.0.0.1"] if h.lower() == "localhost" else real_resolver(h, p)
+        self.agent_key = KEY
+        if self.enrolled_agent:
+            self.agent_key, self.agent_id = self.enroll_agent("test-agent")
+
+    # A class that sets this makes its requests (api() without a key) as an enrolled client instead of the legacy
+    # shared key. Timed grants are never offered to the shared key (it may be on several machines), so every
+    # harness that makes or uses one needs this.
+    enrolled_agent = False
+
+    def enroll_agent(self, name):
+        """Enroll and approve a client directly on the broker -> (its secret, its id)."""
+        import secrets as pysecrets
+        from unittest import mock
+        from secret_broker import clients as clients_mod
+        secret = "asbc1_" + pysecrets.token_urlsafe(32)
+        with mock.patch.object(clients_mod, "SUBMIT_HOUR", (999, 999)):
+            code, out, _ = self.broker.clients.submit(name, clients_mod.hash_secret(secret), "u@h", "127.0.0.1")
+        assert code == 202, (code, out)
+        status, _ = self.broker.decide_enrollment(out["id"], "approve", name, "alice")
+        assert status == "approved", status
+        return secret, next(c["id"] for c in self.broker.clients.rows() if c["name"] == name)
 
     def tweak(self, cfg):
         """Subclass hook to adjust the broker config before it starts."""
@@ -162,7 +183,9 @@ class Harness(unittest.TestCase):
 
     settle_auto = True      # act like a polling client: a request policy approved is settled when api() returns
 
-    def api(self, method, path, body=None, key=KEY):
+    def api(self, method, path, body=None, key=None):
+        if key is None:
+            key = getattr(self, "agent_key", KEY)
         out = req(self.base + path, method, body, {"X-Client-Key": key, "Content-Type": "application/json"})
         if method == "POST" and path == "/v1/requests":
             self.broker.flush_notifications(10)     # sends run on a worker, not the request thread

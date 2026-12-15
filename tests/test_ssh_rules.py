@@ -61,6 +61,7 @@ class NoMeta:
 
 
 class Base(th.HostBase):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     decision = None
     ttl = 600
     rules = None
@@ -474,19 +475,24 @@ class Match(Base):
         self.assertIn("auto-approved", body)
         self.assertNotIn("time-boxed grant", body)
 
-    def test_rule_beats_a_grant_and_a_grant_still_covers_other_hosts(self):
-        # create a grant from a request on another host
+    def test_rule_beats_a_grant_and_a_grant_covers_only_its_own_server(self):
+        # create a grant (option 4) from a request on another host: pinned to that server's key and account
         rid = self.ask_ok(login(SID_A), [OTHER.bind(SID_A)])
-        self.decide(rid, "approve_grant_15")
+        self.decide(rid, "approve_grant_any_15")
         self.assertTrue(self.released(rid))
-        # another host: released by the grant, no prompt
+        self.assertTrue(self.broker.active_grants()[0]["target"])
+        # the same server again: released by the grant, no prompt
         sent = self.sent()
-        r2 = self.ask_ok(login(SID_A), [THIRD.bind(SID_A)])
+        r2 = self.ask_ok(login(SID_A), [OTHER.bind(SID_A)])
         self.assertTrue(self.released(r2))
         self.assertEqual(self.sent(), sent)
         self.assertEqual(self.events("grant_used")[-1]["id"], r2)
         ap = [e for e in self.events("approved") if e["id"] == r2][0]
         self.assertNotIn("rule_id", ap)
+        # a third server: the grant does not cover it, so it asks
+        r4 = self.ask_ok(login(SID_A), [THIRD.bind(SID_A)])
+        self.assertEqual(self.r(r4).status, "pending")
+        self.assertEqual(self.events("grant_skipped")[-1]["reason"], "target")
         # the rule host: the audit shows the rule, not the grant
         r3 = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
         self.assertTrue(self.released(r3))

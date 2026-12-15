@@ -74,28 +74,28 @@ class WsBase(SBase):
     def wurl(self, path="/api/websocket", stub=None, host="127.0.0.1", scheme="ws"):
         return f"{scheme}://{host}:{(stub or self.stub).port}{path}"
 
-    def wask(self, key=KEY, expect=202, cred="ha", url=None, **kw):
+    def wask(self, key=None, expect=202, cred="ha", url=None, **kw):
         body = {"mode": "session", "kind": "ws", "names": [cred], "url": url or self.wurl(), "source": "t@box"}
         body.update(kw)
         code, text = self.as_client(key, "POST", "/v1/requests", body)
         self.assertEqual(code, expect, text)
         return json.loads(text)
 
-    def wopen(self, key=KEY, limits=None, cred="ha", url=None, **kw):
+    def wopen(self, key=None, limits=None, cred="ha", url=None, **kw):
         r = self.wask(key, cred=cred, url=url, **kw)
         self.approve(r["id"], **(limits or {}))
         res = self.result(r["id"], key)
         self.assertEqual(res["status"], "approved", res)
         return res["session"]["id"]
 
-    def wsend(self, sid, text, key=KEY):
+    def wsend(self, sid, text, key=None):
         return self.as_client(key, "POST", "/v1/ws/send", {"session": sid, "text": text})
 
-    def wrecv(self, sid, key=KEY, wait=5, mx=256):
+    def wrecv(self, sid, key=None, wait=5, mx=256):
         code, text = self.as_client(key, "POST", "/v1/ws/recv", {"session": sid, "wait": wait, "max": mx})
         return code, json.loads(text)
 
-    def frames_until(self, sid, n, key=KEY):
+    def frames_until(self, sid, n, key=None):
         """Texts of the first n frames the broker hands out (long-polling, no sleeping)."""
         out = []
         end = time.time() + 15
@@ -944,7 +944,7 @@ class Approval(WsBase):
         self.assertEqual(r["status"], "pending")
         self.assertFalse(self.broker._auto_allowed("session", ["ha"], {}))
         # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session
-        for kw in ({"always": "script"}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
+        for kw in ({"always": "script"}, {"ssh_rule": {"days": None}}):
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)
             self.assertEqual(code, 400)
         for ch in ("push", "ha"):
@@ -1723,6 +1723,7 @@ HA_READS = ["get_states", "get_config", "get_services", "config/entity_registry/
 
 
 class AllowSend(WsBase):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     """`ws.allow_send`: a listed message type is sent at once; any other plain type is HELD and becomes its own
     approval (mode `ws_message`: Send once, Always = add the type to the stored list, or Deny) while the session stays
     open; a frame that is not one strict-JSON object with a plain `type` is refused, fail closed; the deny list is a
@@ -1807,6 +1808,28 @@ class AllowSend(WsBase):
         ev = self.events("ws_allow_changed")[-1]
         self.assertEqual((ev["secret"], ev["op"], ev["types"], ev["request"]), ("haread", "add", ["subscribe_events"], rid))
         self.assertIn("ws_changed", self.events("credential_changed")[-1]["widened"])
+
+    def test_option_2_sends_the_same_message_again_and_option_4_any_message_without_asking(self):
+        sid = self.wopen(cred="haread")
+        frame_ = '{"id": 7, "type": "call_service", "domain": "light", "service": "turn_on"}'
+        res = self.decide(self.hold(sid, frame_), "approve_grant_15")              # option 2: this exact message
+        self.assertEqual(res["status"], "approved", res)
+        self.assertEqual(self.broker.active_grants()[0]["kind"], "exact")
+        n = len(self.notifier.sent)
+        code, text = self.wsend(sid, frame_)
+        self.assertIn(code, (200, 202), text)
+        self.assertEqual(len(self.notifier.sent), n)                                # sent, nobody asked
+        self.assertEqual(self.events("grant_used")[-1]["grant_kind"], "exact")
+        self.assertEqual(self.texts(2), ["call_service", "call_service"])
+        rid = self.hold(sid, '{"id": 9, "type": "subscribe_events"}')               # another message asks
+        res = self.decide(rid, "approve_grant_any_15")                             # option 4
+        self.assertEqual(res["status"], "approved", res)
+        n = len(self.notifier.sent)
+        code, text = self.wsend(sid, '{"id": 10, "type": "unsubscribe_events"}')
+        self.assertIn(code, (200, 202), text)
+        self.assertEqual(len(self.notifier.sent), n)
+        self.assertEqual(self.texts(4)[-1], "unsubscribe_events")
+        self.assertEqual(self.stored_allow(), HA_READS)                             # a grant never edits the list
 
     def test_a_ws_session_rule_pinned_to_the_list_stops_matching_once_always_grew_it(self):
         from secret_broker import autorules
@@ -1929,7 +1952,7 @@ class AllowSend(WsBase):
             rid = self.hold(sid)
             req = self.broker._by_id[rid]
             if end == "close":
-                self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+                self.as_client(None, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
             elif end == "expire":
                 self.advance(self.sess().expires - self.broker.sessions_clock() + 1)
                 self.broker.sweep_sessions()
@@ -1998,7 +2021,7 @@ class AllowSend(WsBase):
     def test_a_message_approved_after_its_session_ended_is_not_sent(self):
         sid = self.wopen(cred="haread")
         rid = self.hold(sid)
-        self.as_client(KEY, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
+        self.as_client(None, "POST", "/v1/requests", {"mode": "session_close", "session": sid})
         res = self.decide(rid, "approve")
         self.assertEqual(res["status"], "failed", res)
         self.assertIn("message not sent", res["error"])

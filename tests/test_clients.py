@@ -56,6 +56,7 @@ def load_asb():
 
 class CBase(tg.Base):
     """tg.Base plus helpers to enroll, approve and call as a client."""
+    enrolled_agent = False      # these tests count and enroll clients themselves
     enroll_cfg = None
     legacy = None
     extra = None
@@ -91,6 +92,7 @@ class CBase(tg.Base):
         return out
 
     def as_client(self, secret, method, path, body=None):
+        secret = getattr(self, "agent_key", KEY) if secret is None else secret   # None: the harness's agent (enrolled or the shared key)
         code, text, _ = self.raw(method, path, body, {"X-Client-Key": secret})
         if method == "POST" and path == "/v1/requests":
             self.broker.flush_notifications(10)

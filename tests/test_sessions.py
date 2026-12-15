@@ -229,7 +229,7 @@ class SBase(CBase):
     def url(self, path, host="127.0.0.1"):
         return f"http://{host}:{self.port}{path}"
 
-    def ask(self, key=KEY, expect=202, cred="unifi", **kw):
+    def ask(self, key=None, expect=202, cred="unifi", **kw):
         body = {"mode": "session", "names": [cred], "purpose": PURPOSE, "hosts": [self.hp()],
                 "methods": ["GET", "HEAD", "POST", "PUT"], "source": "t@box"}
         body.update(kw)
@@ -237,7 +237,7 @@ class SBase(CBase):
         self.assertEqual(code, expect, text)
         return json.loads(text)
 
-    def result(self, rid, key=KEY):
+    def result(self, rid, key=None):
         code, text = self.as_client(key, "GET", f"/v1/requests/{rid}?wait=5")
         return json.loads(text)
 
@@ -246,7 +246,7 @@ class SBase(CBase):
         self.assertEqual(status, 303, hdr)
         self.broker._by_id[rid].done.wait(10)
 
-    def open(self, key=KEY, limits=None, **kw):
+    def open(self, key=None, limits=None, **kw):
         """Open a session as the client holding `key`, approved on the dashboard. Returns the id."""
         r = self.ask(key, **kw)
         self.approve(r["id"], **(limits or {}))
@@ -254,7 +254,7 @@ class SBase(CBase):
         self.assertEqual(res["status"], "approved", res)
         return res["session"]["id"]
 
-    def call(self, sid, method, path, key=KEY, headers=None, body=None, capture=None, host="127.0.0.1",
+    def call(self, sid, method, path, key=None, headers=None, body=None, capture=None, host="127.0.0.1",
              names=("unifi",), url=None):
         """One session call. Returns (http status of the broker answer, dict). A call that ran returns
         (200, result dict with "http"); a refusal returns (4xx, {"error", "code"})."""
@@ -1078,6 +1078,7 @@ class Scope(SBase):
 
 # ------------------------------------------------------------------------- approval rules
 class Approval(SBase):
+    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     def test_always_high_no_model_and_names_only_notification(self):
         r = self.ask()
         self.assertEqual(self.model.calls, [])
@@ -1119,9 +1120,10 @@ class Approval(SBase):
         self.assertEqual(opened["max_calls"], 40)
         self.assertEqual(self.broker.active_grants(), [])
 
-    def test_no_always_no_grant_no_ssh_rule(self):
-        # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session
-        for kw in ({"always": "script"}, {"grant_minutes": 15}, {"ssh_rule": {"days": None}}):
+    def test_no_script_always_no_ssh_rule(self):
+        # Always is a session rule now (test_session_always.py); a script-bound Always never fits a session.
+        # Timed grants are offered (approval options 2 and 4: SessionGrants below).
+        for kw in ({"always": "script"}, {"ssh_rule": {"days": None}}):
             r = self.ask(cred="unifi")
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)
             self.assertEqual(code, 400, kw)
@@ -1131,16 +1133,17 @@ class Approval(SBase):
         self.assertEqual(self.broker.active_grants(), [])
         self.assertEqual(self.broker.cfg["secrets"]["unifi"].get("standing"), None)
 
-    def test_the_card_shows_everything_and_offers_no_chips(self):
+    def test_the_card_shows_everything_and_offers_only_timed_grants(self):
         r = self.ask(purpose="update the n\u00e4me", methods=["GET", "DELETE"], ttl_s=1200, max_calls=40)
-        status, page, _ = self.get("/")
+        with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (False, "x")):
+            status, page, _ = self.get("/")
         self.assertIn("HTTP session</b> with credential <b>unifi</b>", _fast.unlink_names(page))
         self.assertIn("127.0.0.1", page)
         self.assertIn("GET, DELETE", page)
         self.assertIn("changes things: DELETE", page)
         self.assertIn("20 min from the moment you approve", page)
         self.assertIn("40 calls", page)
-        self.assertIn("Client: <b>shared key (legacy)</b>", page)
+        self.assertIn("Client: <b>test-agent</b>", page)
         self.assertIn("(unverified)", page)
         self.assertIn("&lt;U+00E4&gt;", page)                      # non-ASCII is escaped, never rendered
         self.assertNotIn("n\u00e4me", page)
@@ -1148,10 +1151,23 @@ class Approval(SBase):
         self.assertIn("name=decision value=approve", page)
         self.assertIn("name=decision value=deny", page)
         self.assertIn("name=session_ttl_min", page)
-        self.assertNotIn("approve_grant_", page)
+        self.assertIn("value='approve_grant_15'", page)             # option 2: sessions within these bounds
+        self.assertIn("value='approve_grant_any_15'", page)         # option 4
+        self.assertNotIn("value=ceiling", page)                     # never "up to this risk" for a session
         self.assertNotIn("approve_always", page)
         self.assertNotIn("Automatically approve", page)
         self.assertIn("never extended", page)
+
+    def test_an_exact_grant_covers_a_session_within_its_bounds_only(self):
+        r = self.ask()
+        code, _ = self.broker.decide_via("dashboard", r["id"], "approve", "alice", grant_minutes=15)
+        self.assertEqual(code, 200)
+        g = self.broker.active_grants()[0]
+        self.assertEqual((g["kind"], g["mode"]), ("exact", "http_session"))
+        self.assertTrue(g.get("bounds"))
+        self.assertEqual(self.result(self.ask()["id"])["status"], "approved")              # the same session again
+        wider = self.ask(methods=["GET", "DELETE"])                                       # wider: asks
+        self.assertEqual(self.broker._by_id[wider["id"]].status, "pending")
 
     def test_the_link_page_can_approve_with_shortened_limits(self):
         r = self.ask(ttl_s=600)
