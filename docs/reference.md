@@ -3514,7 +3514,8 @@ reason and the hint and exits 10 (`docs/cli.md`).
 Audit (all hidden from the agent audit API; the client already has the reason class): `exec_unreachable` (`stage`,
 `reason`, the probe or run label, `auth_precheck`, host, port, account, `latency_ms`), `exec_auth_precheck` (host key,
 account, `accepted|rejected|unknown`, a fixed detail word, cached or not) and `exec_probe_burst` (more than 10 unreachable
-answers in a minute from one client, once per burst). History leaves requests that never reached the human out of its
+answers in a minute from one client, once per burst; the client's row on the Clients tab says "exec probe burst"
+for a day, until the broker restarts). History leaves requests that never reached the human out of its
 list unless "show requests that never reached you" is ticked (or the `unreachable` outcome is chosen).
 
 The three non-pinned states are **always a human decision**, rated high by code: no auto-approve rule (config or stored),
