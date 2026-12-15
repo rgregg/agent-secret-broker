@@ -6692,7 +6692,7 @@ white-space:nowrap}
 .pill.ok{background:var(--okbg);color:var(--okfg)}.pill.warn{background:var(--wbg);color:var(--wfg)}
 .pill.bad{background:var(--badbg);color:var(--bad)}.pill.plain{background:var(--hov);color:var(--muted)}
 .decide-row{display:flex;gap:.6rem;margin:.9rem 0 .2rem}
-.decide-row .btn{flex:1 1 0;min-width:0;min-height:2.75rem}
+.decide-row .btn{flex:1 1 0;min-width:0;min-height:3rem;font-size:1rem}
 .auto{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .5rem;margin:.7rem 0 0}
 .auto .lbl{font-size:.85rem;color:var(--muted)}
 .chips{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
@@ -6811,7 +6811,40 @@ overflow:hidden}
  .tbl td>*{min-width:0}
 }
 @media (max-width:19.99rem){.decide-row{flex-direction:column}}
+/* the "Keep approving" picker (_grant_options_html): radios hidden, chips are their labels, one button shows */
+.gopts{display:block;margin:.9rem 0 0;padding:.75rem;border:1px solid var(--line);border-radius:.7rem;background:var(--bg)}
+.gopts>.lbl{display:block;margin:0 0 .45rem;font-weight:600;color:var(--fg)}
+.gopts .gk,.gopts .gm{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+.gopts .seg{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .5rem}
+.gopts .seg .chip{display:flex;align-items:center;margin:0;min-height:2.75rem;padding:.3rem .9rem;justify-content:center;font-size:.9rem;max-width:100%}
+.gopts .gscope .chip{flex:1 1 auto}.gopts .gdur .chip{flex:1 1 0;min-width:3.6rem;padding:.3rem .4rem;white-space:nowrap}
+.gopts .gl span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gopts .gwarn{display:none;margin:0 0 .5rem;padding:.45rem .6rem;border-left:.25rem solid var(--warn);border-radius:.3rem;
+background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
+.gopts .gk-any:checked~.gwarn{display:block}
+.gopts .ggo .go{display:none;width:100%;min-height:3rem;flex-direction:column;align-items:center;gap:.1rem;text-align:center}
+.gopts .ggo .go small{color:inherit;opacity:.9;font-weight:400;font-size:.78rem;overflow-wrap:anywhere}
+.gopts .ggo .go.loud{background:var(--wfg);border-color:var(--wfg)}
+.gopts .gpick{margin:0;color:var(--muted);font-size:.85rem}
+.gopts .gk:checked~.ggo .gpick{display:none}
+.gopts .scope{margin:.5rem 0 0}
 """
+
+
+def _grant_picker_css():
+    """The state rules of the Keep approving picker: a checked chip is filled, and only the button for the checked
+    (scope, minutes) pair shows. Generated for every kind and every duration slot a config can have."""
+    ks, ns = aopts_mod.KINDS, range(grants_mod.MAX_DURATIONS)
+    on = ",".join([f".gk-{k}:checked~.seg .gl-{k}" for k in ks] + [f".gm-{i}:checked~.seg .ml-{i}" for i in ns])
+    focus = ",".join([f".gk-{k}:focus-visible~.seg .gl-{k}" for k in ks]
+                     + [f".gm-{i}:focus-visible~.seg .ml-{i}" for i in ns])
+    show = ",".join(f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}" for k in ks for i in ns)
+    return (f"{on}{{background:var(--accent);border-color:var(--accent);color:#fff}}\n"
+            ".gk-any:checked~.seg .gl-any{background:var(--wfg);border-color:var(--wfg);color:var(--card)}\n"
+            f"{focus}{{outline:2px solid var(--accent);outline-offset:2px}}\n{show}{{display:flex}}\n")
+
+
+_CSS += _grant_picker_css()
 
 _WORKING_JS = (
     "document.getElementById('f').addEventListener('submit',function(){"
@@ -8037,6 +8070,14 @@ def _server_name_choice(form):
             "confirmed": form.get("server_name_ok", [""])[0] == "1"}
 
 
+def _decide_row(once):
+    """The big Approve and Deny buttons. "Approve once" when the card also offers to keep approving, so the two
+    approve buttons never read alike."""
+    return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
+            f"{'Approve once' if once else 'Approve'}</button>"
+            "<button class='btn deny' name=decision value=deny>Deny</button></div>")
+
+
 def _decision_controls(broker, req):
     """The decision controls of a pending request (dashboard card and approval
     link page): Approve and Deny side by side, then an 'Automatically approve...'
@@ -8067,16 +8108,15 @@ def _decision_controls(broker, req):
             req.spec, broker._exec_remember_why(req),
             restricts=bool(((broker.cfg["secrets"].get(req.names[0]) or {}).get("ssh_hosts") or {}).get("allowed")))
     if req.mode == "exec":          # Approve, Deny and timed grants pinned to this host and capped at this risk
-        row = ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
-               "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>")
         rule_hint = ("To allow a kind of command without asking for longer, add an auto-approve rule on "
                      f"{revoke_hint[len('Revoke any time on '):]}")
         block = _grant_options_html(broker, req)
+        row = _decide_row(bool(block))
         if not block:
             return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
                           f"Always for remote commands. {rule_hint}</small></p>")
         cname = req.client["name"]
-        sel = ("<label class=rscope>Option 2 applies to "
+        sel = ("<label class=rscope>\"This request\" applies to "
                "<select name=rule_scope aria-label='Whom a standing approval applies to'>"
                f"<option value=client selected>only this client ({e(cname)})</option>"
                "<option value=any>any client (every machine)</option></select></label>"
@@ -8089,9 +8129,8 @@ def _decision_controls(broker, req):
                 "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
                 "<p class=scope><small class=muted>Approves this one command, as shown. No standing "
                 "approval can cover a root command.</small></p>")
-    row1 = ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
-            "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>")
     block = _grant_options_html(broker, req)
+    row1 = _decide_row(bool(block))
     mins = bool(block)
     ok_a, why = broker.always_allow_eligibility(req)
     rule_chip = broker.ssh_rule_chip(req)      # (account, server, fp) when a host rule can be made
@@ -8182,44 +8221,57 @@ def _offers_rule_scope(req):
 
 
 def _grant_options_html(broker, req):
-    """The "Keep approving for" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2): a
-    pick between this exact request and up to this rating, the duration chips that approve and make that grant, and
-    option 4 (anything with this credential, every kind of use) behind a second tap. Empty when no grant is offered."""
-    kinds, labels, confirm = broker.grant_texts(req)
+    """The "Keep approving" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2), one level
+    deep so it works with a thumb: a row of scope chips (this request / up to this rating / anything on this
+    credential), a row of duration chips, and ONE submit button whose label spells out what it grants. The chips are
+    radios the server never reads: every (scope, minutes) pair has its own button, value
+    approve_grant_<kind>_<minutes>, and CSS shows only the one for the checked pair, so the button pressed always names
+    exactly the grant it makes, with or without script. Option 4 is never picked by default (its chip is a deliberate
+    first tap) and its short warning shows while it is picked. Empty when no grant is offered."""
+    kinds, labels, _confirm = broker.grant_texts(req)
     mins = broker.grant_durations() if kinds else []
     if not mins:
         return ""
     e = html.escape
-    picks = [k for k in ("exact", "ceiling") if k in kinds]
-    out = ["<div class='auto grants'><span class=lbl>Keep approving for...</span>"]
-    if picks:
-        radios = "".join(
-            f"<label class=gkind><input type=radio name=grant_kind value={k}{' checked' if i == 0 else ''}> "
-            f"{e(labels[k])}</label>" for i, k in enumerate(picks))
-        chips = "".join(
-            f"<button class=chip name=decision value='approve_grant_{m}' "
-            f"aria-label='Approve this request, and keep approving the option picked above for "
-            f"{_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>" for m in mins)
-        out.append(f"<fieldset class=gkinds><legend class=muted>Keep approving</legend>{radios}</fieldset>"
-                   f"<div class=chips>{chips}</div>")
+    uid = "g" + re.sub(r"[^A-Za-z0-9_-]", "", str(req.id))[:40]
+    level = req.risk["level"] if req.risk and req.risk.get("level") in risk_mod.LEVELS else "high"
+    one = len(req.names) == 1
+    cred = "this credential" if one else "these credentials"     # a name shown on a page is a link, never in a label
+    chip_text = {"exact": "This request", "ceiling": f"Up to {e(level)}", "any": f"Anything on {cred}"}
+    default = next((k for k in ("exact", "ceiling") if k in kinds), None)   # never option 4 (N: a deliberate tap)
+    radios, scope, dur, go = [], [], [], []
+    for k in kinds:
+        radios.append(f"<input type=radio class='gk gk-{k}' name=gk_pick id={uid}-k-{k} value={k}"
+                      f"{' checked' if k == default else ''} aria-label='{e(labels[k])}'>")
+        scope.append(f"<label class='chip gl gl-{k}{' loud' if k == 'any' else ''}' for={uid}-k-{k}>"
+                     f"<span>{chip_text[k]}</span></label>")
+    for i, m in enumerate(mins):
+        radios.append(f"<input type=radio class='gm gm-{i}' name=gm_pick id={uid}-m-{i} value={m}"
+                      f"{' checked' if i == 0 else ''} aria-label='{_fmt_minutes(m)}'>")
+        dur.append(f"<label class='chip ml ml-{i}' for={uid}-m-{i}>{_fmt_minutes(m)}</label>")
+        for k in kinds:
+            what = "anything" if k == "any" else "this request"
+            go.append(f"<button class='btn approve go go-{k}-{i}{' loud' if k == 'any' else ''}' name=decision "
+                      f"value='approve_grant_{k}_{m}' aria-label='Approve this request, and keep approving "
+                      f"{e(labels[k])} for {_fmt_minutes(m)}'><b>Approve {what} for {_fmt_minutes(m)}</b>"
+                      f"<small>{e(labels[k])}</small></button>")
+    warn = ""
     if "any" in kinds:
-        ask = confirm["any"]
-        any_chips = "".join(
-            f"<button class='btn sm approve' name=decision value='approve_grant_any_{m}' "
-            f"aria-label='Approve {e(labels['any'])} for {_fmt_minutes(m)}'>{_fmt_minutes(m)}</button>"
-            for m in mins)
-        out.append(f"<details class='alw gany'><summary class='chip loud' aria-label='Option 4: {e(labels['any'])}. "
-                   f"Opens a second step to pick the minutes'>Anything with "
-                   f"{'this credential' if len(req.names) == 1 else 'these credentials'}"
-                   f"...</summary><div class=confirm><span>{e(ask)}</span>"
-                   f"{any_chips}<span class=muted>Click again to cancel.</span></div></details>")
-    out.append("<p class=scope><small class=muted>Only this machine"
-               + (" (\"this exact request\" follows the Applies to choice below)"
-                                         if "exact" in kinds and _offers_rule_scope(req) else "")
-               + ". At most 60 minutes. Revoke any time on "
-               + (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
-                  if len(req.names) == 1 else "the Policies page") + ".</small></p></div>")
-    return "".join(out)
+        hidden = (", including commands whose script the broker cannot read"     # review S2
+                  if "cannot read" in _confirm.get("any", "") else "")
+        warn = (f"<p class=gwarn>Approves every matching request from this machine without asking, whatever its "
+                f"risk rating{hidden}. What it changes stays after the grant ends.</p>")
+    return ("<div class='auto grants gopts'><span class=lbl>Keep approving for...</span>" + "".join(radios)
+            + f"<div class='seg gscope' role=group aria-label='What to keep approving'>{''.join(scope)}</div>"
+            + f"<div class='seg gdur' role=group aria-label='For how long'>{''.join(dur)}</div>"
+            + warn
+            + f"<div class=ggo><p class=gpick>Pick what to keep approving.</p>{''.join(go)}</div>"
+            + "<p class=scope><small class=muted>Only this machine"
+            + (" (\"This request\" follows the Applies to choice below)"
+               if "exact" in kinds and _offers_rule_scope(req) else "")
+            + ". Revoke any time on "
+            + (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
+               if one else "the Policies page") + ".</small></p></div>")
 
 
 def _exec_host_choice(decision):
@@ -8235,19 +8287,23 @@ def _parse_decision(decision):
         return "approve", True, None
     if decision == "approve_always_script":
         return "approve", "script", None
-    if decision.startswith("approve_grant_any_"):
-        decision = "approve_grant_" + decision[18:]
+    for k in aopts_mod.KINDS:              # approve_grant_<kind>_<minutes>: the kind is in the button itself
+        if decision.startswith(f"approve_grant_{k}_"):
+            decision = "approve_grant_" + decision[len(f"approve_grant_{k}_"):]
+            break
     if decision.startswith("approve_grant_") and decision[14:].isascii() and decision[14:].isdigit() and len(decision) < 22:
         return "approve", False, int(decision[14:])
     return None
 
 
 def _grant_kind(decision, form):
-    """The approval option a card's duration chip stands for: `any` for the second-tap chips of option 4
-    (approve_grant_any_<minutes>), else the picked radio (`exact` or `ceiling`); a missing or unknown pick is
-    `exact`, the narrowest, so a page cached from before cannot make a wider grant than the human chose."""
-    if decision.startswith("approve_grant_any_"):
-        return "any"
+    """The approval option a card's button stands for. A current card names it in the button's own value
+    (approve_grant_<kind>_<minutes>), so the grant is exactly what the pressed button said. A page from before that
+    sent approve_grant_<minutes> with a grant_kind radio: `exact` or `ceiling` from the radio, and a missing or unknown
+    pick is `exact`, the narrowest, so a cached page cannot make a wider grant than the human chose."""
+    for k in aopts_mod.KINDS:
+        if decision.startswith(f"approve_grant_{k}_"):
+            return k
     pick = (form.get("grant_kind") or [""])[0]
     return pick if pick in ("exact", "ceiling") else "exact"
 

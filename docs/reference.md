@@ -2696,9 +2696,16 @@ linked), the detail timeline's raw audit fields, tooltips and `<option>` text, a
 A **standing approval** lets later requests for a secret through without a tap. There are two kinds: **Always**
 (no expiry, in the "Automatically approve..." row; a disabled **Always** chip with a tooltip says why it is not
 offered) and **timed grants** (the "Keep approving for..." block, at most 60 minutes). Choosing one approves the
-current request as usual and creates the approval. Form values are `approve_always`, `approve_grant_<minutes>` (with
-the radio `grant_kind` = `exact` or `ceiling`) and `approve_grant_any_<minutes>` (option 4, behind its own second
-tap). The design and its reasoning are in `docs/proposals/approval-options.md`.
+current request as usual and creates the approval. The big **Approve once** and **Deny** come first; the "Keep
+approving for..." block below them is one level deep, made for a thumb: a row of scope chips (**This request**, **Up
+to <rating>**, **Anything on this credential**), a row of duration chips, and one **Approve ... for N min** button
+whose second line is the exact wording of what it grants. Option 4 is never the default pick (its chip is a
+deliberate first tap, the button the second) and its short warning shows while it is picked. The chips are radios the
+server ignores: each (scope, minutes) pair has its own button, value `approve_grant_<kind>_<minutes>` (`kind` =
+`exact`, `ceiling` or `any`), and CSS shows only the one for the checked pair, so what is granted is always what the
+pressed button said, with no script. `approve_always` is the Always confirm. A page from before still sends
+`approve_grant_<minutes>` (with the radio `grant_kind`; missing means `exact`) or `approve_grant_any_<minutes>`; both
+are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
 
 ### Timed grants: what to keep approving
 
@@ -2708,7 +2715,7 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 | --- | --- | --- | --- |
 | 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
 | 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
-| 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (the confirmation says so) | always, behind a second tap whose text names everything it covers |
+| 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (its warning says so) | always, never the default pick: its chip, then a button whose text names everything it covers |
 
 - **Every kind** is for exactly the same set of secret names and is pinned for `exec` and `ssh_sign` to the server's
   verified **host key fingerprint and login account** (never a host name): another server or account asks again. An

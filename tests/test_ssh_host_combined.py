@@ -98,8 +98,8 @@ class Combined(Base):
         rid = json.loads(self.sign_to(HOST))["id"]
         _, page = self.get("/")
         self.assertIn("Automatically approve...", page)
-        self.assertIn("name=decision value='approve_grant_15'", page)
-        self.assertEqual(self.approve(rid, "approve_grant_15"), 303)
+        self.assertIn("name=decision value='approve_grant_exact_15'", page)
+        self.assertEqual(self.approve(rid, "approve_grant_exact_15"), 303)
         self.broker._by_id[rid].done.wait(10)
         g = self.broker.active_grants()
         self.assertEqual((g[0]["kind"], g[0]["mode"]), ("exact", "ssh_sign"))   # option 2: this server and account

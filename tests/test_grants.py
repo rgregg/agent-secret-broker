@@ -1,6 +1,7 @@
 """Time-boxed grants: "Approve for N minutes"."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
+import html
 import json
 import re
 import os
@@ -208,16 +209,17 @@ class Creation(Base):
         self.http()
         _, page = self.get("/")
         self.assertIn("Keep approving for...", page)
-        for m in (5, 15, 30, 60):
-            self.assertIn(f"name=decision value='approve_grant_{m}'", page)
-            self.assertIn(f"name=decision value='approve_grant_any_{m}'", page)
-        self.assertIn(">1 hr</button>", page)
+        for m in (5, 15, 30, 60):          # one button per (scope, minutes): the kind is in the value itself
+            for k in ("exact", "ceiling", "any"):
+                self.assertIn(f"name=decision value='approve_grant_{k}_{m}'", page)
+        self.assertIn(">1 hr</label>", page)
         self.assertNotIn("approve_grant_120", page)
-        self.assertIn("value=exact checked>", page)          # option 2 is the default pick
-        self.assertIn("value=ceiling>", page)
+        self.assertNotIn("approve_grant_any_120", page)
+        self.assertIn("value=exact checked", page)           # option 2 is the default pick
+        self.assertIn("-k-ceiling value=ceiling aria-label", page)
         link_nonce = next(iter(self.broker._by_nonce))
         _, lp = self.get(f"/a/{link_nonce}")
-        self.assertIn(">5 min</button>", lp)
+        self.assertIn(">5 min</label>", lp)
 
     def test_no_menu_for_store(self):
         self.api("POST", "/v1/requests", {"mode": "store", "names": ["svc"], "op": "update", "value": "v"})
@@ -747,7 +749,7 @@ class CardLayout(Base):
         self.http()
         _, page = self.get("/")
         card = self.card(page)
-        self.assertLess(card.index("Approve</button>"), card.index("Automatically approve..."))
+        self.assertLess(card.index("Approve once</button>"), card.index("Automatically approve..."))
         self.assertLess(card.index(">5 min<"), card.index(">15 min<"))
         self.assertLess(card.index(">1 hr<"), card.index(">Always</summary>"))
         # Always is behind a confirmation: the submit button lives inside the opened <details>
@@ -755,7 +757,7 @@ class CardLayout(Base):
         self.assertIn("name=decision value=approve_always>Confirm", det)
         self.assertEqual(card.count("value=approve_always"), 1)
         self.assertNotRegex(card.replace(det, ""), "value=approve_always")
-        self.assertIn("this exact request again</label>", card)
+        self.assertIn("<small>this exact request again</small>", card)
         self.assertLess(card.index("Keep approving for..."), card.index("Automatically approve..."))
         self.assertNotIn(" title=", card[card.index("<div class=decide-row>"):])
         for m in re.findall(r"<(?:button|summary|span) class=[^>]*>", card):
@@ -771,42 +773,51 @@ class CardLayout(Base):
         return lp[lp.index("<form"):lp.index("</form>")]
 
     def test_option_4_is_a_separate_second_tap(self):
+        # option 4 is never the default pick: its chip is a deliberate first tap, its button the second, and its
+        # short warning sits between them
         self.http(method="POST")
         card = self.card(self.get("/")[1])
-        det = re.search(r"<details class='alw gany'>(.*?)</details>", card, re.S).group(1)
-        self.assertIn("Anything with this credential...</summary>", det)
-        self.assertIn("whatever its risk rating", det)
+        self.assertRegex(card, r"-k-any value=any aria-label='anything with this credential: [^']*'>")
+        self.assertNotRegex(card, r"value=any checked")
+        self.assertIn(">Anything on this credential</span></label>", card)
+        warn = re.search(r"<p class=gwarn>(.*?)</p>", card, re.S).group(1)
+        self.assertIn("whatever its risk rating", warn)
         for m in (5, 15, 30, 60):
-            self.assertIn(f"value='approve_grant_any_{m}'", det)
-        self.assertNotRegex(card.replace(det, ""), "approve_grant_any_")
+            b = re.search(rf"<button class='btn approve go go-any-\d loud' name=decision value='approve_grant_any_{m}'"
+                          r"[^>]*>(.*?)</button>", card).group(1)
+            self.assertIn(f"Approve anything for {'1 hr' if m == 60 else f'{m} min'}", b)
+            self.assertIn("<small>anything with this credential: web calls", b)
+        self.assertRegex(self.get("/")[1], r"\.gk-any:checked~\.gwarn\{display:block\}")
 
     def test_option_4_always_says_it_covers_scripts_the_broker_cannot_read(self):
         # review S2: an option 4 grant made from a web call also covers env scripts the broker cannot read
         self.http()
-        det = re.search(r"<details class='alw gany'>(.*?)</details>", self.card(self.get("/")[1]), re.S).group(1)
-        self.assertIn("commands whose script the broker cannot read", det)
+        warn = re.search(r"<p class=gwarn>(.*?)</p>", self.card(self.get("/")[1]), re.S).group(1)
+        self.assertIn("commands whose script the broker cannot read", warn)
         self.grant_it()
         self.assertTrue(self.events("grant_created")[-1]["grant_covers_hidden_scripts"])
 
     def test_option_4_for_an_ssh_key_says_nothing_about_scripts(self):
         self.sign()
         card = self.card(self.get("/")[1])
-        self.assertIn("gany", card)
+        self.assertIn("gk-any", card)
+        self.assertIn("class=gwarn", card)
         self.assertNotIn("cannot read", card)
 
     def test_high_risk_card_offers_no_ceiling(self):
         self.broker.summarizer = _Stub("x", "high")
         self.http()
         card = self.card(self.get("/")[1])
-        self.assertIn("value=exact checked>", card)
-        self.assertNotIn("value=ceiling>", card)
+        self.assertIn("value=exact checked", card)
+        self.assertNotIn("value=ceiling", card)
+        self.assertNotIn("approve_grant_ceiling_", card)
         self.assertIn("approve_grant_any_5", card)
 
     def test_ssh_sign_has_chips_and_a_disabled_always(self):
         self.sign()
         _, page = self.get("/")
         card = self.card(page)
-        self.assertIn(">5 min</button>", card)
+        self.assertIn(">5 min</label>", card)
         self.assertNotIn("approve_always", card)
         m = re.search(r"<span class='chip off'[^>]*>Always</span>", card)
         self.assertTrue(m)
@@ -827,17 +838,58 @@ class CardLayout(Base):
         card = self.card(page)
         self.assertIn("<div class=decide-row>", card)
         self.assertIn("Automatically approve", card)
-        self.assertIn("approve_grant_5", card)
+        self.assertIn("approve_grant_any_5", card)
         self.assertIn("releases the secret value to the requesting machine for the chosen time", card)
         self.assertIn("run-with-secret", card)
 
-    def test_chip_values_are_the_old_contract(self):
+    def test_a_page_from_before_still_works(self):
+        # approve_grant_<minutes> (with an optional grant_kind radio) is what a page cached before the one-button
+        # picker sends: still accepted, and still the narrowest kind when the radio is missing
         rid = self.http()
-        _, page = self.get("/")
-        for m in (5, 15, 30):
-            self.assertIn(f"value='approve_grant_{m}'", page)
         self.assertEqual(self.approve(rid, "approve_grant_30"), 303)
-        self.assertEqual(self.broker.active_grants()[0]["minutes"], 30)
+        g = self.broker.active_grants()[0]
+        self.assertEqual((g["minutes"], g["kind"]), (30, "exact"))
+
+    def test_the_button_value_alone_names_the_grant(self):
+        # the picker's radios (gk_pick, gm_pick) and an old grant_kind field never change what a button grants
+        for kind in ("exact", "ceiling", "any"):
+            self.broker.grants.revoke_all()          # so the last grant does not cover this request
+            rid = self.http(path=f"/{kind}")
+            noise = {"gk_pick": "any" if kind != "any" else "exact", "gm_pick": "60",
+                     "grant_kind": "any" if kind == "exact" else "exact"}
+            self.assertEqual(self.decide(rid, f"approve_grant_{kind}_15", form_extra=noise)[0], 303)
+            self.broker._by_id[rid].done.wait(10)
+            made = self.events("grant_created")[-1]
+            self.assertEqual((made["id"], made["grant_kind"], made["grant_minutes"]), (rid, kind, 15))
+
+    def test_every_button_label_says_exactly_what_its_value_grants(self):
+        rid = self.http()
+        card = self.card(self.get("/")[1])
+        kinds, labels, _ = self.broker.grant_texts(self.broker._by_id[rid])
+        mins = self.broker.grant_durations()
+        buttons = re.findall(r"<button class='btn approve go go-(\w+)-(\d)[^']*' name=decision "
+                             r"value='approve_grant_(\w+)_(\d+)'[^>]*>(.*?)</button>", card)
+        self.assertEqual(len(buttons), len(kinds) * len(mins))
+        for ck, slot, vk, vm, body in buttons:
+            vm = int(vm)
+            self.assertEqual((ck, mins[int(slot)]), (vk, vm))     # the CSS slot shows the button whose value it is
+            when = "1 hr" if vm == 60 else f"{vm} min"
+            self.assertIn(f"<b>Approve {'anything' if vk == 'any' else 'this request'} for {when}</b>", body)
+            self.assertIn(f"<small>{html.escape(labels[vk])}</small>", body)
+        # the radios precede the rows and the buttons, so the sibling selectors that pick the one button work
+        last_radio = max(m.end() for m in re.finditer(r"<input type=radio class='g[km] ", card))
+        self.assertLess(last_radio, card.index("<div class='seg gscope'"))
+        self.assertLess(card.index("<div class='seg gdur'"), card.index("<div class=ggo>"))
+        page = self.get("/")[1]
+        for k in kinds:
+            for i in range(len(mins)):
+                self.assertIn(f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}", page)
+
+    def test_touch_targets_are_at_least_44px(self):
+        page = self.get("/")[1]
+        self.assertRegex(page, r"\.gopts \.seg \.chip\{[^}]*min-height:2\.75rem")
+        self.assertRegex(page, r"\.gopts \.ggo \.go\{[^}]*min-height:3rem")
+        self.assertRegex(page, r"\.decide-row \.btn\{[^}]*min-height:3rem")
 
     def test_markup_is_deterministic_for_a_fixed_state(self):
         self.http()
@@ -948,9 +1000,9 @@ class Pages(Base):
                       "Always up to low risk", s)
         self.http()
         _, page = self.get("/")
-        self.assertIn(">1 hr</button>", page)
-        self.assertNotIn(">2 hr</button>", page)
-        self.assertIn(">10 min</button>", page)
+        self.assertIn(">1 hr</label>", page)
+        self.assertNotIn(">2 hr</label>", page)
+        self.assertIn(">10 min</label>", page)
 
     def test_creator_name_is_escaped(self):
         self.broker.grants.add(["svc"], 5, "any", "*", "<script>x</script>", "dashboard", "r", origin="http")

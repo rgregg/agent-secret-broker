@@ -1151,7 +1151,7 @@ class Approval(SBase):
         self.assertIn("name=decision value=approve", page)
         self.assertIn("name=decision value=deny", page)
         self.assertIn("name=session_ttl_min", page)
-        self.assertIn("value='approve_grant_15'", page)             # option 2: sessions within these bounds
+        self.assertIn("value='approve_grant_exact_15'", page)       # option 2: sessions within these bounds
         self.assertIn("value='approve_grant_any_15'", page)         # option 4
         self.assertNotIn("value=ceiling", page)                     # never "up to this risk" for a session
         self.assertNotIn("approve_always", page)

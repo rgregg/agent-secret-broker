@@ -417,9 +417,9 @@ class Card(Unpinned):
 
     def test_the_pinned_card_is_unchanged(self):
         card = self.card(self.pending())
-        for never in ("approve_remember", "approve_replace", "hostban", "Approve once"):
+        for never in ("approve_remember", "approve_replace", "hostban"):
             self.assertNotIn(never, card)
-        self.assertIn("value=approve>", card)
+        self.assertIn("value=approve>Approve once</button>", card)      # once: the card also offers to keep approving
 
     def test_remember_is_offered_on_a_key_with_no_allowed_hosts_list_and_says_signing_is_not_restricted(self):
         self.no_allowed_list()
