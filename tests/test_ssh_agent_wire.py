@@ -7,6 +7,7 @@ functions only; this covers what a real `ssh` would see.
 import _fast  # noqa: F401
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -194,6 +195,183 @@ open({out!r}, "w").write(json.dumps({{"replies": replies, "sock": os.environ["SS
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 2, argv)
             self.assertIn("usage: asb ssh-agent", p.stderr)
+
+
+class Hints(WireBase):
+    """`asb ssh-agent hint HOST PORT FP` (ssh's KnownHostsCommand) names the server for the card: attached as
+    `suggested_dest` only to a login whose verified final-hop host key equals the hint's fingerprint."""
+
+    def hint(self, *args, sock=True):
+        argv = [sys.executable, "-I", CLI, "ssh-agent", "hint"] + (["--socket", self.sock] if sock else []) + list(args)
+        p = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)       # never anything ssh would read
+        return p
+
+    def login_via(self, c, host, sid):
+        self.assertEqual(framed(c, host.wire(sid)), bytes([SUCCESS]))
+        data = th.login(sid)
+        self.verify(framed(c, self.sign_request(sshkey.public_blob(self.privkey), data)), data)
+        return self.events("requested")[-1]
+
+    def test_a_hint_names_the_login_whose_host_key_it_saw(self):
+        c = self.connect()
+        host = th.Host()
+        self.hint("nas.lan", "22", host.fp)
+        self.hint("192.168.1.5", "22", host.fp)        # CheckHostIP: the address too; the name is preferred
+        ev = self.login_via(c, host, th.SID_A)
+        self.assertEqual((ev["host_fp"], ev["suggested_dest"]), (host.fp, "nas.lan"))
+
+    def test_parallel_logins_keep_their_own_names(self):
+        c1 = self.connect()
+        c2 = socket.socket(socket.AF_UNIX)
+        c2.settimeout(30)
+        c2.connect(self.sock)
+        self.addCleanup(c2.close)
+        a, b = th.Host(), th.Host()
+        self.hint("a.lan", "22", a.fp)
+        self.hint("[b.lan]:2222", "2222", b.fp)
+        ev_b = self.login_via(c2, b, th.SID_B)
+        ev_a = self.login_via(c1, a, th.SID_A)
+        self.assertEqual((ev_a["host_fp"], ev_a["suggested_dest"]), (a.fp, "a.lan"))
+        self.assertEqual((ev_b["host_fp"], ev_b["suggested_dest"]), (b.fp, "b.lan:2222"))
+
+    def test_no_hint_or_another_keys_hint_sends_nothing(self):
+        c = self.connect()
+        host, other = th.Host(), th.Host()
+        self.hint("other.lan", "22", other.fp)
+        ev = self.login_via(c, host, th.SID_A)
+        self.assertIsNone(ev.get("suggested_dest"))
+
+    def test_only_the_final_hop_gets_a_name(self):
+        c = self.connect()
+        jump, target = th.Host(), th.Host()
+        self.hint("jump.lan", "22", jump.fp)
+        self.assertEqual(framed(c, jump.wire(th.SID_A, True)), bytes([SUCCESS]))
+        ev = self.login_via(c, target, th.SID_B)
+        self.assertIsNone(ev.get("suggested_dest"))
+
+    def test_bad_hints_are_ignored_and_never_fail(self):
+        host = th.Host()
+        c = self.connect()
+        for args in (("nas lan", "22", host.fp), ("nas.lan", "0", host.fp), ("nas.lan", "x", host.fp),
+                     ("nas.lan", "22", "MD5:aa"), ("nas.lan", "22"), ("n\u0430s", "22", host.fp), ()):
+            self.hint(*args)
+        h = socket.socket(socket.AF_UNIX)
+        h.settimeout(30)
+        h.connect(self.sock)
+        self.addCleanup(h.close)
+        self.assertEqual(framed(h, bytes([27]) + _s(b"asb-hint@agent-secret-broker") + _s(b"x")), bytes([FAIL]))
+        ev = self.login_via(c, host, th.SID_A)
+        self.assertIsNone(ev.get("suggested_dest"))
+
+    def test_a_forwarded_connection_cannot_plant_a_hint(self):
+        # ssh opens a forwarded agent connection with its own session bind first: a hint after a bind is refused,
+        # and a hint connection cannot then carry a bind
+        c = self.connect()
+        jump, target = th.Host(), th.Host()
+        self.assertEqual(framed(c, jump.wire(th.SID_A, True)), bytes([SUCCESS]))
+        hint = (bytes([27]) + _s(b"asb-hint@agent-secret-broker") + _s(b"bank.lan") + _s(b"22")
+                + _s(target.fp.encode()))
+        self.assertEqual(framed(c, hint), bytes([FAIL]))
+        h = socket.socket(socket.AF_UNIX)
+        h.settimeout(30)
+        h.connect(self.sock)
+        self.addCleanup(h.close)
+        self.assertEqual(framed(h, hint), bytes([SUCCESS]))                     # positive control: a fresh connection
+        self.assertEqual(framed(h, target.wire(th.SID_B)), bytes([FAIL]))
+
+    def test_no_agent_is_still_a_silent_success(self):
+        self.hint("nas.lan", "22", th.Host().fp, sock=False)                 # no SSH_AUTH_SOCK
+        self.env["SSH_AUTH_SOCK"] = os.path.join(self.dir, "nothing-here")
+        self.hint("nas.lan", "22", th.Host().fp, sock=False)
+
+
+class HintTable(unittest.TestCase):
+    """The agent's hint table (Python internals; the Rust agent has the same unit tests in cmd_ssh_agent.rs)."""
+
+    def setUp(self):
+        self.asb = th.asb
+        self.asb._HINTS.clear()
+
+    def test_a_stale_hint_is_dropped(self):
+        host = th.Host()
+        self.asb._hint_add("nas.lan", 22, host.fp, now=100.0)
+        self.assertEqual(self.asb._hint_for(host.blob, now=100.0 + self.asb.HINT_TTL_S), "nas.lan")
+        self.assertIsNone(self.asb._hint_for(host.blob, now=100.1 + self.asb.HINT_TTL_S))
+
+    def test_the_table_is_bounded_and_ports_and_v6_are_spelled_for_ssh(self):
+        for i in range(200):
+            self.asb._hint_add(f"h{i}", 22, th.Host().fp if i % 50 == 0 else "SHA256:" + "A" * 43, now=1.0)
+        self.assertLessEqual(len(self.asb._HINTS), self.asb.MAX_HINTS)
+        host = th.Host()
+        self.asb._hint_add("fe80::1", 2222, host.fp, now=2.0)
+        self.assertEqual(self.asb._hint_for(host.blob, now=2.0), "[fe80::1]:2222")
+        self.assertEqual(self.asb._hint_parse("[nas.lan]:2222", "2222", host.fp), ("nas.lan", 2222, host.fp))
+        self.assertIsNone(self.asb._hint_parse("nas.lan", "70000", host.fp))
+        for bad in ("[nas.lan]evil", "[nas.lan] x"):                   # review N5: only a port may follow `]`
+            self.assertIsNone(self.asb._hint_parse(bad, "22", host.fp), bad)
+
+
+class InstallConfig(WireBase):
+    def fake_ssh(self, version):
+        bindir = os.path.join(self.dir, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        with open(os.path.join(bindir, "ssh"), "w") as f:
+            f.write(f"#!/bin/sh\necho '{version}, OpenSSL 3.0.13 30 Jan 2024' >&2\n")
+        os.chmod(os.path.join(bindir, "ssh"), 0o755)
+        self.env["PATH"] = bindir + os.pathsep + os.environ["PATH"]
+
+    def install(self, *argv):
+        return subprocess.run([sys.executable, "-I", CLI, "ssh-agent", *argv, "--install-config"], env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def config(self):
+        with open(os.path.join(self.home, ".ssh", "config")) as f:
+            return f.read()
+
+    def test_appends_the_hint_once(self):
+        self.fake_ssh("OpenSSH_9.6p1 Ubuntu-3ubuntu13")
+        os.makedirs(os.path.join(self.home, ".ssh"), mode=0o700)
+        with open(os.path.join(self.home, ".ssh", "config"), "w") as f:
+            f.write("Host work\n    User me")
+        os.chmod(os.path.join(self.home, ".ssh", "config"), 0o644)
+        p = self.install("--socket", self.sock)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        text = self.config()
+        self.assertTrue(text.startswith("Host work\n    User me\n"), text)       # kept, and the block comes last
+        self.assertIn("Host *\n", text)
+        self.assertIn(f"    IdentityAgent {self.sock}\n", text)
+        self.assertRegex(text, r"\n    KnownHostsCommand /\S+ ssh-agent hint --socket " + re.escape(self.sock)
+                         + r" %H %p %f\n$")
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, ".ssh", "config")).st_mode), 0o644)
+        p = self.install("--socket", self.sock)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("already has the hint", p.stderr)
+        self.assertEqual(self.config(), text)
+
+    def test_a_socket_path_with_a_percent_is_refused(self):
+        # review N5: ssh expands %-tokens in IdentityAgent and KnownHostsCommand, so such a path breaks every login
+        self.fake_ssh("OpenSSH_9.6p1")
+        p = self.install("--socket", os.path.join(self.home, "a%hb.sock"))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("cannot write", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".ssh", "config")))
+
+    def test_a_new_config_is_private(self):
+        self.fake_ssh("OpenSSH_8.5p1")
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("IdentityAgent", self.config())
+        self.assertIn("ssh-agent hint %H %p %f\n", self.config())
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, ".ssh", "config")).st_mode), 0o600)
+
+    def test_an_old_or_unknown_ssh_is_refused_and_nothing_changes(self):
+        for version in ("OpenSSH_8.4p1", "Dropbear v2022.83"):
+            self.fake_ssh(version)
+            p = self.install()
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("needs OpenSSH 8.5 or newer", p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.home, ".ssh", "config")))
 
 
 class WireDenied(WireBase):

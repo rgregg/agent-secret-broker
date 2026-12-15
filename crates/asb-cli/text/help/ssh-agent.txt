@@ -1,4 +1,6 @@
 usage: asb ssh-agent [--socket PATH] [-- command [args...]]
+       asb ssh-agent [--socket PATH] --install-config
+       asb ssh-agent hint [--socket PATH] HOST PORT FINGERPRINT
 
 Serve the ssh-agent protocol on a private local socket. ssh, git and scp that
 find it through SSH_AUTH_SOCK offer the broker's SSH keys and ask the broker to
@@ -13,4 +15,11 @@ proves the server's host key to the broker (session-bind).
 agent (a systemd user service) that ~/.ssh/config points at with IdentityAgent.
 It replaces a stale socket, refuses to start over a live one, and removes the
 socket when stopped.
+Naming the server: OpenSSH 8.5+ can tell the agent which host it is connecting
+to. `asb ssh-agent [--socket PATH] --install-config` appends to ~/.ssh/config:
+    Host *
+        KnownHostsCommand /path/to/asb ssh-agent hint %H %p %f
+(plus IdentityAgent PATH with --socket). `hint` prints nothing and never changes
+ssh's own host checks; the name reaches the approval card only for a login whose
+verified host key matches it, shown as a suggestion until you save it.
 example: asb ssh-agent -- git -C repo pull

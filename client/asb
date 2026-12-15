@@ -631,6 +631,8 @@ a new value are separate updates. A credential keeps at least one host.
 example: printf '%s' "$NEW" | asb update myapi
 example: asb update myapi --add-host api2.example.com""",
     "ssh-agent": """usage: asb ssh-agent [--socket PATH] [-- command [args...]]
+       asb ssh-agent [--socket PATH] --install-config
+       asb ssh-agent hint [--socket PATH] HOST PORT FINGERPRINT
 
 Serve the ssh-agent protocol on a private local socket. ssh, git and scp that
 find it through SSH_AUTH_SOCK offer the broker's SSH keys and ask the broker to
@@ -645,6 +647,13 @@ proves the server's host key to the broker (session-bind).
 agent (a systemd user service) that ~/.ssh/config points at with IdentityAgent.
 It replaces a stale socket, refuses to start over a live one, and removes the
 socket when stopped.
+Naming the server: OpenSSH 8.5+ can tell the agent which host it is connecting
+to. `asb ssh-agent [--socket PATH] --install-config` appends to ~/.ssh/config:
+    Host *
+        KnownHostsCommand /path/to/asb ssh-agent hint %H %p %f
+(plus IdentityAgent PATH with --socket). `hint` prints nothing and never changes
+ssh's own host checks; the name reaches the approval card only for a login whose
+verified host key matches it, shown as a suggestion until you save it.
 example: asb ssh-agent -- git -C repo pull""",
     "fingerprint": """usage: asb fingerprint HOST[:PORT]
 
@@ -1798,6 +1807,55 @@ AGENTC_SIGN_REQUEST, AGENT_SIGN_RESPONSE = 13, 14
 AGENT_SUCCESS, AGENTC_EXTENSION = 6, 27
 BIND_EXT = b"session-bind@openssh.com"
 MAX_BINDS = 16              # per agent connection
+# `asb ssh-agent hint HOST PORT FP` (run by ssh as its KnownHostsCommand) tells the agent "a connection to HOST:PORT
+# was offered host key FP". A sign request whose verified (last) session bind has that host key gets HOST:PORT as
+# `suggested_dest`: a name matched to the key, never to "whatever connection came next".
+HINT_EXT = b"asb-hint@agent-secret-broker"
+HINT_TTL_S = 30
+MAX_HINTS = 64
+_HINT_HOST_RE = re.compile(r"[A-Za-z0-9._:-]{1,253}\Z")
+_HINT_FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
+_HINTS = []                 # [(monotonic time, host, port, fingerprint)], shared by every connection of this agent
+
+
+def _hint_parse(host, port, fp):
+    """(host, port, fp) from ssh's %H %p %f, or None. %H may be `[host]:port`."""
+    if host.startswith("[") and "]" in host:
+        tail = host[host.index("]") + 1:]
+        if tail and not tail.startswith(":"):
+            return None         # `[host]` then anything but a port: not a destination ssh gave
+        host = host[1:host.index("]")]
+    if not _HINT_HOST_RE.match(host) or not port.isdigit() or not 0 < int(port) < 65536 or not _HINT_FP_RE.match(fp):
+        return None
+    return host.lower(), int(port), fp
+
+
+def _hint_add(host, port, fp, now=None):
+    now = time.monotonic() if now is None else now
+    _HINTS[:] = [h for h in _HINTS if now - h[0] <= HINT_TTL_S][-(MAX_HINTS - 1):]
+    _HINTS.append((now, host, port, fp))
+
+
+def _is_ip_literal(h):
+    import ipaddress
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _hint_for(hostkey, now=None):
+    """`host[:port]` from the freshest hint for this host key (a name preferred over an address), or None."""
+    now = time.monotonic() if now is None else now
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(hostkey).digest()).decode().rstrip("=")
+    fresh = [h for h in _HINTS if h[3] == fp and now - h[0] <= HINT_TTL_S]
+    if not fresh:
+        return None
+    _, host, port, _ = max(fresh, key=lambda h: (not _is_ip_literal(h[1]), h[0]))
+    if port == 22:
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _strings(b, n):
@@ -2073,7 +2131,20 @@ def agent_reply(msg, conn=None):
         kind, body = msg[0], msg[1:]
         if kind == AGENTC_EXTENSION:
             (name,), rest = _strings(body, 1)
-            if name != BIND_EXT or conn is None:
+            if name == HINT_EXT and conn is not None:
+                if conn["binds"]:
+                    # a forwarded connection starts with ssh's own session bind: a remote host using this agent
+                    # through forwarding cannot plant a name; `asb ssh-agent hint` opens a fresh connection
+                    return fail
+                conn["hint_only"] = True
+                (host, port, fp), rest = _strings(rest, 3)
+                hint = None if rest else _hint_parse(host.decode("ascii", "replace"), port.decode("ascii", "replace"),
+                                                     fp.decode("ascii", "replace"))
+                if hint is None:
+                    return fail
+                _hint_add(*hint)
+                return bytes([AGENT_SUCCESS])
+            if name != BIND_EXT or conn is None or conn.get("hint_only"):
                 return fail                 # OpenSSH carries on without the extension
             if len(conn["binds"]) >= MAX_BINDS:
                 conn["overflow"] = True     # the broker then treats the whole chain as invalid
@@ -2107,6 +2178,11 @@ def agent_reply(msg, conn=None):
                 req["bind_overflow"] = True
             if conn and conn.get("claim"):
                 req["claimed_dest"] = conn["claim"]
+            if conn and conn["binds"] and not conn.get("overflow"):
+                # only the final hop (this login's own server), and only when a hint names exactly that host key
+                hint = _hint_for(base64.b64decode(conn["binds"][-1]["hostkey_b64"]))
+                if hint:
+                    req["suggested_dest"] = hint
             r = obtain(req)
             return bytes([AGENT_SIGN_RESPONSE]) + _s(base64.b64decode(r["ssh_signature"]))
     except SystemExit:          # obtain() reported a denial/timeout on stderr
@@ -2132,6 +2208,84 @@ def serve_agent(path, claim=None):
         daemon_threads = True
 
     return Server(path, Handler)
+
+
+def ssh_agent_hint(args, socket_path=None):
+    """`asb ssh-agent hint HOST PORT FP`, ssh's KnownHostsCommand. Prints nothing and always exits 0, so it can
+    never change ssh's own host key verification; a missing or foreign agent just gets no hint."""
+    if len(args) != 3:
+        return 0
+    path = socket_path or os.environ.get("SSH_AUTH_SOCK")
+    hint = _hint_parse(*args)
+    if not path or hint is None:
+        return 0
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(2)
+    try:
+        s.connect(os.path.expanduser(path))
+        s.sendall(_s(bytes([AGENTC_EXTENSION]) + _s(HINT_EXT) + _s(args[0].encode()) + _s(args[1].encode())
+                     + _s(args[2].encode())))
+        s.recv(5)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return 0
+
+
+_HINT_MARK = "# Added by `asb ssh-agent --install-config`"
+
+
+def _openssh_version():
+    """(major, minor) of the ssh on PATH, or None."""
+    try:
+        out = subprocess.run(["ssh", "-V"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", (out.stderr or "") + (out.stdout or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def install_ssh_config(socket_path=None):
+    """Append a `Host *` block with the KnownHostsCommand hint (and IdentityAgent for --socket) to ~/.ssh/config.
+    Refused for an ssh older than 8.5, which would reject the whole file over an unknown option."""
+    ver = _openssh_version()
+    if ver is None or ver < (8, 5):
+        die("--install-config needs OpenSSH 8.5 or newer (KnownHostsCommand); "
+            + ("could not read `ssh -V`" if ver is None else f"this ssh is {ver[0]}.{ver[1]}")
+            + ". Nothing was changed.", 1)
+    exe = os.path.abspath(sys.argv[0])
+    sock = os.path.abspath(os.path.expanduser(socket_path)) if socket_path else None
+    for p in [exe] + ([sock] if sock else []):
+        if not re.fullmatch(r"[A-Za-z0-9_./+@=-]+", p):     # no %: ssh expands %-tokens in these paths
+            die(f"cannot write {p!r} into ssh_config (spaces or quotes); add the lines by hand (asb help ssh-agent)",
+                1)
+    d = os.path.join(os.path.expanduser("~"), ".ssh")
+    path = os.path.join(d, "config")
+    old = ""
+    if os.path.exists(path):
+        with open(path) as f:
+            old = f.read()
+    if _HINT_MARK in old or "asb ssh-agent hint" in old or " ssh-agent hint " in old:
+        print(f"asb: {path} already has the hint; nothing changed", file=sys.stderr)
+        return 0
+    block = (f"\n{_HINT_MARK}: names the server for the broker's approval card (prints nothing)\n"
+             "Host *\n"
+             + (f"    IdentityAgent {sock}\n" if sock else "")
+             + f"    KnownHostsCommand {exe} ssh-agent hint" + (f" --socket {sock}" if sock else "")
+             + " %H %p %f\n")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
+        tmp = os.path.join(d, "config.asb-tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(old + ("" if not old or old.endswith("\n") else "\n") + block)
+        os.replace(tmp, path)
+    except OSError as e:
+        die(f"cannot write {path}: [Errno {e.errno}] {e.strerror}", 1)
+    print(f"asb: added to {path}:{block}", file=sys.stderr, end="")
+    return 0
 
 
 def run_ssh_agent(cmd, socket_path=None):
@@ -3754,10 +3908,17 @@ def main(argv):
             return 0
     if argv[0] == "ssh-agent":
         rest, sock = argv[1:], None
+        if rest[:1] == ["hint"]:
+            rest = rest[1:]
+            if rest[:1] == ["--socket"] and len(rest) >= 2:
+                sock, rest = rest[1], rest[2:]
+            return ssh_agent_hint(rest, sock)
         if rest[:1] == ["--socket"]:
             if len(rest) < 2:
                 die(HELP["ssh-agent"])
             sock, rest = rest[1], rest[2:]
+        if rest == ["--install-config"]:
+            return install_ssh_config(sock)
         if rest[:1] not in ([], ["--"]) or (rest[:1] == ["--"] and len(rest) < 2):
             die(HELP["ssh-agent"])
         return run_ssh_agent(rest[1:], sock)

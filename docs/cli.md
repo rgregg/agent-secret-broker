@@ -95,7 +95,10 @@ new features.
   each signature request (nothing is sent if it cannot be told; `eval "$(asb
   ssh-agent)"` has no command, so no claim). The agent also accepts OpenSSH's
   `session-bind@openssh.com` so the broker can verify the server's host key
-  (OpenSSH 8.9+). See [reference.md](reference.md#ssh-keys-the-broker-signs-the-key-never-leaves).
+  (OpenSSH 8.9+). A long-lived agent learns the server's name from
+  `asb ssh-agent hint %H %p %f`, run by ssh as its `KnownHostsCommand` (OpenSSH 8.5+;
+  `asb ssh-agent --install-config` adds it to `~/.ssh/config`), and sends it only
+  with the login whose verified host key matches. See [reference.md](reference.md#ssh-keys-the-broker-signs-the-key-never-leaves).
 - `asb audit` is for debugging: what happened to my request? It reads a
   **redacted** view of the broker's audit log (`GET /v1/audit`, see
   [reference.md](reference.md#audit-api-for-the-agent)) with the agent's own client key and
