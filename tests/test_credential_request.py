@@ -408,7 +408,7 @@ class NeverAuto(H):
     def test_no_always_grant_or_unconfirmed_approval(self):
         r = self.ask()
         card = self.get("/")[1]
-        self.assertNotIn("Automatically approve", card)
+        self.assertNotIn("<div class=gcard", card)
         self.assertNotIn("Always", card)
         for kw in ({"always": True}, {"grant_minutes": 15}, {}):
             code, req = self.broker.decide_via("dashboard", r["id"], "approve", "alice", **kw)

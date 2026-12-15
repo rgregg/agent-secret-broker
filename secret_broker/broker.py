@@ -6646,10 +6646,10 @@ def _json(h, code, obj, headers=None):
 _CSS = """
 :root{color-scheme:light dark;--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--muted:#656d76;--line:#d0d7de;
 --accent:#2563eb;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--danger:#cf222e;--dangerh:#a40e26;--okbg:#dcfce7;--okfg:#166534;
---wbg:#fef3c7;--wfg:#92400e;--badbg:#ffebe9;--hov:#f3f4f6}
+--wbg:#fef3c7;--wfg:#92400e;--badbg:#ffebe9;--hov:#f3f4f6;--seltint:#eff6ff}
 @media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#8b949e;
 --line:#30363d;--accent:#4c8dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--danger:#da3633;--dangerh:#b62324;--okbg:#12301c;--okfg:#3fb950;
---wbg:#3a2a0a;--wfg:#e3b341;--badbg:#3d1418;--hov:#1c2230}}
+--wbg:#3a2a0a;--wfg:#e3b341;--badbg:#3d1418;--hov:#1c2230;--seltint:#14223d}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -6811,24 +6811,31 @@ overflow:hidden}
  .tbl td>*{min-width:0}
 }
 @media (max-width:19.99rem){.decide-row{flex-direction:column}}
-/* the "Keep approving" picker (_grant_options_html): radios hidden, chips are their labels, one button shows */
-.gopts{display:block;margin:.9rem 0 0;padding:.75rem;border:1px solid var(--line);border-radius:.7rem;background:var(--bg)}
-.gopts>.lbl{display:block;margin:0 0 .45rem;font-weight:600;color:var(--fg)}
-.gopts .gk,.gopts .gm,.gopts .gw,.gwho .gw{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
-.gopts .seg{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .5rem}
-.gwho{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .5rem;flex-basis:100%}
-.gopts .seg .chip,.gwho .chip{display:flex;align-items:center;margin:0;min-height:2.75rem;padding:.3rem .9rem;justify-content:center;font-size:.9rem;max-width:100%}
-.gopts .gscope .chip,.gwho .chip{flex:1 1 auto}.gopts .gdur .chip{flex:1 1 0;min-width:3.6rem;padding:.3rem .4rem;white-space:nowrap}
-.gopts .gl span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gopts .gwarn{display:none;margin:0 0 .5rem;padding:.45rem .6rem;border-left:.25rem solid var(--warn);border-radius:.3rem;
-background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
-.gopts .gk-any:checked~.gwarn{display:block}
-.gopts .ggo .go{display:none;width:100%;min-height:3rem;flex-direction:column;align-items:center;gap:.1rem;text-align:center}
-.gopts .ggo .go small{color:inherit;opacity:.9;font-weight:400;font-size:.78rem;overflow-wrap:anywhere}
-.gopts .ggo .go.loud{background:var(--wfg);border-color:var(--wfg);color:var(--card)}
-.gopts .gpick{margin:0;color:var(--muted);font-size:.85rem}
-.gopts .gk:checked~.ggo .gpick{display:none}
-.gopts .scope{margin:.5rem 0 0}
+/* the approval settings and the one action (_action_card): radios hidden, setting chips are their labels; per-card
+   CSS shows the rows that apply and the one button for the checked settings */
+.gcard{margin:.9rem 0 0}
+.gcard .gd,.gcard .gk,.gcard .gw,.gcard .gx{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+.gcard .seg{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin:0 0 .55rem}
+.gcard .gcov,.gcard .gwho,.gcard .gexp{display:none}
+.gcard .slbl{flex-basis:100%;font-size:.72rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.chip.set{display:inline-flex;align-items:center;justify-content:center;margin:0;min-height:2.75rem;padding:.2rem .8rem;
+font-weight:500;font-size:.85rem;border-radius:.5rem;border:1px solid var(--line);background:var(--card);color:var(--fg);
+cursor:pointer;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+.gcard .gdur .chip.set{flex:1 1 0;min-width:2.9rem;padding:.2rem .3rem}
+.gcard .gdur .chip.off{flex:1 1 0;min-width:2.9rem;min-height:2.75rem;justify-content:center;padding:.2rem .3rem;border-radius:.5rem;font-weight:500;font-size:.85rem}
+.gcard .gwarn,.gcard .gnote{display:none;margin:0 0 .55rem;padding:.45rem .6rem;border-left:.25rem solid var(--warn);
+border-radius:.3rem;background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
+.ggo{display:flex;gap:.6rem;align-items:flex-start;margin:.7rem 0 .2rem}
+.ggo .go{display:none;flex:1 1 auto;min-width:0;min-height:3rem;flex-direction:column;align-items:center;justify-content:center;
+gap:.1rem;text-align:center;font-size:.95rem}
+.ggo .go1{flex:1 1 auto;min-height:3rem;font-size:1rem}
+.ggo .go small{color:inherit;opacity:.9;font-weight:400;font-size:.78rem;overflow-wrap:anywhere}
+.ggo .go.loud{background:var(--wfg);border-color:var(--wfg);color:var(--card)}
+.ggo .gpick{display:none;flex:1;margin:0;align-self:center;color:var(--muted);font-size:.85rem}
+.btn.deny2{flex:0 0 auto;min-height:3rem;padding:.35rem 1rem;font-size:.9rem;background:transparent;border:1px solid var(--danger);
+color:var(--danger)}
+.btn.deny2:hover{background:var(--badbg)}
+.gcard .scope{margin:.3rem 0 0}
 """
 
 
@@ -6836,24 +6843,6 @@ background:var(--wbg);color:var(--wfg);font-size:.82rem;line-height:1.35}
 WHO_TEXT = {"client": "this client only", "any": "any client"}
 
 
-def _grant_picker_css():
-    """The state rules of the Keep approving picker: a checked chip is filled, and only the button for the checked
-    (scope, minutes) pair shows. Generated for every kind and every duration slot a config can have."""
-    ks, ns = aopts_mod.KINDS, range(grants_mod.MAX_DURATIONS)
-    on = ",".join([f".gk-{k}:checked~.seg .gl-{k}" for k in ks] + [f".gm-{i}:checked~.seg .ml-{i}" for i in ns])
-    focus = ",".join([f".gk-{k}:focus-visible~.seg .gl-{k}" for k in ks]
-                     + [f".gm-{i}:focus-visible~.seg .ml-{i}" for i in ns])
-    on += "," + ",".join(f".gw-{w}:checked~.seg .wl-{w}" for w in WHO_TEXT) + ",.gwho.solo .gw:checked+.chip"
-    focus += "," + ",".join(f".gw-{w}:focus-visible~.seg .wl-{w}" for w in WHO_TEXT) + ",.gwho.solo .gw:focus-visible+.chip"
-    show = ",".join([f".gk-{k}:checked~.gm-{i}:checked~.ggo .go-{k}-{i}" for k in ks for i in ns]
-                    + [f".gk-exact:checked~.gm-{i}:checked~.gw-{w}:checked~.ggo .go-exact-{w}-{i}"
-                       for w in WHO_TEXT for i in ns])
-    return (f"{on}{{background:var(--accent);border-color:var(--accent);color:#fff}}\n"
-            ".gk-any:checked~.seg .gl-any{background:var(--wfg);border-color:var(--wfg);color:var(--card)}\n"
-            f"{focus}{{outline:2px solid var(--accent);outline-offset:2px}}\n{show}{{display:flex}}\n")
-
-
-_CSS += _grant_picker_css()
 
 _WORKING_JS = (
     "document.getElementById('f').addEventListener('submit',function(){"
@@ -8079,19 +8068,10 @@ def _server_name_choice(form):
             "confirmed": form.get("server_name_ok", [""])[0] == "1"}
 
 
-def _decide_row(once):
-    """The big Approve and Deny buttons. "Approve once" when the card also offers to keep approving, so the two
-    approve buttons never read alike."""
-    return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
-            f"{'Approve once' if once else 'Approve'}</button>"
-            "<button class='btn deny' name=decision value=deny>Deny</button></div>")
-
-
 def _decision_controls(broker, req):
-    """The decision controls of a pending request (dashboard card and approval
-    link page): Approve and Deny side by side, then an 'Automatically approve...'
-    row of timed-grant chips and a confirmed 'Always'. Chips are offered only
-    when the request is eligible; the form values are unchanged."""
+    """The decision controls of a pending request (dashboard card and approval link page). Where the card offers more
+    than approving once, it is settings first (How long, Covers, Who, Expires: outlined chips, never buttons), then ONE
+    primary action button whose label spells out what the settings make, and a secondary Deny (_action_card)."""
     if req.mode == "guidance":      # no Always, no timed grant, no approve-everything button
         return proposals_mod.actions_html(broker, req)
     if req.mode == "rules":         # per-entry ticks or a reviewed Apply all; no Always, no timed grant
@@ -8100,33 +8080,61 @@ def _decision_controls(broker, req):
         return credreq_mod.card_actions_html(req)
     if req.mode == "plan":          # duration, Approve (second step for a high plan), Deny
         return plans_mod.card_actions_html(req)
-    if req.mode == "session":       # shorten-only limits, Approve or Deny, Always (a session rule), timed grants
-        return ((ws_mod if req.spec.get("kind") == "ws" else sessions_mod).actions_html(broker, req)
-                + _grant_options_html(broker, req))
-    if req.mode == "ws_message":    # Send once, Always (the type joins the allow list), timed grants, or Deny
-        return ws_mod.held_actions_html(broker, req) + _grant_options_html(broker, req)
     e = html.escape
+    one = len(req.names) == 1
+    policies = (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
+                if one else "the Policies page")
+    if req.mode == "session":       # shorten-only limits, then Once (the session) / timed grants / Always (a rule)
+        ws = req.spec.get("kind") == "ws"
+        sp = req.spec
+        limits = ("<div class=sesbox><small class=muted>You may shorten these; you cannot lengthen them.</small><br>"
+                  f"<label>Minutes <input type=number name=session_ttl_min step=any min=0.5 "
+                  f"max='{sp['ttl_s'] / 60:g}' value='{sp['ttl_s'] / 60:g}'></label>"
+                  f"<label>{'Max frames' if ws else 'Max calls'} <input type=number name=session_max_calls step=1 "
+                  f"min=1 max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>")
+        alwayses, off = [], None
+        ok, why = broker.session_always_eligibility(req)
+        if ok:
+            scope, cname = e(broker.session_always_scope(req)), e(req.client["name"])
+            alwayses.append({"chip": "Always", "value": "approve_always", "who": False,
+                             "label": "Approve this session, and always open sessions like it",
+                             "note": f"Opens later <b>{scope}</b> for <b>{cname}</b> without asking, up to the "
+                                     f"limits above. A session asking for more asks again. Revoke it on {policies}."})
+        else:
+            off = why
+        return _action_card(broker, req, ("approve", "Approve session"), alwayses, off, before=limits,
+                            after="<p class=scope><small class=muted>Needs you unless a session rule covers it: no "
+                                  "single-call Always does. A notification or app Approve opens it with the limits "
+                                  "above. Revoke it any time on the Clients tab.</small></p>")
+    if req.mode == "ws_message":    # Send once, timed grants, Always (the type joins the allow list), or Deny
+        alwayses, off = [], None
+        ok, why = broker.ws_allow_type_eligibility(req)
+        if ok:
+            t, name = e(req.spec["type"]), e(req.names[0])
+            alwayses.append({"chip": "Always", "value": "approve_always", "who": False,
+                             "label": f"Send, and always send {req.spec['type']} messages",
+                             "note": f"Adds <code>{t}</code> to the allow list of <b>{name}</b>, so every later "
+                                     f"<code>{t}</code> message, from any client and with any content, is sent "
+                                     f"without asking. Remove it on {policies}."})
+        else:
+            off = why
+        return _action_card(broker, req, ("approve", "Send once"), alwayses, off)
     names_html = credlinks_mod.links(req.names)    # for visible text
-    revoke_hint = "Revoke any time on " + (        # where a standing approval for these secrets is listed and revoked
-        credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
-        if len(req.names) == 1 else "the Policies page") + "."
     if req.mode == "exec" and req.spec.get("probe") == "checking":
         return exec_mod.deny_only_html("The host key is still being checked.")
     if req.mode == "exec" and req.spec.get("host_state"):
         return exec_mod.host_actions_html(
             req.spec, broker._exec_remember_why(req),
             restricts=bool(((broker.cfg["secrets"].get(req.names[0]) or {}).get("ssh_hosts") or {}).get("allowed")))
-    if req.mode == "exec":          # Approve, Deny and timed grants pinned to this host and capped at this risk
-        rule_hint = ("To allow a kind of command without asking for longer, add an auto-approve rule on "
-                     f"{revoke_hint[len('Revoke any time on '):]}")
-        block = _grant_options_html(broker, req, who=True)     # the who chips: option 2 only (N2)
-        row = _decide_row(bool(block))
-        if not block:
-            return row + ("<p class=scope><small class=muted>Approves this one command, as shown. There is no "
-                          f"Always for remote commands. {rule_hint}</small></p>")
-        return (row + block + "<div class=auto>" +
-                f"<p class=scope><small class=muted>Grants on a remote command are pinned to the server's host key "
-                f"and the login account; a host whose key changed asks again. {rule_hint}</small></p></div>")
+    if req.mode == "exec":          # once, or timed grants pinned to this host and capped at this risk; no Always
+        rule_hint = f"To allow a kind of command without asking for longer, add an auto-approve rule on {policies}."
+        if not broker.grant_kinds(req)[0] or not broker.grant_durations():
+            return _action_card(broker, req, ("approve", "Approve"), [], None, after=(
+                "<p class=scope><small class=muted>Approves this one command, as shown. There is no "
+                f"Always for remote commands. {rule_hint}</small></p>"))
+        return _action_card(broker, req, ("approve", "Approve once"), [], None, after=(
+            "<p class=scope><small class=muted>Grants on a remote command are pinned to the server's host key "
+            f"and the login account; a host whose key changed asks again. {rule_hint}</small></p>"))
     if req.mode == "sudo":          # Approve or Deny only: no Always, no timed grant
         return ("<div class=decide-row><button class='btn approve' name=decision value=approve>"
                 "Approve</button><button class='btn deny' name=decision value=deny>Deny</button></div>"
@@ -8134,58 +8142,38 @@ def _decision_controls(broker, req):
                 "approval can cover a root command.</small></p>")
     ok_a, why = broker.always_allow_eligibility(req)
     rule_chip = broker.ssh_rule_chip(req)      # (account, server, fp) when a host rule can be made
-    block = _grant_options_html(broker, req, who=True)
-    row1 = _decide_row(bool(block))
-    mins = bool(block)
-    if not mins and not ok_a and not rule_chip:
-        return row1
-    scope = grants_mod.scope_for(req.mode, req.spec)
-    chips = []
+    alwayses = []
     if ok_a:
+        scope = grants_mod.scope_for(req.mode, req.spec)
         what = standing_mod.scope_phrase(req.mode, scope)
         lvl = req.risk["level"] if req.risk else None
         mx = broker.auto_approve_max(req.client["id"])
         mx = standing_mod.new_max_risk(lvl, mx) or mx      # the ceiling the new approval is used under
-        rated = "at any risk level" if mx == "high" else f"when the request is rated {mx} or lower"
-        tip = (f"Approve this request and approve future requests for this secret without asking: "
-               f"{what}, {rated}. "
-               "Applies to the client chosen above. Revoke any time on the credential's Policies page.")
-        ask = standing_mod.confirm_html(credlinks_mod.link(req.names[0]), req.mode, scope, mx, lvl)
-        chips.append(
-            f"<details class=alw><summary class='chip always' data-tip='{e(tip)}' "
-            f"aria-label='Always approve {e(req.names[0])}: {e(tip)}'>Always</summary>"
-            f"<div class=confirm><span>{ask}</span>"
-            "<button class='btn sm approve' name=decision value=approve_always>Confirm</button>"
-            "<span class=muted>Click Always again to cancel.</span></div></details>")
-        if req.mode == "env" and standing_mod.script_binding(req.spec):
-            b = standing_mod.script_binding(req.spec)
-            btip = (f"Approve this request and approve future runs of {b['command']} over exactly this script "
-                    f"text (sha256 {b['sha256'][0][:12]}) without asking, {rated}. "
-                    "A changed script asks again. Applies to the client chosen above. "
-                    "Revoke any time on the credential's Policies page.")
-            chips.append(
-                f"<details class=alw><summary class='chip always' data-tip='{e(btip)}' "
-                f"aria-label='Always approve this script: {e(btip)}'>Always, this script</summary>"
-                f"<div class=confirm><span>Always approve {e(b['command'])} for {credlinks_mod.link(req.names[0])} while the "
-                f"script is unchanged (sha256 {e(b['sha256'][0][:12])})? Any change to the script asks again."
-                f"{e(standing_mod.high_warning(lvl))}</span>"
-                "<button class='btn sm approve' name=decision value=approve_always_script>Confirm</button>"
-                "<span class=muted>Click again to cancel.</span></div></details>")
-    elif mins:
-        tip = f"Always not offered: {why}."
-        chips.append(f"<span class='chip off' tabindex=0 role=img data-tip='{e(tip)}' "
-                     f"aria-label='{e(tip)}'>Always</span>")
+        rated = "at any risk level" if mx == "high" else f"rated {mx} or lower"
+        alwayses.append({"chip": "Always", "value": "approve_always", "who": True,
+                         "label": f"Always approve {what}, {rated}",
+                         "note": standing_mod.confirm_html(credlinks_mod.link(req.names[0]), req.mode, scope, mx, lvl)
+                                 + f" Revoke any time on {policies}."})
+        b = standing_mod.script_binding(req.spec) if req.mode == "env" else None
+        if b:
+            alwayses.append({
+                "chip": "Always, this script", "value": "approve_always_script", "who": True,
+                "label": f"Always approve {b['command']} over this script, {rated}",
+                "note": f"Approves {e(b['command'])} for {credlinks_mod.link(req.names[0])} while the script is "
+                        f"unchanged (sha256 {e(b['sha256'][0][:12])}). Any change to the script asks again."
+                        f"{e(standing_mod.high_warning(lvl))}"})
     if rule_chip:
-        chips.append(sshrules_mod.chip_html(*rule_chip))
-    in_block = "name=rule_scope" in block          # the who chips are in the Keep approving block above
-    out = ("<div class=auto><span class=lbl>Automatically approve...</span>"
-           + (_who_row(req) if (ok_a or rule_chip) and not in_block else "")
-           + f"<div class=chips>{''.join(chips)}</div>")
-    if mins and req.mode == "env":
-        out += (f"<p class=scope><small class=muted>{names_html}: a grant on a run-with-secret request releases "
-                "the secret value to the requesting machine for the chosen time without asking. "
-                f"{revoke_hint}</small></p>")
-    return row1 + block + out + "</div>"
+        account, server, fp = rule_chip
+        shown = emailsafe_mod.text(f"{account}@{server}")
+        alwayses.append({"chip": "Always: this host", "value": "approve_ssh_rule", "who": True, "expiry": True,
+                         "label": f"Always approve {account}@{server} with this key",
+                         "note": f"Always approve {shown} with this key? Every later SSH login to it ({e(fp)}) is "
+                                 f"approved without asking. Revoke any time on {policies}."})
+    after = ""
+    if req.mode == "env" and broker.grant_kinds(req)[0] and broker.grant_durations():
+        after = (f"<p class=scope><small class=muted>{names_html}: a grant on a run-with-secret request releases "
+                 "the secret value to the requesting machine for the chosen time without asking.</small></p>")
+    return _action_card(broker, req, ("approve", "Approve once"), alwayses, None if ok_a else why, after=after)
 
 
 def _rule_scope(form):
@@ -8220,79 +8208,145 @@ def _offers_rule_scope(req):
     return req.mode not in ("session", "ws_message", "sudo")
 
 
-def _grant_options_html(broker, req, who=False):
-    """The "Keep approving" block of a card (approval options 2-4; docs/proposals/approval-options.md, 6.2), one level
-    deep so it works with a thumb: a row of scope chips (this request / up to this rating / anything on this
-    credential), a row of duration chips, when `who` a row saying whom it applies to (this client only / any client),
-    and ONE submit button whose label spells out what it grants and to whom. The chips are radios the server never reads
-    for a grant: every (scope, minutes, who) choice has its own button, value approve_grant_<kind>_<who>_<minutes>, and
-    CSS shows only the one for the checked chips, so the button pressed always names exactly the grant it makes, with
-    or without script. The who radios are the form's `rule_scope`, which an Always or SSH rule on the same card still
-    reads. Options 3 and 4 are always this client only (N2). Option 4 is never picked by default (its chip is a
-    deliberate first tap) and its short warning shows while it is picked. Empty when no grant is offered."""
-    kinds, labels, _confirm = broker.grant_texts(req)
+SSH_EXPIRY = (("never", "Never"), ("30", "30 days"), ("90", "90 days"))
+
+
+def _action_card(broker, req, once, alwayses, always_off=None, before="", after=""):
+    """Settings, then one action (docs/proposals/approval-options.md 6.2, as built).
+
+    Settings are outlined chips in labelled rows, styled as settings and never as buttons: How long (Once, the timed
+    durations, and each Always the card offers), Covers (approval options 2-4, timed only), Who (this client only /
+    any client: shown when the picked choice can be for any client) and Expires (an SSH host rule). Then exactly ONE
+    primary button shows, whose label spells out the result, and a secondary Deny.
+
+    The chips are radios the server never reads for a standing approval: every reachable combination has its own
+    submit button whose value carries all of it (approve_grant_<kind>_<who>_<minutes>, approve_always_<who>,
+    approve_always_script_<who>, approve_ssh_rule_<expiry>_<who>, or the plain once value), and per-card CSS shows
+    only the button for the checked chips, with no script. So the button pressed always names exactly what it makes.
+    Option 4 is never a default pick, and its short warning shows while it is picked; Once is the default."""
+    e = html.escape
+    kinds, labels, confirm = broker.grant_texts(req)
     mins = broker.grant_durations() if kinds else []
     if not mins:
-        return ""
-    e = html.escape
-    uid = "g" + re.sub(r"[^A-Za-z0-9_-]", "", str(req.id))[:40]
+        kinds = []
+    uid = "c" + re.sub(r"[^A-Za-z0-9_-]", "", str(req.id))[:40]
+    if not kinds and not alwayses:                  # nothing to set: Approve and a secondary Deny
+        label = "Approve" if once[1] == "Approve once" else once[1]
+        off = (f"<p class=scope><small class=muted>Always not offered: {e(always_off)}.</small></p>"
+               if always_off and req.mode in ("session", "ws_message") else "")
+        return (before + f"<div class=ggo><button class='btn approve go1' name=decision value={once[0]}>"
+                f"{e(label)}</button><button class='btn deny2' name=decision value=deny>Deny</button></div>"
+                + off + after)
     level = req.risk["level"] if req.risk and req.risk.get("level") in risk_mod.LEVELS else "high"
     one = len(req.names) == 1
     cred = "this credential" if one else "these credentials"     # a name shown on a page is a link, never in a label
-    chip_text = {"exact": "This request", "ceiling": f"Up to {e(level)}", "any": f"Anything on {cred}"}
-    default = next((k for k in ("exact", "ceiling") if k in kinds), None)   # never option 4 (N: a deliberate tap)
-    who = bool(who) and "exact" in kinds
-    radios, scope, dur, whos, go = [], [], [], [], []
-    for k in kinds:
-        radios.append(f"<input type=radio class='gk gk-{k}' name=gk_pick id={uid}-k-{k} value={k}"
-                      f"{' checked' if k == default else ''} aria-label='{e(labels[k])}'>")
-        scope.append(f"<label class='chip gl gl-{k}{' loud' if k == 'any' else ''}' for={uid}-k-{k}>"
-                     f"<span>{chip_text[k]}</span></label>")
+    who_exact = "exact" in kinds and _offers_rule_scope(req)
+    who_row = who_exact or any(a.get("who") for a in alwayses)
+    expiry = any(a.get("expiry") for a in alwayses)
+    default_kind = next((k for k in ("exact", "ceiling") if k in kinds), None)   # never option 4
+    radios, dur, cov, whos, exps, notes, go, css = [], [], [], [], [], [], [], []
+    P = f"#{uid}"
+
+    def radio(cls, name, key, val, checked, aria):
+        radios.append(f"<input type=radio class='{cls}' name={name} id={uid}-{key} value={val}"
+                      f"{' checked' if checked else ''} aria-label='{e(aria)}'>")
+        return f"{uid}-{key}"
+
+    def chip(rid, cls, text):
+        css.append(f"{P} #{rid}:checked~.seg [for={rid}]{{border-color:var(--accent);color:var(--accent);"
+                   "background:var(--seltint);box-shadow:inset 0 0 0 1px var(--accent)}}"
+                   f"{P} #{rid}:focus-visible~.seg [for={rid}]{{outline:2px solid var(--accent);outline-offset:2px}}")
+        return f"<label class='chip set {cls}' for={rid}>{text}</label>"
+
+    # How long
+    r = radio("gd gd-once", "g_dur", "d-once", "once", True, "Once")
+    dur.append(chip(r, "", "Once"))
     for i, m in enumerate(mins):
-        radios.append(f"<input type=radio class='gm gm-{i}' name=gm_pick id={uid}-m-{i} value={m}"
-                      f"{' checked' if i == 0 else ''} aria-label='{_fmt_minutes(m)}'>")
-        dur.append(f"<label class='chip ml ml-{i}' for={uid}-m-{i}>{_fmt_minutes(m)}</label>")
-    if who:
+        r = radio(f"gd gd-t gd-{i}", "g_dur", f"d-{i}", m, False, _fmt_minutes(m))
+        dur.append(chip(r, "", _fmt_minutes(m)))
+    for j, a in enumerate(alwayses):
+        r = radio(f"gd gd-a gd-a{j}", "g_dur", f"d-a{j}", f"a{j}", False, a["chip"])
+        dur.append(chip(r, "", e(a["chip"])))
+    if always_off:
+        tip = f"Always not offered: {always_off}."
+        dur.append(f"<span class='chip off' tabindex=0 role=img data-tip='{e(tip)}' aria-label='{e(tip)}'>"
+                   "Always</span>")
+    # Covers
+    chip_text = {"exact": "This request", "ceiling": f"Up to {e(level)}", "any": f"Anything on {cred}"}
+    for k in kinds:
+        r = radio(f"gk gk-{k}", "g_cov", f"k-{k}", k, k == default_kind, labels[k])
+        cov.append(chip(r, "loud" if k == "any" else "", chip_text[k]))
+    # Who: the form's rule_scope, also read by an older page's Always
+    if who_row:
         for w in ("client", "any"):
-            radios.append(f"<input type=radio class='gw gw-{w}' name=rule_scope id={uid}-w-{w} value={w}"
-                          f"{' checked' if w == 'client' else ''} aria-label='{WHO_TEXT[w]}'>")
-            whos.append(f"<label class='chip wl wl-{w}' for={uid}-w-{w}>{WHO_TEXT[w].capitalize()}</label>")
+            r = radio(f"gw gw-{w}", "rule_scope", f"w-{w}", w, w == "client", WHO_TEXT[w])
+            whos.append(chip(r, "", WHO_TEXT[w].capitalize()))
+    if expiry:
+        for x, xt in SSH_EXPIRY:
+            r = radio(f"gx gx-{x}", "g_exp", f"x-{x}", x, x == "never", f"Expires: {xt}")
+            exps.append(chip(r, "", xt))
+
+    def button(gate, value, title, sub="", loud=False):
+        cls = f"b{len(go)}"
+        css.append(f"{P} {gate}~.ggo .{cls}{{display:flex}}")
+        go.append(f"<button class='btn approve go {cls}{' loud' if loud else ''}' aria-label='{e(title)}"
+                  f"{(': ' + e(sub)) if sub else ''}' name=decision value={value}><b>{e(title)}</b>"
+                  + (f"<small>{e(sub)}</small>" if sub else "") + "</button>")
+
+    button(f"#{uid}-d-once:checked", once[0], once[1])
     for i, m in enumerate(mins):
         for k in kinds:
             what = "anything" if k == "any" else "this request"
-            for w in (("client", "any") if who and k == "exact" else ("client",)):
-                gate = f" go-{k}-{w}-{i}" if who and k == "exact" else f" go-{k}-{i}"
-                go.append(f"<button class='btn approve go{gate}{' loud' if k == 'any' else ''}' name=decision "
-                          f"value='approve_grant_{k}_{w}_{m}' aria-label='Approve this request, and keep approving "
-                          f"{e(labels[k])} for {_fmt_minutes(m)}, {WHO_TEXT[w]}'>"
-                          f"<b>Approve {what} for {_fmt_minutes(m)}, {WHO_TEXT[w]}</b>"
-                          f"<small>{e(labels[k])}</small></button>")
+            for w in (("client", "any") if who_exact and k == "exact" else ("client",)):
+                gate = f"#{uid}-d-{i}:checked~#{uid}-k-{k}:checked"
+                if who_exact and k == "exact":
+                    gate += f"~#{uid}-w-{w}:checked"
+                button(gate, f"approve_grant_{k}_{w}_{m}",
+                       f"Approve {what} for {_fmt_minutes(m)}, {WHO_TEXT[w]}", labels[k], loud=k == "any")
+    for j, a in enumerate(alwayses):
+        for w in (("client", "any") if a.get("who") else (None,)):
+            for x, xt in (SSH_EXPIRY if a.get("expiry") else ((None, None),)):
+                gate = f"#{uid}-d-a{j}:checked" + (f"~#{uid}-w-{w}:checked" if w else "") + (
+                    f"~#{uid}-x-{x}:checked" if x else "")
+                value = a["value"] + (f"_{x}" if x else "") + (f"_{w}" if w else "")
+                title = a["label"] + (f", expires {'never' if x == 'never' else 'in ' + xt}" if x else "") + (
+                    f", {WHO_TEXT[w]}" if w else "")
+                button(gate, value, title, loud=True)
+        notes.append(f"<p class='gnote gn-a{j}'>{a['note']}</p>")
+        css.append(f"{P} #{uid}-d-a{j}:checked~.gn-a{j}{{display:block}}")
+    # rows that apply only to some How long picks
+    css.append(f"{P} .gd-t:checked~.gcov{{display:flex}}")
+    if who_exact:
+        css.append(f"{P} .gd-t:checked~.gk-exact:checked~.gwho{{display:flex}}")
+    for j, a in enumerate(alwayses):
+        if a.get("who"):
+            css.append(f"{P} #{uid}-d-a{j}:checked~.gwho{{display:flex}}")
+        if a.get("expiry"):
+            css.append(f"{P} #{uid}-d-a{j}:checked~.gexp{{display:flex}}")
     warn = ""
     if "any" in kinds:
         hidden = (", including commands whose script the broker cannot read"     # review S2
-                  if "cannot read" in _confirm.get("any", "") else "")
+                  if "cannot read" in confirm.get("any", "") else "")
         warn = (f"<p class=gwarn>Approves every matching request from this machine without asking, whatever its "
                 f"risk rating{hidden}. What it changes stays after the grant ends.</p>")
-    return ("<div class='auto grants gopts'><span class=lbl>Keep approving for...</span>" + "".join(radios)
-            + f"<div class='seg gscope' role=group aria-label='What to keep approving'>{''.join(scope)}</div>"
-            + f"<div class='seg gdur' role=group aria-label='For how long'>{''.join(dur)}</div>"
-            + (f"<div class='seg gwho' role=group aria-label='Whom it applies to'>{''.join(whos)}</div>" if who else "")
-            + warn
-            + f"<div class=ggo><p class=gpick>Pick what to keep approving.</p>{''.join(go)}</div>"
-            + "<p class=scope><small class=muted>Only this machine"
-            + (", unless you pick \"Any client\" for \"This request\"" if who else "")
-            + ". Revoke any time on "
-            + (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
-               if one else "the Policies page") + ".</small></p></div>")
+        css.append(f"{P} .gd-t:checked~.gk-any:checked~.gwarn{{display:block}}")
+    if kinds and not default_kind:          # only option 4: nothing is covered until it is picked
+        css.append(f"{P} .gd-t:checked~.ggo .gpick{{display:block}}{P} .gk:checked~.ggo .gpick{{display:none}}")
 
+    def row(cls, label, chips):
+        return (f"<div class='seg {cls}' role=group aria-label='{label}'><span class=slbl>{label}</span>"
+                f"{''.join(chips)}</div>") if chips else ""
 
-def _who_row(req):
-    """The whom-it-applies-to chips for an Always or SSH rule on a card with no Keep approving block to hold them:
-    the form's `rule_scope` radios, this client only by default."""
-    uid = "w" + re.sub(r"[^A-Za-z0-9_-]", "", str(req.id))[:40]
-    return ("<div class='seg gwho solo' role=group aria-label='Whom an Always applies to'>" + "".join(
-        f"<input type=radio class=gw name=rule_scope id={uid}-{w} value={w}{' checked' if w == 'client' else ''}>"
-        f"<label class=chip for={uid}-{w}>{WHO_TEXT[w].capitalize()}</label>" for w in ("client", "any")) + "</div>")
+    policies = (credlinks_mod.link(req.names[0], tab="policies", text="the credential's Policies page")
+                if one else "the Policies page")
+    timed = ("Only this machine for a timed approval" + (", unless you pick \"Any client\" for \"This request\""
+                                                          if who_exact else "") + ". ") if kinds else ""
+    note = f"<p class=scope><small class=muted>{timed}Revoke any time on {policies}.</small></p>"
+    return (before + f"<div class=gcard id={uid}><style>{''.join(css)}</style>" + "".join(radios)
+            + row("gdur", "How long", dur) + row("gcov", "Covers", cov) + row("gwho", "Who", whos)
+            + row("gexp", "Expires", exps) + warn + "".join(notes)
+            + "<div class=ggo><p class=gpick>Pick what to cover.</p>" + "".join(go)
+            + "<button class='btn deny2' name=decision value=deny>Deny</button></div>" + note + "</div>" + after)
 
 
 def _exec_host_choice(decision):
@@ -8304,9 +8358,9 @@ def _parse_decision(decision):
     """Form value -> (decision, always, grant_minutes) or None when malformed."""
     if decision in ("approve", "deny"):
         return decision, False, None
-    if decision == "approve_always":
+    if decision == "approve_always" or decision in (f"approve_always_{w}" for w in WHO_TEXT):
         return "approve", True, None
-    if decision == "approve_always_script":
+    if decision == "approve_always_script" or decision in (f"approve_always_script_{w}" for w in WHO_TEXT):
         return "approve", "script", None
     picked = _grant_button(decision)      # approve_grant_<kind>_<who>_<minutes>: all of it is in the button itself
     if picked:
@@ -8348,10 +8402,19 @@ def _grant_kind(decision, form):
 
 
 def _decision_scope(decision, form):
-    """Whom the standing approval a decision makes applies to. A current grant button says it in its value (the who
-    chips never decide a grant); anything else (Always, an SSH rule, an older page) reads the form's rule_scope."""
+    """Whom the standing approval a decision makes applies to. A current card's button says it in its value
+    (approve_grant_<kind>_<who>_<minutes>, approve_always_<who>, approve_always_script_<who>,
+    approve_ssh_rule_<expiry>_<who>): the who chips never decide it. Only an older page's values read the form's
+    rule_scope."""
     picked = _grant_button(decision)
-    return picked[1] if picked else _rule_scope(form)
+    if picked:
+        return picked[1]
+    for w in WHO_TEXT:
+        if decision in (f"approve_always_{w}", f"approve_always_script_{w}"):
+            return w
+        if decision.startswith("approve_ssh_rule_") and decision.endswith(f"_{w}"):
+            return w
+    return _rule_scope(form)
 
 
 def _revoke_where(names):

@@ -164,16 +164,21 @@ class CardChip(Base):
     def test_chip_and_confirm_markup_on_card_and_dashboard(self):
         rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
         for page in (self.link_page(rid), self.dashboard()):
-            self.assertEqual(page.count("approve_ssh_rule"), 1)
-            self.assertIn("Automatically approve...", page)
-            self.assertIn("Always: this host", page)
+            # a How long choice with an Expires row; one button per (expiry, who), each saying all of it
+            self.assertIn(">Always: this host</label>", page)
             self.assertIn("Always approve deploy@web.example.com with this key?", unshield(page))
-            self.assertIn("name=ssh_rule_expiry", page)
-            self.assertIn("Never expires (default)", page)
-            self.assertIn("<option value=30>30 days</option>", page)
-            self.assertIn("<option value=90>90 days</option>", page)
-            self.assertIn(HOST.fp, page)                         # in the tip
-        self.assertIn("name=decision value=approve_ssh_rule>Confirm</button>", self.link_page(rid))
+            self.assertIn("<span class=slbl>Expires</span>", page)
+            for x, text in (("never", "Never"), ("30", "30 days"), ("90", "90 days")):
+                self.assertIn(f">{text}</label>", page)
+                for w, wt in (("client", "this client only"), ("any", "any client")):
+                    when = "never" if x == "never" else f"in {text}"
+                    self.assertRegex(unshield(page), rf"aria-label='Always approve deploy@web\.example\.com with this "
+                                                     rf"key, expires {when}, {wt}' name=decision "
+                                                     rf"value=approve_ssh_rule_{x}_{w}>")
+            self.assertEqual(page.count("name=decision value=approve_ssh_rule_"), 6)
+            card = page[page.index("<div class=gcard"):]
+            self.assertNotIn("<select", card[:card.index("</form>")])
+            self.assertIn(HOST.fp, page)                         # in the note
 
     def test_unnamed_server_shows_short_fingerprint(self):
         rid = self.ask_ok(login(SID_A), [OTHER.bind(SID_A)])
@@ -289,6 +294,18 @@ class CardCreate(Base):
         got = {r["user"]: r["expires_at"] for r in self.stored_rules()}
         self.assertIsNone(got["unever"])
         self.assertTrue(89.9 * 86400 < sshrules.to_epoch(got["u90"]) - time.time() < 90.1 * 86400)
+
+    def test_the_card_button_carries_expiry_and_who(self):
+        # the form's ssh_rule_expiry and rule_scope never change what a current card's button makes
+        rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
+        status, _, _ = self.decide(rid, "approve_ssh_rule_30_any", "link", expiry="never",
+                                   extra={"rule_scope": "client"})
+        self.assertEqual(status, 200)
+        (rule,) = self.stored_rules()
+        self.assertTrue(29.9 * 86400 < sshrules.to_epoch(rule["expires_at"]) - time.time() < 30.1 * 86400)
+        self.assertEqual(self.events("ssh_rule_created")[-1].get("rule_client"), "*")
+        for bad in ("approve_ssh_rule_7_client", "approve_ssh_rule_30_all", "approve_ssh_rule_30"):
+            self.assertEqual(sshrules.parse_decision(bad, {}), False, bad)
 
     def test_the_approved_page_says_where_to_revoke_the_rule(self):
         rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])

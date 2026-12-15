@@ -354,7 +354,7 @@ class Surfaces(ExecBase):
             self.assertNotIn(chip, card, chip)
         self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
         card = self.card(rid)
-        for chip in ("approve_grant_", "Automatically approve...", "class=chip"):
+        for chip in ("approve_grant_", "<div class=gcard", "class=chip"):
             self.assertNotIn(chip, card, chip)
 
     def test_notification_carries_host_account_command_and_a_link_but_never_a_script(self):

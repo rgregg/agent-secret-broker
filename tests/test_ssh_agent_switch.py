@@ -116,7 +116,7 @@ class Ask(SwitchBase):
         stored_before = self.stored_rules()
         rid = self.ask_ok(login(SID_A), BIND)
         card = self.link_page(rid)
-        for chip in ("approve_ssh_rule", "approve_grant_", "approve_always", "Automatically approve..."):
+        for chip in ("approve_ssh_rule", "approve_grant_", "approve_always", "<div class=gcard"):
             self.assertNotIn(chip, card, chip)
         self.assertIn("value=approve>", card)
         req = self.r(rid)

@@ -2179,7 +2179,7 @@ class HistoryPage(Harness):
             "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}})
         nonce = self.broker._by_id[json.loads(b)["id"]].nonce
         _, page = req(self.abase + f"/a/{nonce}", headers={"X-authentik-username": "alice"})
-        for want in ("class='btn approve'", "class='btn deny'", "width=device-width"):
+        for want in ("class='btn approve go b0'", "class='btn deny2'", "width=device-width"):
             self.assertIn(want, page)
 
     def test_store_requests_show_the_operation_not_the_value(self):

@@ -2694,22 +2694,32 @@ linked), the detail timeline's raw audit fields, tooltips and `<option>` text, a
 ## Standing approvals (Always and time-boxed)
 
 A **standing approval** lets later requests for a secret through without a tap. There are two kinds: **Always**
-(no expiry, in the "Automatically approve..." row; a disabled **Always** chip with a tooltip says why it is not
-offered) and **timed grants** (the "Keep approving for..." block, at most 60 minutes). Choosing one approves the
-current request as usual and creates the approval. The big **Approve once** and **Deny** come first; the "Keep
-approving for..." block below them is one level deep, made for a thumb: a row of scope chips (**This request**, **Up
-to <rating>**, **Anything on this credential**), a row of duration chips, when option 2 is offered a row saying whom
-it applies to (**This client only**, **Any client**), and one **Approve ... for N min, <who>** button whose second
-line is the exact wording of what it grants. Options 3 and 4 are always this client only, and their buttons say so.
-Option 4 is never the default pick (its chip is a deliberate first tap, the button the second) and its short warning
-shows while it is picked. The chips are radios the server ignores for a grant: each (scope, minutes, who) choice has
-its own button, value `approve_grant_<kind>_<who>_<minutes>` (`kind` = `exact`, `ceiling` or `any`; `who` =
-`client`, or `any` for `exact` only), and CSS shows only the one for the checked chips, so what is granted, and to
-whom, is always what the pressed button said, with no script. The who chips are the form's `rule_scope`, which
-**Always** and an SSH rule on the same card read (a card with an Always but no timed grants shows the same chip row
-on its own). `approve_always` is the Always confirm. A page from before still sends `approve_grant_<minutes>` (with
-the radio `grant_kind`, missing means `exact`, and the form's `rule_scope`) or `approve_grant_any_<minutes>`; both
-are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
+(no expiry) and **timed grants** (at most 60 minutes). Choosing one approves the current request as usual and creates
+the approval.
+
+**The card is settings, then one action.** Settings are outlined chips in labelled rows, never buttons:
+
+- **How long:** **Once** (the default), the timed durations (5 / 15 / 30 min, 1 hr), and each Always the card offers
+  (**Always**; **Always, this script** for an env request over a verified script; **Always: this host** for an SSH
+  login to a pinned server). An Always that is not offered shows as a disabled chip whose tooltip says why.
+- **Covers** (timed only): **This request**, **Up to <rating>**, **Anything on this credential**. Option 4 is never
+  the default pick, and its short warning shows while it is picked.
+- **Who** (option 2 and Always only, when offered): **This client only** (default) / **Any client**. Options 3 and 4
+  are always this client only.
+- **Expires** (Always: this host only): Never / 30 days / 90 days.
+
+Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
+spells out the result ("Approve once", "Approve this request for 15 min, any client", "Always approve reads only (GET,
+HEAD, OPTIONS), rated low or lower, this client only"), and a secondary outlined **Deny**.
+
+The chips are radios the server never reads for a standing approval: every reachable combination has its own submit
+button whose value carries all of it, and per-card CSS shows only the button for the checked chips (no script), so
+what is made is always what the pressed button said. Values: `approve` (once), `approve_grant_<kind>_<who>_<minutes>`
+(`kind` = `exact`, `ceiling` or `any`; `who` = `client`, or `any` for `exact` only), `approve_always_<who>`,
+`approve_always_script_<who>`, `approve_ssh_rule_<never|30|90>_<who>`, and `deny`. A wider who than the kind allows,
+or an expiry or minutes not offered, is refused. Pages from before still send `approve_grant_<minutes>` (with the
+`grant_kind` radio; missing means `exact`), `approve_grant_any_<minutes>`, `approve_always`, `approve_always_script`
+and `approve_ssh_rule` (with `ssh_rule_expiry`), with `rule_scope` from the form; all are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
 
 ### Timed grants: what to keep approving
 

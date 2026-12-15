@@ -398,7 +398,7 @@ class Card(Unpinned):
                      "value=approve>Approve once", "value=approve_remember>", "value=deny>"):
             self.assertIn(want, card)
         for never in ("approve_replace", "confirm_replace", "HOST KEY CHANGED", "approve_always", "approve_grant_",
-                      "Automatically approve...", "ssh_rule"):
+                      "<div class=gcard", "ssh_rule"):
             self.assertNotIn(never, card, never)
 
     def test_the_same_key_elsewhere_says_so(self):
@@ -419,7 +419,7 @@ class Card(Unpinned):
         card = self.card(self.pending())
         for never in ("approve_remember", "approve_replace", "hostban"):
             self.assertNotIn(never, card)
-        self.assertIn("value=approve>Approve once</button>", card)      # once: the card also offers to keep approving
+        self.assertIn("value=approve><b>Approve once</b></button>", card)   # once: the default How long
 
     def test_remember_is_offered_on_a_key_with_no_allowed_hosts_list_and_says_signing_is_not_restricted(self):
         self.no_allowed_list()

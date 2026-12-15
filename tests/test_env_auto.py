@@ -388,8 +388,8 @@ class EnvGrants(tg.Base):
         rid = self.env(scripts=[{"stdin": True}])
         page = self.get("/")[1]
         for k in ("exact", "ceiling"):                                 # options 2 and 3 are not offered
-            self.assertNotIn(f"value='approve_grant_{k}_client_15'", page)
-        self.assertIn("value='approve_grant_any_client_15'", page)          # option 4 is, and says what it includes
+            self.assertNotIn(f"value=approve_grant_{k}_client_15>", page)
+        self.assertIn("value=approve_grant_any_client_15>", page)          # option 4 is, and says what it includes
         self.assertIn("commands whose script the broker cannot read", page)
         self.assertEqual(self.approve(rid, "approve_grant_15", kind="ceiling"), 303)
         self.assertEqual(self.broker.active_grants(), [])

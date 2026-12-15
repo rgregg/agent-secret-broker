@@ -338,16 +338,17 @@ One compact block under the request, replacing today's "Automatically approve...
   human picked.
 - Phone width: the three kind lines stack; the chips stay on one row; no horizontal scroll.
 
-**As built (one-level picker).** The first version above put the kinds in a radio list and option 4 behind its own
-disclosure with its own chips; on a narrow screen that was too many branches. The card now has: **Approve once** and
-**Deny** (big, first); a row of scope chips (This request / Up to <rating> / Anything on this credential); a row of
-duration chips; when option 2 is offered, a row saying whom it applies to (This client only / Any client: the
-former Applies to dropdown); one **Approve ... for N min, <who>** button whose second line is the `covers_label` text. Every choice is at
-most two taps (scope or duration, then the button). Option 4 is never preselected, so it is still two deliberate taps,
-and its warning (one short paragraph, naming scripts the broker cannot read where that applies) shows while it is
-picked. The chips are radios the server ignores for a grant; each (kind, minutes, who) choice renders its own button
-with value `approve_grant_<kind>_<who>_<minutes>`, and CSS sibling selectors show only the checked choice's button, so the grant made is
-exactly the pressed button's label, without script. The old values above stay accepted for cached pages.
+**As built (settings, then one action).** The first version above put the kinds in a radio list and option 4
+behind its own disclosure with its own chips; on a narrow screen that was too many branches, and it was not clear
+which controls were actions and which were settings. The card now has setting rows (outlined chips, labelled): How
+long (Once by default, the durations, and each Always the card offers), Covers (timed only), Who (option 2 and
+Always), Expires (an SSH host rule); then ONE primary button whose label spells out the result, and a secondary Deny.
+Always fits as a How long choice because it is the same act (approve now and keep approving), only without an end;
+what it covers is fixed by the broker (the standing scope and the auto-approve ceiling), so Covers hides for it and
+its own wording shows instead. Every button's value carries the whole choice (`approve_grant_<kind>_<who>_<minutes>`,
+`approve_always_<who>`, `approve_always_script_<who>`, `approve_ssh_rule_<expiry>_<who>`), and per-card CSS shows
+only the button for the checked chips, without script. Option 4 is never preselected and its warning shows while it
+is picked. The older values stay accepted for cached pages.
 
 ### 6.3 ASB Approver apps
 

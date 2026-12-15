@@ -87,7 +87,7 @@ class Rendering(CardBase):
         self.assertEqual(self.decision_buttons(self.html), {"approve", "deny"})
         self.assertNotIn("approve_always", self.html)
         self.assertNotIn("approve_grant", self.html)
-        self.assertNotIn("Automatically approve", self.html)
+        self.assertNotIn("<div class=gcard", self.html)
 
     def test_the_link_page_renders_the_same_card_with_its_own_form(self):
         st, text, _ = self.nonce_page(self.r["id"])
