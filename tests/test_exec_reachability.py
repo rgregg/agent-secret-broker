@@ -279,6 +279,18 @@ class Flow(FlowBase):
         self.assertEqual(len(burst), 1)
         self.assertEqual((burst[0]["client_id"], burst[0]["count"]), (self.agent.id, 11))
 
+    def test_a_burst_shows_on_the_clients_tab(self):
+        from secret_broker import clientspage
+        self.assertNotIn("exec probe burst", clientspage.section(self.broker, "csrf"))
+        self.servers.table[(NEW, 22)] = {"label": "unreachable"}
+        for _ in range(11):
+            self.answer(host=NEW)
+        self.assertEqual(self.broker.probe_bursts[self.agent.id][1], 11)
+        self.assertIn("exec probe burst", clientspage.section(self.broker, "csrf"))
+        t, n = self.broker.probe_bursts[self.agent.id]
+        self.broker.probe_bursts[self.agent.id] = (t - clientspage.BURST_SHOWN_S - 1, n)
+        self.assertNotIn("exec probe burst", clientspage.section(self.broker, "csrf"))
+
     def test_the_probe_rate_limit_still_applies(self):
         self.servers.table[(NEW, 22)] = {"label": "rate_limited"}
         _, got = self.answer(host=NEW)

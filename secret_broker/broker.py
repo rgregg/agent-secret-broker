@@ -384,6 +384,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._precheck_limiter = execprobe_mod.RateLimiter(self.PRECHECK_PER_SERVER, self.PRECHECK_OVERALL,
                                                            window_s=600.0)
         self._unreachable_times = {}                    # client id -> recent exec_unreachable times (burst audit)
+        self.probe_bursts = {}                          # client id -> (time, count) of its last exec_probe_burst (Clients tab)
         if self.exec_cfg["enabled"] and self._exec_state_dir():
             execrun_mod.sweep(self._exec_state_dir())       # a crashed run may have left an agent and a directory
         self.auto_rules = autorules_mod.parse(config.get("auto_approve"))
@@ -3499,6 +3500,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             times = [t for t in self._unreachable_times.get(cid, []) if now - t < 60] + [now]
             self._unreachable_times[cid] = times[-(self.UNREACHABLE_BURST * 4):]
             burst = len(times) == self.UNREACHABLE_BURST + 1        # once per run of a burst
+            if burst:
+                self.probe_bursts[cid] = (now, len(times))
         if burst:
             self.log("exec_probe_burst", count=len(times), window_s=60, **self._client_fields(client))
 
