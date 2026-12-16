@@ -2694,11 +2694,32 @@ linked), the detail timeline's raw audit fields, tooltips and `<option>` text, a
 ## Standing approvals (Always and time-boxed)
 
 A **standing approval** lets later requests for a secret through without a tap. There are two kinds: **Always**
-(no expiry, in the "Automatically approve..." row; a disabled **Always** chip with a tooltip says why it is not
-offered) and **timed grants** (the "Keep approving for..." block, at most 60 minutes). Choosing one approves the
-current request as usual and creates the approval. Form values are `approve_always`, `approve_grant_<minutes>` (with
-the radio `grant_kind` = `exact` or `ceiling`) and `approve_grant_any_<minutes>` (option 4, behind its own second
-tap). The design and its reasoning are in `docs/proposals/approval-options.md`.
+(no expiry) and **timed grants** (at most 60 minutes). Choosing one approves the current request as usual and creates
+the approval.
+
+**The card is settings, then one action.** Settings are outlined chips in labelled rows, never buttons:
+
+- **How long:** **Once** (the default), the timed durations (5 / 15 / 30 min, 1 hr), and each Always the card offers
+  (**Always**; **Always, this script** for an env request over a verified script; **Always: this host** for an SSH
+  login to a pinned server). An Always that is not offered shows as a disabled chip whose tooltip says why.
+- **Covers** (timed only): **This request**, **Up to <rating>**, **Anything on this credential**. Option 4 is never
+  the default pick, and its short warning shows while it is picked.
+- **Who** (option 2 and Always only, when offered): **This client only** (default) / **Any client**. Options 3 and 4
+  are always this client only.
+- **Expires** (Always: this host only): Never / 30 days / 90 days.
+
+Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
+spells out the result ("Approve once", "Approve this request for 15 min, any client", "Always approve reads only (GET,
+HEAD, OPTIONS), rated low or lower, this client only"), and a secondary outlined **Deny**.
+
+The chips are radios the server never reads for a standing approval: every reachable combination has its own submit
+button whose value carries all of it, and per-card CSS shows only the button for the checked chips (no script), so
+what is made is always what the pressed button said. Values: `approve` (once), `approve_grant_<kind>_<who>_<minutes>`
+(`kind` = `exact`, `ceiling` or `any`; `who` = `client`, or `any` for `exact` only), `approve_always_<who>`,
+`approve_always_script_<who>`, `approve_ssh_rule_<never|30|90>_<who>`, and `deny`. A wider who than the kind allows,
+or an expiry or minutes not offered, is refused. Pages from before still send `approve_grant_<minutes>` (with the
+`grant_kind` radio; missing means `exact`), `approve_grant_any_<minutes>`, `approve_always`, `approve_always_script`
+and `approve_ssh_rule` (with `ssh_rule_expiry`), with `rule_scope` from the form; all are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
 
 ### Timed grants: what to keep approving
 
@@ -2708,7 +2729,7 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 | --- | --- | --- | --- |
 | 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
 | 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
-| 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (the confirmation says so) | always, behind a second tap whose text names everything it covers |
+| 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (its warning says so) | always, never the default pick: its chip, then a button whose text names everything it covers |
 
 - **Every kind** is for exactly the same set of secret names and is pinned for `exec` and `ssh_sign` to the server's
   verified **host key fingerprint and login account** (never a host name): another server or account asks again. An

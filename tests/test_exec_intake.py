@@ -346,15 +346,15 @@ class Surfaces(ExecBase):
         card = self.card(rid)
         self.assertIn("value=approve>", card)
         self.assertIn("value=deny>", card)
-        self.assertIn("approve_grant_5", card)                          # timed, pinned to this host and risk
+        self.assertIn("approve_grant_ceiling_client_5", card)                  # timed, pinned to this host and risk
         self.assertIn("ryan@nas.example.com", card)
         self.assertIn("remote commands with this credential on ", card)    # option 3, pinned to this server
-        self.assertIn(" rated low or lower</label>", card)
+        self.assertIn(" rated low or lower</small>", card)
         for chip in ("approve_always", "ssh_rule", "chip always"):
             self.assertNotIn(chip, card, chip)
         self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
         card = self.card(rid)
-        for chip in ("approve_grant_", "Automatically approve...", "class=chip"):
+        for chip in ("approve_grant_", "<div class=gcard", "class=chip"):
             self.assertNotIn(chip, card, chip)
 
     def test_notification_carries_host_account_command_and_a_link_but_never_a_script(self):

@@ -387,8 +387,9 @@ class EnvGrants(tg.Base):
     def test_grant_cannot_be_created_from_an_invisible_script(self):
         rid = self.env(scripts=[{"stdin": True}])
         page = self.get("/")[1]
-        self.assertNotIn("value='approve_grant_15'", page)           # options 2 and 3 are not offered
-        self.assertIn("value='approve_grant_any_15'", page)          # option 4 is, and says what it includes
+        for k in ("exact", "ceiling"):                                 # options 2 and 3 are not offered
+            self.assertNotIn(f"value=approve_grant_{k}_client_15>", page)
+        self.assertIn("value=approve_grant_any_client_15>", page)          # option 4 is, and says what it includes
         self.assertIn("commands whose script the broker cannot read", page)
         self.assertEqual(self.approve(rid, "approve_grant_15", kind="ceiling"), 303)
         self.assertEqual(self.broker.active_grants(), [])
@@ -623,8 +624,8 @@ class OmittedScriptsGrants(tg.Base):
     def test_no_grant_chips_or_creation_when_omitted(self):
         rid = self.post(["python3", "x.py"])
         page = self.get("/")[1]
-        self.assertIn("value=exact checked>", page)          # option 2: the same argv again (design 5.1)
-        self.assertNotIn("value=ceiling>", page)             # never option 3 over a script the broker cannot read
+        self.assertIn("value=exact checked", page)           # option 2: the same argv again (design 5.1)
+        self.assertNotIn("value=ceiling", page)              # never option 3 over a script the broker cannot read
         self.approve(rid, "approve_grant_15", kind="ceiling")
         self.assertEqual(self.broker.active_grants(), [])
 

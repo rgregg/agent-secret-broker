@@ -338,6 +338,18 @@ One compact block under the request, replacing today's "Automatically approve...
   human picked.
 - Phone width: the three kind lines stack; the chips stay on one row; no horizontal scroll.
 
+**As built (settings, then one action).** The first version above put the kinds in a radio list and option 4
+behind its own disclosure with its own chips; on a narrow screen that was too many branches, and it was not clear
+which controls were actions and which were settings. The card now has setting rows (outlined chips, labelled): How
+long (Once by default, the durations, and each Always the card offers), Covers (timed only), Who (option 2 and
+Always), Expires (an SSH host rule); then ONE primary button whose label spells out the result, and a secondary Deny.
+Always fits as a How long choice because it is the same act (approve now and keep approving), only without an end;
+what it covers is fixed by the broker (the standing scope and the auto-approve ceiling), so Covers hides for it and
+its own wording shows instead. Every button's value carries the whole choice (`approve_grant_<kind>_<who>_<minutes>`,
+`approve_always_<who>`, `approve_always_script_<who>`, `approve_ssh_rule_<expiry>_<who>`), and per-card CSS shows
+only the button for the checked chips, without script. Option 4 is never preselected and its warning shows while it
+is picked. The older values stay accepted for cached pages.
+
 ### 6.3 ASB Approver apps
 
 - **API.** `offered_actions` gains `grant:<kind>:<minutes>` ids at a new `api` level 3, and `/decide` takes

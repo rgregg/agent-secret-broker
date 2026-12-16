@@ -221,9 +221,19 @@ def server_name(host):
     return names[0] if names else short_fp((host or {}).get("fp"))
 
 
+CARD_EXPIRIES = ("never", "30", "90")
+CARD_WHO = ("client", "any")
+
+
 def parse_decision(decision, form):
-    """('approve_ssh_rule', form) -> {"days": int|None}; None for any other decision;
-    False for a malformed expiry."""
+    """A host-rule decision -> {"days": int|None}; None for any other decision; False for a malformed one.
+    A current card's button carries the expiry (and whom it is for, read by the broker) in its own value,
+    approve_ssh_rule_<never|30|90>_<client|any>; an older page sent approve_ssh_rule with a ssh_rule_expiry field."""
+    if decision.startswith("approve_ssh_rule_"):
+        exp, _, who = decision[len("approve_ssh_rule_"):].partition("_")
+        if exp not in CARD_EXPIRIES or who not in CARD_WHO:
+            return False
+        return {"days": expiry_days(exp)}
     if decision != "approve_ssh_rule":
         return None
     try:

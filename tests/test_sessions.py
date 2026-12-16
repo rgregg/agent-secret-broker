@@ -1151,8 +1151,10 @@ class Approval(SBase):
         self.assertIn("name=decision value=approve", page)
         self.assertIn("name=decision value=deny", page)
         self.assertIn("name=session_ttl_min", page)
-        self.assertIn("value='approve_grant_15'", page)             # option 2: sessions within these bounds
-        self.assertIn("value='approve_grant_any_15'", page)         # option 4
+        self.assertIn("value=approve_grant_exact_client_15>", page)    # option 2: sessions within these bounds
+        self.assertIn("value=approve_grant_any_client_15>", page)      # option 4
+        self.assertIn("value=approve><b>Approve session</b>", page)    # Once: the session itself
+        self.assertNotIn("name=rule_scope", page)                      # a session grant is this client only
         self.assertNotIn("value=ceiling", page)                     # never "up to this risk" for a session
         self.assertNotIn("approve_always", page)
         self.assertNotIn("Automatically approve", page)

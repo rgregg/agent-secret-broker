@@ -208,9 +208,10 @@ class CardAndPages(ExecGrantBase):
         self.model.risk = "medium"
         rid = self.pending(command=RESTART)
         card = self.get(f"/a/{self.broker._by_id[rid].nonce}")[1]
-        self.assertIn("approve_grant_15", card)
-        self.assertIn(" rated medium or lower</label>", card)
-        self.decide(rid, "approve_grant_15", form_extra={"grant_kind": "ceiling"})
+        self.assertIn("approve_grant_ceiling_client_15", card)
+        self.assertIn(" rated medium or lower</small>", card)
+        self.assertIn(">Up to medium</label>", card)
+        self.decide(rid, "approve_grant_ceiling_client_15")
         self.assertTrue(self.broker._by_id[rid].done.wait(10))
         [g] = self.broker.active_grants()
         self.assertEqual(g["max_risk"], "medium")

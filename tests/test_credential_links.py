@@ -94,7 +94,8 @@ class Pages(tg.Base):
     def test_revoke_copy_points_to_the_credentials_policies_page(self):
         body = self.page("/")
         self.assertNotIn("under Policies", body)                                         # the old wording is gone everywhere
-        self.assertIn("Revoke any time on the credential&#x27;s Policies page", body)     # the Always chip's tooltip (an attribute)
+        self.assertIn("Revoke any time on <a class=clink href='/credentials/svc?tab=policies'>the credential&#x27;s "
+                      "Policies page</a>", body)                                         # the Always note
         note = body.split("Only this machine")[1].split("</small>")[0]                  # the visible note under the chips
         self.assertIn("href='/credentials/svc?tab=policies'>the credential&#x27;s Policies page</a>", note)
         card = self.page(f"/a/{self.broker._by_id[self.pending].nonce}")
