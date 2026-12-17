@@ -58,6 +58,9 @@ pub struct Session {
     pub focused: Option<String>,
     /// Requests with a decision in flight (their buttons are disabled).
     pub busy: HashSet<String>,
+    /// YOLO mode's deadline (Unix seconds) while the broker reports it on: every request is approved without
+    /// asking. The window and the tray show it, with "Turn YOLO mode off".
+    pub yolo_until: Option<i64>,
     /// Whether the app has decided at launch if there is a session.
     launched: bool,
     /// A feed exists (signed in, or a stored session is loading).
@@ -86,6 +89,7 @@ impl Session {
             expanded: HashSet::new(),
             focused: None,
             busy: HashSet::new(),
+            yolo_until: None,
             launched: false,
             has_feed: false,
             received_first_page: false,
@@ -123,6 +127,7 @@ impl Session {
         self.requests.clear();
         self.expanded.clear();
         self.busy.clear();
+        self.yolo_until = None;
         self.focused = None;
         self.posted.clear();
         fx.push(Effect::StopFeed);
@@ -145,6 +150,7 @@ impl Session {
                     return fx;
                 }
                 let ids: HashSet<String> = page.requests.iter().map(|r| r.id.clone()).collect();
+                self.yolo_until = page.yolo.map(|y| y.until);
                 self.requests = page.requests;
                 self.expanded.retain(|id| ids.contains(id));
                 self.busy.retain(|id| ids.contains(id));
@@ -362,11 +368,42 @@ mod tests {
     use super::*;
     use crate::models::PendingPage;
 
+    #[test]
+    fn yolo_follows_the_page_and_ends_with_the_session() {
+        let mut s = Session::new();
+        s.signed_in();
+        s.installed();
+        s.handle(FeedEvent::Page(PendingPage {
+            version: 2,
+            requests: vec![],
+            retry_after: None,
+            yolo: Some(crate::models::Yolo {
+                until: 1_900_000_000,
+                remaining_s: 600,
+            }),
+        }));
+        assert_eq!(s.yolo_until, Some(1_900_000_000));
+        s.handle(page(&[]));
+        assert_eq!(s.yolo_until, None);
+        s.handle(FeedEvent::Page(PendingPage {
+            version: 3,
+            requests: vec![],
+            retry_after: None,
+            yolo: Some(crate::models::Yolo {
+                until: 5,
+                remaining_s: 0,
+            }),
+        }));
+        s.sign_out();
+        assert_eq!(s.yolo_until, None);
+    }
+
     fn page(ids: &[&str]) -> FeedEvent {
         FeedEvent::Page(PendingPage {
             version: 1,
             requests: ids.iter().map(|i| PendingRequest::sample(i)).collect(),
             retry_after: None,
+            yolo: None,
         })
     }
 
@@ -570,6 +607,7 @@ mod tests {
             version: 1,
             requests: vec![r],
             retry_after: None,
+            yolo: None,
         })
     }
 

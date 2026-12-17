@@ -99,6 +99,19 @@ public actor APIClient {
         }
     }
 
+    /// `POST /v1/approver/yolo/off` with `{}`: turns YOLO mode off. True when it was on. There is no way to
+    /// turn it on from the app: that is the approval site's alone.
+    public func yoloOff() async throws -> Bool {
+        let body = Data("{}".utf8)
+        let base = baseURL
+        let (data, resp) = try await authorized { token in
+            Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/yolo/off", token: token, body: body)
+        }
+        guard (200..<300).contains(resp.statusCode) else { throw Self.failure(resp) }
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (obj?["was_on"] as? Bool) ?? false
+    }
+
     /// `POST /v1/approver/presence` with `{"active", "device"?}`. 429 throws `.rateLimited`.
     public func presence(active: Bool, device: String) async throws {
         var obj: [String: Any] = ["active": active]

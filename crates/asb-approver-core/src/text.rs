@@ -82,6 +82,19 @@ pub const OPEN_BROKER: &str = "Open broker";
 /// The tray menu's title-case form.
 pub const OPEN_BROKER_MENU: &str = "Open Broker";
 
+/// YOLO mode (turned on on the approval site only): the line both apps show while the broker approves everything.
+/// `until` is the local time it ends by itself, e.g. "14:05".
+pub fn yolo_on(until: &str) -> String {
+    format!("YOLO mode is ON until {until}: every request is approved without asking.")
+}
+/// The button that turns YOLO mode off (the apps can never turn it on).
+pub const YOLO_OFF: &str = "Turn YOLO mode off";
+/// The tray menu's title-case form.
+pub const YOLO_OFF_MENU: &str = "Turn YOLO Mode Off";
+/// The window's notice when the broker refused or could not be reached.
+pub const YOLO_OFF_FAILED: &str =
+    "Couldn't turn YOLO mode off. Turn it off on the broker's approval site (Settings).";
+
 /// Why "Open broker" is off: no broker yet, or one that doesn't say where its web page is (an older broker, signed
 /// in at its client URL).
 pub fn open_broker_hint(has_broker: bool) -> &'static str {

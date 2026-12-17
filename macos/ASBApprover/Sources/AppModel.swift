@@ -42,6 +42,8 @@ final class AppModel {
     var webURL: URL?
     /// Whether a broker has been set up (signed in at least once), for "Open broker"'s hint.
     var hasBroker = false
+    /// When YOLO mode ends, while the broker reports it on: every request is approved without asking.
+    var yoloUntil: Date?
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private(set) var oidc: OIDCClient?
@@ -244,6 +246,7 @@ final class AppModel {
         oidc = nil
         dropQueuedBannerActions()
         requests = []
+        yoloUntil = nil
         expandedIDs = []
         busyIDs = []
         notifications.removeAllDelivered()
@@ -285,6 +288,7 @@ final class AppModel {
             let ids = Set(page.requests.map(\.id))
             let gone = requests.map(\.id).filter { !ids.contains($0) }
             requests = page.requests
+            yoloUntil = page.yolo?.untilDate
             expandedIDs.formIntersection(ids)
             busyIDs.formIntersection(ids)
             state = .ready
@@ -316,6 +320,7 @@ final class AppModel {
             needsSignInAgain = true
             state = .signedOut
             requests = []
+            yoloUntil = nil
             expandedIDs = []
             busyIDs = []
             dropQueuedBannerActions()
@@ -461,6 +466,26 @@ final class AppModel {
         guard let url = webURL else { return }
         closePopover?()
         NSWorkspace.shared.open(url)
+    }
+
+    /// "Turn YOLO mode off": asks the broker to end it now. Off only: nothing in the app can turn it on.
+    func turnYoloOff() {
+        guard let feed else { return }
+        Task { [weak self] in
+            do {
+                try await feed.yoloOff()
+                self?.decideError = nil
+            } catch {
+                self?.decideError = "Couldn't turn YOLO mode off. Turn it off on the broker's approval site (Settings)."
+            }
+        }
+    }
+
+    /// YOLO mode's line while it is on, with the local time it ends.
+    var yoloLine: String? {
+        guard state != .signedOut, let until = yoloUntil else { return nil }
+        let time = until.formatted(date: .omitted, time: .shortened)
+        return "YOLO mode is ON until \(time): every request is approved without asking."
     }
 
     /// Why "Open broker" is off, or nil when it is on.

@@ -19,7 +19,7 @@ _FINAL = ("approved", "denied", "expired", "failed")
 
 # Fields kept per event for the detail view. A whitelist, not a copy: anything
 # not named here (urls, argv, bodies, anything unforeseen) never reaches a page.
-_EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "decision",
+_EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "decision", "yolo", "yolo_risk", "yolo_until",
             "approver", "approver_peer", "approver_ip", "always_requested", "latency_ms",
             "duration_ms", "upstream_status", "response_bytes", "secret", "vars", "kind",
             "to_peer", "auto_max", "ssh_fingerprint", "sign_bytes", "value_bytes", "op",

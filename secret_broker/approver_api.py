@@ -375,12 +375,13 @@ def _grant_view(broker, req, actions):
 
 
 def fingerprint(broker):
-    """What the long poll compares: one tuple per pending request."""
+    """What the long poll compares: one tuple per pending request, then YOLO mode's deadline."""
     feed = broker.approver.feed if broker.approver is not None else None
-    return tuple((r.id, feed is not None and feed.notified(r.id) is not None,
+    st = broker.yolo_state()
+    return tuple([(r.id, feed is not None and feed.notified(r.id) is not None,
                   r.risk.get("level") if r.risk else None, r.summary is not None,
                   r.spec.get("probe"), r.spec.get("host_state"), getattr(r, "ws_shown", None) is None)
-                 for r in broker.pending())
+                  for r in broker.pending()] + [("yolo", st["until"] if st else None)])
 
 
 def token_id(claims, token):
@@ -483,7 +484,7 @@ def _web_url(base):
 
 
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
-           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST"}
+           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST", PREFIX + "/yolo/off": "POST"}
 _BAD = object()             # a body or query read that already answered / was invalid
 
 
@@ -606,7 +607,16 @@ def _pending(h, broker, app, query):
     if wait > 0 and version == since and time.monotonic() - t0 < min(1.0, wait / 2):
         headers["Retry-After"] = RETRY_AFTER_BUSY
     rows = [request_view(broker, r, api) for r in broker.pending()]     # oldest first
-    _reply(h, 200, {"version": version, "requests": rows}, headers)
+    _reply(h, 200, {"version": version, "requests": rows, "yolo": yolo_view(broker)}, headers)
+
+
+def yolo_view(broker):
+    """YOLO mode as the apps show it: None when off, else its deadline (epoch seconds) and the seconds left.
+    The apps can only turn it off (POST yolo/off); turning it on is the approval site's alone."""
+    st = broker.yolo_state()
+    if st is None:
+        return None
+    return {"until": int(st["until"]), "remaining_s": max(0, int(st["until"] - time.time()))}
 
 
 def _presence(h, broker, body):
@@ -661,6 +671,13 @@ def handle(h, broker, method, path):
         return True
     if p == PREFIX + "/presence":
         _presence(h, broker, body)
+        return True
+    if p == PREFIX + "/yolo/off":      # off only: an app (or anything holding its token) can never turn it on
+        if not isinstance(body, dict) or body:
+            _reply(h, 400, {"ok": False})
+            return True
+        was = broker.yolo_disable(claims.get(app.cfg["username_claim"]), "app", h._ip)
+        _reply(h, 200, {"ok": True, "was_on": was})
         return True
     rid = body.get("id") if isinstance(body, dict) else None
     code, out = decide(broker, rid, body, claims.get(app.cfg["username_claim"]), h._ip,

@@ -55,6 +55,11 @@ in the tray menu. The app opens the address the broker reports (`approve_base_ur
 it knows neither (a broker older than this, signed in at the client URL), the button is off and says to sign in
 again with the approval site's address, and the tray menu leaves the item out.
 
+**YOLO mode.** While the broker's [YOLO mode](../../docs/reference.md#yolo-mode-approve-everything-for-a-while) is on
+(every request approved without asking, for up to 60 minutes), a red banner at the top of the window says "YOLO mode
+is ON until HH:MM" with **Turn YOLO mode off**, and the tray menu shows the same line with **Turn YOLO Mode Off**
+(the tray icon asks for attention). The app can only turn it off; it is turned on on the approval site.
+
 Where things are kept:
 - the broker URL and provider settings: `~/.config/asb-approver/settings.json`;
 - the tokens: only the keyring, in one Secret Service item labelled "ASB Approver sign-in";

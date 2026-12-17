@@ -19,6 +19,7 @@ const CSS: &str = "
 .risk-high { background-color: @error_bg_color; }
 .risk-other { background-color: alpha(currentColor, 0.45); }
 .notice { padding: 6px 12px; background-color: alpha(currentColor, 0.06); }
+banner.yolo > revealer > widget { background-color: @error_bg_color; color: @error_fg_color; font-weight: bold; }
 .warning-box { padding: 8px 10px; border-radius: 6px; background-color: alpha(@warning_bg_color, 0.18); }
 .details { font-family: monospace; font-size: 0.85em; padding: 6px; border-radius: 4px; background-color: alpha(currentColor, 0.06); }
 .request { padding: 10px 12px; }
@@ -42,6 +43,8 @@ pub fn install_css() {
 pub struct Ui {
     pub window: adw::ApplicationWindow,
     title: adw::WindowTitle,
+    /// YOLO mode's red banner, with "Turn YOLO mode off" (shown while the broker reports it on).
+    yolo: adw::Banner,
     notices: gtk::Box,
     stack: gtk::Stack,
     // sign-in page
@@ -266,7 +269,17 @@ impl Ui {
         footer.append(&version_row);
 
         let notices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let yolo = adw::Banner::builder()
+            .button_label(text::YOLO_OFF)
+            .revealed(false)
+            .build();
+        yolo.add_css_class("yolo");
+        {
+            let a = app.clone();
+            yolo.connect_button_clicked(move |_| a.yolo_off());
+        }
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&yolo);
         content.append(&notices);
         content.append(&stack);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -285,6 +298,7 @@ impl Ui {
         Ui {
             window,
             title,
+            yolo,
             notices,
             stack,
             heading,
@@ -319,6 +333,17 @@ impl Ui {
             } else {
                 String::new()
             });
+
+        // YOLO mode: the broker approves everything until it ends.
+        drop(s);
+        match app.yolo_line() {
+            Some(line) => {
+                self.yolo.set_title(&line);
+                self.yolo.set_revealed(true);
+            }
+            None => self.yolo.set_revealed(false),
+        }
+        let s = app.session.borrow();
 
         // Notices.
         clear(&self.notices);

@@ -18,6 +18,9 @@ struct MenuContent: View {
                 SignInView(model: model)
                     .padding(12)
             case .ready, .unreachable:
+                if let line = model.yoloLine {
+                    yoloBanner(line)
+                }
                 if model.state == .unreachable {
                     notice("Can't reach the broker. Retrying…", systemImage: "wifi.exclamationmark")
                 }
@@ -57,6 +60,26 @@ struct MenuContent: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// YOLO mode: red, with the only control the app has over it, "Turn YOLO mode off".
+    private func yoloBanner(_ line: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(verbatim: line)
+                .fontWeight(.semibold)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Turn YOLO mode off") {
+                model.turnYoloOff()
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red)
     }
 
     private func notice(_ text: String, systemImage: String) -> some View {

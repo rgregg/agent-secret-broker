@@ -1,0 +1,363 @@
+"""YOLO mode: for at most 60 minutes, every request is approved without asking.
+
+The properties: only the signed-in approver turns it on, on the approval site, through the red confirmation (never
+the agent API, a client key or the approver apps, which may only turn it off); the duration is capped at 60 minutes
+server-side, and turning it on again starts a fresh window from that moment; it ends by itself at the deadline and
+on a restart; while it is on, every request (high risk and root commands included) is rated, approved on the `yolo`
+channel and audited with its risk; on, off and expired are audited and notified once each; the agent's audit view
+never shows any of it.
+"""
+import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import json
+import os
+import sys
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import test_sudo_mode as ts  # noqa: E402
+from secret_broker import audit_api  # noqa: E402
+from secret_broker import yolo as yolo_mod  # noqa: E402
+
+
+def _post(url, form, headers):
+    class NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    op = urllib.request.build_opener(NoFollow)
+    try:
+        r = op.open(urllib.request.Request(url, data=urllib.parse.urlencode(form).encode(), headers=headers,
+                                           method="POST"), timeout=10)
+        return r.status, r.headers.get("Location"), r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Location"), e.read().decode()
+
+
+class YoloBase(ts.SudoBase):
+    risk = "high"
+
+    def setUp(self):
+        super().setUp()
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)      # expiry is driven by the fake clock (self.offset) here
+        self.addCleanup(self.broker.yolo.stop)
+
+    def site(self, path, form, csrf="ok", user="alice", extra=None):
+        form = dict(form)
+        if csrf is not None:
+            form["csrf"] = self.broker.csrf_token(user) if csrf == "ok" else csrf
+        return _post(self.abase + path, form, {"X-authentik-username": user, **(extra or {})})
+
+    def turn_on(self, minutes=15):
+        code, loc, _ = self.site("/yolo/on", {"minutes": str(minutes), "confirm": "yes"})
+        self.assertEqual((code, loc), (303, "/settings?note=yoloon#yolo"))
+        self.broker.flush_notifications(10)
+
+    def http_req(self, method="DELETE"):
+        url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
+        code, b = self.api("POST", "/v1/requests", {"mode": "http", "names": ["svc"], "method": method, "url": url,
+                                                    "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}},
+                           key=self.helper.secret)
+        self.assertEqual(code, 202, b)
+        return json.loads(b)["id"]
+
+    def http_result(self, rid):
+        _, b = self.api("GET", f"/v1/requests/{rid}?wait=5", key=self.helper.secret)
+        return json.loads(b)
+
+    def request_titles(self):
+        return [s["title"] for s in self.notifier.sent if not s["title"].startswith("YOLO")]
+
+
+class Cap(YoloBase):
+    def test_minutes_are_capped_at_60_server_side(self):
+        for bad in (0, 61, 120, -5, "15", None, True, 1.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.broker.yolo_enable(bad, "alice", "dashboard")
+        self.assertIsNone(self.broker.yolo_state())
+        code, loc, _ = self.site("/yolo/on", {"minutes": "61", "confirm": "yes"})
+        self.assertEqual((code, loc), (303, "/settings?note=yolobad#yolo"))
+        for odd in ("\u00b2", "1e1", " 5", "-1", ""):        # never a 500: refused like any bad duration
+            code, loc, _ = self.site("/yolo/on", {"minutes": odd, "confirm": "yes"})
+            self.assertEqual((code, loc), (303, "/settings?note=yolobad#yolo"), odd)
+            code, _ = ts.t.req(self.abase + "/yolo?minutes=" + urllib.parse.quote(odd),
+                               headers={"X-authentik-username": "alice"})
+            self.assertIn(code, (200, 303), odd)
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertEqual(len(self.events("yolo_refused")), 2 + len((0, 61, 120, -5, "15", None, True, 1.5)) - 1)
+
+    def test_60_is_allowed_and_ends_60_minutes_later(self):
+        st = self.broker.yolo_enable(60, "alice", "dashboard")
+        self.assertAlmostEqual(st["until"] - st["since"], 3600, delta=1)
+
+    def test_turning_it_on_again_starts_a_fresh_window_never_longer_than_60(self):
+        self.broker.yolo_enable(60, "alice", "dashboard")
+        self.offset += 50 * 60
+        st = self.broker.yolo_enable(60, "alice", "dashboard")
+        import time
+        self.assertLessEqual(st["until"] - time.time(), 3600 + 1)    # 60 min from now, not 70 from the start
+        self.assertEqual(self.events("yolo_on")[-1]["minutes"], 60)
+        self.assertIn("replaced_until", self.events("yolo_on")[-1])
+
+    def test_confirmation_box_is_required(self):
+        code, loc, _ = self.site("/yolo/on", {"minutes": "5"})
+        self.assertEqual(loc, "/settings?note=yolobad#yolo")
+        self.assertIsNone(self.broker.yolo_state())
+
+    def test_confirm_page_is_red_and_plain(self):
+        code, body = ts.t.req(self.abase + "/yolo?minutes=30", headers={"X-authentik-username": "alice"})
+        self.assertEqual(code, 200)
+        self.assertIn("Turn on YOLO mode for 30 minutes?", body)
+        self.assertIn("Every request any agent makes will be approved automatically", body)
+        self.assertIsNone(self.broker.yolo_state())          # a GET changes nothing
+        code, body = ts.t.req(self.abase + "/yolo?minutes=90", headers={"X-authentik-username": "alice"})
+        self.assertNotIn("Turn on YOLO mode for", body)
+
+
+class Expiry(YoloBase):
+    def test_ends_by_itself_at_the_deadline(self):
+        self.turn_on(5)
+        self.assertIsNotNone(self.broker.yolo_state())
+        self.offset += 4 * 60
+        self.assertIsNotNone(self.broker.yolo_state())
+        self.offset += 61
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertIsNone(self.broker.yolo_state())
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(self.events("yolo_expired")), 1)
+        titles = [s["title"] for s in self.notifier.sent]
+        self.assertEqual(titles.count("YOLO mode is ON"), 1)
+        self.assertEqual(titles.count("YOLO mode is off"), 1)
+        # and a request asks the human again
+        rid = self.pending()
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertIn("Root command requested [HIGH]", self.request_titles())
+
+    def test_timer_ends_it_without_anyone_looking(self):
+        st = yolo_mod.YoloState(timers=True)
+        ended = []
+        st.on_end = lambda s, reason, by: ended.append(reason)
+        st.enable(1, "alice", "dashboard")
+        st._timer.cancel()
+        with st._lock:
+            st._state["until"] = 0          # the deadline passed
+        st._tick()
+        self.assertEqual(ended, ["expired"])
+        self.assertIsNone(st.state())
+
+    def test_off_at_any_time_from_the_site(self):
+        self.turn_on(30)
+        code, loc, _ = self.site("/yolo/off", {})
+        self.assertEqual((code, loc), (303, "/settings?note=yolooff#yolo"))
+        self.assertIsNone(self.broker.yolo_state())
+        self.broker.flush_notifications(10)
+        off = self.events("yolo_off")
+        self.assertEqual(len(off), 1)
+        self.assertEqual((off[0]["user"], off[0]["channel"]), ("alice", "dashboard"))
+        self.assertEqual([s["title"] for s in self.notifier.sent].count("YOLO mode is off"), 1)
+        self.offset += 3600
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertEqual(self.events("yolo_expired"), [])     # ended once, not twice
+
+    def test_a_restart_starts_with_it_off(self):
+        self.turn_on(60)
+        from secret_broker.broker import Broker
+        b2 = Broker(dict(self.broker.cfg, secrets={}), self.broker.backend, self.notifier,
+                    os.path.join(os.path.dirname(self.audit), "audit2.jsonl"))
+        self.addCleanup(b2.yolo.stop)
+        self.assertIsNone(b2.yolo_state())
+
+
+class ClientsCannotEnable(YoloBase):
+    def test_no_client_route_turns_it_on(self):
+        for path in ("/yolo/on", "/v1/yolo", "/v1/yolo/on", "/v1/approver/yolo/on", "/v1/approver/yolo"):
+            for key in (self.helper.secret, self.agent_key):
+                code, _ = ts.t.req(self.base + path, "POST", {"minutes": 60, "confirm": "yes"},
+                                   {"X-Client-Key": key, "Content-Type": "application/json"})
+                self.assertIn(code, (401, 403, 404, 405), (path, code))
+        self.assertIsNone(self.broker.yolo_state())
+
+    def test_a_request_cannot_ask_for_it(self):
+        url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
+        self.api("POST", "/v1/requests", {"mode": "http", "names": ["svc"], "method": "GET", "url": url,
+                                          "yolo": True, "minutes": 60}, key=self.helper.secret)
+        self.assertIsNone(self.broker.yolo_state())
+
+    def test_the_site_needs_sso_and_csrf(self):
+        code, _, _ = self.site("/yolo/on", {"minutes": "5", "confirm": "yes"}, csrf="forged")
+        self.assertEqual(code, 403)
+        code, _, _ = self.site("/yolo/on", {"minutes": "5", "confirm": "yes"}, user="mallory")
+        self.assertEqual(code, 403)
+        code, _, _ = self.site("/yolo/on", {"minutes": "5", "confirm": "yes"},
+                               extra={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(code, 403)
+        self.assertIsNone(self.broker.yolo_state())
+
+    def test_the_approver_app_route_only_turns_it_off(self):
+        # without approver_api configured every app path is 404; with it, `yolo/off` is the only yolo route
+        from secret_broker import approver_api
+        self.assertIn(approver_api.PREFIX + "/yolo/off", approver_api._ROUTES)
+        self.assertEqual([p for p in approver_api._ROUTES if "yolo" in p], [approver_api.PREFIX + "/yolo/off"])
+
+    def test_the_agent_audit_view_never_shows_it(self):
+        for ev in ("yolo_on", "yolo_off", "yolo_expired", "yolo_refused", "yolo_approved", "yolo_skipped",
+                   "yolo_notify_failed"):
+            self.assertIn(ev, audit_api.HIDDEN)
+            self.assertNotIn(ev, audit_api.WHITELIST)
+        self.assertNotIn("yolo", audit_api.CHANNELS)
+
+
+class Tagged(YoloBase):
+    def test_a_high_risk_request_is_approved_rated_and_tagged(self):
+        self.broker.summarizer = ts.t._Stub("Deletes things", "high")
+        self.turn_on(15)
+        rid = self.http_req("DELETE")
+        out = self.http_result(rid)
+        self.assertEqual(out["status"], "approved", out)
+        self.assertEqual(self.request_titles(), [])           # nobody was asked
+        ya = [e for e in self.events("yolo_approved") if e["id"] == rid]
+        self.assertEqual(len(ya), 1)
+        self.assertEqual(ya[0]["yolo_risk"], "high")
+        self.assertEqual(ya[0]["risk"], "high")
+        self.assertEqual(ya[0]["yolo_by"], "alice")
+        self.assertTrue([e for e in self.events("assessed") if e["id"] == rid])       # rated first
+        dec = [e for e in self.events("decided") if e["id"] == rid]
+        self.assertEqual((dec[0]["channel"], dec[0]["approver"], dec[0]["yolo"]), ("yolo", "yolo", True))
+        fin = [e for e in self.events("approved") if e["id"] == rid]
+        self.assertTrue(fin and fin[0]["yolo"] and fin[0]["yolo_risk"] == "high", fin)
+        self.assertEqual(self.notifier.resolutions, [])      # never told a transport about a prompt it never sent
+
+    def test_a_root_command_is_approved(self):
+        self.turn_on(5)
+        rid = self.pending()
+        self.assertEqual(self.result(rid)["status"], "approved")
+        self.assertEqual([e["yolo_risk"] for e in self.events("yolo_approved") if e["id"] == rid], ["high"])
+
+    def test_it_creates_nothing_standing(self):
+        self.turn_on(5)
+        self.http_req("GET")
+        self.assertEqual(self.broker.active_grants(), [])
+        self.assertEqual(self.events("grant_created"), [])
+        self.assertEqual(self.events("policy_changed"), [])
+
+    def test_excluded_kinds_still_ask(self):
+        self.turn_on(5)
+        code, b = self.api("POST", "/v1/requests", {"mode": "credential", "names": ["newcred"], "kind": "token",
+                                                    "purpose": "testing", "hosts": ["api.example.com"]},
+                           key=self.helper.secret)
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        sk = [e for e in self.events("yolo_skipped") if e["id"] == rid]
+        self.assertEqual(len(sk), 1)
+
+    def test_after_it_ends_requests_ask_again(self):
+        self.turn_on(5)
+        self.site("/yolo/off", {})
+        rid = self.http_req("DELETE")
+        _, b = self.api("GET", f"/v1/requests/{rid}?wait=0", key=self.helper.secret)
+        self.assertEqual(json.loads(b)["status"], "pending")
+        self.assertEqual(self.events("yolo_approved"), [])
+        self.assertEqual(self.events("decided"), [])
+
+    def test_the_banner_counts_down_on_every_page(self):
+        _, body = ts.t.req(self.abase + "/", headers={"X-authentik-username": "alice"})
+        self.assertNotIn("YOLO MODE IS ON", body)
+        self.turn_on(15)
+        for path in ("/", "/settings", "/policies"):
+            _, body = ts.t.req(self.abase + path, headers={"X-authentik-username": "alice"})
+            self.assertIn("YOLO MODE IS ON", body, path)
+            self.assertIn("data-yolo-until=", body, path)
+        # the agent's own status says nothing about it
+        _, st = self.api("GET", "/v1/status", key=self.helper.secret)
+        self.assertNotIn("yolo", st.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+import test_sessions as tsess  # noqa: E402
+
+
+class Sessions(tsess.SBase):
+    def test_a_session_opens_with_the_limits_it_asked_for(self):
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        out = self.ask()
+        res = self.result(out["id"])
+        self.assertEqual(res["status"], "approved", res)
+        ya = [e for e in self.records() if e["event"] == "yolo_approved"]
+        self.assertEqual(len(ya), 1)
+        self.assertEqual(ya[0]["mode"], "session")
+
+
+import test_approver_http as tapp  # noqa: E402
+
+
+class ApproverApp(tapp.Base):
+    def setUp(self):
+        super().setUp()
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+
+    def test_pending_shows_it_and_the_app_can_turn_it_off_but_never_on(self):
+        P = tapp.P
+        _, _, got = self.app("GET", P + "/pending")
+        self.assertIsNone(got["yolo"])
+        v0 = got["version"]
+        self.broker.yolo_enable(30, "alice", "dashboard")
+        _, _, got = self.app("GET", f"{P}/pending?since={v0}&wait=5")
+        self.assertGreater(got["version"], v0)                 # the long poll woke for it
+        self.assertLessEqual(got["yolo"]["remaining_s"], 30 * 60)
+        self.assertGreater(got["yolo"]["remaining_s"], 29 * 60)
+        # on: no such route, whatever the body says
+        for body in ({"minutes": 60}, {"on": True}):
+            code, _, _ = self.app("POST", P + "/yolo/on", body)
+            self.assertEqual(code, 404)
+            code, _, _ = self.app("POST", P + "/yolo/off", body)
+            self.assertEqual(code, 400)
+        self.assertIsNotNone(self.broker.yolo_state())
+        # off needs the app's sign-in: not the agent's key, not a missing token
+        code, _, _ = self.app("POST", P + "/yolo/off", {}, token=None)
+        self.assertEqual(code, 401)
+        code, _, _ = self.app("POST", P + "/yolo/off", {}, headers={"X-Client-Key": tapp.t.KEY})
+        self.assertEqual(code, 401)
+        self.assertIsNotNone(self.broker.yolo_state())
+        code, _, got = self.app("POST", P + "/yolo/off", {})
+        self.assertEqual((code, got), (200, {"ok": True, "was_on": True}))
+        self.assertIsNone(self.broker.yolo_state())
+        off = [e for e in self.records() if e["event"] == "yolo_off"]
+        self.assertEqual((off[0]["channel"], off[0]["user"]), ("app", "alice"))
+        _, _, got = self.app("GET", P + "/pending")
+        self.assertIsNone(got["yolo"])
+
+
+import test_ws_sessions as tws  # noqa: E402
+
+
+class WsHeldMessage(tws.AllowSend):
+    """Only the test below: AllowSend's own tests run in their module."""
+
+    def test_a_held_message_is_sent(self):
+        sid = self.wopen(cred="haread")
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        frame_ = '{"id": 7, "type": "call_service", "domain": "light", "service": "turn_on"}'
+        rid = self.hold(sid, frame_)
+        self.broker._by_id[rid].done.wait(10)
+        res = self.result(rid)
+        self.assertEqual((res["status"], res["sent"]), ("approved", True), res)
+        self.assertEqual([d for op, d in self.stub.wait_frames(1) if op == tws.wsproto.OP_TEXT], [frame_.encode()])
+        self.assertEqual([e["mode"] for e in self.records() if e["event"] == "yolo_approved"], ["ws_message"])
+        self.assertEqual(self.disk()["secrets"]["haread"]["ws"].get("allow_send"), tws.HA_READS)   # nothing standing
+
+
+for _n in dir(tws.AllowSend):        # its helpers, not its tests
+    if _n.startswith("test_") and _n != "test_a_held_message_is_sent":
+        setattr(WsHeldMessage, _n, None)

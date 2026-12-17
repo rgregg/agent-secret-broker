@@ -96,6 +96,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         model.loginItem.refresh()
         let menu = NSMenu()
         menu.autoenablesItems = false
+        if let line = model.yoloLine {
+            let info = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+            let off = NSMenuItem(title: "Turn YOLO mode off", action: #selector(turnYoloOff(_:)), keyEquivalent: "")
+            off.target = self
+            menu.addItem(off)
+            menu.addItem(.separator())
+        }
         // Whether or not anything is waiting; off, with the reason as its tooltip, when the address
         // isn't known.
         let broker = NSMenuItem(title: "Open broker", action: #selector(openBroker(_:)), keyEquivalent: "")
@@ -131,6 +140,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         model?.openBroker()
     }
 
+    @objc private func turnYoloOff(_ sender: Any?) {
+        model?.turnYoloOff()
+    }
+
     @objc private func toggleLoginItem(_ sender: Any?) {
         guard let model else { return }
         model.loginItem.set(!model.loginItem.isEnabled)
@@ -158,15 +171,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     /// Keeps the pending count beside the icon, re-arming the observation after each change.
     private func observeCount() {
         guard let model else { return }
-        let count = withObservationTracking {
-            model.requests.count
+        let (count, yolo) = withObservationTracking {
+            (model.requests.count, model.yoloUntil != nil)
         } onChange: {
             Task { @MainActor [weak self] in
                 self?.observeCount()
             }
         }
         guard let button = statusItem?.button else { return }
-        button.title = count > 0 ? " \(count)" : ""
-        button.setAccessibilityLabel(count > 0 ? "ASB Approver, \(count) pending" : "ASB Approver")
+        // YOLO mode: the menu bar says so, whatever is waiting.
+        button.title = (yolo ? " YOLO" : "") + (count > 0 ? " \(count)" : "")
+        button.setAccessibilityLabel((count > 0 ? "ASB Approver, \(count) pending" : "ASB Approver")
+                                     + (yolo ? ", YOLO mode on" : ""))
     }
 }
