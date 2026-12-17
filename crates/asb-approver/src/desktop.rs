@@ -18,6 +18,17 @@ pub struct SavedBroker {
     pub broker_url: String,
     pub config: ApproverConfig,
     pub endpoints: OidcEndpoints,
+    /// The address typed at sign-in when it turned out to be the approval site (the client API was looked up
+    /// there): "Open broker" opens it when the broker doesn't report its web address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+}
+
+impl SavedBroker {
+    /// The broker's web page, for "Open broker" (`link::web_url`).
+    pub fn web_url(&self) -> Option<String> {
+        asb_approver_core::link::web_url(self.config.web_url.as_deref(), self.site_url.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

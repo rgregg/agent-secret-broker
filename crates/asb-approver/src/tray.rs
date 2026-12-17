@@ -9,6 +9,7 @@
 //! click; without it Wayland won't raise or focus the window, so every tray action carries it to the app.
 
 use crate::app::Msg;
+use asb_approver_core::text;
 use async_channel::Sender;
 use ksni::blocking::TrayMethods;
 
@@ -18,11 +19,14 @@ pub struct Tray {
     pub signed_in: bool,
     pub autostart: bool,
     pub update: Option<String>,
+    /// Whether the broker's web page is known (`App::web_url`); "Open Broker" is left out otherwise.
+    pub open_broker: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
+    OpenBroker,
     ToggleAutostart,
     CheckForUpdates,
     Quit,
@@ -113,6 +117,19 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
+        ];
+        // Whether or not anything is waiting: the broker's web page has more than the pending list.
+        if self.open_broker {
+            items.push(
+                StandardItem {
+                    label: text::OPEN_BROKER_MENU.into(),
+                    activate: Box::new(|t: &mut Self| t.act(TrayAction::OpenBroker)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             MenuItem::Separator,
             CheckmarkItem {
                 label: "Start at Login".into(),
@@ -130,7 +147,7 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
-        ];
+        ]);
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -274,8 +291,19 @@ mod tests {
                 signed_in: true,
                 autostart: false,
                 update: None,
+                open_broker: true,
             };
             (tray, rx)
+        }
+
+        fn labels(t: &Tray) -> Vec<String> {
+            t.menu()
+                .iter()
+                .filter_map(|i| match i {
+                    MenuItem::Standard(s) => Some(s.label.clone()),
+                    _ => None,
+                })
+                .collect()
         }
 
         fn action(rx: &async_channel::Receiver<Msg>) -> (TrayAction, Option<String>) {
@@ -322,6 +350,29 @@ mod tests {
             };
             assert_eq!(status.label, "2 requests waiting");
             assert!(!status.enabled);
+        }
+
+        #[test]
+        fn open_broker_follows_the_status_line_even_with_nothing_waiting() {
+            let (mut t, rx) = tray();
+            t.pending = 0;
+            let menu = t.menu();
+            let MenuItem::Standard(item) = &menu[2] else {
+                panic!("third item is {:?}", menu[2]);
+            };
+            assert_eq!(item.label, "Open Broker");
+            assert!(item.enabled);
+            (item.activate)(&mut t);
+            assert_eq!(action(&rx), (TrayAction::OpenBroker, None));
+        }
+
+        #[test]
+        fn open_broker_is_left_out_without_a_web_address() {
+            let (mut t, _rx) = tray();
+            t.open_broker = false;
+            assert!(!labels(&t).iter().any(|l| l == "Open Broker"));
+            t.open_broker = true;
+            assert!(labels(&t).iter().any(|l| l == "Open Broker"));
         }
     }
 }

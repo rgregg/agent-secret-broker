@@ -48,6 +48,13 @@ needs nothing new.
 
 Closing the window keeps the app running. **Quit** is in the window and in the tray menu.
 
+**Open broker** opens the broker's web page (the approval site, with every request, grant and credential) in your
+browser, whether or not anything is waiting. It is in the window's footer, under "Nothing is waiting for you", and
+in the tray menu. The app opens the address the broker reports (`approve_base_url`, served as `web_url` by
+`/v1/approver/config`; the app asks again at each start), else the approval site's address you signed in with. When
+it knows neither (a broker older than this, signed in at the client URL), the button is off and says to sign in
+again with the approval site's address, and the tray menu leaves the item out.
+
 Where things are kept:
 - the broker URL and provider settings: `~/.config/asb-approver/settings.json`;
 - the tokens: only the keyring, in one Secret Service item labelled "ASB Approver sign-in";
@@ -213,6 +220,8 @@ Also worth a look:
 - Stopping the broker shows "Can't reach the broker. Retrying…", and the list recovers when it returns.
 - Revoking the app's session at the provider shows "Sign in again".
 - Turning the AppIndicators extension off shows the no-tray note in the window.
+- With nothing waiting, **Open broker** (under "Nothing is waiting for you" and in the footer) and **Open Broker**
+  in the tray menu open the approval site in the browser, not the client URL.
 - Tray clicks, with the window closed and again with it open behind another window: a single click opens the menu,
   and **Open ASB Approver** brings the window to the front, focused. A double click does the same without the menu.
   No "ASB Approver is ready" notification appears instead.

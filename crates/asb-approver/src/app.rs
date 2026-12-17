@@ -64,6 +64,11 @@ pub enum Msg {
     /// A tray click, with the host's XDG activation token (if any) for raising the window.
     Tray(TrayAction, Option<String>),
     TrayHost(HostEvent),
+    /// The broker's config, fetched again at launch for its `web_url` (a broker updated since sign-in).
+    WebUrl {
+        broker_url: String,
+        web_url: Option<String>,
+    },
 }
 
 /// The signed-in session's moving parts.
@@ -78,6 +83,8 @@ struct Live {
 struct PendingLink {
     attempt: u64,
     state: String,
+    /// The typed address, which turned out to be the approval site.
+    site: String,
 }
 
 struct PendingSignIn {
@@ -152,6 +159,7 @@ fn spawn_worker(f: impl FnOnce() + Send + 'static) {
 fn prepare(
     broker_url: String,
     config: asb_approver_core::ApproverConfig,
+    site_url: Option<String>,
     transport: &dyn Transport,
 ) -> Result<SavedBroker, String> {
     let endpoints = oidc::discover(&config.issuer, transport).map_err(|e| text::describe(&e))?;
@@ -159,6 +167,7 @@ fn prepare(
         broker_url,
         config,
         endpoints,
+        site_url,
     })
 }
 
@@ -275,6 +284,7 @@ impl App {
             signed_in: false,
             autostart: desktop::autostart_enabled(),
             update: None,
+            open_broker: self.web_url().is_some(),
         });
         // Through the channel, after any `Offline` ksni sent while starting.
         let _ = self.tx.try_send(Msg::TrayHost(if handle.is_some() {
@@ -389,6 +399,7 @@ impl App {
             self.apply(fx);
             return;
         };
+        self.refresh_web_url(&saved.broker_url);
         self.session.borrow_mut().installed();
         let gen = self.next_gen();
         let (tx, store, transport) = (self.tx.clone(), self.store.clone(), self.transport.clone());
@@ -478,7 +489,7 @@ impl App {
                 Ok(Probe::NotApi) => Msg::LinkNeeded { attempt, site: url },
                 Ok(Probe::Api(config)) => Msg::SignInPrepared {
                     attempt,
-                    result: prepare(url, config, transport.as_ref()),
+                    result: prepare(url, config, None, transport.as_ref()),
                 },
                 Err(e) => Msg::SignInPrepared {
                     attempt,
@@ -497,7 +508,11 @@ impl App {
         }
         let state = random_url_safe(32);
         let url = link::link_url(&site, &state);
-        *self.pending_link.borrow_mut() = Some(PendingLink { attempt, state });
+        *self.pending_link.borrow_mut() = Some(PendingLink {
+            attempt,
+            state,
+            site,
+        });
         self.waiting_for_browser.set(true);
         self.linking.set(true);
         let a = self.clone();
@@ -542,11 +557,12 @@ impl App {
         // (`sign_in_prepared`) and the sign-in has finished (`SignInDone` stores the settings).
         self.present();
         let (tx, transport, attempt) = (self.tx.clone(), self.transport.clone(), p.attempt);
+        let site = Some(p.site);
         spawn_worker(move || {
             // The URL must answer as the client API itself: no second lookup.
             let result = ApiClient::fetch_config(&api_url, transport.as_ref())
                 .map_err(|e| text::describe_config_error(&e))
-                .and_then(|config| prepare(api_url, config, transport.as_ref()));
+                .and_then(|config| prepare(api_url, config, site, transport.as_ref()));
             let _ = tx.send_blocking(Msg::SignInPrepared { attempt, result });
         });
         self.refresh();
@@ -745,6 +761,28 @@ impl App {
                 self.refresh();
             }
             Msg::UpdateChecked { manual, result } => self.update_checked(manual, result),
+            Msg::WebUrl {
+                broker_url,
+                web_url,
+            } => {
+                let changed = {
+                    let mut s = self.settings.borrow_mut();
+                    match s.saved.as_mut() {
+                        Some(saved)
+                            if saved.broker_url == broker_url
+                                && saved.config.web_url != web_url =>
+                        {
+                            saved.config.web_url = web_url;
+                            s.store();
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    self.refresh();
+                }
+            }
             Msg::Tray(action, token) => match action {
                 TrayAction::Open => self.present_activated(token.as_deref()),
                 TrayAction::ToggleAutostart => self.set_autostart(!desktop::autostart_enabled()),
@@ -755,6 +793,7 @@ impl App {
                         self.check_updates(true);
                     }
                 }
+                TrayAction::OpenBroker => self.open_broker(),
                 TrayAction::Quit => self.quit(),
             },
             Msg::TrayHost(event) => {
@@ -1047,6 +1086,41 @@ impl App {
         gtk::UriLauncher::new(url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
     }
 
+    /// The broker's web page, if a broker is set up and its address is known.
+    pub fn web_url(&self) -> Option<String> {
+        self.settings
+            .borrow()
+            .saved
+            .as_ref()
+            .and_then(|s| s.web_url())
+    }
+
+    /// "Open broker": the broker's web page in the browser, whether or not anything is waiting.
+    pub fn open_broker(&self) {
+        let Some(url) = self.web_url() else {
+            return;
+        };
+        gtk::UriLauncher::new(&url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
+    }
+
+    /// Asks the broker for its config again, for a `web_url` it reports now but didn't at sign-in. Best effort:
+    /// only that field is taken, and only for the broker still saved.
+    fn refresh_web_url(&self, broker_url: &str) {
+        let (tx, transport, broker_url) = (
+            self.tx.clone(),
+            self.transport.clone(),
+            broker_url.to_string(),
+        );
+        spawn_worker(move || {
+            if let Ok(config) = ApiClient::fetch_config(&broker_url, transport.as_ref()) {
+                let _ = tx.send_blocking(Msg::WebUrl {
+                    broker_url,
+                    web_url: config.web_url,
+                });
+            }
+        });
+    }
+
     /// Opens the approval page where a credential request's value is typed.
     pub fn open_entry(&self, r: &PendingRequest) {
         let Some(url) = r.entry_url.as_deref() else {
@@ -1070,8 +1144,10 @@ impl App {
         };
         let autostart = desktop::autostart_enabled();
         let update = self.update.borrow().available.clone();
+        let broker = self.web_url().is_some();
         if let Some(t) = self.tray.borrow().as_ref() {
             t.update(move |tray| {
+                tray.open_broker = broker;
                 tray.pending = if signed_in { pending } else { 0 };
                 tray.signed_in = signed_in;
                 tray.autostart = autostart;

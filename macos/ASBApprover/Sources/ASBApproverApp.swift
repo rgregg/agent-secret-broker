@@ -89,12 +89,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
-    /// The right-click menu: Start at login (checked when on), Check for Updates… and Quit.
+    /// The right-click menu: Open broker, Start at login (checked when on), Check for Updates… and Quit.
     private func showMenu() {
         guard let button = statusItem?.button, let model else { return }
         close()
         model.loginItem.refresh()
         let menu = NSMenu()
+        menu.autoenablesItems = false
+        // Whether or not anything is waiting; off, with the reason as its tooltip, when the address
+        // isn't known.
+        let broker = NSMenuItem(title: "Open broker", action: #selector(openBroker(_:)), keyEquivalent: "")
+        broker.target = self
+        broker.isEnabled = model.webURL != nil
+        broker.toolTip = model.openBrokerHint
+        menu.addItem(broker)
+        menu.addItem(.separator())
         let login = NSMenuItem(title: "Start at login", action: #selector(toggleLoginItem(_:)), keyEquivalent: "")
         login.target = self
         login.state = model.loginItem.isEnabled ? .on : .off
@@ -110,13 +119,16 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         updates.target = self
         updates.isEnabled = Updater.shared.isEnabled
         updates.toolTip = Updater.shared.disabledReason
-        menu.autoenablesItems = false
         menu.addItem(updates)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit ASB Approver", action: #selector(quit(_:)), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    @objc private func openBroker(_ sender: Any?) {
+        model?.openBroker()
     }
 
     @objc private func toggleLoginItem(_ sender: Any?) {

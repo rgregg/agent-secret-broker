@@ -13,18 +13,22 @@ extension JSONDecoder {
     }
 }
 
-/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version"}`.
+/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version", "web_url"}`.
 public struct ApproverConfig: Codable, Equatable, Sendable {
     public var issuer: URL
     public var clientId: String
     public var scopes: [String]
     public var apiVersion: Int
+    /// The approval site's address (`approve_base_url`), for "Open broker"; older brokers leave it
+    /// out. A string, checked by `BrokerLink.webURL`, so an odd value can't fail the whole config.
+    public var webUrl: String?
 
-    public init(issuer: URL, clientId: String, scopes: [String], apiVersion: Int) {
+    public init(issuer: URL, clientId: String, scopes: [String], apiVersion: Int, webUrl: String? = nil) {
         self.issuer = issuer
         self.clientId = clientId
         self.scopes = scopes
         self.apiVersion = apiVersion
+        self.webUrl = webUrl
     }
 }
 

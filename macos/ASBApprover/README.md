@@ -66,7 +66,15 @@ unless it carries its icons: `CFBundleIconFile`/`CFBundleIconName`, `AppIcon.icn
    there if your proxy asks), then the provider; the URL field then shows the client URL.
 2. Allow notifications when macOS asks.
 3. Optional: tick **Start at login** (in the popover, or right-click the menu bar icon; that menu also has
-   **Check for Updates…** and **Quit**).
+   **Open broker**, **Check for Updates…** and **Quit**).
+
+**Open broker** opens the broker's web page (the approval site, with every request, grant and
+credential) in your browser, whether or not anything is waiting. It is in the popover's footer, under
+"Nothing is waiting for you", and first in the right-click menu. The app opens the address the broker
+reports (`approve_base_url`, served as `web_url` by `/v1/approver/config`; the app asks again at each
+launch), else the approval site's address you signed in with. When it knows neither (a broker older
+than this, signed in at the client URL), the button is off and its tooltip says to sign in again with
+the approval site's address.
 
 The broker URL and the provider settings are kept in the app's preferences; the tokens only in the
 Keychain. The app counts as "presence" (so the phone push can wait) only while its notifications
@@ -201,4 +209,6 @@ author). CI only proves the app builds.
 
 Also worth a look: "Always…" asks for confirmation first; "For…" lists the offered durations;
 stopping the broker shows "Can't reach the broker. Retrying…" and the list recovers when it
-returns; revoking the app's session at the provider shows "Sign in again".
+returns; revoking the app's session at the provider shows "Sign in again". With nothing waiting,
+**Open broker** (under "Nothing is waiting for you", in the footer and in the right-click menu)
+opens the approval site in the browser, not the client URL.

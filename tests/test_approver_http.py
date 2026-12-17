@@ -143,8 +143,22 @@ class Routes(Base):
         code, hdrs, got = self.app("GET", P + "/config", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(got, {"issuer": self.issuer.url, "client_id": CLIENT,
-                               "scopes": ["openid", "profile", "offline_access"], "api_version": 3})
+                               "scopes": ["openid", "profile", "offline_access"], "api_version": 3,
+                               "web_url": "https://secrets.example"})
         self.assertEqual(hdrs.get("Content-Type"), "application/json")
+
+    def test_config_web_url_only_when_plain(self):
+        # The apps open it as the broker's web page: a trailing / is dropped, anything odd is left out.
+        cases = {"https://secrets.example/": "https://secrets.example",
+                 "https://secrets.example/asb": "https://secrets.example/asb",
+                 "http://127.0.0.1:8080": "http://127.0.0.1:8080",
+                 "https://u@secrets.example": None, "https://secrets.example/?x=1": None,
+                 "https://secrets.example/#f": None, "ftp://secrets.example": None, "": None, None: None}
+        for base, want in cases.items():
+            self.assertEqual(approver_api._web_url(base), want, base)
+        with mock.patch.dict(self.broker.cfg, {"approve_base_url": "javascript:alert(1)"}):
+            got = self.app("GET", P + "/config", token=None)[2]
+        self.assertNotIn("web_url", got)
 
     def test_unknown_path_404_and_wrong_method_405(self):
         self.assertEqual(self.app("GET", P + "/nope")[0], 404)

@@ -469,6 +469,19 @@ def decide(broker, rid, body, user, peer, token_id):
 
 
 # -- HTTP routes (client listener) -------------------------------------------------------------
+def _web_url(base):
+    """`approve_base_url` without its trailing `/`, when it is a plain http(s) address the apps may open:
+    no user info, query or fragment. Anything else is left out, and the apps say they don't know it."""
+    if not isinstance(base, str):
+        return None
+    base = base.rstrip("/")
+    parts = urllib.parse.urlsplit(base)
+    if parts.scheme not in ("https", "http") or not parts.hostname or "@" in parts.netloc \
+            or parts.query or parts.fragment or "?" in base or "#" in base:
+        return None
+    return base
+
+
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
            PREFIX + "/decide": "POST", PREFIX + "/presence": "POST"}
 _BAD = object()             # a body or query read that already answered / was invalid
@@ -627,8 +640,14 @@ def handle(h, broker, method, path):
         return True
     if p == PREFIX + "/config":
         cfg = app.cfg
-        _reply(h, 200, {"issuer": cfg["issuer"], "client_id": cfg["client_id"],
-                        "scopes": list(cfg["scopes"]), "api_version": API_VERSION})
+        body = {"issuer": cfg["issuer"], "client_id": cfg["client_id"],
+                "scopes": list(cfg["scopes"]), "api_version": API_VERSION}
+        # The approval site's address, for the apps' "Open broker": they sign in at the client API and
+        # may never have been told the site's address.
+        web = _web_url(broker.cfg.get("approve_base_url"))
+        if web:
+            body["web_url"] = web
+        _reply(h, 200, body)
         return True
     auth = _authenticate(h, broker, app)
     if auth is None:

@@ -76,10 +76,26 @@ struct MenuContent: View {
     @ViewBuilder
     private var requestList: some View {
         if model.requests.isEmpty {
-            Text("Nothing is waiting for you.")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
+            // Nothing waiting is when the broker's web page (requests, grants, credentials) is most
+            // likely wanted.
+            VStack(spacing: 10) {
+                Text("Nothing is waiting for you.")
+                    .foregroundStyle(.secondary)
+                if model.webURL != nil {
+                    Button("Open broker") {
+                        model.openBroker()
+                    }
+                } else if let hint = model.openBrokerHint {
+                    Text(verbatim: hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 24)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -136,6 +152,11 @@ struct MenuContent: View {
                     .buttonStyle(.link)
                 }
                 Spacer()
+                Button("Open broker") {
+                    model.openBroker()
+                }
+                .disabled(model.webURL == nil)
+                .help(model.openBrokerHint ?? model.webURL?.absoluteString ?? "")
                 if model.state != .signedOut {
                     Button("Sign out") {
                         model.signOut()

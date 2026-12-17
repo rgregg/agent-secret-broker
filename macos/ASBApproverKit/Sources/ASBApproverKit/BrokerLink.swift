@@ -83,6 +83,20 @@ public enum BrokerLink {
         return url
     }
 
+    /// The broker's web page, for "Open broker": the approval site's address the broker reports
+    /// (`web_url` in its config), else the address typed at sign-in when it turned out to be the
+    /// approval site. The client API URL the app signs in at is not it. Each must be an exact
+    /// `https://` address (or `http://` to this Mac), as an `api_url` must; anything else is unknown.
+    public static func webURL(reported: String?, typedSite: URL?) -> URL? {
+        if let raw = reported, isExactAPIURL(raw), let url = URL(string: raw), isUsableBrokerURL(url) {
+            return url
+        }
+        if let site = typedSite, isExactAPIURL(site.absoluteString), isUsableBrokerURL(site) {
+            return site
+        }
+        return nil
+    }
+
     /// An explicit `https://` or `http://`, printable ASCII only, and no `@`, `?`, `#` or backslash:
     /// no user info, query or fragment, not even empty ones. Nothing is trimmed or completed, unlike
     /// a typed address.

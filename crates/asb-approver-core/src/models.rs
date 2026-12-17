@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version"}`.
+/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version", "web_url"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproverConfig {
     pub issuer: String,
     pub client_id: String,
     pub scopes: Vec<String>,
     pub api_version: i64,
+    /// The approval site's address (`approve_base_url`), for "Open broker". Brokers before 0.8.2 leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 /// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
