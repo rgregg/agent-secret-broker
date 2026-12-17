@@ -99,7 +99,7 @@ class Config(unittest.TestCase):
 
     def test_defaults(self):
         self.assertEqual(presence.parse_config(None), {
-            "enabled": True, "ttl_s": 25, "fallback_s": 60,
+            "enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5, "app_hold_s": 20,
             "transports": ["ticker", "telegram", "webpush", "apns"], "require_focus": False})
         self.assertEqual(presence.parse_config({"fallback_s": None})["fallback_s"], None)
         self.assertEqual(presence.parse_config({"transports": []})["transports"], [])
@@ -191,7 +191,12 @@ class Endpoint(Base):
         self.assertEqual(self.beat(ok, headers={"Origin": "https://evil.example"}), 403)
         self.assertEqual(self.beat(ok, user="mallory"), 403)
         self.assertEqual(self.beat(ok, user=""), 403)
-        self.assertEqual(self.beat({"v": True, "tab": "a" * 300}), 413)
+        self.assertEqual(self.beat({"v": True, "tab": "a" * 3000}), 413)
+        self.assertEqual(self.beat({"v": True, "tab": "app-mac"}), 400)      # the approver apps' tabs
+        self.assertEqual(self.beat({"v": True, "shown": "x"}), 400)
+        self.assertEqual(self.beat({"v": True, "shown": [5]}), 400)
+        self.assertEqual(self.beat({"v": True, "shown": [""]}), 400)
+        self.assertEqual(self.beat({"v": True, "shown": ["a"] * 21}), 400)
         self.assertEqual(self.beat(None, raw=b"not json"), 400)
         self.assertEqual(self.beat({"v": "yes"}), 400)
         self.assertEqual(self.beat({"v": 1}), 400)
@@ -246,7 +251,8 @@ class Hold(Base):
         self.assertEqual(self.counts(), [0, 0, 0])
         self.assertIn(rid, self.broker._held)
         (h,) = self.ev("notify_held")
-        self.assertEqual((h["id"], h["reason"], h["transports"]), (rid, "presence", ["telegram", "ticker", "webpush"]))
+        self.assertEqual((h["id"], h["reason"], h["transports"], h["ack_s"], h["present"]),
+                         (rid, "awaiting_display_ack", ["telegram", "ticker", "webpush"], 5, ["page"]))
         self.assertEqual(self.ev("notified"), [])
         # the request is still created and appears on the page at once
         self.assertIn(rid, self.get("/?fragment=1")[1])
@@ -321,11 +327,170 @@ class Hold(Base):
         self.assertEqual(len(slow.sent), 0)              # the slow transport was held
 
 
+class DisplayAck(Base):
+    """Presence only starts a short wait for a display ack; only a page or app that shows the request holds it."""
+
+    def test_page_beat_with_shown_holds(self):
+        self.assertEqual(self.beat({"v": True, "tab": "pg"}), 204)
+        rid = self.ask()
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.assertEqual(self.beat({"v": True, "tab": "pg", "shown": [rid, "unknown-id"]}), 204)
+        (a,) = self.ev("notify_display_ack")
+        self.assertEqual((a["id"], a["device"], a["alert"], a["outcome"]), (rid, "page", "shown", "holding"))
+        self.clock.t += 20                          # past ack_s, inside ttl_s
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.beat({"v": True, "tab": "pg", "shown": [rid]})
+        self.assertEqual(len(self.ev("notify_display_ack")), 1)    # a repeated ack is audited once
+
+    def test_hidden_beat_does_not_ack(self):
+        self.here(tab="pg")
+        rid = self.ask()
+        self.assertEqual(self.beat({"v": False, "tab": "pg", "shown": [rid]}), 204)
+        self.assertEqual(self.ev("notify_display_ack"), [])
+
+    def test_no_ack_sends_when_ack_s_ends(self):
+        self.here()
+        rid = self.ask()
+        req = self.broker._by_id[rid]
+        self.clock.t = req.created + 4.9
+        self.here()
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.clock.t = req.created + 5
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [1, 1, 1])
+        (r,) = self.ev("notify_released")
+        self.assertEqual((r["id"], r["reason"]), (rid, "no_display_ack"))
+        (n,) = self.ev("notified")
+        self.assertEqual((n["path"], n["reason"]), ("released", "no_display_ack"))
+
+    def test_configurable_ack_s(self):
+        self.broker.presence_cfg["ack_s"] = 2
+        self.here()
+        rid = self.ask()
+        self.clock.t = self.broker._by_id[rid].created + 2
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [1, 1, 1])
+
+    def test_ack_before_the_hold_counts(self):
+        self.here()
+        orig = self.broker._hold
+
+        def hold(req, n, held):     # the page showed the card while the request was being assessed
+            self.broker.display_ack("alice", req.id, "t1", "shown")
+            return orig(req, n, held)
+        self.broker._hold = hold
+        rid = self.ask()
+        (h,) = self.ev("notify_held")
+        self.assertEqual(h["reason"], "display_ack")
+        self.assertEqual(self.ev("notify_display_ack")[0]["outcome"], "holding")
+        self.clock.t = self.broker._by_id[rid].created + 30
+        self.here()
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [0, 0, 0])
+
+    def test_acks_are_forgotten_when_the_request_settles(self):
+        rid = self.ask()
+        self.broker.display_ack("alice", rid, "t1", "shown")
+        self.assertIn(rid, self.broker._acks)
+        self.decide(rid, "deny")
+        _fast.quiesce(self.broker)
+        self.assertNotIn(rid, self.broker._acks)
+        self.assertFalse(self.broker.display_ack("alice", rid, "t1", "shown"))
+        self.assertNotIn(rid, self.broker._acks)
+
+    def test_ack_map_is_bounded(self):
+        rid = self.ask()
+        for i in range(presence.Presence.MAX_TABS + 5):
+            self.broker.display_ack("alice", rid, f"t{i}", "shown")
+        self.assertLessEqual(len(self.broker._acks[rid]), presence.Presence.MAX_TABS)
+        self.assertFalse(self.broker.display_ack("alice", "nope", "t1", "shown"))
+        self.assertFalse(self.broker.display_ack("mallory", rid, "t1", "shown"))
+        self.assertFalse(self.broker.display_ack("alice", rid, "t1", "loud"))
+
+    def test_the_holding_tab_downgrading_hands_over_or_sends(self):
+        self.here("alice", "t1")
+        self.here("alice", "t2")
+        rid = self.ask()
+        self.assertTrue(self.broker.display_ack("alice", rid, "t1", "shown"))
+        self.assertTrue(self.broker.display_ack("alice", rid, "t2", "shown"))
+        self.assertFalse(self.broker.display_ack("alice", rid, "t1", "silenced"))
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.broker._held[rid]["acked"], "t2")     # handed to the other tab that shows it
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.assertFalse(self.broker.display_ack("alice", rid, "t2", "unknown"))
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.counts(), [1, 1, 1])
+        self.assertEqual(self.ev("notify_released")[0]["reason"], "no_device_can_alert")
+        self.assertEqual([a["outcome"] for a in self.ev("notify_display_ack")],
+                         ["holding", "dropped", "dropped"])
+
+    def test_a_release_caused_by_an_ack_never_runs_on_the_callers_thread(self):
+        self.here()
+        rid = self.ask()
+        seen = []
+        orig = self.broker._release_held
+
+        def spy(req, reason):
+            seen.append(threading.current_thread())
+            return orig(req, reason)
+        self.broker._release_held = spy
+        self.broker.display_ack("alice", rid, "t1", "silenced")
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNot(seen[0], threading.current_thread())
+        self.assertEqual(self.counts(), [1, 1, 1])
+
+    def test_ack_and_tick_racing_send_exactly_once(self):
+        for _ in range(6):
+            self.tick.sent.clear(), self.tele.sent.clear(), self.wp.sent.clear()
+            self.here()
+            url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
+            _, body = self.api("POST", "/v1/requests", {
+                "mode": "http", "names": ["svc"], "method": "GET", "url": url,
+                "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}})
+            self.assertIn('"id"', body, body)
+            rid = json.loads(body)["id"]
+            req = self.broker._by_id[rid]
+            self.clock.t = req.created + 5              # the ack window just ended
+            go = threading.Barrier(2)
+
+            def ack():
+                go.wait()
+                self.broker.display_ack("alice", rid, "t1", "unknown")
+
+            th = threading.Thread(target=ack)
+            th.start()
+            go.wait()
+            self.broker.presence_tick()
+            th.join(5)
+            self.broker.flush_notifications(10)
+            self.assertEqual(self.counts(), [1, 1, 1])
+            self.assertNotIn(rid, self.broker._held)
+            self.clock.t = time.time()
+            req.expires = time.time() - 1               # keep under the per-client pending limit
+            with self.broker._lock:
+                self.broker._expire_locked()
+            _fast.quiesce(self.broker)
+
+    def test_ack_s_config(self):
+        for v in (0, 4, 3601, "20", True):
+            with self.assertRaises(ValueError):
+                presence.parse_config({"app_hold_s": v})
+        self.assertIsNone(presence.parse_config({"app_hold_s": None})["app_hold_s"])
+        for v in (0, 31, "5", 2.5, True):
+            with self.assertRaises(ValueError):
+                presence.parse_config({"ack_s": v})
+        self.assertEqual(presence.parse_config({"ack_s": 30})["ack_s"], 30)
+
+
 class Release(Base):
     def held(self):
         self.here()
         rid = self.ask()
         self.assertEqual(self.counts(), [0, 0, 0])
+        self.assertTrue(self.broker.display_ack("alice", rid, "t1", "shown"))     # the page shows it
         return rid
 
     def test_release_on_presence_lapse(self):
@@ -348,12 +513,24 @@ class Release(Base):
         self.broker.presence_tick()
         self.assertEqual(self.counts(), [1, 1, 1])
 
-    def test_hidden_beat_in_one_tab_but_other_tab_visible_keeps_holding(self):
-        self.held()
+    def test_hidden_beat_in_one_tab_but_other_tab_showing_it_keeps_holding(self):
+        rid = self.held()
         self.here(tab="t2")
+        self.broker.display_ack("alice", rid, "t2", "shown")
         self.here(tab="t1", v=False)
         self.broker.presence_tick()
         self.assertEqual(self.counts(), [0, 0, 0])
+        self.here(tab="t2", v=False)
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [1, 1, 1])
+
+    def test_hidden_beat_in_the_tab_that_showed_it_releases_even_if_another_tab_is_visible(self):
+        self.held()
+        self.here(tab="t2")                 # visible, but never said it shows the request
+        self.here(tab="t1", v=False)
+        self.broker.presence_tick()
+        self.assertEqual(self.counts(), [1, 1, 1])
+        self.assertEqual(self.ev("notify_released")[0]["reason"], "presence_lapsed")
 
     def test_release_on_fallback_exactly(self):
         rid = self.held()
@@ -702,7 +879,7 @@ class Visibility(Base):
         self.assertIn("presence_lapsed", body)
 
     def test_events_are_hidden_from_the_agent_audit_api(self):
-        for ev in ("notify_held", "notify_released", "notify_dropped"):
+        for ev in ("notify_held", "notify_released", "notify_dropped", "notify_display_ack"):
             self.assertIn(ev, audit_api.HIDDEN)
             self.assertIsNone(audit_api.redact({"event": ev, "id": "r", "ts": 1.0, "seq": 1,
                                                 "reason": "presence", "transports": ["ticker"]}))
@@ -730,12 +907,13 @@ class Visibility(Base):
                 self.assertNotIn(word, low, word)
 
     def test_event_names_are_all_classified(self):
-        for ev in ("notify_held", "notify_released", "notify_dropped"):
+        for ev in ("notify_held", "notify_released", "notify_dropped", "notify_display_ack"):
             self.assertIn(ev, __import__("test_audit_api").event_names_in_broker())
 
     def test_settings_row(self):
         body = self.get("/settings")[1]
-        self.assertIn("held while an approval page is open", body)
+        self.assertIn("held while an approval page or approver app here confirms it is showing the request", body)
+        self.assertIn("else sent after 5 s", body)
         self.assertIn("sent after 60 s if still waiting", body)
         self.broker.presence_cfg["enabled"] = False
         self.assertIn("always sent immediately", self.get("/settings")[1])
@@ -773,6 +951,8 @@ let intervals=[];
 global.window={ASB_PRESENCE:cfg,addEventListener:(e,f)=>{W[e]=f;}};
 global.document={get visibilityState(){return state.visible?'visible':'hidden';},
   hasFocus(){ if(state.throwFocus) throw new Error('x'); return state.focus;},
+  querySelectorAll:(q)=>{ if(state.throwQuery) throw new Error('q');
+    return q==='article.req[data-id]'?(state.cards||[]).map(id=>({getAttribute:()=>id})):[];},
   addEventListener:(e,f)=>{L[e]=f;}};
 global.fetch=(u,o)=>{calls.push({u,o,b:JSON.parse(o.body)});
   return state.status?Promise.resolve({status:state.status}):Promise.reject(new Error('net'));};
@@ -780,7 +960,7 @@ global.setInterval=(f,ms)=>{intervals.push({f,ms});return intervals.length;};
 global.clearInterval=()=>{};
 new Function('window','document','fetch','setInterval','clearInterval',src)(window,document,fetch,setInterval,clearInterval);
 const out=[];
-const mark=(l)=>{out.push([l,calls.splice(0).map(c=>[c.u,c.b.v,c.o.keepalive,c.o.headers['X-Requested-With'],c.o.headers['Content-Type'],typeof c.b.tab])]);};
+const mark=(l)=>{out.push([l,calls.splice(0).map(c=>[c.u,c.b.v,c.o.keepalive,c.o.headers['X-Requested-With'],c.o.headers['Content-Type'],typeof c.b.tab,c.b.shown||null])]);};
 (async()=>{
   mark('load'); await new Promise(r=>setTimeout(r,5));
   intervals[0].f(); mark('tick');
@@ -790,6 +970,7 @@ const mark=(l)=>{out.push([l,calls.splice(0).map(c=>[c.u,c.b.v,c.o.keepalive,c.o
   state.focus=false; W.blur(); mark('blur');
   state.focus=true; W.focus(); mark('focus');
   W.pagehide(); mark('pagehide');
+  state.cards=(state.cards||[]).concat(['new1']); window.asbPresenceNow(); mark('now');
   console.log(JSON.stringify({out,every:intervals[0].ms}));
 })();
 """
@@ -828,7 +1009,22 @@ class JsHeartbeat(unittest.TestCase):
         self.assertEqual(self.vs(out, "blur"), [True])             # focus not required
         c = out["load"][0]
         self.assertEqual(c[:2], ["/presence", True])
-        self.assertEqual(c[2:], [True, "asb", "application/json", "string"])
+        self.assertEqual(c[2:6], [True, "asb", "application/json", "string"])
+
+    def test_visible_beats_list_the_cards_on_the_page(self):
+        out, _ = self.run_js({"every": 10000, "focus": False}, {"visible": True, "focus": True, "cards": ["r1", "r2"]})
+        self.assertEqual(out["load"][0][6], ["r1", "r2"])
+        self.assertEqual(out["tick"][0][6], ["r1", "r2"])
+        self.assertEqual(out["hidden"][0][6], None)                # a hidden beat acks nothing
+        self.assertEqual(out["now"][0][6], ["r1", "r2", "new1"])   # the dashboard's call when its cards change
+        out, _ = self.run_js({"every": 10000, "focus": False},
+                             {"visible": True, "focus": True, "cards": ["x%d" % i for i in range(30)]})
+        self.assertEqual(len(out["load"][0][6]), 20)
+        out, _ = self.run_js({"every": 10000, "focus": False}, {"visible": True, "focus": True, "throwQuery": True})
+        self.assertEqual(self.vs(out, "load"), [True])
+        self.assertEqual(out["load"][0][6], None)
+        out, _ = self.run_js({"every": 10000, "focus": False}, {"visible": True, "focus": True})
+        self.assertEqual(out["load"][0][6], None)                  # no cards: no `shown`
 
     def test_require_focus(self):
         out, _ = self.run_js({"every": 10000, "focus": True}, {"visible": True, "focus": False})

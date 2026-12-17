@@ -55,6 +55,11 @@ in the tray menu. The app opens the address the broker reports (`approve_base_ur
 it knows neither (a broker older than this, signed in at the client URL), the button is off and says to sign in
 again with the approval site's address, and the tray menu leaves the item out.
 
+**YOLO mode.** While the broker's [YOLO mode](../../docs/reference.md#yolo-mode-approve-everything-for-a-while) is on
+(almost every request approved without asking, for up to 60 minutes), a red banner at the top of the window says "YOLO mode
+is ON until HH:MM" with **Turn YOLO mode off**, and the tray menu shows the same line with **Turn YOLO Mode Off**
+(the tray icon asks for attention). The app can only turn it off; it is turned on on the approval site.
+
 Where things are kept:
 - the broker URL and provider settings: `~/.config/asb-approver/settings.json`;
 - the tokens: only the keyring, in one Secret Service item labelled "ASB Approver sign-in";
@@ -115,17 +120,31 @@ banners whenever the broker's banner policy allows it (`approver_api.actions`), 
 works even after the app was quit, because GNOME starts it over D-Bus. The action is held until the first page of
 requests arrives and is checked against it.
 
+### Approval prompts and Do Not Disturb
+
+An approval prompt is someone waiting on you, so its banner is posted at critical urgency (GNotification priority
+`urgent`). GNOME Shell shows critical banners even with **Do Not Disturb** on. Turning the app's own notifications
+off in Settings still hides them.
+
 ### Presence
 
 The app counts as "presence" (so the push can wait) only while all of these hold:
 - its notifications are on and shown as banners (Settings > Notifications > ASB Approver);
 - **Do Not Disturb** is off;
 - the screen is not locked;
-- you used the keyboard or mouse in the last 2 minutes (Mutter's idle monitor, which works on Wayland).
+- you used the keyboard or mouse in the last 2 minutes (Mutter's idle monitor, which works on Wayland);
+- it is long-polling the broker (its polls name this computer with `device=`).
 
 Unlike macOS, GNOME lets the app see Do Not Disturb, so turning it on sends every push at once. Outside
 GNOME, or when any of these can't be read, the app reports you as away. It also stops polling around suspend and
 resumes on wake.
+
+Presence alone holds the push for at most a few seconds (`notify_presence.ack_s`). After posting a banner the
+app tells the broker it did (`POST /v1/approver/displayed`), and only that, with the banner visible (`shown`: GNOME,
+Do Not Disturb off, this app's banners on), keeps the push back. With Do Not Disturb on the ack says `silenced`
+(the banner still shows, but the app errs toward sending the push), and outside GNOME the app can't tell, so in
+both cases the push goes out within those few seconds. Critical banners stay on screen until dismissed; the app
+withdraws them when the request is settled.
 
 ## Updates
 
@@ -207,13 +226,14 @@ the app builds and its logic passes its tests.
 5. **Decided elsewhere.** Approve or deny a pending request on the phone or the dashboard. It disappears from
    the window within a few seconds and its notification is withdrawn, with no error.
 6. **Presence.** With `notify_presence` configured and the computer in use, a new request produces the desktop
-   notification and no phone push until the presence fallback. Then try each of these and make another request:
-   lock the screen (Super+L), turn on Do Not Disturb, or turn the app's notifications off. Each time the phone
-   push arrives at once.
-7. **Plain text.** A request whose summary contains Markdown (`**bold** [link](https://example.com)`) shows the
+   notification and no phone push until the presence fallback; the request's history shows `notify_display_ack`
+   with `outcome: holding`. Then try each of these and make another request: lock the screen (Super+L), turn on
+   Do Not Disturb, or turn the app's notifications off. Each time the phone push arrives within a few seconds.
+7. **Do Not Disturb.** Turn Do Not Disturb on and make a request: the banner still pops up.
+8. **Plain text.** A request whose summary contains Markdown (`**bold** [link](https://example.com)`) shows the
    asterisks and brackets literally.
-8. **Start at login.** Tick it and log out and in: the tray icon is back, with no window.
-9. **Updates.** On a release build, **Check for updates** says it is up to date, or names the newer version.
+9. **Start at login.** Tick it and log out and in: the tray icon is back, with no window.
+10. **Updates.** On a release build, **Check for updates** says it is up to date, or names the newer version.
 
 Also worth a look:
 - "Always…" asks for confirmation first, and "For…" lists the offered durations.

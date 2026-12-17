@@ -21,12 +21,15 @@ pub struct Tray {
     pub update: Option<String>,
     /// Whether the broker's web page is known (`App::web_url`); "Open Broker" is left out otherwise.
     pub open_broker: bool,
+    /// YOLO mode's line while the broker reports it on (`App::yolo_line`): shown first, with "Turn YOLO Mode Off".
+    pub yolo: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
     OpenBroker,
+    YoloOff,
     ToggleAutostart,
     CheckForUpdates,
     Quit,
@@ -65,7 +68,7 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_name(&self) -> String {
-        if self.pending > 0 {
+        if self.pending > 0 || self.yolo.is_some() {
             "asb-approver-pending-symbolic"
         } else {
             "asb-approver-symbolic"
@@ -78,7 +81,7 @@ impl ksni::Tray for Tray {
     }
 
     fn status(&self) -> ksni::Status {
-        if self.pending > 0 {
+        if self.pending > 0 || self.yolo.is_some() {
             ksni::Status::NeedsAttention
         } else {
             ksni::Status::Active
@@ -118,6 +121,24 @@ impl ksni::Tray for Tray {
             }
             .into(),
         ];
+        if let Some(line) = &self.yolo {
+            items.push(
+                StandardItem {
+                    label: line.clone(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: text::YOLO_OFF_MENU.into(),
+                    activate: Box::new(|t: &mut Self| t.act(TrayAction::YoloOff)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         // Whether or not anything is waiting: the broker's web page has more than the pending list.
         if self.open_broker {
             items.push(
@@ -172,6 +193,14 @@ impl ksni::Tray for Tray {
 
 impl Tray {
     fn status_line(&self) -> String {
+        let waiting = self.waiting_line();
+        match &self.yolo {
+            Some(y) => format!("{y} {waiting}"),
+            None => waiting,
+        }
+    }
+
+    fn waiting_line(&self) -> String {
         match (self.signed_in, self.pending) {
             (false, _) => "Not signed in".into(),
             (true, 0) => "Nothing is waiting for you".into(),
@@ -292,6 +321,7 @@ mod tests {
                 autostart: false,
                 update: None,
                 open_broker: true,
+                yolo: None,
             };
             (tray, rx)
         }
@@ -339,6 +369,27 @@ mod tests {
             assert!(first.enabled);
             (first.activate)(&mut t);
             assert_eq!(action(&rx), (TrayAction::Open, None));
+        }
+
+        #[test]
+        fn yolo_mode_shows_its_line_and_only_an_off_item() {
+            let (mut t, rx) = tray();
+            assert!(!labels(&t).iter().any(|l| l.contains("YOLO")));
+            t.yolo = Some(asb_approver_core::text::yolo_on("14:05"));
+            let menu = t.menu();
+            let MenuItem::Standard(line) = &menu[2] else {
+                panic!("third item is {:?}", menu[2]);
+            };
+            assert!(line.label.starts_with("YOLO mode is ON until 14:05"));
+            assert!(!line.enabled);
+            let MenuItem::Standard(off) = &menu[3] else {
+                panic!("fourth item is {:?}", menu[3]);
+            };
+            assert_eq!(off.label, "Turn YOLO Mode Off");
+            (off.activate)(&mut t);
+            assert_eq!(action(&rx), (TrayAction::YoloOff, None));
+            assert!(t.status_line().starts_with("YOLO mode is ON"));
+            assert!(matches!(t.status(), ksni::Status::NeedsAttention));
         }
 
         #[test]

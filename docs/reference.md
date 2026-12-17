@@ -1457,6 +1457,7 @@ own authentication (SSO header, CSRF/origin, `X-Requested-With`):
 | `ha` (`/v1/hooks/ha/decide`) | yes | no | no | no |
 | `telegram` (callback button) | yes | no | no | no |
 | `app` (`/v1/approver/decide`) | no | yes | yes | no |
+| `yolo` (the broker itself, [YOLO mode](#yolo-mode-approve-everything-for-a-while)) | no | no | no | no |
 
 ### Home Assistant action buttons (`ha_hook`)
 
@@ -1698,9 +1699,11 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | Request | Auth | Answer |
 | --- | --- | --- |
 | `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url", "apns_topic"}`, so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
-| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
+| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "yolo": null \| {"until", "remaining_s"}}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence) |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
+| `POST /v1/approver/displayed` | bearer token | `{"ok": true, "held": bool}` (200), 400 for a bad body. The display ack, see Presence |
+| `POST /v1/approver/yolo/off` | bearer token | Body `{}`. Turns [YOLO mode](#yolo-mode-approve-everything-for-a-while) off: `{"ok": true, "was_on": bool}`. There is no route that turns it on |
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
 | `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?}` -> `{"ok": true, "id"}`; the same token again updates it; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
@@ -1814,7 +1817,7 @@ the app) and a `notify_failed` warning is logged with the transport types and er
 
 #### Presence
 
-While you are active at the Mac, the app counts as presence for `notify_presence`: the screen is
+While you are active at the computer, the app counts as presence for `notify_presence`: the screen is
 unlocked and there was keyboard or mouse input within the last 120 s. The app sends
 `POST /v1/approver/presence` with `{"active": true, "device"?}` about every 10 s while active, and
 `{"active": false}` at once when you go idle or lock the screen. It follows the same expiry rules as
@@ -1822,6 +1825,29 @@ the approval page's heartbeat, shares its per-user rate limit (429 when exceeded
 presence merely because the app is running. With `notify_presence.enabled` false the call is
 accepted and ignored. The endpoint needs the approver's OIDC token, so an agent's client key cannot
 fake presence.
+
+An app's presence counts only while that device is long-polling: its `/pending` names it with `device=`, and
+a poll is open or was answered in the last 10 s. An app that is signed out, asleep or offline, or an older app
+that does not send `device`, holds nothing however recently it said it was active.
+
+Presence alone holds a notification for at most `notify_presence.ack_s` (5 s). After posting its banner the
+app sends the display ack `POST /v1/approver/displayed` with `{"id", "device", "alert"}`, where `alert` says
+whether the banner can be seen:
+
+- `shown`: posted, and nothing is known to hide it (Linux: GNOME with Do Not Disturb off);
+- `breaks_focus`: posted at a level meant to get through Focus (macOS: time-sensitive, when the running build
+  carries the entitlement and the app's Time Sensitive Notifications setting is on). This is inferred from the
+  app's own settings, not confirmed: macOS does not tell an app whether a Focus is on or whether that Focus allows
+  time-sensitive banners. The Linux app never sends it;
+- `silenced`: posted, but notifications are off or hidden for this app (Linux: GNOME with Do Not Disturb on);
+- `unknown`: posted, and the app cannot tell whether a Focus hides it (macOS without the entitlement or the
+  setting; Linux outside GNOME).
+
+Only `shown` and `breaks_focus`, from a device that is present and long-polling, keep the other
+notifications held (`"held": true`); see "Holding notifications while a page is open". Because an app's ack
+is a best case, an app alone holds them for at most `app_hold_s` (20 s). If the device holding them later
+acks the same request with `silenced` or `unknown` (its settings changed), they are handed to another device
+that acked it or sent at once.
 
 #### Audit
 
@@ -2183,6 +2209,14 @@ the same panel; **Send a test push** checks the whole path.
   may revoke a subscription that shows none, hence the show-then-close. Existing
   devices pick the new worker up automatically (version 8); Settings shows the
   running version.
+- Approval prompts are sent with `Urgency: high` (RFC 8030), so the push service and the device
+  deliver them at once even when saving battery; the "settled" notices above go out at
+  `Urgency: normal`. That is all Web Push lets a site ask for: it has no time-sensitive or critical
+  level, so **a Focus on the iPhone (Sleep, Work, Do Not Disturb, ...) hides approval prompts unless
+  the broker's web app is allowed in that Focus**. In Settings > Focus > each Focus > Apps, add the
+  Home Screen web app (it is listed under its own name, not Safari). The broker never holds the push
+  on presence alone (see `notify_presence`), so an allowed web app is what makes the iPhone a
+  reliable fallback.
 - Delivery is weaker than the Home Assistant transport: a push service accepting
   a message is not proof that you saw it. Keep another transport configured as a
   backup; with several, a request is delivered if any one succeeds.
@@ -2261,18 +2295,39 @@ and rely on the audit log: every push decision is recorded with the SSO user.
 
 ### Holding notifications while a page is open (`notify_presence`)
 
-If you are looking at an approval page, a push notification adds nothing. While at least
-one approval tab is visible, the broker holds the configured transports back and
-the request simply appears on the page (cards refresh as usual).
+If you are looking at an approval page, or an approver app's banner is in front of you, a push
+notification adds nothing. But presence is not proof that you saw the request: a Mac in a Focus
+still reports you at the keyboard while it hides the banner, and then the phone was the only way
+to reach you. So the broker holds a notification back only while a device has **confirmed it shows
+that very request** and can be seen:
+
+1. When a request is created and someone is present (a visible approval tab, or an approver app
+   that is long-polling and whose user is at the computer), the configured transports wait up to
+   `ack_s` seconds for a display ack.
+2. A display ack comes from an approval page that lists the request's card while visible (its
+   heartbeat carries `shown`), or from an approver app that posted the banner with `alert`
+   `shown` or `breaks_focus` (see "Approver app API", Presence).
+3. With such an ack the notification stays held while that device stays present, until
+   `fallback_s` after the request was created; when only an approver app acked it, until
+   `app_hold_s` instead (a page's ack outlasts that). Without one it is sent when `ack_s` ends, and at
+   once when every present device has said it cannot alert (`silenced` or `unknown`), or when the
+   device holding it says so.
 
 ```json
-"notify_presence": {"enabled": true, "ttl_s": 25, "fallback_s": 60,
+"notify_presence": {"enabled": true, "ttl_s": 25, "ack_s": 5, "app_hold_s": 20, "fallback_s": 60,
                     "transports": ["ticker", "telegram", "webpush", "apns"], "require_focus": false}
 ```
 
 - `enabled` (default true). False restores the old behavior exactly: everything is
   sent at once, and the pages stop sending heartbeats. `POST /presence` still answers 204.
 - `ttl_s` (10..120, default 25): a visible beat counts as presence for this long.
+- `ack_s` (1..30, default 5): how long presence alone holds a notification while waiting for a
+  display ack. The dashboard's cards refresh every 3 s, and an app acks as soon as its long poll
+  wakes, so the default leaves room for both.
+- `app_hold_s` (5..3600 or `null`, default 20): how long an approver app's display ack alone holds a
+  notification, counted from when the request was created. An app's `breaks_focus` is inferred from its
+  settings (see "Approver app API", Presence), so this errs toward sending. `null` means no cap beyond
+  `fallback_s`.
 - `fallback_s` (5..3600 or `null`, default 60): a held notification is sent this many seconds
   after the request was created if it is still waiting. `null` means never: pure suppression.
 - `transports` (default all four): the transport `type`s to hold. Types not listed (and
@@ -2283,11 +2338,13 @@ the request simply appears on the page (cards refresh as usual).
 Heartbeat protocol: every approval page (any page with the shared chrome: Requests,
 Policies, Settings, the approval link page) sends `POST /presence` on the approval listener
 with `X-Requested-With: asb`, `Content-Type: application/json` and a body
-`{"v": true|false, "tab": "<random id>"}` (`tab` optional). It sends `v: true` about every
+`{"v": true|false, "tab": "<random id>", "shown": ["<request id>", ...]}` (`tab` and `shown` optional;
+`shown` lists at most 20 pending request cards on the page, sent only with `v: true`, and is the page's
+display ack; a `tab` starting `app-` is refused, those are the apps'). It sends `v: true` about every
 10 s while the tab is visible (and focused, with `require_focus`), at once on
-`visibilitychange`/`focus`/`blur`, and a final `v: false` when the tab becomes hidden or the
+`visibilitychange`/`focus`/`blur`, and when the dashboard's cards change, and a final `v: false` when the tab becomes hidden or the
 page is left (fetch `keepalive`; it never throws and never blocks the page). The answer is 204
-(403 guard/identity, 413 over 256 bytes, 400 bad body, 429 over 120 per minute per user).
+(403 guard/identity, 413 over 2048 bytes, 400 bad body, 429 over 120 per minute per user).
 It sits behind the same SSO identity and trusted-peer checks as the other approval POSTs, has no CSRF
 form token, and is not on the client API port, so an agent cannot fake presence. The approver app's
 `POST /v1/approver/presence` (see "Approver app API") is on the client port but needs the approver's OIDC
@@ -2300,12 +2357,14 @@ Rules:
 - Every request is treated alike: SSH signing and high-risk requests are held too. The fallback
   keeps an unattended open tab from swallowing a request forever.
 - Not held (sent at once) when the request would expire before `fallback_s` + 10 s
-  (with `fallback_s: null` this check does not apply), or when nobody is present.
+  (with `fallback_s: null` this check does not apply), or when nobody is present (an app that is
+  not long-polling is nobody).
 - The Notification is built once as usual (same action token, hash kept on the request), so
   an Approve/Deny button on a late-released notification works.
-- A monitor thread (daemon, 2 s tick, never raises) releases a held notification when presence
-  lapses (no visible beat within `ttl_s`, or a hidden beat and no other visible tab) or at the
-  fallback. One transport failing does not stop the others; if nothing was ever delivered and
+- A monitor thread (daemon, 1 s tick, never raises) releases a held notification when `ack_s`
+  passes with no display ack, when the device that acked is no longer present (no visible beat
+  within `ttl_s`, a hidden or inactive beat, or an app that stopped polling) and no other present
+  device acked it, or at the fallback. One transport failing does not stop the others; if nothing was ever delivered and
   every released transport fails, the request fails with "could not notify" as it does today.
 - A request decided, denied, expired or failed while held has its notification dropped, never sent
   late, and transports that never sent get no `resolved` call. After a release the normal
@@ -2321,9 +2380,15 @@ Rules:
   before its queued send starts is never sent; a send already in flight completes and `resolved` is
   called after it. `notified` is audited after at least one successful send.
 
-Audit events (all hidden from the agent audit API): `notify_held` (`transports`,
-`reason: presence`), `notify_released` (`transports`, `reason: presence_lapsed|fallback`),
-`notify_dropped` (`outcome`: how the request ended). They show in the history timeline of the
+Audit events (all hidden from the agent audit API), which together show the path each request took:
+`notify_held` (`transports`, `ack_s`, `present`: `page`/`app`, `reason: awaiting_display_ack`, or
+`display_ack` when a page had already acked it), `notify_display_ack` (`device`: `page` or the app's
+label, `alert`, `outcome: holding|ignored|dropped`, where `dropped` is the holding device withdrawing its
+ack, and for an ignored ack `why`: `silenced`, `unknown` or `not_present`), `notify_released` (`transports`,
+`reason: no_display_ack|no_device_can_alert|presence_lapsed|app_hold|fallback`),
+`notify_dropped` (`outcome`: how the request ended), and `notified` with `path`: `immediate`
+(nothing held), `not_held` (the transports presence does not hold, while the others wait) or
+`released` (with the release `reason`). They show in the history timeline of the
 request. The agent sees nothing about presence: no field in results, status, discovery or the
 audit API. Settings > Broker shows the configured behavior.
 
@@ -2992,6 +3057,76 @@ events and the `grant_id`, `kind`, `scope`, `grant_left_s` fields as policy
 context. The history rows and pop-over say "Decided by: standing approval
 (always, reads only) (auto-approved), grant 9f2c41aa" or "standing approval (15
 min, any method) (auto-approved), 12 min left when used".
+
+## YOLO mode: approve everything for a while
+
+**YOLO mode** approves almost every request without asking, for a time you choose, at most **60 minutes**. It is for a
+supervised burst of agent work where approval prompts would only be tapped through. It is deliberately loud.
+
+**Turning it on.** Only on the approval site, signed in (SSO): **Settings > YOLO mode**, pick 5, 15, 30 or 60
+minutes, then the red confirmation page, which says plainly what it does; tick the box and press **Turn on YOLO
+mode**. The broker checks the CSRF token and origin like every form and refuses any duration outside 1-60 minutes
+(`yolo_refused`). Nothing else can turn it on: not the client API, not `asb` with a client key, not a notification
+button and not the approver apps (they can only turn it off). Turning it on while it is on starts a fresh window from
+that moment, never more than 60 minutes from then: to go past 60 minutes you turn it on again. The window is
+measured on the monotonic clock, so setting the host's clock back or forward neither extends nor shortens it (the
+wall-clock `until` is for display and the audit only).
+
+**Turning it off.** It ends by itself at its deadline (`yolo_expired`). You can end it at any time with **Turn YOLO
+mode off** in the red banner every page of the approval site shows while it is on, on Settings, or in the Approver
+apps (the Mac app's popover and right-click menu, the Linux app's window and tray menu) (`yolo_off`). A broker
+restart turns it off: it is kept in memory only, never written anywhere.
+
+**While it is on**
+
+- A red banner with a countdown is at the top of every page of the approval site. The Approver apps show a red
+  "YOLO mode is ON until HH:MM" line (the Mac menu bar item also says YOLO) with **Turn YOLO mode off**.
+- Every request that would have become an approval prompt is approved at once, whatever its risk level, mode or
+  policy, except the kinds below: http, env, sessions, WebSocket sessions and held messages, SSH signing (keys set
+  to ask every time included), remote commands (exec; a new or changed host key is used once and never pinned),
+  root commands (sudo), and requests from clients set to never auto-approve. Revoked or disabled clients are still
+  refused.
+- Sessions and WebSocket sessions it opens never outlive it: their time limit is cut to what is left of the window
+  (at least the 30-second session floor), and every session it opened is ended (`session_revoked`, actor
+  `yolo_ended`) the moment YOLO mode is turned off or expires. A session you approved yourself is untouched.
+- It still runs the risk model first: each request is `assessed` as usual, then decided on the `yolo` channel. A
+  rating that comes late (the model answered after the verdict deadline) is waited for, up to 30 seconds, so the
+  recorded risk is the final one. The audit log gets `decided` (`channel: "yolo"`, `approver: "yolo"`, `yolo: true`,
+  `yolo_risk`, `yolo_until`, `yolo_by`), the outcome event with the same `yolo` fields, and `yolo_approved` (with
+  `risk`/`yolo_risk`, and `late_rating` when it waited for one). The request history shows `yolo` as the approver
+  and who turned it on.
+- It creates nothing standing: no Always, timed grant, SSH rule, pinned host key or credential change.
+- What it cannot take back: a secret already released to the agent (a command's environment, an http response, a
+  download), and whatever a command or call already did.
+- Turning it off (or its expiry) and a decision in flight are serialized: once `yolo_off` or `yolo_expired` is in
+  the log, no later request is approved on the `yolo` channel.
+- Rules, grants and `approval: allow` still apply first, unchanged; YOLO mode only replaces the approval prompt.
+
+**Still asked while it is on** (each is audited as `yolo_skipped` and goes to you as usual):
+
+| Kind | Why |
+| --- | --- |
+| `store` (`asb store`: a new credential, a new value, a host change) and `http --store-as` | A credential write is permanent: a new allowed host, for one, would widen every existing rule on that credential |
+| `credential` (`asb request-credential`, replacements, WebSocket setup changes) | You type the value on the approval page; there is nothing to approve without it |
+| `rules` (an agent's policy proposal) | A change to the broker's own approval rules would outlive YOLO mode |
+| `guidance` (an agent's guidance proposal) | A change to the notes the risk model reads would outlive YOLO mode |
+| `plan` (`asb plan`) | A plan pre-approves calls for up to hours, longer than YOLO mode lasts |
+
+Requests already waiting when you turn it on stay waiting: only new ones are approved.
+
+**Notifications.** One when it turns on ("YOLO mode is ON") and one when it ends ("YOLO mode is off", turned off or
+expired), on every configured transport, with no buttons and no decision link.
+
+**What the agent sees.** Nothing: `/v1/status` does not mention it, and every `yolo_*` event is hidden from the
+agent's audit view (`asb audit`), like other approval policy context. In that view a YOLO-approved request has the
+shape of a policy approval (`channel` and `approver` both null), never a human one.
+
+**The confirmation page** says plainly what is approved, what still asks (the table above), and what outlives
+the window (released values and done actions; sessions end with it).
+
+**Audit events:** `yolo_on` (`minutes`, `until`, `user`, `channel`, `replaced_until` when it was already on),
+`yolo_off` (`user`, `channel`: `dashboard` or `app`, `approved`: how many requests it approved), `yolo_expired`,
+`yolo_refused`, `yolo_approved`, `yolo_skipped` (`reason`), `yolo_sessions_ended` (`sessions`), `yolo_notify_failed`.
 
 ## Guidance proposals (agent-written, human-approved)
 

@@ -102,7 +102,10 @@ jobs:
   # the build is ad-hoc signed and uploaded as an artifact. With MACOS_SIGNING_CERT (a base64 .p12
   # holding a "Developer ID Application" identity) and MACOS_SIGNING_CERT_PASSWORD it is signed with
   # Developer ID and the hardened runtime; with MACOS_NOTARY_KEY (a base64 App Store Connect API key
-  # .p8), MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER as well, it is notarized and stapled.
+  # .p8), MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER as well, it is notarized and stapled. With
+  # MACOS_PROVISION_PROFILE as well (a base64 Developer ID provisioning profile for the bundle id, with the Time
+  # Sensitive Notifications capability), the app carries the time-sensitive entitlement and its approval prompts
+  # break through Focus; without it they are delivered at the normal level (see macos/ASBApprover/README.md).
   # Secrets cannot appear in `if:`, so the job env carries whether they are set (not their values).
   app:
     name: ASBApprover app
@@ -111,6 +114,7 @@ jobs:
     timeout-minutes: 45
     env:
       HAS_SIGNING: ${{ secrets.MACOS_SIGNING_CERT != '' && secrets.MACOS_SIGNING_CERT_PASSWORD != '' }}
+      HAS_PROFILE: ${{ secrets.MACOS_SIGNING_CERT != '' && secrets.MACOS_SIGNING_CERT_PASSWORD != '' && secrets.MACOS_PROVISION_PROFILE != '' }}
       HAS_NOTARY: ${{ secrets.MACOS_SIGNING_CERT != '' && secrets.MACOS_SIGNING_CERT_PASSWORD != '' && secrets.MACOS_NOTARY_KEY != '' && secrets.MACOS_NOTARY_KEY_ID != '' && secrets.MACOS_NOTARY_ISSUER != '' }}
       APP: macos/ASBApprover/build/Build/Products/Release/ASBApprover.app
     steps:
@@ -157,6 +161,8 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
       - name: sign with Developer ID (hardened runtime)
         if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_PROVISION_PROFILE: ${{ secrets.MACOS_PROVISION_PROFILE }}
         run: |
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
           test -n "$IDENTITY" || { echo "no Developer ID Application identity in MACOS_SIGNING_CERT"; exit 1; }
@@ -165,7 +171,26 @@ jobs:
             -showBuildSettings 2>/dev/null | awk '$1 == "ASB_TEAM_ID" {print $3; exit}')"
           security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "$IDENTITY" | grep -qF "($TEAM)" \
             || { echo "MACOS_SIGNING_CERT is not team $TEAM (ASB_TEAM_ID in macos/Signing.xcconfig)"; exit 1; }
-          macos/ASBApprover/sign-app.sh "$APP" "$IDENTITY" "$KEYCHAIN"
+          PROFILE=""
+          if [ "$HAS_PROFILE" = true ]; then
+            PROFILE="$RUNNER_TEMP/asb.provisionprofile"
+            printf '%s' "$MACOS_PROVISION_PROFILE" | base64 --decode > "$PROFILE"
+          fi
+          macos/ASBApprover/sign-app.sh "$APP" "$IDENTITY" "$KEYCHAIN" "$PROFILE"
+          rm -f "$RUNNER_TEMP/asb.provisionprofile"
+          echo "time-sensitive entitlement: $HAS_PROFILE"
+      # A restricted entitlement the embedded profile does not cover makes macOS kill the app at launch
+      # (AMFI, SIGKILL). Start it for a few seconds and fail only on that kill; anything else (no window
+      # server on the runner) is not this check's business.
+      - name: check the entitled app launches
+        if: env.HAS_PROFILE == 'true'
+        run: |
+          "$APP/Contents/MacOS/ASBApprover" & PID=$!
+          sleep 5
+          if kill -0 "$PID" 2>/dev/null; then kill "$PID"; wait "$PID" || true; exit 0; fi
+          wait "$PID" && CODE=0 || CODE=$?
+          echo "exit code $CODE"
+          test "$CODE" -ne 137 || { echo "macOS killed the app: the entitlement does not match the profile"; exit 1; }
       - name: notarize and staple
         if: env.HAS_NOTARY == 'true'
         env:

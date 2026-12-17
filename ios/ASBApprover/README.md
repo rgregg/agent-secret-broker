@@ -70,7 +70,7 @@ come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **
 5. **Devices, +.** The iPhone's UDID (Finder shows it when the iPhone is connected: click the line under its name).
    Skip it if the iPhone is already registered for TaskTask development.
 
-The Mac app keeps `io.github.rgregg.asb-approver` and needs no App ID (Developer ID signing does not use one). No
+The Mac app keeps its own App ID, `io.github.rgregg.asb-approver` (`macos/ASBApprover/README.md`); nothing here changes it. No
 provisioning profiles by hand: in Xcode, Settings, Accounts, add the Apple ID that is in the team; Xcode's automatic
 signing makes them on the first Run.
 

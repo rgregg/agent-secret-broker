@@ -172,6 +172,9 @@ HIDDEN = frozenset({
     "exec_unreachable", "exec_auth_precheck", "exec_probe_burst",
     "client_event",
     "request_details_store_error",
+    # YOLO mode: approval policy context. An agent must never learn that everything is being approved right now
+    "yolo_on", "yolo_off", "yolo_expired", "yolo_refused", "yolo_approved", "yolo_skipped", "yolo_notify_failed",
+    "yolo_sessions_ended",
     # exist only when a human was asked to decide (policy / presence by absence)
     "decision_refused", "dashboard_decide_refused", "push_decide_refused", "ha_decide_refused",
     "link_decide_refused",
@@ -196,7 +199,7 @@ HIDDEN = frozenset({
     # the agent sees `requested` (name, mode, kind) and `stored` (the name) and the outcome
     "credential_provided", "credential_refused",
     # notification holding while the approver has a page open: presence is approval context
-    "notify_held", "notify_released", "notify_dropped",
+    "notify_held", "notify_released", "notify_dropped", "notify_display_ack",
     # standing per-host SSH rules are approval policy: a rule-approved request shows as plain "approved",
     # and the agent must never learn which servers have rules
     "auto_rule_used", "vault_sync_failed", "ssh_rule_created", "ssh_rule_used", "ssh_rule_revoked", "ssh_rule_expired", "ssh_rule_refused",
@@ -290,8 +293,10 @@ def redact(rec, show_client=False):
         if val is not None or event in ("approved", "denied", "expired", "failed") and name in (
                 "channel", "approver"):
             out[name] = val
-    # A decision made by policy has no channel and no approver, whatever else was logged.
-    if event in ("approved", "denied", "expired", "failed") and rec.get("via") == "policy":
+    # A decision made by policy has no channel and no approver, whatever else was logged. A YOLO mode approval
+    # (channel "yolo") has the same shape: nobody was asked, and the agent must not learn the mode is on.
+    if event in ("approved", "denied", "expired", "failed") and (rec.get("via") == "policy"
+                                                                  or rec.get("channel") == "yolo" or rec.get("yolo")):
         out["channel"], out["approver"] = None, None
     if not show_client:
         out.pop("client", None)

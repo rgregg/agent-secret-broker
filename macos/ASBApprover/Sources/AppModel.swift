@@ -42,6 +42,8 @@ final class AppModel {
     var webURL: URL?
     /// Whether a broker has been set up (signed in at least once), for "Open broker"'s hint.
     var hasBroker = false
+    /// When YOLO mode ends, while the broker reports it on: every request is approved without asking.
+    var yoloUntil: Date?
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private(set) var oidc: OIDCClient?
@@ -85,6 +87,9 @@ final class AppModel {
             } else {
                 self.focus(id)
             }
+        }
+        notifications.onPosted = { [weak self] id in
+            self?.sendDisplayed(id)
         }
     }
 
@@ -244,6 +249,7 @@ final class AppModel {
         oidc = nil
         dropQueuedBannerActions()
         requests = []
+        yoloUntil = nil
         expandedIDs = []
         busyIDs = []
         notifications.removeAllDelivered()
@@ -253,7 +259,7 @@ final class AppModel {
     @discardableResult
     private func install(_ saved: SavedBroker) -> OIDCClient {
         let client = OIDCClient(config: saved.config, endpoints: saved.endpoints, store: KeychainTokenStore())
-        let api = APIClient(baseURL: saved.brokerURL, tokens: client)
+        let api = APIClient(baseURL: saved.brokerURL, tokens: client, device: device)
         let feed = PendingFeed(api: api)
         webURL = saved.webURL
         hasBroker = true
@@ -285,6 +291,7 @@ final class AppModel {
             let ids = Set(page.requests.map(\.id))
             let gone = requests.map(\.id).filter { !ids.contains($0) }
             requests = page.requests
+            yoloUntil = page.yolo?.untilDate
             expandedIDs.formIntersection(ids)
             busyIDs.formIntersection(ids)
             state = .ready
@@ -316,6 +323,7 @@ final class AppModel {
             needsSignInAgain = true
             state = .signedOut
             requests = []
+            yoloUntil = nil
             expandedIDs = []
             busyIDs = []
             dropQueuedBannerActions()
@@ -463,6 +471,26 @@ final class AppModel {
         NSWorkspace.shared.open(url)
     }
 
+    /// "Turn YOLO mode off": asks the broker to end it now. Off only: nothing in the app can turn it on.
+    func turnYoloOff() {
+        guard let feed else { return }
+        Task { [weak self] in
+            do {
+                try await feed.yoloOff()
+                self?.decideError = nil
+            } catch {
+                self?.decideError = "Couldn't turn YOLO mode off. Turn it off on the broker's approval site (Settings)."
+            }
+        }
+    }
+
+    /// YOLO mode's line while it is on, with the local time it ends.
+    var yoloLine: String? {
+        guard state != .signedOut, let until = yoloUntil else { return nil }
+        let time = until.formatted(date: .omitted, time: .shortened)
+        return "YOLO mode is ON until \(time): almost every request is approved without asking."
+    }
+
     /// Why "Open broker" is off, or nil when it is on.
     var openBrokerHint: String? {
         guard webURL == nil else { return nil }
@@ -512,6 +540,19 @@ final class AppModel {
                 self?.refreshNotificationAuthorization()
             }
         })
+    }
+
+    /// Tells the broker the banner for `id` was posted (its display ack): with an alert that gets
+    /// through Focus, the broker keeps the phone's notification back while this Mac is in use.
+    func sendDisplayed(_ id: String) {
+        guard let api else { return }
+        let device = self.device
+        let reporter = DisplayAckReporter(alert: { await Notifications.displayAlert() },
+                                          send: { id, alert in try await api.displayed(id: id, device: device, alert: alert) })
+        Task {
+            // Best effort: without the ack the broker sends the push after a few seconds.
+            await reporter.posted(id)
+        }
     }
 
     private func sendPresence(_ active: Bool) async {

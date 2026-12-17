@@ -64,6 +64,11 @@ pub enum Msg {
     /// A tray click, with the host's XDG activation token (if any) for raising the window.
     Tray(TrayAction, Option<String>),
     TrayHost(HostEvent),
+    /// "Turn YOLO mode off" finished (`Ok(was_on)`), from the session `gen`.
+    YoloOff {
+        gen: u64,
+        result: Result<bool, Error>,
+    },
     /// The broker's config, fetched again at launch for its `web_url` (a broker updated since sign-in).
     WebUrl {
         broker_url: String,
@@ -285,6 +290,7 @@ impl App {
             autostart: desktop::autostart_enabled(),
             update: None,
             open_broker: self.web_url().is_some(),
+            yolo: None,
         });
         // Through the channel, after any `Offline` ksni sent while starting.
         let _ = self.tx.try_send(Msg::TrayHost(if handle.is_some() {
@@ -424,11 +430,12 @@ impl App {
     /// Builds the feed and presence for a session and starts them.
     fn install(&self, saved: &SavedBroker, oidc: Arc<OidcClient>) {
         let gen = self.next_gen();
-        let api = Arc::new(ApiClient::new(
-            &saved.broker_url,
-            oidc.clone(),
-            self.transport.clone(),
-        ));
+        // Naming the device on the long poll lets the broker count this app's presence (only a polling app's can
+        // keep the phone's notification back).
+        let api = Arc::new(
+            ApiClient::new(&saved.broker_url, oidc.clone(), self.transport.clone())
+                .with_device(&self.device),
+        );
         let tx = self.tx.clone();
         let feed = PendingFeed::new(
             api.clone(),
@@ -761,6 +768,15 @@ impl App {
                 self.refresh();
             }
             Msg::UpdateChecked { manual, result } => self.update_checked(manual, result),
+            Msg::YoloOff { gen, result } => {
+                if gen == self.gen.get() {
+                    self.session.borrow_mut().decide_error = match result {
+                        Ok(_) => None,
+                        Err(_) => Some(text::YOLO_OFF_FAILED.into()),
+                    };
+                    self.refresh();
+                }
+            }
             Msg::WebUrl {
                 broker_url,
                 web_url,
@@ -794,6 +810,7 @@ impl App {
                     }
                 }
                 TrayAction::OpenBroker => self.open_broker(),
+                TrayAction::YoloOff => self.yolo_off(),
                 TrayAction::Quit => self.quit(),
             },
             Msg::TrayHost(event) => {
@@ -879,10 +896,14 @@ impl App {
     /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", an opening button when the
     /// request needs one (Review…, or Open to enter value) and the request's banner buttons (at most Approve and
     /// Deny). Clicking it opens the window on the request.
+    ///
+    /// An approval prompt is someone waiting on you, so it is posted at critical urgency (`Urgent`): GNOME shows it
+    /// even with Do Not Disturb on. Then the broker is told it was posted (a display ack, `linux_alert`), which is
+    /// what lets it keep the phone's notification back while you are here.
     fn post(&self, r: &PendingRequest) {
         let n = gio::Notification::new(&text::banner_title(r));
         n.set_body(Some(&text::banner_body(r)));
-        n.set_priority(gio::NotificationPriority::High);
+        n.set_priority(gio::NotificationPriority::Urgent);
         n.set_default_action_and_target_value("app.focus", Some(&r.id.to_variant()));
         if let Some(link) = text::banner_link(r) {
             let action = match link {
@@ -905,6 +926,18 @@ impl App {
         }
         self.app.send_notification(Some(&r.id), &n);
         self.shown.borrow_mut().insert(r.id.clone());
+        let alert = asb_approver_core::presence::linux_alert(
+            self.notifications.available(),
+            self.notifications.app_banners_allowed(),
+            self.notifications.do_not_disturb(),
+        );
+        if let Some(api) = self.live.borrow().as_ref().map(|l| l.feed.api().clone()) {
+            let (id, device) = (r.id.clone(), self.device.clone());
+            // Best effort: without the ack the broker sends the phone's notification after a few seconds.
+            spawn_worker(move || {
+                asb_approver_core::presence::ack_posted(&api, &id, &device, alert);
+            });
+        }
     }
 
     fn withdraw_all(&self) {
@@ -1103,6 +1136,32 @@ impl App {
         gtk::UriLauncher::new(&url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
     }
 
+    /// "Turn YOLO mode off": asks the broker to end it now. Off only: nothing in the app can turn it on.
+    pub fn yolo_off(&self) {
+        let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
+            return;
+        };
+        let (gen, tx) = (self.gen.get(), self.tx.clone());
+        spawn_worker(move || {
+            let result = feed.yolo_off();
+            let _ = tx.send_blocking(Msg::YoloOff { gen, result });
+        });
+    }
+
+    /// The YOLO mode line while the broker reports it on, with the local time it ends.
+    pub fn yolo_line(&self) -> Option<String> {
+        let s = self.session.borrow();
+        if s.phase == Phase::SignedOut {
+            return None;
+        }
+        let until = s.yolo_until?;
+        let hm = glib::DateTime::from_unix_local(until)
+            .and_then(|d| d.format("%H:%M"))
+            .map(|g| g.to_string())
+            .unwrap_or_else(|_| "its deadline".into());
+        Some(text::yolo_on(&hm))
+    }
+
     /// Asks the broker for its config again, for a `web_url` it reports now but didn't at sign-in. Best effort:
     /// only that field is taken, and only for the broker still saved.
     fn refresh_web_url(&self, broker_url: &str) {
@@ -1145,9 +1204,11 @@ impl App {
         let autostart = desktop::autostart_enabled();
         let update = self.update.borrow().available.clone();
         let broker = self.web_url().is_some();
+        let yolo = self.yolo_line();
         if let Some(t) = self.tray.borrow().as_ref() {
             t.update(move |tray| {
                 tray.open_broker = broker;
+                tray.yolo = yolo;
                 tray.pending = if signed_in { pending } else { 0 };
                 tray.signed_in = signed_in;
                 tray.autostart = autostart;

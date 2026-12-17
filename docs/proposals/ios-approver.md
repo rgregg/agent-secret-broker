@@ -164,15 +164,15 @@ When a request settles (decided elsewhere, expired), the broker sends a passive 
 id ("Approved", no sound, no buttons), so the stale prompt in Notification Center turns into a note instead of
 offering buttons that would answer 410.
 
-## 8. How it fits PR #122 (display acks)
+## 8. How it fits the display acks (PR #122)
 
-PR #122 holds Web Push while a present device confirms it showed the prompt, using the `alert` values above. The
-APNs receipt uses the same values and is per device and per request, so once #122 merges the receipt handler also
-calls `Broker.display_ack` (one line, done when this branch rebases onto it). Until then a receipt is audited and
-stops the watchdog, and nothing is held for it.
+APNs is a normal transport (`type: apns`) in `notify_presence.transports`: while an approval page or the Mac app
+is present and confirms with a display ack that it shows the prompt, the iPhone push is held like `webpush`, and
+sent when that device goes away or after `ack_s` without an ack.
 
-APNs is a normal transport (`type: apns`): it is held by `notify_presence` exactly like `webpush` while an
-approval page or the Mac app shows the prompt.
+The APNs receipt uses the same `alert` values but does not call `Broker.display_ack`: it arrives after the push
+was sent, from an iPhone that is not long-polling, so it could not hold anything. It is audited
+(`apns_delivered`) and stops the resend watchdog.
 
 ## 9. Rollout
 

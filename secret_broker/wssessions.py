@@ -1147,6 +1147,7 @@ class WsMixin:
             s.allow_pin = frozenset(pin) if pin is not None else None
             s.on_withheld = lambda n, s=s: self.log("ws_frame_withheld", session=s.pid, client_id=s.cid, client_name=s.cname,
                                                     bytes=n)       # a count, never the frame
+            self._yolo_bound_session_locked(s, who)     # opened by YOLO mode: it ends with the window
             self._sess[self._skey(sid)] = s
         s.start()
         self.audit("ws_session_opened", req, session=s.pid, host=hostport(host, port), ttl_s=ttl, max_frames=frames,

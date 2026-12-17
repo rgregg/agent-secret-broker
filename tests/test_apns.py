@@ -12,7 +12,9 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -650,14 +652,31 @@ class Held(ApiBase):
         self.broker.notifier = notify.MultiNotifier([self.apns])
         self.broker._presence_autostart = False
 
-    def test_presence_holds_the_iphone_push(self):
+    MAC = "ryans-mac.local:1"
+
+    def test_a_mac_display_ack_holds_the_iphone_push(self):
+        """The Mac app is present, long-polling and showing the banner: the iPhone stays quiet until it goes away."""
         self.register()
-        self.assertEqual(self.app("POST", P + "/presence", {"active": True, "device": "mac"})[0], 200)
+        self.assertEqual(self.app("POST", P + "/presence", {"active": True, "device": self.MAC})[0], 200)
+        self.assertEqual(self.app("GET", P + "/pending?wait=0&api=3&device=" + urllib.parse.quote(self.MAC))[0], 200)
         rid = self.ask()
         self.broker.flush_notifications(10)
         self.assertEqual(self.apple.alerts(), [])
         self.assertIn(rid, self.broker._held)
-        self.app("POST", P + "/presence", {"active": False, "device": "mac"})
+        code, _, got = self.app("POST", P + "/displayed", {"id": rid, "device": self.MAC, "alert": "breaks_focus"})
+        self.assertEqual((code, got), (200, {"ok": True, "held": True}))
+        self.app("POST", P + "/presence", {"active": False, "device": self.MAC})
+        self.broker.presence_tick()
+        self.assertEqual(len(self.apple.alerts()), 1)
+
+    def test_without_a_display_ack_the_iphone_push_goes_after_ack_s(self):
+        self.register()
+        self.app("POST", P + "/presence", {"active": True, "device": self.MAC})
+        self.app("GET", P + "/pending?wait=0&api=3&device=" + urllib.parse.quote(self.MAC))
+        self.ask()
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.apple.alerts(), [])
+        self.broker.presence_clock = lambda: time.time() + 10
         self.broker.presence_tick()
         self.assertEqual(len(self.apple.alerts()), 1)
 
