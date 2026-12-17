@@ -182,6 +182,13 @@ impl PendingFeed {
         Ok(result)
     }
 
+    /// Turns YOLO mode off through the API (blocking), then fetches the list at once so the indicator goes.
+    pub fn yolo_off(&self) -> Result<bool, Error> {
+        let was_on = self.shared.api.yolo_off()?;
+        self.refresh_now();
+        Ok(was_on)
+    }
+
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered first) is dropped.
     pub fn refresh_now(&self) {

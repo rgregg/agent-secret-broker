@@ -95,6 +95,7 @@ from . import sshkey
 from . import structured
 from . import peek as peek_mod
 from . import keyprovider as keyprovider_mod
+from . import yolo as yolo_mod
 from .history import History, OUTCOMES
 
 MAX_PENDING = 3
@@ -148,6 +149,8 @@ CHANNELS = {
     "telegram": Channel(token_required=True, may_create_always=False),    # Telegram callback button
     # the macOS approver app (POST /v1/approver/decide): the OIDC bearer check is its authentication
     "app": Channel(token_required=False, may_create_always=True, may_create_grant=True),
+    # YOLO mode (yolo.py): the broker approves on the human's behalf while it is on. Creates nothing standing.
+    "yolo": Channel(token_required=False, may_create_always=False),
 }
 
 
@@ -278,10 +281,11 @@ class _InternalRefused(ValueError):
 
 
 class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.ClientsMixin, sessions_mod.SessionsMixin,
-             ws_mod.WsMixin, planflow.PlansMixin):
+             ws_mod.WsMixin, planflow.PlansMixin, yolo_mod.YoloMixin):
     def __init__(self, config, backend, notifier, audit=None, summarizer=None,
                  background_load=False, push=None, dest_guard=None):
         self.push = push                # PushStore when the webpush transport is configured
+        self._init_yolo()               # YOLO mode: off at every start, never persisted (see yolo.py)
         self.cfg = config
         self.cfg["secrets"] = {}        # the catalog lives in the vault; see refresh_catalog()
         self.cfg["aliases"] = {}        # {former name: credential name}; see aliases.py and resolve_names()
@@ -2499,6 +2503,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if a.get("summary_late") is not None:
             a["summary_late"].add_done_callback(lambda f, r=req: self._description_arrived(r, f))
         if a.get("rating_late") is not None:
+            req._rating_late = a["rating_late"]      # YOLO mode waits for it (yolo.py)
             a["rating_late"].add_done_callback(lambda f, r=req: self._rating_arrived(r, f))
         cid = req.client["id"]
         ask_key = self._ssh_ask(req)
@@ -3061,6 +3066,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if a.get("summary_late") is not None:
             a["summary_late"].add_done_callback(lambda f, r=req: self._description_arrived(r, f))
         if a.get("rating_late") is not None:
+            req._rating_late = a["rating_late"]      # YOLO mode waits for it (yolo.py)
             a["rating_late"].add_done_callback(lambda f, r=req: self._rating_arrived(r, f))
         try:
             self._push(req)
@@ -4052,6 +4058,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return "run: " + " ".join(req.spec.get("argv") or [])[:200]
 
     def _push(self, req):
+        if self._yolo_take(req):        # YOLO mode is on: approved without asking (still rated and audited)
+            return
         req.routing = False             # it goes to the human now: its card may show
         url = self._approve_url(req)
         what = self._what(req)
@@ -7942,6 +7950,9 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
     pcfg = getattr(h, "presence_page_cfg", None) if nav else None
     if pcfg:            # enabled: every approval page sends the presence heartbeat
         scr += (f"<script nonce='{nonce}'>window.ASB_PRESENCE={json.dumps(pcfg)};{_PRESENCE_JS}</script>")
+    yolo_bar = getattr(h, "yolo_banner", "") if nav else ""
+    if yolo_bar:        # YOLO mode is on: the loud banner on every page, counting down
+        scr += f"<script nonce='{nonce}'>{yolo_mod.JS}</script>"
     csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; connect-src 'self'; manifest-src 'self'; "
            f"base-uri 'none'; frame-ancestors 'none'; worker-src 'self'; script-src 'nonce-{nonce}'")
     raw = ("<!doctype html><html lang=en><meta charset=utf-8>"
@@ -7956,7 +7967,7 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
            f"<link rel=icon href=\"{_ICON}\">"
            f"<link rel=apple-touch-icon sizes=180x180 href=\"{_ICON_PNG_URI}\">"
            "<link rel=manifest href=/manifest.webmanifest crossorigin=use-credentials>"
-           f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}</style><body>{_chrome(tab, badge, user) if nav else ''}"
+           f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
            f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{scr}</body></html>")
     raw = emailsafe_mod.shield(raw).encode()        # user@host text must survive an address-rewriting edge proxy
     h.send_response(code)
@@ -9315,6 +9326,7 @@ def approval_handler(broker):
         def parse_request(self):
             self._ip_memo = None
             self._set_cookie = None
+            self._who = None
             self._nonce_memo = {}
             if not super().parse_request() or _refuse_egress_marker(self, broker, "approval"):
                 return False
@@ -9333,6 +9345,14 @@ def approval_handler(broker):
             if not self.headers.get("Origin") and not broker.dest_guard.allow_loopback:
                 return False        # unconditional: the proxy secret does not excuse it (only the test switch relaxes it)
             return self._same_origin()
+
+        @property
+        def yolo_banner(self):
+            """The YOLO mode banner for this page ("" when it is off or nobody is signed in)."""
+            st = broker.yolo_state()
+            if st is None or not self._who:
+                return ""
+            return yolo_mod.banner_html(st, self._tok(self._who), time.time())
 
         @property
         def presence_page_cfg(self):
@@ -9356,6 +9376,7 @@ def approval_handler(broker):
                            client_ip=self._fwd(), method=self.command)
                 _page(self, 403, "<h1>Forbidden</h1>", nav=False)
                 return None
+            self._who = user
             return user
 
         def _same_origin(self):
@@ -9820,7 +9841,12 @@ def approval_handler(broker):
             token = self._tok(user)
             notes = {"push_removed": "Device removed.",
                      "push_test_ok": "Test push sent. It should arrive even with the browser closed.",
-                     "push_failed": "The test push was not delivered to any device."}
+                     "push_failed": "The test push was not delivered to any device.",
+                     "yoloon": "YOLO mode is on: every request is approved without asking until it ends.",
+                     "yolooff": "YOLO mode is off. Requests ask for approval again.",
+                     "yolowasoff": "YOLO mode was already off.",
+                     "yolobad": f"YOLO mode was not turned on: choose 1 to {yolo_mod.MAX_MINUTES} minutes "
+                                "and tick the confirmation."}
             msg = notes.get(note, "")
             auto = _AUTO_LABEL[broker.auto_approve_max()]
             push_row = self._push_enable_row(token) if broker.push is not None else ""
@@ -9843,6 +9869,7 @@ def approval_handler(broker):
                   f"{html.escape(grants_mod.describe(broker.grants_cfg, broker.auto_approve_max()))}. "
                   "Durations are set in the broker config (timed_grants).</small></div></div>"
                   + self._description_row() + "</section>"
+                  + yolo_mod.settings_card_html(broker.yolo_state(), token, time.time()) +
                   "<section class=card><h2>This browser</h2>"
                   "<div class=srow><div class=t><b>Notifications while this page is open</b>"
                   "<small id=notify-state class=muted></small></div>"
@@ -9853,6 +9880,29 @@ def approval_handler(broker):
                   "<button id=notify-test class=btn type=button hidden>Send a test notification"
                   "</button></div>" + self._sw_block() + "</section>" + devices,
                   script=_DASH_JS, tab="settings", user=user)
+
+        def _yolo_confirm(self, user, raw):
+            """GET /yolo?minutes=N: the red confirmation step (nothing changes until it is posted)."""
+            minutes = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 3 else None
+            if minutes is None or not yolo_mod.minutes_ok(minutes):
+                return self._redirect("/settings?note=yolobad#yolo")
+            _page(self, 200, yolo_mod.confirm_html(minutes, self._tok(user), broker.yolo_state(), time.time()),
+                  tab="settings", user=user)
+
+        def _yolo_post(self, path, form, user):
+            """POST /yolo/on (minutes + the ticked confirmation) and /yolo/off. CSRF and origin were checked."""
+            if path == "/yolo/off":
+                was = broker.yolo_disable(user, "dashboard", self._ip, self._fwd())
+                return self._redirect("/settings?note=" + ("yolooff" if was else "yolowasoff") + "#yolo")
+            raw = form.get("minutes", [""])[0]
+            minutes = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 3 else None
+            if form.get("confirm", [""])[0] != "yes" or minutes is None:
+                return self._redirect("/settings?note=yolobad#yolo")
+            try:
+                broker.yolo_enable(minutes, user, "dashboard", self._ip, self._fwd())
+            except ValueError:
+                return self._redirect("/settings?note=yolobad#yolo")
+            return self._redirect("/settings?note=yoloon#yolo")
 
         def _description_row(self):
             """Approver-only: how request descriptions were produced since start, by reason class and
@@ -10246,6 +10296,8 @@ def approval_handler(broker):
             if self.path.split("?")[0].rstrip("/") == "/settings":
                 q = urllib.parse.parse_qs(u.query)
                 return self._settings_page(user, (q.get("note") or [""])[0][:12])
+            if u.path.rstrip("/") == "/yolo":
+                return self._yolo_confirm(user, (urllib.parse.parse_qs(u.query).get("minutes") or [""])[0])
             if self.path.split("?")[0].rstrip("/") == "/policies":
                 broker.log("policies_viewed", peer=self._ip, client_ip=self._fwd())
                 return self._policies_page(user)
@@ -10480,7 +10532,7 @@ def approval_handler(broker):
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
                         "/policies/auto_rules/revoke", "/policies/exec_readonly/remove", "/policies/ws_allow",
                         "/policies/servers/remove", "/push/subscribe",
-                        "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke")) and not (
+                        "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke", "/yolo/on", "/yolo/off")) and not (
                     self._csrf_ok(user, form.get("csrf", [""])[0]) and (not link or bool(self.headers.get("Origin")))):
                 broker.log("csrf_refused", path=path, peer=self._ip,
                            client_ip=self._fwd(), origin=(self.headers.get("Origin") or "")[:80],
@@ -10488,6 +10540,8 @@ def approval_handler(broker):
                 return _page(self, 403, "<h1>Forbidden</h1><p>Reload the page and try again.</p>")
             if path.startswith("/push/"):
                 return self._push_post(path, form, user)
+            if path in ("/yolo/on", "/yolo/off"):
+                return self._yolo_post(path, form, user)
             if cred_edit:
                 return self._credentials_post(path, form, user)
             if path == "/credential":

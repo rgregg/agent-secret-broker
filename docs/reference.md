@@ -1421,6 +1421,7 @@ own authentication (SSO header, CSRF/origin, `X-Requested-With`):
 | `ha` (`/v1/hooks/ha/decide`) | yes | no | no | no |
 | `telegram` (callback button) | yes | no | no | no |
 | `app` (`/v1/approver/decide`) | no | yes | yes | no |
+| `yolo` (the broker itself, [YOLO mode](#yolo-mode-approve-everything-for-a-while)) | no | no | no | no |
 
 ### Home Assistant action buttons (`ha_hook`)
 
@@ -1662,10 +1663,11 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | Request | Auth | Answer |
 | --- | --- | --- |
 | `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url"}`, so the app only needs the broker URL. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
-| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...]}`, oldest first. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence) |
+| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "yolo": null \| {"until", "remaining_s"}}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence) |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
 | `POST /v1/approver/displayed` | bearer token | `{"ok": true, "held": bool}` (200), 400 for a bad body. The display ack, see Presence |
+| `POST /v1/approver/yolo/off` | bearer token | Body `{}`. Turns [YOLO mode](#yolo-mode-approve-everything-for-a-while) off: `{"ok": true, "was_on": bool}`. There is no route that turns it on |
 
 #### Finding the client API
 
@@ -3015,6 +3017,76 @@ events and the `grant_id`, `kind`, `scope`, `grant_left_s` fields as policy
 context. The history rows and pop-over say "Decided by: standing approval
 (always, reads only) (auto-approved), grant 9f2c41aa" or "standing approval (15
 min, any method) (auto-approved), 12 min left when used".
+
+## YOLO mode: approve everything for a while
+
+**YOLO mode** approves almost every request without asking, for a time you choose, at most **60 minutes**. It is for a
+supervised burst of agent work where approval prompts would only be tapped through. It is deliberately loud.
+
+**Turning it on.** Only on the approval site, signed in (SSO): **Settings > YOLO mode**, pick 5, 15, 30 or 60
+minutes, then the red confirmation page, which says plainly what it does; tick the box and press **Turn on YOLO
+mode**. The broker checks the CSRF token and origin like every form and refuses any duration outside 1-60 minutes
+(`yolo_refused`). Nothing else can turn it on: not the client API, not `asb` with a client key, not a notification
+button and not the approver apps (they can only turn it off). Turning it on while it is on starts a fresh window from
+that moment, never more than 60 minutes from then: to go past 60 minutes you turn it on again. The window is
+measured on the monotonic clock, so setting the host's clock back or forward neither extends nor shortens it (the
+wall-clock `until` is for display and the audit only).
+
+**Turning it off.** It ends by itself at its deadline (`yolo_expired`). You can end it at any time with **Turn YOLO
+mode off** in the red banner every page of the approval site shows while it is on, on Settings, or in the Approver
+apps (the Mac app's popover and right-click menu, the Linux app's window and tray menu) (`yolo_off`). A broker
+restart turns it off: it is kept in memory only, never written anywhere.
+
+**While it is on**
+
+- A red banner with a countdown is at the top of every page of the approval site. The Approver apps show a red
+  "YOLO mode is ON until HH:MM" line (the Mac menu bar item also says YOLO) with **Turn YOLO mode off**.
+- Every request that would have become an approval prompt is approved at once, whatever its risk level, mode or
+  policy, except the kinds below: http, env, sessions, WebSocket sessions and held messages, SSH signing (keys set
+  to ask every time included), remote commands (exec; a new or changed host key is used once and never pinned),
+  root commands (sudo), and requests from clients set to never auto-approve. Revoked or disabled clients are still
+  refused.
+- Sessions and WebSocket sessions it opens never outlive it: their time limit is cut to what is left of the window
+  (at least the 30-second session floor), and every session it opened is ended (`session_revoked`, actor
+  `yolo_ended`) the moment YOLO mode is turned off or expires. A session you approved yourself is untouched.
+- It still runs the risk model first: each request is `assessed` as usual, then decided on the `yolo` channel. A
+  rating that comes late (the model answered after the verdict deadline) is waited for, up to 30 seconds, so the
+  recorded risk is the final one. The audit log gets `decided` (`channel: "yolo"`, `approver: "yolo"`, `yolo: true`,
+  `yolo_risk`, `yolo_until`, `yolo_by`), the outcome event with the same `yolo` fields, and `yolo_approved` (with
+  `risk`/`yolo_risk`, and `late_rating` when it waited for one). The request history shows `yolo` as the approver
+  and who turned it on.
+- It creates nothing standing: no Always, timed grant, SSH rule, pinned host key or credential change.
+- What it cannot take back: a secret already released to the agent (a command's environment, an http response, a
+  download), and whatever a command or call already did.
+- Turning it off (or its expiry) and a decision in flight are serialized: once `yolo_off` or `yolo_expired` is in
+  the log, no later request is approved on the `yolo` channel.
+- Rules, grants and `approval: allow` still apply first, unchanged; YOLO mode only replaces the approval prompt.
+
+**Still asked while it is on** (each is audited as `yolo_skipped` and goes to you as usual):
+
+| Kind | Why |
+| --- | --- |
+| `store` (`asb store`: a new credential, a new value, a host change) and `http --store-as` | A credential write is permanent: a new allowed host, for one, would widen every existing rule on that credential |
+| `credential` (`asb request-credential`, replacements, WebSocket setup changes) | You type the value on the approval page; there is nothing to approve without it |
+| `rules` (an agent's policy proposal) | A change to the broker's own approval rules would outlive YOLO mode |
+| `guidance` (an agent's guidance proposal) | A change to the notes the risk model reads would outlive YOLO mode |
+| `plan` (`asb plan`) | A plan pre-approves calls for up to hours, longer than YOLO mode lasts |
+
+Requests already waiting when you turn it on stay waiting: only new ones are approved.
+
+**Notifications.** One when it turns on ("YOLO mode is ON") and one when it ends ("YOLO mode is off", turned off or
+expired), on every configured transport, with no buttons and no decision link.
+
+**What the agent sees.** Nothing: `/v1/status` does not mention it, and every `yolo_*` event is hidden from the
+agent's audit view (`asb audit`), like other approval policy context. In that view a YOLO-approved request has the
+shape of a policy approval (`channel` and `approver` both null), never a human one.
+
+**The confirmation page** says plainly what is approved, what still asks (the table above), and what outlives
+the window (released values and done actions; sessions end with it).
+
+**Audit events:** `yolo_on` (`minutes`, `until`, `user`, `channel`, `replaced_until` when it was already on),
+`yolo_off` (`user`, `channel`: `dashboard` or `app`, `approved`: how many requests it approved), `yolo_expired`,
+`yolo_refused`, `yolo_approved`, `yolo_skipped` (`reason`), `yolo_sessions_ended` (`sessions`), `yolo_notify_failed`.
 
 ## Guidance proposals (agent-written, human-approved)
 

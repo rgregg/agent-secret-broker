@@ -64,6 +64,11 @@ pub enum Msg {
     /// A tray click, with the host's XDG activation token (if any) for raising the window.
     Tray(TrayAction, Option<String>),
     TrayHost(HostEvent),
+    /// "Turn YOLO mode off" finished (`Ok(was_on)`), from the session `gen`.
+    YoloOff {
+        gen: u64,
+        result: Result<bool, Error>,
+    },
     /// The broker's config, fetched again at launch for its `web_url` (a broker updated since sign-in).
     WebUrl {
         broker_url: String,
@@ -285,6 +290,7 @@ impl App {
             autostart: desktop::autostart_enabled(),
             update: None,
             open_broker: self.web_url().is_some(),
+            yolo: None,
         });
         // Through the channel, after any `Offline` ksni sent while starting.
         let _ = self.tx.try_send(Msg::TrayHost(if handle.is_some() {
@@ -762,6 +768,15 @@ impl App {
                 self.refresh();
             }
             Msg::UpdateChecked { manual, result } => self.update_checked(manual, result),
+            Msg::YoloOff { gen, result } => {
+                if gen == self.gen.get() {
+                    self.session.borrow_mut().decide_error = match result {
+                        Ok(_) => None,
+                        Err(_) => Some(text::YOLO_OFF_FAILED.into()),
+                    };
+                    self.refresh();
+                }
+            }
             Msg::WebUrl {
                 broker_url,
                 web_url,
@@ -795,6 +810,7 @@ impl App {
                     }
                 }
                 TrayAction::OpenBroker => self.open_broker(),
+                TrayAction::YoloOff => self.yolo_off(),
                 TrayAction::Quit => self.quit(),
             },
             Msg::TrayHost(event) => {
@@ -1120,6 +1136,32 @@ impl App {
         gtk::UriLauncher::new(&url).launch(self.window().as_ref(), gio::Cancellable::NONE, |_| {});
     }
 
+    /// "Turn YOLO mode off": asks the broker to end it now. Off only: nothing in the app can turn it on.
+    pub fn yolo_off(&self) {
+        let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
+            return;
+        };
+        let (gen, tx) = (self.gen.get(), self.tx.clone());
+        spawn_worker(move || {
+            let result = feed.yolo_off();
+            let _ = tx.send_blocking(Msg::YoloOff { gen, result });
+        });
+    }
+
+    /// The YOLO mode line while the broker reports it on, with the local time it ends.
+    pub fn yolo_line(&self) -> Option<String> {
+        let s = self.session.borrow();
+        if s.phase == Phase::SignedOut {
+            return None;
+        }
+        let until = s.yolo_until?;
+        let hm = glib::DateTime::from_unix_local(until)
+            .and_then(|d| d.format("%H:%M"))
+            .map(|g| g.to_string())
+            .unwrap_or_else(|_| "its deadline".into());
+        Some(text::yolo_on(&hm))
+    }
+
     /// Asks the broker for its config again, for a `web_url` it reports now but didn't at sign-in. Best effort:
     /// only that field is taken, and only for the broker still saved.
     fn refresh_web_url(&self, broker_url: &str) {
@@ -1162,9 +1204,11 @@ impl App {
         let autostart = desktop::autostart_enabled();
         let update = self.update.borrow().available.clone();
         let broker = self.web_url().is_some();
+        let yolo = self.yolo_line();
         if let Some(t) = self.tray.borrow().as_ref() {
             t.update(move |tray| {
                 tray.open_broker = broker;
+                tray.yolo = yolo;
                 tray.pending = if signed_in { pending } else { 0 };
                 tray.signed_in = signed_in;
                 tray.autostart = autostart;

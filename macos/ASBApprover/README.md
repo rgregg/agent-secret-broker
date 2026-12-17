@@ -76,6 +76,12 @@ launch), else the approval site's address you signed in with. When it knows neit
 than this, signed in at the client URL), the button is off and its tooltip says to sign in again with
 the approval site's address.
 
+**YOLO mode.** While the broker's [YOLO mode](../../docs/reference.md#yolo-mode-approve-everything-for-a-while)
+is on (almost every request approved without asking, for up to 60 minutes), the menu bar item says YOLO, the
+popover shows a red "YOLO mode is ON until HH:MM" bar with **Turn YOLO mode off**, and the right-click
+menu starts with the same line and **Turn YOLO mode off**. The app can only turn it off; it is turned on
+on the approval site.
+
 The broker URL and the provider settings are kept in the app's preferences; the tokens only in the
 Keychain. The app counts as "presence" (so the web push can wait) only while its notifications
 are allowed in System Settings, the screen is unlocked, you used the keyboard or mouse in the

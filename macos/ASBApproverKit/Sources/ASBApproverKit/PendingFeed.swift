@@ -99,6 +99,14 @@ public actor PendingFeed {
         return result
     }
 
+    /// Turns YOLO mode off through the API, then fetches the list at once so the indicator goes.
+    @discardableResult
+    public func yoloOff() async throws -> Bool {
+        let wasOn = try await api.yoloOff()
+        await refreshNow()
+        return wasOn
+    }
+
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
     public func refreshNow() async {
