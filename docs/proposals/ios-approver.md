@@ -105,7 +105,8 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 | Provisioning | Development (Xcode, automatic signing) for the first install; App Store for TestFlight | Profiles |
 | Distribution | Xcode direct install first; TestFlight internal testing once it works | App Store Connect |
 
-The Keychain sharing group (`$(AppIdentifierPrefix)io.github.rgregg.asb-approver.shared`) needs no portal step.
+No Keychain sharing is needed: the extension holds no token (receipts need none), and the OIDC tokens stay in the
+app's own Keychain item.
 
 The exact portal steps are in `ios/ASBApprover/README.md` ("Apple developer portal").
 
