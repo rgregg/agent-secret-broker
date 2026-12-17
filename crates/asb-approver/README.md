@@ -117,13 +117,13 @@ requests arrives and is checked against it.
 
 ### Presence
 
-The app counts as "presence" (so the phone push can wait) only while all of these hold:
+The app counts as "presence" (so the push can wait) only while all of these hold:
 - its notifications are on and shown as banners (Settings > Notifications > ASB Approver);
 - **Do Not Disturb** is off;
 - the screen is not locked;
 - you used the keyboard or mouse in the last 2 minutes (Mutter's idle monitor, which works on Wayland).
 
-Unlike macOS, GNOME lets the app see Do Not Disturb, so turning it on sends the push to your phone at once. Outside
+Unlike macOS, GNOME lets the app see Do Not Disturb, so turning it on sends every push at once. Outside
 GNOME, or when any of these can't be read, the app reports you as away. It also stops polling around suspend and
 resumes on wake.
 

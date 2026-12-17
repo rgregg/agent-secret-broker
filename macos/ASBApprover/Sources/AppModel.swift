@@ -494,7 +494,7 @@ final class AppModel {
 
     /// Re-reads the notification authorization (the user can change it in System Settings at any
     /// time). Presence is reported as active only while banners can be shown: a Mac whose banners
-    /// are off must not hold back the phone push. Called at launch, when the popover opens and when
+    /// are off must not hold back the push. Called at launch, when the popover opens and when
     /// the app becomes active.
     func refreshNotificationAuthorization() {
         Task { [weak self] in
@@ -519,7 +519,7 @@ final class AppModel {
         do {
             try await api.presence(active: active, device: device)
         } catch {
-            // Best effort: a lapsed beat only means the phone may get a push. The feed reports
+            // Best effort: a lapsed beat only means a push may be sent. The feed reports
             // sign-in and reachability problems.
         }
     }

@@ -1,4 +1,4 @@
-//! Presence beats: tells the broker when the user is really at this computer, so the phone push can wait.
+//! Presence beats: tells the broker when the user is really at this computer, so the push can wait.
 //!
 //! The app decides "active" (banners allowed, Do Not Disturb off, screen unlocked, input within 120 s) every
 //! `INTERVAL`. `Gate` turns that into beats: every tick while active, `active: false` once on the transition.

@@ -439,7 +439,7 @@ impl App {
         );
         let device = self.device.clone();
         let beats = BeatSender::new(move |active| {
-            // Best effort: a lapsed beat only means the phone may get a push.
+            // Best effort: a lapsed beat only means a push may be sent.
             let _ = api.presence(active, &device);
         });
         {
@@ -960,7 +960,7 @@ impl App {
         let Some(l) = live.as_mut() else { return };
         if sleeping {
             l.feed.stop();
-            // Away from now on, so the phone push need not wait out the broker's presence TTL. The next tick
+            // Away from now on, so the push need not wait out the broker's presence TTL. The next tick
             // after waking decides again.
             if let (Some(beat), Some(b)) = (l.gate.tick(false), l.beats.as_ref()) {
                 b.enqueue(beat);

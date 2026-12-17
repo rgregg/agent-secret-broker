@@ -343,7 +343,7 @@ impl Ui {
             if !n.available() {
                 notices.push((
                     "dialog-warning-symbolic",
-                    "This isn't a GNOME session, so the app can't tell whether you're here: your phone gets each push at once.".into(),
+                    "This isn't a GNOME session, so the app can't tell whether you're here: every push is sent at once.".into(),
                 ));
             } else if !n.app_banners_allowed() {
                 notices.push((
@@ -353,7 +353,7 @@ impl Ui {
             } else if n.do_not_disturb() {
                 notices.push((
                     "notifications-disabled-symbolic",
-                    "Do Not Disturb is on: you count as away, so your phone gets each push at once.".into(),
+                    "Do Not Disturb is on: you count as away, so every push is sent at once.".into(),
                 ));
             }
             if let Some(e) = &s.decide_error {

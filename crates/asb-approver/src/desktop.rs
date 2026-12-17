@@ -1,6 +1,6 @@
 //! The desktop around the app: the settings file, "Start at login", and what GNOME says about the user
 //! (notifications allowed, Do Not Disturb, idle time, screen lock). Every probe fails safe: when something
-//! cannot be read, the user does not count as present, so the phone push is never held back by mistake.
+//! cannot be read, the user does not count as present, so the push is never held back by mistake.
 
 use asb_approver_core::{ApproverConfig, OidcEndpoints};
 use gtk::gio;
