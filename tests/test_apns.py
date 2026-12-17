@@ -39,7 +39,7 @@ _KEY, _PEM = p8()
 
 def spec(**over):
     sp = {"type": "apns", "team_id": "TEAM123456", "key_id": "KEY1234567", "key_file": "/secrets/apns.p8",
-          "topic": "io.github.rgregg.asb-approver.ios"}
+          "topic": "com.ryangregg.asb-approver.ios"}
     sp.update(over)
     return sp
 
@@ -87,7 +87,7 @@ class Config(unittest.TestCase):
     def test_valid(self):
         c = cfg()
         self.assertEqual((c["team_id"], c["key_id"], c["topic"], c["receipt_s"], c["resend_unconfirmed"]),
-                         ("TEAM123456", "KEY1234567", "io.github.rgregg.asb-approver.ios", 30, True))
+                         ("TEAM123456", "KEY1234567", "com.ryangregg.asb-approver.ios", 30, True))
 
     def test_refusals_name_the_field(self):
         bad = {"team_id": "short", "key_id": "lower12345", "topic": "nodots", "receipt_s": 1,
@@ -247,7 +247,7 @@ class Transport(unittest.TestCase):
         h = prod["headers"]
         self.assertEqual((h["apns-topic"], h["apns-push-type"], h["apns-priority"], h["apns-expiration"],
                           h["apns-collapse-id"]),
-                         ("io.github.rgregg.asb-approver.ios", "alert", "10", "1800000300", "secret-Rid_0000"))
+                         ("com.ryangregg.asb-approver.ios", "alert", "10", "1800000300", "secret-Rid_0000"))
         self.assertTrue(h["authorization"].startswith("bearer ey"))
         b = prod["body"]
         self.assertEqual(b["aps"], {"alert": {"title": "Secret request [HIGH]", "body": "github-token"},
@@ -536,7 +536,7 @@ class ApiBase(ah.Base):
 class Devices(ApiBase):
     def test_config_says_apns_topic(self):
         got = self.app("GET", P + "/config", token=None)[2]
-        self.assertEqual(got["apns_topic"], "io.github.rgregg.asb-approver.ios")
+        self.assertEqual(got["apns_topic"], "com.ryangregg.asb-approver.ios")
 
     def test_register_list_remove(self):
         code, _, got = self.register()

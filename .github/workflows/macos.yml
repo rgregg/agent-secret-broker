@@ -86,15 +86,15 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
             "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" | grep -qx com.apple.usernotifications.service
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
-      # The ids come from macos/Signing.xcconfig (shared with the Mac app), not from the iOS project.
+      # The ids come from macos/Signing.xcconfig (shared with the Mac app, whose bundle id differs), not the iOS project.
       - name: check the ids
         run: |
           APP=ios/ASBApprover/build/Build/Products/Release-iphoneos/ASBApprover.app
           get() { /usr/libexec/PlistBuddy -c "Print :$1" "$2"; }
-          test "$(get CFBundleIdentifier "$APP/Info.plist")" = io.github.rgregg.asb-approver.ios
-          test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = io.github.rgregg.asb-approver.ios.receipt
-          test "$(get ASBAppGroup "$APP/Info.plist")" = group.io.github.rgregg.asb-approver
-          test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.io.github.rgregg.asb-approver
+          test "$(get CFBundleIdentifier "$APP/Info.plist")" = com.ryangregg.asb-approver.ios
+          test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
+          test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
+          test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
           xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
             -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 

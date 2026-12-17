@@ -40,33 +40,37 @@ CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's
 builds the app for a device without signing.
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
-`ASB_BUNDLE_ID` (`io.github.rgregg.asb-approver`, the Mac app's); the iPhone app is `$(ASB_BUNDLE_ID).ios`, its
-extension `$(ASB_BUNDLE_ID).ios.receipt` and the app group `group.$(ASB_BUNDLE_ID)`. To build under another team,
-put `ASB_TEAM_ID` and `ASB_BUNDLE_ID` in `macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
+`ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extension
+`$(ASB_IOS_ID_PREFIX).ios.receipt` and the app group `group.$(ASB_IOS_ID_PREFIX)`. The Mac app keeps its own bundle id,
+`io.github.rgregg.asb-approver` (`ASB_BUNDLE_ID`): changing it would break its updates and notification settings,
+so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_ID_PREFIX` in
+`macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
 
 ## Apple developer portal (once)
 
-Everything goes under the team that signs the Mac app, **TaskTask LLC (`2J65944APQ`)**. The ids come from
-`macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **Certificates, Identifiers & Profiles**; about
+Everything goes under **TaskTask LLC (`2J65944APQ`)**, the team of the Mac app and the TaskTask iOS app. The ids
+come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **Certificates, Identifiers & Profiles**; about
 15 minutes. Where an identifier already exists, reuse it and just check its capabilities.
 
 | Create | Identifier | Capabilities |
 |---|---|---|
-| App Group | `group.io.github.rgregg.asb-approver` | n/a |
-| App ID (App) | `io.github.rgregg.asb-approver.ios` | Push Notifications, Time Sensitive Notifications, App Groups (the group above) |
-| App ID (App) | `io.github.rgregg.asb-approver.ios.receipt` | App Groups (the group above) |
+| App Group | `group.com.ryangregg.asb-approver` | n/a |
+| App ID (App) | `com.ryangregg.asb-approver.ios` | Push Notifications, Time Sensitive Notifications, App Groups (the group above) |
+| App ID (App) | `com.ryangregg.asb-approver.ios.receipt` | App Groups (the group above) |
 | Key | `ASB APNs` | Apple Push Notification service: Sandbox & Production, Team Scoped |
 | Device | your iPhone's UDID | n/a |
 
 1. **Identifiers, +, App Groups.** Description `ASB Approver`, identifier from the table. Register.
-2. **Identifiers, +, App IDs, App.** Explicit bundle id `io.github.rgregg.asb-approver.ios`, tick the three
+2. **Identifiers, +, App IDs, App.** Explicit bundle id `com.ryangregg.asb-approver.ios`, tick the three
    capabilities. Register, open it again, **App Groups, Configure**, tick the group, Save.
-3. The same for `io.github.rgregg.asb-approver.ios.receipt` with **App Groups** only (configure the same group).
+3. The same for `com.ryangregg.asb-approver.ios.receipt` with **App Groups** only (configure the same group).
 4. **Keys, +.** Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**: Sandbox &
-   Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**.
+   Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**. A key
+   of its own, rather than one TaskTask already uses, means revoking either never breaks the other.
 5. **Devices, +.** The iPhone's UDID (Finder shows it when the iPhone is connected: click the line under its name).
+   Skip it if the iPhone is already registered for TaskTask development.
 
-The Mac app's bundle id (`io.github.rgregg.asb-approver`) needs no App ID: Developer ID signing does not use one. No
+The Mac app keeps `io.github.rgregg.asb-approver` and needs no App ID (Developer ID signing does not use one). No
 provisioning profiles by hand: in Xcode, Settings, Accounts, add the Apple ID that is in the team; Xcode's automatic
 signing makes them on the first Run.
 
@@ -79,7 +83,7 @@ sees, inside its container:
     "notify": [
       {"type": "webpush"},
       {"type": "apns", "team_id": "2J65944APQ", "key_id": "<Key ID>",
-       "key_file": "/run/secrets/apns-key.p8", "topic": "io.github.rgregg.asb-approver.ios"}
+       "key_file": "/run/secrets/apns-key.p8", "topic": "com.ryangregg.asb-approver.ios"}
     ]
 
 `approver_api` must be configured (the app registers and decides through it). Restart the broker;
@@ -92,7 +96,7 @@ A development build uses the APNs sandbox and lasts a year; the app tells the br
 belongs to.
 
 **TestFlight (later):** App Store Connect, Apps, **+**, New App: iOS, name `ASB Approver` (any free name), bundle id
-`io.github.rgregg.asb-approver.ios`, SKU `asb-approver-ios`, access Full. Then Product, Archive in Xcode, Distribute
+`com.ryangregg.asb-approver.ios`, SKU `asb-approver-ios`, access Full. Then Product, Archive in Xcode, Distribute
 App, TestFlight Internal Only. Internal testers need no review; builds expire after 90 days. A CI upload needs an App
 Store Connect API key with the **App Manager** role (not built yet).
 

@@ -6,9 +6,9 @@
 #     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 #
 # The team, bundle ids and app group come from macos/Signing.xcconfig, shared with the Mac app: the app is
-# $(ASB_BUNDLE_ID).ios, the extension $(ASB_BUNDLE_ID).ios.receipt, the group group.$(ASB_BUNDLE_ID). Override them
-# there (Signing.local.xcconfig) or per build, e.g. `xcodebuild ... ASB_TEAM_ID=ABCDE12345
-# ASB_BUNDLE_ID=com.example.asb-approver`. See README.md for the portal setup.
+# $(ASB_IOS_ID_PREFIX).ios, the extension $(ASB_IOS_ID_PREFIX).ios.receipt, the group group.$(ASB_IOS_ID_PREFIX).
+# Override them there (Signing.local.xcconfig) or per build, e.g. `xcodebuild ... ASB_TEAM_ID=ABCDE12345
+# ASB_IOS_ID_PREFIX=com.example.asb-approver`. See README.md for the portal setup.
 name: ASBApprover
 options:
   deploymentTarget:

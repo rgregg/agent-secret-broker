@@ -96,10 +96,10 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 
 | Item | What it is | Where |
 | --- | --- | --- |
-| Apple Developer Program team | The team that signs the Mac app's Developer ID release: TaskTask LLC, `2J65944APQ` | Membership details |
-| App ID for the app | `io.github.rgregg.asb-approver.ios` with Push Notifications, Time Sensitive Notifications and App Groups | Identifiers |
-| App ID for the extension | `io.github.rgregg.asb-approver.ios.receipt` with App Groups | Identifiers |
-| App Group | `group.io.github.rgregg.asb-approver` (the app and extension share the broker URL there) | Identifiers > App Groups |
+| Apple Developer Program team | TaskTask LLC, `2J65944APQ`: the Mac app's Developer ID team and the TaskTask iOS app's | Membership details |
+| App ID for the app | `com.ryangregg.asb-approver.ios` with Push Notifications, Time Sensitive Notifications and App Groups | Identifiers |
+| App ID for the extension | `com.ryangregg.asb-approver.ios.receipt` with App Groups | Identifiers |
+| App Group | `group.com.ryangregg.asb-approver` (the app and extension share the broker URL there) | Identifiers > App Groups |
 | APNs auth key | a `.p8` file with its Key ID; downloadable **once** | Keys |
 | Provisioning | Development (Xcode, automatic signing) for the first install; App Store for TestFlight | Profiles |
 | Distribution | Xcode direct install first; TestFlight internal testing once it works | App Store Connect |
@@ -107,9 +107,11 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 No Keychain sharing is needed: the extension holds no token (receipts need none), and the OIDC tokens stay in the
 app's own Keychain item.
 
-The team and ids live in one place, `macos/Signing.xcconfig`, which both apps' projects include: `ASB_TEAM_ID`
-and `ASB_BUNDLE_ID` (the Mac app's, `io.github.rgregg.asb-approver`); the iPhone app is `$(ASB_BUNDLE_ID).ios`,
-its extension `$(ASB_BUNDLE_ID).ios.receipt`, the group `group.$(ASB_BUNDLE_ID)`. A gitignored
+The team and ids live in one place, `macos/Signing.xcconfig`, which both apps' projects include: `ASB_TEAM_ID`,
+`ASB_BUNDLE_ID` (the Mac app's, kept as `io.github.rgregg.asb-approver` so its updates and notification settings
+survive) and `ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`, the team's iOS scheme, as in the TaskTask iOS app):
+the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extension `$(ASB_IOS_ID_PREFIX).ios.receipt`, the group
+`group.$(ASB_IOS_ID_PREFIX)`. A gitignored
 `macos/Signing.local.xcconfig` or `xcodebuild` arguments override them without a code change. The Mac release job
 checks its Developer ID certificate belongs to `ASB_TEAM_ID`.
 

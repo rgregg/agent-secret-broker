@@ -1341,7 +1341,7 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
 `docs/proposals/ios-approver.md`). It needs `approver_api` (the app registers and decides through it):
 
     {"type": "apns", "team_id": "ABCDE12345", "key_id": "KEY1234567", "key_file": "/run/secrets/apns-key.p8",
-     "topic": "io.github.rgregg.asb-approver.ios", "receipt_s": 30, "resend_unconfirmed": true,
+     "topic": "com.ryangregg.asb-approver.ios", "receipt_s": 30, "resend_unconfirmed": true,
      "actions": {"approve_max_risk": "high"}}
 
 - `team_id`, `key_id`: the Apple team and APNs key ids (10 characters each). `key_file`: the `.p8` key Apple gave,
