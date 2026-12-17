@@ -327,6 +327,19 @@ class Views(Base):
 
 
 class Feed(unittest.TestCase):
+    def test_poll_map_is_bounded_and_evicts_only_idle_devices(self):
+        f = approver_api.AppFeed()
+        for i in range(approver_api.MAX_POLLERS):
+            f.poll_started(f"app-d{i}")
+        f.poll_started("app-new")                       # all busy: not tracked, so it holds nothing
+        self.assertFalse(f.polling("app-new"))
+        self.assertEqual(len(f._polls), approver_api.MAX_POLLERS)
+        f.poll_ended("app-d0")
+        f.poll_started("app-new")                       # the idle one makes room
+        self.assertTrue(f.polling("app-new"))
+        self.assertNotIn("app-d0", f._polls)
+        self.assertEqual(len(f._polls), approver_api.MAX_POLLERS)
+
     def test_wait_returns_at_once_when_since_unknown(self):
         f = approver_api.AppFeed()
         f.bump()

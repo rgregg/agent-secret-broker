@@ -178,10 +178,41 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(recs[0].json["device"] as? String, "mac-1")
         XCTAssertEqual(recs[0].json["alert"] as? String, "breaks_focus")
         XCTAssertEqual(DisplayAlert.unknown.rawValue, "unknown")
-        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, timeSensitive: true), .breaksFocus)
-        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, timeSensitive: false), .unknown)
-        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: false, timeSensitive: true), .silenced)
-        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: false, alertsOn: true, timeSensitive: true), .silenced)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, entitled: true, timeSensitive: true),
+                       .breaksFocus)
+        // an unentitled build never claims it, even if its setting reads as on
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, entitled: false, timeSensitive: true),
+                       .unknown)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, entitled: true, timeSensitive: false),
+                       .unknown)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: false, entitled: true, timeSensitive: true),
+                       .silenced)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: false, alertsOn: true, entitled: true, timeSensitive: true),
+                       .silenced)
+    }
+
+    func testDisplayAckReporterWiring() async throws {
+        // the app's path: banner posted -> reporter works out the alert now -> displayed(id, device, alert)
+        let s = server { rec in
+            rec.path == "/v1/approver/displayed" ? .json(200, ["ok": true, "held": true]) : .json(404, [:])
+        }
+        let api = client(s)
+        let current = AlertBox(.breaksFocus)
+        let reporter = DisplayAckReporter(alert: { await current.get() },
+                                          send: { id, a in try await api.displayed(id: id, device: "mac-1", alert: a) })
+        let first = await reporter.posted("r1")
+        XCTAssertEqual(first, .breaksFocus)
+        await current.set(.unknown)                     // e.g. time-sensitive turned off before a relaunch re-ack
+        let second = await reporter.posted("r1")
+        XCTAssertEqual(second, .unknown)
+        let sent = s.recorded(path: "/v1/approver/displayed").map { $0.json["alert"] as? String }
+        XCTAssertEqual(sent, ["breaks_focus", "unknown"])
+        let failing = DisplayAckReporter(alert: { .shown }, send: { _, _ in throw APIError.http(status: 500) })
+        let none = await failing.posted("r2")
+        XCTAssertNil(none)
+        XCTAssertTrue(DisplayAckReporter.shouldAck(alreadyShown: true, addFailed: true))
+        XCTAssertTrue(DisplayAckReporter.shouldAck(alreadyShown: false, addFailed: false))
+        XCTAssertFalse(DisplayAckReporter.shouldAck(alreadyShown: false, addFailed: true))
         XCTAssertEqual(DisplayAlert.silenced.rawValue, "silenced")
     }
 
@@ -214,4 +245,11 @@ final class APIClientTests: XCTestCase {
         XCTAssertFalse(APIClient.isValidDevice("mac 1"))
         XCTAssertFalse(APIClient.isValidDevice("mäc"))
     }
+}
+
+private actor AlertBox {
+    private var value: DisplayAlert
+    init(_ v: DisplayAlert) { value = v }
+    func get() -> DisplayAlert { value }
+    func set(_ v: DisplayAlert) { value = v }
 }

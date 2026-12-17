@@ -4256,7 +4256,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             acked = early[0] if early else None
             self._held[req.id] = {"req": req, "n": n, "leaves": list(held), "created": req.created,
                                   "deadline": self.presence_clock() + self.presence_cfg["ack_s"],
-                                  "acked": acked[0] if acked else None, "refused": set()}
+                                  "acked": None, "acked_app": False, "refused": set()}
+            if acked:
+                self._set_acked_locked(self._held[req.id], acked[0])
         kinds = sorted({notify_mod.transport_type(t) or "?" for t in held})
         self.audit("notify_held", req, transports=kinds,
                    reason="display_ack" if acked else "awaiting_display_ack", ack_s=self.presence_cfg["ack_s"],
@@ -4272,15 +4274,22 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def display_ack(self, user, rid, tab, alert, device=None):
         """A device says it shows request `rid` (`alert`: presence.ALERTS). True when the request's notification
         is now held for that device. An ack that comes before the hold is kept for `_hold` to find; one for an
-        unknown or settled request is ignored. Audited only when it changes something."""
+        unknown or settled request is ignored. Audited only when it changes something.
+
+        A later ack can only weaken a hold: when the device holding it says it can no longer alert (`silenced`,
+        `unknown`), the hold passes to another present device that acked, or the notification is sent at once.
+        Any send this causes runs on the notification workers, never on the caller's (HTTP) thread."""
         if not self.presence_cfg["enabled"] or alert not in presence_mod.ALERTS:
             return False
         req = self._by_id.get(rid) if isinstance(rid, str) else None
         if req is None or req.status != "pending" or (user is not None and user != self.cfg.get("allowed_user")):
             return False
         eligible = self._eligible_tabs(self.cfg.get("allowed_user"))
-        good = alert in presence_mod.ALERTS_THAT_HOLD and tab in eligible
+        can_alert = alert in presence_mod.ALERTS_THAT_HOLD
+        present = tab in eligible
+        good = can_alert and present
         release = False
+        outcome = None                  # what to audit: None (nothing changed), "holding", "ignored", "dropped"
         with self._held_lock:
             acks = self._acks.get(rid)
             if acks is None:
@@ -4294,33 +4303,64 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             h = self._held.get(rid)
             if h is None:
                 return False
-            if h["acked"] is not None:
-                return h["acked"] == tab or good
-            if good:
-                h["acked"] = tab
-                h["refused"].discard(tab)
-            elif tab not in h["refused"]:
+            if h["acked"] is not None and h["acked"] != tab:
+                return good             # another device holds it; this ack only waits in _acks
+            if h["acked"] == tab:
+                if can_alert:
+                    return True         # the holding device confirms again
+                # the holding device can no longer alert: hand over, or send now
+                h["acked"] = None
                 h["refused"].add(tab)
-                changed = True
-                release = not (eligible - h["refused"])
-            else:
-                changed = False
-        if good or changed:
-            why = {} if good else {"why": alert if alert not in presence_mod.ALERTS_THAT_HOLD else "not_present"}
+                other = self._good_ack_locked(rid, eligible, exclude=tab)
+                if other is not None:
+                    self._set_acked_locked(h, other)
+                else:
+                    release = True
+                outcome = "dropped"
+            elif good:
+                self._set_acked_locked(h, tab)
+                h["refused"].discard(tab)
+                outcome = "holding"
+            elif not can_alert:
+                if tab not in h["refused"]:
+                    h["refused"].add(tab)
+                    outcome = "ignored"
+                    release = not (eligible - h["refused"])
+            elif changed:               # it can alert but is not present (yet): the tick looks again
+                outcome = "ignored"
+        if outcome is not None:
+            why = {} if outcome == "holding" else {"why": alert if not can_alert else "not_present"}
             self.audit("notify_display_ack", req, device=self._ack_device(tab, device), alert=alert,
-                       outcome="holding" if good else "ignored", **why)
-        if release:                     # every device present has said it cannot alert: send now
-            self._release_held(req, "no_device_can_alert")
+                       outcome=outcome, **why)
+        if release:                     # every device present has said it cannot alert: send now, off this thread
+            self._notify_submit(lambda: self._release_held(req, "no_device_can_alert"))
         return good
 
+    def _good_ack_locked(self, rid, eligible, exclude=None, pages_only=False):
+        """A present tab (not `exclude`) whose ack for `rid` can alert, or None; a page before an app (a page
+        shows the request on screen, an app only infers its banner is seen). Call with _held_lock held."""
+        found = None
+        for tab, (alert, _) in (self._acks.get(rid) or {}).items():
+            if tab != exclude and tab in eligible and alert in presence_mod.ALERTS_THAT_HOLD:
+                if not tab.startswith(presence_mod.APP_TAB_PREFIX):
+                    return tab
+                if found is None and not pages_only:
+                    found = tab
+        return found
+
+    def _set_acked_locked(self, h, tab):
+        h["acked"] = tab
+        h["acked_app"] = tab.startswith(presence_mod.APP_TAB_PREFIX)
+
     def _reack(self, rid, h, eligible):
-        """The device that acked is gone: hand the hold to another present device that acked it too, if any."""
+        """Nobody (still) holds it: hand the hold to a present device that acked it, if any."""
         with self._held_lock:
-            for tab, (alert, _) in (self._acks.get(rid) or {}).items():
-                if tab in eligible and alert in presence_mod.ALERTS_THAT_HOLD:
-                    h["acked"] = tab
-                    return True
-        return False
+            tab = self._good_ack_locked(rid, eligible)
+            if tab is None:
+                return False
+            self._set_acked_locked(h, tab)
+            h["refused"].discard(tab)
+            return True
 
     def _presence_start(self):
         if not self._presence_autostart or self._presence_thread is not None:
@@ -4346,6 +4386,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             now = self.presence_clock()
             eligible = self._eligible_tabs(self.cfg.get("allowed_user"))
             fb = self.presence_cfg["fallback_s"]
+            app_cap = self.presence_cfg["app_hold_s"]
             for h in items:
                 try:
                     req = h["req"]
@@ -4354,6 +4395,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     if req.status != "pending" or now > req.expires:
                         self._drop_held(req, req.status if req.status != "pending" else "expired")
                     elif h["acked"] is None:            # still waiting for a display ack
+                        if self._reack(req.id, h, eligible):
+                            continue                    # a device that acked before it was eligible now is
                         if not eligible - h["refused"]:
                             self._release_held(req, "presence_lapsed")
                         elif now >= h["deadline"]:
@@ -4362,6 +4405,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         self._release_held(req, "presence_lapsed")     # the device that showed it is gone
                     elif fb is not None and now - h["created"] >= fb:
                         self._release_held(req, "fallback")
+                    elif h.get("acked_app") and app_cap is not None and now - h["created"] >= app_cap:
+                        # an app's "breaks through Focus" is inferred from its settings, not seen: hold only
+                        # briefly, unless a page also shows the request
+                        with self._held_lock:
+                            page = self._good_ack_locked(req.id, eligible, pages_only=True)
+                            if page is not None:
+                                self._set_acked_locked(h, page)
+                        if page is None:
+                            self._release_held(req, "app_hold")
                 except Exception:       # noqa: BLE001 -- one request must not stop the others
                     pass
         except Exception:               # noqa: BLE001

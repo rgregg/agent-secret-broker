@@ -549,6 +549,51 @@ mod tests {
         assert_eq!(Alert::Shown.as_str(), "shown");
     }
 
+    /// The app's wiring after posting a banner (`presence::ack_posted`): the alert worked out at post time goes to
+    /// the broker, and any failure means "not held" rather than an error.
+    #[test]
+    fn ack_posted_sends_the_alert_and_swallows_failures() {
+        let t = FakeTransport::new(|r| {
+            let body: serde_json::Value = serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+            match body["id"].as_str() {
+                Some("held") => json(200, r#"{"ok": true, "held": true}"#),
+                Some("down") => json(503, r#"{"error": "unavailable"}"#),
+                _ => json(200, r#"{"ok": true, "held": false}"#),
+            }
+        });
+        let api = ApiClient::new("https://b", tok(false), t.clone());
+        let alert = crate::presence::linux_alert(true, true, false);
+        assert!(crate::presence::ack_posted(&api, "held", "pc", alert));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "other",
+            "pc",
+            Alert::Silenced
+        ));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "down",
+            "pc",
+            Alert::Shown
+        ));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "held",
+            "bad label!",
+            Alert::Shown
+        ));
+        let alerts: Vec<String> = t
+            .requests()
+            .iter()
+            .map(|r| {
+                let v: serde_json::Value =
+                    serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+                v["alert"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(alerts, ["shown", "silenced", "shown"]); // no request for the bad label
+    }
+
     #[test]
     fn endpoint_ignores_a_query_or_fragment_on_the_base() {
         for base in [

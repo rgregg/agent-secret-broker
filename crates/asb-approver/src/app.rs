@@ -919,7 +919,7 @@ impl App {
             let (id, device) = (r.id.clone(), self.device.clone());
             // Best effort: without the ack the broker sends the phone's notification after a few seconds.
             spawn_worker(move || {
-                let _ = api.displayed(&id, &device, alert);
+                asb_approver_core::presence::ack_posted(&api, &id, &device, alert);
             });
         }
     }

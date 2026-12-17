@@ -175,6 +175,12 @@ class Routes(Base):
                               headers={"X-Client-Key": t.KEY})
         self.assertEqual(code, 401)
         self.assertEqual(self.broker.presence._users, {})
+        rid = self.ask()
+        for tok in (None, "valid"):         # an agent cannot forge a display ack either
+            code, _, _ = self.app("POST", P + "/displayed", {"id": rid, "device": "mac", "alert": "shown"},
+                                  token=tok, headers={"X-Client-Key": t.KEY})
+            self.assertEqual(code, 401, tok)
+        self.assertEqual(self.broker._acks, {})
 
     def test_jwt_refused_on_v1_requests(self):
         url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
@@ -528,6 +534,56 @@ class AppPresence(Base):
         self.broker.presence_clock = lambda: time.time() + 10
         self.broker.presence.beat("alice", True, "page1")
         self.broker.presence_tick()
+        self.assertEqual(self.wp.sent, [])
+
+    def test_the_holding_app_saying_it_can_no_longer_alert_sends_at_once(self):
+        rid = self.held_rid()
+        self.displayed(rid, "breaks_focus")
+        code, _, got = self.displayed(rid, "unknown")       # e.g. time-sensitive turned off, re-acked on relaunch
+        self.assertEqual((code, got), (200, {"ok": True, "held": False}))
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(self.wp.sent), 1)
+        self.assertNotIn(rid, self.broker._held)
+        a = self.events("notify_display_ack")[-1]
+        self.assertEqual((a["alert"], a["outcome"], a["why"]), ("unknown", "dropped", "unknown"))
+        self.assertEqual(self.events("notify_released")[-1]["reason"], "no_device_can_alert")
+
+    def test_an_app_ack_holds_only_app_hold_s(self):
+        rid = self.held_rid()
+        self.displayed(rid, "breaks_focus")
+        created = self.broker._by_id[rid].created
+        for dt, sent in ((19.5, 0), (20, 1)):               # app_hold_s 20, before fallback_s 60
+            self.broker.presence_clock = lambda: created + dt
+            self.active()
+            self.poll()
+            self.broker.presence_tick()
+            self.assertEqual(len(self.wp.sent), sent, dt)
+        self.assertEqual(self.events("notify_released")[-1]["reason"], "app_hold")
+
+    def test_a_page_that_shows_it_outlasts_the_app_hold_cap(self):
+        self.broker.presence.beat("alice", True, "page1")
+        rid = self.held_rid()
+        self.displayed(rid, "breaks_focus")
+        self.broker.display_ack("alice", rid, "page1", "shown")
+        created = self.broker._by_id[rid].created
+        self.broker.presence_clock = lambda: created + 30
+        self.broker.presence.beat("alice", True, "page1")
+        self.active()
+        self.poll()
+        self.broker.presence_tick()
+        self.assertEqual(self.wp.sent, [])
+        self.assertEqual(self.broker._held[rid]["acked"], "page1")
+
+    def test_an_ack_from_before_the_app_polled_counts_once_it_polls(self):
+        self.broker.presence.beat("alice", True, "page1")   # someone is present, so the push waits
+        rid = self.ask()
+        self.active()                                       # the app is active but not polling yet
+        code, _, got = self.displayed(rid, "breaks_focus")
+        self.assertEqual(got["held"], False)
+        self.assertEqual(self.events("notify_display_ack")[-1]["why"], "not_present")
+        self.poll()
+        self.broker.presence_tick()
+        self.assertEqual(self.broker._held[rid]["acked"], self.TAB)
         self.assertEqual(self.wp.sent, [])
 
     def test_ack_from_a_device_that_is_not_present_does_not_hold(self):

@@ -40,13 +40,47 @@ public enum DisplayAlert: String, Sendable, Equatable {
     case unknown
 
     /// The ack for a banner the Mac app just posted as time-sensitive. `authorized`: notifications are allowed
-    /// (not provisional, which delivers quietly); `alertsOn`: their style is not "None"; `timeSensitive`: the
-    /// app may break through Focus (System Settings > Notifications > ASB Approver > Time Sensitive
-    /// Notifications, which needs the entitlement). macOS does not tell an app whether a Focus is on, so
-    /// without time-sensitive delivery the answer is `.unknown`, and the broker sends the phone's notification.
-    public static func forMacBanner(authorized: Bool, alertsOn: Bool, timeSensitive: Bool) -> DisplayAlert {
+    /// (not provisional, which delivers quietly); `alertsOn`: their style is not "None"; `entitled`: this build
+    /// carries the time-sensitive entitlement (read from its own signature, so an unentitled build never claims
+    /// it, whatever its settings say); `timeSensitive`: the app's Time Sensitive Notifications switch is on.
+    /// `.breaksFocus` is still a best case: macOS does not tell an app whether a Focus is on, nor whether that
+    /// Focus allows time-sensitive banners, so the broker holds the push on it only briefly (`app_hold_s`).
+    /// Anything less is `.unknown` or `.silenced`, and the push is sent.
+    public static func forMacBanner(authorized: Bool, alertsOn: Bool, entitled: Bool,
+                                    timeSensitive: Bool) -> DisplayAlert {
         guard authorized, alertsOn else { return .silenced }
-        return timeSensitive ? .breaksFocus : .unknown
+        return entitled && timeSensitive ? .breaksFocus : .unknown
+    }
+}
+
+/// After a banner is posted (or found still on screen after a relaunch), tells the broker: works out the
+/// alert at that moment and sends the display ack. Best effort: a failure means no ack, so the broker sends
+/// the push after a few seconds.
+public struct DisplayAckReporter: Sendable {
+    private let alert: @Sendable () async -> DisplayAlert
+    private let send: @Sendable (String, DisplayAlert) async throws -> Bool
+
+    public init(alert: @escaping @Sendable () async -> DisplayAlert,
+                send: @escaping @Sendable (String, DisplayAlert) async throws -> Bool) {
+        self.alert = alert
+        self.send = send
+    }
+
+    /// Whether a banner post should be acked: it was added, or it was already showing.
+    public static func shouldAck(alreadyShown: Bool, addFailed: Bool) -> Bool {
+        alreadyShown || !addFailed
+    }
+
+    /// Sends the ack for `id`. Returns the alert sent, or nil when sending failed.
+    @discardableResult
+    public func posted(_ id: String) async -> DisplayAlert? {
+        let a = await alert()
+        do {
+            _ = try await send(id, a)
+            return a
+        } catch {
+            return nil
+        }
     }
 }
 

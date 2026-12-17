@@ -99,7 +99,7 @@ class Config(unittest.TestCase):
 
     def test_defaults(self):
         self.assertEqual(presence.parse_config(None), {
-            "enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5,
+            "enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5, "app_hold_s": 20,
             "transports": ["ticker", "telegram", "webpush"], "require_focus": False})
         self.assertEqual(presence.parse_config({"fallback_s": None})["fallback_s"], None)
         self.assertEqual(presence.parse_config({"transports": []})["transports"], [])
@@ -409,7 +409,76 @@ class DisplayAck(Base):
         self.assertFalse(self.broker.display_ack("mallory", rid, "t1", "shown"))
         self.assertFalse(self.broker.display_ack("alice", rid, "t1", "loud"))
 
+    def test_the_holding_tab_downgrading_hands_over_or_sends(self):
+        self.here("alice", "t1")
+        self.here("alice", "t2")
+        rid = self.ask()
+        self.assertTrue(self.broker.display_ack("alice", rid, "t1", "shown"))
+        self.assertTrue(self.broker.display_ack("alice", rid, "t2", "shown"))
+        self.assertFalse(self.broker.display_ack("alice", rid, "t1", "silenced"))
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.broker._held[rid]["acked"], "t2")     # handed to the other tab that shows it
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.assertFalse(self.broker.display_ack("alice", rid, "t2", "unknown"))
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.counts(), [1, 1, 1])
+        self.assertEqual(self.ev("notify_released")[0]["reason"], "no_device_can_alert")
+        self.assertEqual([a["outcome"] for a in self.ev("notify_display_ack")],
+                         ["holding", "dropped", "dropped"])
+
+    def test_a_release_caused_by_an_ack_never_runs_on_the_callers_thread(self):
+        self.here()
+        rid = self.ask()
+        seen = []
+        orig = self.broker._release_held
+
+        def spy(req, reason):
+            seen.append(threading.current_thread())
+            return orig(req, reason)
+        self.broker._release_held = spy
+        self.broker.display_ack("alice", rid, "t1", "silenced")
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNot(seen[0], threading.current_thread())
+        self.assertEqual(self.counts(), [1, 1, 1])
+
+    def test_ack_and_tick_racing_send_exactly_once(self):
+        for _ in range(6):
+            self.tick.sent.clear(), self.tele.sent.clear(), self.wp.sent.clear()
+            self.here()
+            url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
+            _, body = self.api("POST", "/v1/requests", {
+                "mode": "http", "names": ["svc"], "method": "GET", "url": url,
+                "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}})
+            self.assertIn('"id"', body, body)
+            rid = json.loads(body)["id"]
+            req = self.broker._by_id[rid]
+            self.clock.t = req.created + 5              # the ack window just ended
+            go = threading.Barrier(2)
+
+            def ack():
+                go.wait()
+                self.broker.display_ack("alice", rid, "t1", "unknown")
+
+            th = threading.Thread(target=ack)
+            th.start()
+            go.wait()
+            self.broker.presence_tick()
+            th.join(5)
+            self.broker.flush_notifications(10)
+            self.assertEqual(self.counts(), [1, 1, 1])
+            self.assertNotIn(rid, self.broker._held)
+            self.clock.t = time.time()
+            req.expires = time.time() - 1               # keep under the per-client pending limit
+            with self.broker._lock:
+                self.broker._expire_locked()
+            _fast.quiesce(self.broker)
+
     def test_ack_s_config(self):
+        for v in (0, 4, 3601, "20", True):
+            with self.assertRaises(ValueError):
+                presence.parse_config({"app_hold_s": v})
+        self.assertIsNone(presence.parse_config({"app_hold_s": None})["app_hold_s"])
         for v in (0, 31, "5", 2.5, True):
             with self.assertRaises(ValueError):
                 presence.parse_config({"ack_s": v})

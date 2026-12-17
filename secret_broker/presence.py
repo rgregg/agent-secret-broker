@@ -19,7 +19,7 @@ import threading
 import time
 
 TRANSPORT_TYPES = ("ticker", "telegram", "webpush")
-DEFAULTS = {"enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5,
+DEFAULTS = {"enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5, "app_hold_s": 20,
             "transports": list(TRANSPORT_TYPES), "require_focus": False}
 # What a display ack says about the device's alert. Only the first two let it hold the notification:
 #   shown         the request is on screen (an approval page) or a banner was posted with no Focus in the way
@@ -55,6 +55,9 @@ def parse_config(raw, field="notify_presence"):
         raise ValueError(f"{field}.ttl_s must be a whole number of seconds from 10 to 120")
     if not _int(out["ack_s"]) or not 1 <= out["ack_s"] <= 30:
         raise ValueError(f"{field}.ack_s must be a whole number of seconds from 1 to 30")
+    ah = out["app_hold_s"]
+    if ah is not None and (not _int(ah) or not 5 <= ah <= 3600):
+        raise ValueError(f"{field}.app_hold_s must be 5 to 3600 seconds, or null for no cap")
     fb = out["fallback_s"]
     if fb is not None and (not _int(fb) or not 5 <= fb <= 3600):
         raise ValueError(f"{field}.fallback_s must be 5 to 3600 seconds, or null for never")
@@ -74,7 +77,10 @@ def describe(cfg):
             else "never sent as a fallback")
     what = ", ".join(cfg["transports"]) or "none"
     return (f"Notifications ({what}) are held while an approval page or approver app here confirms it is showing "
-            f"the request (else sent after {cfg['ack_s']} s); {tail}. Set in the broker config (notify_presence).")
+            f"the request (else sent after {cfg['ack_s']} s); {tail}"
+            + (f", or after {cfg['app_hold_s']} s when only an approver app confirms it"
+               if cfg.get("app_hold_s") is not None else "")
+            + ". Set in the broker config (notify_presence).")
 
 
 class Presence:

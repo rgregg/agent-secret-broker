@@ -100,9 +100,11 @@ through a Focus (Do Not Disturb, Sleep, Work, ...) that allows time-sensitive no
 
 Presence alone never keeps the web push back for long. macOS does not tell an app whether a Focus is
 on, so after posting a banner the app tells the broker (`POST /v1/approver/displayed`) whether it can
-break through: `breaks_focus` when time-sensitive delivery is on, otherwise `unknown`. Only
-`breaks_focus` holds the web push; with `unknown` (or no answer within a few seconds) it is sent at
-once.
+break through: `breaks_focus` when this build carries the time-sensitive entitlement (read from its
+own signature) and time-sensitive delivery is on, otherwise `unknown`. Only `breaks_focus` holds the
+web push, and only for `app_hold_s` (20 s by default): it is a best case, since macOS does not say
+whether the current Focus allows time-sensitive banners. With `unknown` (or no answer within a few
+seconds) the push is sent at once.
 
 ### Time-sensitive entitlement (once, Apple Developer account)
 
@@ -233,9 +235,9 @@ author). CI only proves the app builds.
 5. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
    disappears from the popover within a few seconds and its banner is removed, with no error.
 6. **Presence.** With `notify_presence` configured and the Mac in use (a release with the
-   time-sensitive entitlement), a new request produces the Mac banner, and the web push waits until
-   the presence fallback; the request's history shows `notify_display_ack` with `alert: breaks_focus`
-   and `outcome: holding`. Lock the screen (Ctrl-Cmd-Q), make another request, and the web push
+   time-sensitive entitlement), a new request produces the Mac banner, and the web push waits about
+   20 s (`app_hold_s`); the request's history shows `notify_display_ack` with `alert: breaks_focus`
+   and `outcome: holding`, then `notify_released` with `reason: app_hold`. Lock the screen (Ctrl-Cmd-Q), make another request, and the web push
    arrives within a few seconds.
 7. **Focus.** Turn on Do Not Disturb (or Sleep) and make a request: the banner still appears,
    marked Time Sensitive. Turn off **Time Sensitive Notifications** for ASB Approver and make

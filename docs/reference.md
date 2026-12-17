@@ -1793,13 +1793,19 @@ app sends the display ack `POST /v1/approver/displayed` with `{"id", "device", "
 whether the banner can be seen:
 
 - `shown`: posted, and nothing is known to hide it (Linux: GNOME with Do Not Disturb off);
-- `breaks_focus`: posted at a level that gets through Focus / Do Not Disturb (macOS: time-sensitive, with the
-  entitlement and allowed in System Settings; Linux: critical urgency on GNOME);
-- `silenced`: posted, but notifications are off or hidden for this app;
-- `unknown`: posted, and the app cannot tell whether a Focus hides it (macOS without time-sensitive delivery).
+- `breaks_focus`: posted at a level meant to get through Focus (macOS: time-sensitive, when the running build
+  carries the entitlement and the app's Time Sensitive Notifications setting is on). This is inferred from the
+  app's own settings, not confirmed: macOS does not tell an app whether a Focus is on or whether that Focus allows
+  time-sensitive banners. The Linux app never sends it;
+- `silenced`: posted, but notifications are off or hidden for this app (Linux: GNOME with Do Not Disturb on);
+- `unknown`: posted, and the app cannot tell whether a Focus hides it (macOS without the entitlement or the
+  setting; Linux outside GNOME).
 
 Only `shown` and `breaks_focus`, from a device that is present and long-polling, keep the other
-notifications held (`"held": true`); see "Holding notifications while a page is open".
+notifications held (`"held": true`); see "Holding notifications while a page is open". Because an app's ack
+is a best case, an app alone holds them for at most `app_hold_s` (20 s). If the device holding them later
+acks the same request with `silenced` or `unknown` (its settings changed), they are handed to another device
+that acked it or sent at once.
 
 #### Audit
 
@@ -2260,11 +2266,13 @@ that very request** and can be seen:
    heartbeat carries `shown`), or from an approver app that posted the banner with `alert`
    `shown` or `breaks_focus` (see "Approver app API", Presence).
 3. With such an ack the notification stays held while that device stays present, until
-   `fallback_s` after the request was created. Without one it is sent when `ack_s` ends, and at
-   once when every present device has said it cannot alert (`silenced` or `unknown`).
+   `fallback_s` after the request was created; when only an approver app acked it, until
+   `app_hold_s` instead (a page's ack outlasts that). Without one it is sent when `ack_s` ends, and at
+   once when every present device has said it cannot alert (`silenced` or `unknown`), or when the
+   device holding it says so.
 
 ```json
-"notify_presence": {"enabled": true, "ttl_s": 25, "ack_s": 5, "fallback_s": 60,
+"notify_presence": {"enabled": true, "ttl_s": 25, "ack_s": 5, "app_hold_s": 20, "fallback_s": 60,
                     "transports": ["ticker", "telegram", "webpush"], "require_focus": false}
 ```
 
@@ -2274,6 +2282,10 @@ that very request** and can be seen:
 - `ack_s` (1..30, default 5): how long presence alone holds a notification while waiting for a
   display ack. The dashboard's cards refresh every 3 s, and an app acks as soon as its long poll
   wakes, so the default leaves room for both.
+- `app_hold_s` (5..3600 or `null`, default 20): how long an approver app's display ack alone holds a
+  notification, counted from when the request was created. An app's `breaks_focus` is inferred from its
+  settings (see "Approver app API", Presence), so this errs toward sending. `null` means no cap beyond
+  `fallback_s`.
 - `fallback_s` (5..3600 or `null`, default 60): a held notification is sent this many seconds
   after the request was created if it is still waiting. `null` means never: pure suppression.
 - `transports` (default all three): the transport `type`s to hold. Types not listed (and
@@ -2329,8 +2341,9 @@ Rules:
 Audit events (all hidden from the agent audit API), which together show the path each request took:
 `notify_held` (`transports`, `ack_s`, `present`: `page`/`app`, `reason: awaiting_display_ack`, or
 `display_ack` when a page had already acked it), `notify_display_ack` (`device`: `page` or the app's
-label, `alert`, `outcome: holding|ignored`, and for an ignored ack `why`: `silenced`, `unknown` or
-`not_present`), `notify_released` (`transports`, `reason: no_display_ack|no_device_can_alert|presence_lapsed|fallback`),
+label, `alert`, `outcome: holding|ignored|dropped`, where `dropped` is the holding device withdrawing its
+ack, and for an ignored ack `why`: `silenced`, `unknown` or `not_present`), `notify_released` (`transports`,
+`reason: no_display_ack|no_device_can_alert|presence_lapsed|app_hold|fallback`),
 `notify_dropped` (`outcome`: how the request ended), and `notified` with `path`: `immediate`
 (nothing held), `not_held` (the transports presence does not hold, while the others wait) or
 `released` (with the release `reason`). They show in the history timeline of the

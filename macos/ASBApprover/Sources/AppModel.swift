@@ -522,10 +522,11 @@ final class AppModel {
     func sendDisplayed(_ id: String) {
         guard let api else { return }
         let device = self.device
+        let reporter = DisplayAckReporter(alert: { await Notifications.displayAlert() },
+                                          send: { id, alert in try await api.displayed(id: id, device: device, alert: alert) })
         Task {
-            let alert = await Notifications.displayAlert()
-            // Best effort: without the ack the broker sends the phone's notification after a few seconds.
-            _ = try? await api.displayed(id: id, device: device, alert: alert)
+            // Best effort: without the ack the broker sends the push after a few seconds.
+            await reporter.posted(id)
         }
     }
 

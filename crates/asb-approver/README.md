@@ -135,9 +135,11 @@ GNOME, or when any of these can't be read, the app reports you as away. It also 
 resumes on wake.
 
 Presence alone holds the push for at most a few seconds (`notify_presence.ack_s`). After posting a banner the
-app tells the broker it did (`POST /v1/approver/displayed`), and only that, with the banner visible (`shown`, or
-`breaks_focus` under Do Not Disturb), keeps the push back. Outside GNOME the app can't tell whether the banner is
-visible, so the push goes out after those few seconds.
+app tells the broker it did (`POST /v1/approver/displayed`), and only that, with the banner visible (`shown`: GNOME,
+Do Not Disturb off, this app's banners on), keeps the push back. With Do Not Disturb on the ack says `silenced`
+(the banner still shows, but the app errs toward sending the push), and outside GNOME the app can't tell, so in
+both cases the push goes out within those few seconds. Critical banners stay on screen until dismissed; the app
+withdraws them when the request is settled.
 
 ## Updates
 

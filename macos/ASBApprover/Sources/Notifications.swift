@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import UserNotifications
 import ASBApproverKit
 
@@ -93,8 +94,18 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         return DisplayAlert.forMacBanner(authorized: settings.authorizationStatus == .authorized,
                                          alertsOn: settings.alertSetting == .enabled && settings.alertStyle != .none,
+                                         entitled: hasTimeSensitiveEntitlement,
                                          timeSensitive: settings.timeSensitiveSetting == .enabled)
     }
+
+    /// Whether this build's signature carries the time-sensitive entitlement (only a build signed with the
+    /// provisioning profile does). Read once from the running process's own code signature.
+    nonisolated static let hasTimeSensitiveEntitlement: Bool = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        let value = SecTaskCopyValueForEntitlement(
+            task, "com.apple.developer.usernotifications.time-sensitive" as CFString, nil)
+        return (value as? Bool) == true
+    }()
 
     // MARK: - Content
 
@@ -147,11 +158,13 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if shown {
-                    self.onPosted?(id)
+                    // still on screen (a relaunch): re-ack with the settings as they are now
+                    if DisplayAckReporter.shouldAck(alreadyShown: true, addFailed: false) { self.onPosted?(id) }
                     return
                 }
                 self.center.add(note) { error in
-                    guard error == nil else { return }      // not posted: no ack, so the phone gets it
+                    // not posted: no ack, so the broker sends the push
+                    guard DisplayAckReporter.shouldAck(alreadyShown: false, addFailed: error != nil) else { return }
                     Task { @MainActor [weak self] in
                         self?.onPosted?(id)
                     }
