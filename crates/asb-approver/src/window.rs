@@ -458,7 +458,8 @@ impl Ui {
         if signed_out {
             *self.rendered.borrow_mut() = None;
         }
-        self.update_missed(app, (!signed_out).then_some(&s.missed));
+        // shown signed out too: a session that lapsed keeps it (`Session::missed`)
+        self.update_missed(app, Some(&s.missed));
 
         // Open broker: whether or not anything is waiting; off, with the reason, when the address isn't known.
         let web_url = app.web_url();

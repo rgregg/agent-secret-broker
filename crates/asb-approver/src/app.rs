@@ -968,6 +968,19 @@ impl App {
         self.shown.borrow_mut().insert(st.id.clone());
         self.log
             .line(&format!("{} settled: {}", st.id, st.outcome.label()));
+        if !st.outcome.missed() {
+            // Decided elsewhere: nothing left to do here, so the note goes away instead of staying on the lock
+            // screen. Only an expired one stays (and is listed under Missed).
+            let (a, id) = (self.clone(), st.id.clone());
+            glib::timeout_add_seconds_local_once(
+                asb_approver_core::session::SETTLED_NOTE_S,
+                move || {
+                    if a.shown.borrow_mut().remove(&id) {
+                        a.app.withdraw_notification(&id);
+                    }
+                },
+            );
+        }
     }
 
     pub fn clear_missed(&self) {

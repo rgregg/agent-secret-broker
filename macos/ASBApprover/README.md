@@ -88,7 +88,8 @@ becomes active or its window opens).
 When a request whose banner is up leaves the list without a decision from this Mac, the banner is
 replaced, not removed: **Expired: <credentials>**, **Approved elsewhere: ...** or **Denied elsewhere:
 ...**, quietly (no sound, no buttons). Expired ones are also listed under **Missed** at the bottom of the
-popover, newest first, with the time; **Clear** empties the list (signing out does too).
+popover, newest first, with the time; **Clear** empties the list (signing out does too; a session that
+lapses keeps it). A "decided elsewhere" banner goes away after 10 s; an expired one stays until dismissed.
 
 The app logs to the unified log, subsystem `io.github.rgregg.asb-approver`: the feed losing or regaining
 the broker, sign-in state, each banner posted or replaced, and display acks that failed. Ids and outcomes

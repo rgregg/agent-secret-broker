@@ -1776,9 +1776,11 @@ the app) and a `notify_failed` warning is logged with the transport types and er
 When a request leaves the list and the app did not decide it, its banner is not just removed: both apps
 replace it with one that says how it ended, from `settled` (`Expired: <credentials>`, `Approved elsewhere:
 ...`, `Denied elsewhere: ...`, or `No longer pending: ...`; without `settled`, an older broker, a request
-past its expiry counts as expired). The replacement has no buttons and does not alert again. Expired ones
-are also kept under **Missed** in the app's window (newest first, at most 20, until **Clear** or sign-out),
-so a prompt that came and went while you were away is still visible.
+past its expiry counts as expired). The replacement has no buttons and does not alert again. A "decided
+elsewhere" one is removed after 10 s, so the outcome does not sit on a locked screen; an expired one stays
+until dismissed, and is also kept under **Missed** in the app's window (newest first, at most 20, until
+**Clear** or sign-out; a session that lapses keeps it), so a prompt that came and went while you were away
+is still visible. The Linux app's log is created 0600 in a 0700 directory.
 
 Check-ins: each device's long polls are tracked (in memory). The first poll from a device since the broker
 started, or the first after it went quiet, writes `approver_app_connected`; a device with no poll open for
@@ -2216,15 +2218,21 @@ the same panel; **Send a test push** checks the whole path.
   reliable fallback.
 - Each approval prompt carries a receipt code minted for that push and that device (`receipt` in the
   payload). The service worker posts it back (`POST /push/receipt`, below) when the push arrives and
-  again once the notification is shown. A device whose worker has sent a receipt once is watched from
-  then on: when one of its approval prompts has no receipt 30 s after it was sent, the broker writes
+  again once the notification is shown, **without cookies**. A device is watched only once one of its
+  receipts has reached the broker without a cookie, which proves the sign-in proxy lets receipts through
+  whatever the state of the device's session (see "Push receipts"); a receipt that carried a cookie
+  confirms the push but does not arm the device. A watched device: when one of its approval prompts has no
+  receipt 30 s after it was sent, the broker writes
   `push_unconfirmed` and sends that prompt once more, to that device only (not when the request has
   settled meanwhile, and never a test push). The device is then marked as not confirming since the first
   push it missed. The Requests page, Settings > Broker (**Approval prompt delivery**) and the device's
   row under **Devices receiving push** show "<browser> (<user>) has not confirmed pushes since <time>"
-  until a receipt (even a late one, up to 15 minutes) clears it, which writes `push_confirmed`. Devices
-  on a worker from before receipts (version 15 and older) are never resent to. Receipts are in memory:
-  a restart forgets the ones still outstanding.
+  until a receipt (even a late one, up to 15 minutes) clears it, which writes `push_confirmed`. After 3
+  prompts in a row with no receipt the device is no longer watched (`push_watch_stopped`; it stays marked
+  as not confirming, and its next cookie-less receipt arms it again), so a receipt path that closed later
+  cannot make every prompt arrive twice. Devices on a worker from before receipts (version 15 and older)
+  are never resent to. Receipts are in memory (a restart forgets the ones still outstanding), and a
+  prompt's copy kept for the resend, with its action token, is dropped once it is checked or settles.
 - A push service refusing a push is audited per subscription: `webpush_send_failed` (`subscription`,
   `status`, `error`: `refused` or `network`, `agent`, and the prompt's `tag`), or for 404/410
   `webpush_subscription_removed` (`subscription`, `status`, `agent`), and the subscription is dropped.
@@ -2431,30 +2439,74 @@ CORS, which is never granted). Bodies over 2 KB are refused; the answer is 204.
 
 ### Push receipts (`POST /push/receipt`)
 
-The service worker's receipt for an approval prompt (see Web Push): `{"r": "<receipt code>", "k":
-"push"|"show"}` with `X-Requested-With: asb` and `Content-Type: application/json`, at most 256 bytes, from
-a trusted peer with a same-origin `Origin`. It needs **no SSO identity**: the receipt code (144 random
-bits, one per push and device) is the credential, and the answer is 204 whether or not the code was known,
-so it tells the caller nothing. At most 240 receipts per peer per minute count; more are ignored.
+The service worker's receipt for an approval prompt (see Web Push): `POST /push/receipt` with
+`{"r": "<receipt code>", "k": "push"|"show"}` (`k` is informational: both confirm alike),
+`X-Requested-With: asb`, `Content-Type: application/json` and a `Content-Length` of at most 256 bytes
+(411 without one or when chunked, 413 over it), from a trusted peer with a same-origin `Origin`. The body
+must arrive within 5 s or the connection is closed. It needs **no SSO identity** and never reads the
+identity header: the receipt code (144 random bits, one per push and device, single use) is the
+credential, and the answer is 204 whether or not the code was known, so it tells the caller nothing.
+Known codes are checked first, so junk never crowds out a real receipt; a peer sending more than 240
+unknown codes in a minute is audited once as `push_receipt_flood` (and its total when the minute ends).
+`GET /push/receipt` answers 405 before any identity check.
 
-A sign-in proxy in front of the approval site normally sends an expired session to its login page, and a
-service worker woken by a push often has no fresh cookie. Let this one path through without forward-auth so
-receipts arrive; in Caddy, before the `forward_auth` block:
+The approval listener also refuses (400, before any identity check) every request whose raw path is not in
+canonical form: a `.` or `..` segment, `//`, a percent escape, or a character no route uses. So a proxy that
+normalises a path before matching an exemption, then forwards the raw one, cannot turn a spelling it let
+through into a request for another route. (Python's server already folds a leading `//`.)
+
+The sign-in proxy must let exactly this path through without a sign-in, because the worker sends receipts
+without cookies. Until it does, receipts never arrive, no device is watched, and nothing is resent: the
+same as before receipts.
+
+**Authentik proxy outpost** (the usual setup: the outpost sits in front of the approval site in proxy
+mode). In the admin interface, Applications > Providers > the approval site's proxy provider > Edit >
+Advanced protocol settings > **Unauthenticated Paths**, add one line:
+
+```text
+^/push/receipt$
+```
+
+In proxy mode this is matched against the request path, case-sensitively; anchor it at both ends. It cannot
+limit the method or the body size, which is why the broker does both (POST only, 256 bytes, 5 s) and never
+looks at an identity on this path. Do this for each proxy provider in front of the approval site (each
+hostname). In domain-level forward-auth mode the regex is matched against the full URL instead
+(`^https://broker\.example\.com/push/receipt$`).
+
+**Caddy with `forward_auth`.** Caddy sorts `forward_auth` ahead of `handle` whatever the order in the file,
+so the protected part must be in its own fallback `handle`. Its `path` matcher is case-insensitive and
+matches a decoded, cleaned path, so match the raw request target exactly instead:
 
 ```caddyfile
-@receipt path /push/receipt
-handle @receipt {
-    reverse_proxy 127.0.0.1:8801
+broker.example.com {
+    @receipt `{method} == "POST" && {uri} == "/push/receipt"`
+    handle @receipt {
+        request_body {
+            max_size 256
+        }
+        request_header -X-authentik-*        # a client never supplies the identity
+        reverse_proxy 127.0.0.1:8801
+    }
+    handle {
+        forward_auth authentik-outpost:9000 {
+            uri /outpost.goauthentik.io/auth/caddy
+            copy_headers X-authentik-username X-authentik-groups X-authentik-email
+            trusted_proxies private_ranges
+        }
+        reverse_proxy 127.0.0.1:8801
+    }
 }
 ```
 
-Without the exemption receipts arrive only while the SSO cookie is fresh; the watchdog then sees no
-receipts from that device and never watches it, so nothing is resent, as before.
+If the broker uses `approval_proxy_secret_file`, the receipt route's `reverse_proxy` needs the secret too
+(`header_up X-ASB-Proxy-Secret {$ASB_PROXY_SECRET}`, as in the fallback route), or receipts get 403.
 
 - `push_unconfirmed`: `subscription`, `tag`, `id` (the request, if any), `attempt` (1 or 2), `after_s`
   (30), `resent`.
 - `push_confirmed`: `subscription`, `unconfirmed_since`, `tag`: a device that had stopped confirming
   confirmed again.
+- `push_watch_stopped`: `subscription`, `missed_in_row`: a device stopped being watched.
+- `push_receipt_flood`: `peer`, `limit_per_min`, `unknown`, and `final` on the end-of-minute total.
 
 ## Request history
 
@@ -4990,7 +5042,7 @@ decision. Hidden on purpose:
   `push_refused`, `push_test`, `ha_decide_dropped`, `approver_auth_refused`, `approver_rate_limited`,
   `approver_api_discovery_failed`, `approver_link`, `notify_failed`, `approver_app_connected`,
   `approver_app_silent`, `webpush_send_failed`, `webpush_subscription_removed`, `push_unconfirmed`,
-  `push_confirmed`.
+  `push_confirmed`, `push_watch_stopped`, `push_receipt_flood`.
 - Server-identity policy: `ssh_hosts_changed`, `ssh_hosts_change_refused`, `ssh_hosts_change_failed`,
   `ssh_sign_refused` (a key's `ssh_hosts.allowed_hosts` is approval
   policy; the refusal itself is already returned to the client without the allowed list).

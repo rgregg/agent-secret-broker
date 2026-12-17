@@ -241,6 +241,7 @@ final class AppModel {
                 await self.presence.stopSendingInactive()
             }
             await self.endSession()
+            self.missed.clear()
             self.needsSignInAgain = false
             self.state = .signedOut
         }
@@ -264,8 +265,7 @@ final class AppModel {
         requests = []
         expandedIDs = []
         busyIDs = []
-        missed.clear()
-        settledBannerIDs = []
+        settledBannerIDs = []           // `missed` stays across a new sign-in; only signOut() clears it
         notifications.removeAllDelivered()
     }
 
@@ -324,6 +324,16 @@ final class AppModel {
             }
             for banner in settled {
                 notifications.postSettled(banner)
+                if !banner.outcome.missed {
+                    // decided elsewhere: nothing left to do here, so the note does not stay on the lock screen
+                    let id = banner.id
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(SettledBanner.decidedElsewhereSeconds))
+                        guard let self, self.settledBannerIDs.contains(id) else { return }
+                        self.settledBannerIDs.removeAll { $0 == id }
+                        self.notifications.removeDelivered([id])
+                    }
+                }
                 appLog.info("\(banner.id, privacy: .public) settled: \(banner.outcome.label, privacy: .public)")
             }
             missed.add(settled)
@@ -363,7 +373,7 @@ final class AppModel {
             busyIDs = []
             dropQueuedBannerActions()
             receivedFirstPage = true        // stopped feed: later banner actions find no row and are dropped
-            missed.clear()
+            // `missed` stays: a session that lapsed while you were away is when it matters most
             settledBannerIDs = []
             notifications.removeAllDelivered()
         }

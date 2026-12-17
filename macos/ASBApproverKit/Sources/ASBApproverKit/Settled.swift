@@ -36,6 +36,9 @@ public enum SettledOutcome: Equatable, Sendable {
 /// A banner whose request settled without a decision from this app: the banner is replaced by this one (no
 /// buttons, not time-sensitive), and an expired one is kept on the missed list.
 public struct SettledBanner: Equatable, Sendable, Identifiable {
+    /// Seconds a "decided elsewhere" banner stays before it is removed. An expired one stays until dismissed.
+    public static let decidedElsewhereSeconds = 10
+
     public var id: String
     public var outcome: SettledOutcome
     /// "Expired: <credentials>".

@@ -11,6 +11,9 @@ use std::collections::{HashSet, VecDeque};
 /// How many missed requests the window keeps.
 pub const MAX_MISSED: usize = 20;
 
+/// Seconds a "decided elsewhere" banner stays before it is withdrawn. An expired one stays until dismissed.
+pub const SETTLED_NOTE_S: u32 = 10;
+
 /// How a request this app posted a banner for ended, when it was not decided here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -207,14 +210,15 @@ impl Session {
         self.busy.clear();
         self.focused = None;
         self.posted.clear();
-        self.missed.clear();
         fx.push(Effect::StopFeed);
         fx.push(Effect::WithdrawAll);
         fx
     }
 
+    /// The user signed out: the missed list goes too (a new sign-in after a lapsed session keeps it).
     pub fn sign_out(&mut self) -> Vec<Effect> {
         let fx = self.end_session();
+        self.missed.clear();
         self.needs_sign_in_again = false;
         self.phase = Phase::SignedOut;
         fx
@@ -286,7 +290,7 @@ impl Session {
                 // The stopped feed delivers no page: later banner actions find no row and are dropped.
                 self.received_first_page = true;
                 self.posted.clear();
-                self.missed.clear();
+                // `missed` stays: a session that lapsed while you were away is when it matters most.
                 fx.push(Effect::WithdrawAll);
             }
         }
@@ -707,6 +711,11 @@ mod tests {
         s.handle(page(&["x"]));
         s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("x")]));
         s.handle(page(&[]));
+        assert_eq!(s.missed.len(), 1);
+        // a lapsed session keeps it; only a sign-out (or Clear) forgets it
+        s.handle(FeedEvent::SignInRequired);
+        assert_eq!(s.missed.len(), 1);
+        s.end_session(); // signing in again
         assert_eq!(s.missed.len(), 1);
         s.sign_out();
         assert!(s.missed.is_empty());

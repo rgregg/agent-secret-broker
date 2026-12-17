@@ -2,10 +2,12 @@
 //! regained the broker, sign-in state, a banner posted or replaced, a display ack that failed). It lives in
 //! `$XDG_STATE_HOME/asb-approver/approver.log` (`~/.local/state/asb-approver/approver.log`), is capped at
 //! `MAX_BYTES` (the full file moves to `approver.log.1`), and never holds a token or a request's details:
-//! callers log ids, outcomes and error kinds only.
+//! callers log ids, outcomes and error kinds only. Still, ids and approval times are nobody else's business:
+//! the directory is created 0700 and the file 0600.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -47,12 +49,20 @@ impl AppLog {
         text.insert_str(0, &format!("{} ", utc_now()));
         text.push('\n');
         if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir);
         }
         if fs::metadata(path).map(|m| m.len()).unwrap_or(0) + text.len() as u64 > MAX_BYTES {
             let _ = fs::rename(path, path.with_extension("log.1"));
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+        {
             let _ = f.write_all(text.as_bytes());
         }
     }
@@ -120,6 +130,10 @@ mod tests {
             lines[0]
         );
         assert!(lines[1].len() < MAX_LINE + 30);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d.join("sub/approver.log")), 0o600);
+        assert_eq!(mode(&d.join("sub")), 0o700);
         let _ = fs::remove_dir_all(&d);
     }
 

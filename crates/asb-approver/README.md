@@ -119,11 +119,12 @@ requests arrives and is checked against it.
 When a request whose notification is up leaves the list without a decision from this app, the notification is
 replaced, not withdrawn: **Expired: <credentials>**, **Approved elsewhere: ...** or **Denied elsewhere: ...**, at
 normal priority and without buttons. Expired ones are also listed under **Missed** at the bottom of the window,
-newest first, with the time; **Clear** empties the list (signing out does too).
+newest first, with the time; **Clear** empties the list (signing out does too; a session that
+lapses keeps it). A "decided elsewhere" notification goes away after 10 s; an expired one stays until dismissed.
 
 The app keeps a log in `~/.local/state/asb-approver/approver.log` (`$XDG_STATE_HOME/asb-approver/` when set): the
 feed losing or regaining the broker, sign-in state, each notification posted or replaced, and display acks that
-failed. Ids and outcomes only, never a token. It is capped at 512 KB; the previous file is `approver.log.1`. The
+failed. Ids and outcomes only, never a token; the file is 0600 in a 0700 directory. It is capped at 512 KB; the previous file is `approver.log.1`. The
 broker's side of the same story is in its audit log (`approver_app_connected`, `approver_app_silent`) and on the
 Requests page ("Approver app last seen ...").
 

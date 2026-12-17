@@ -37,6 +37,7 @@ CONFIRM_S = 30              # a push with no receipt within this long is unconfi
 WATCH_TICK_S = 5            # how often the watchdog looks
 MAX_RECEIPTS = 1000         # outstanding receipts remembered (oldest dropped)
 RECEIPT_KEEP_S = 900        # a late receipt still confirms the device this long after the push
+DISARM_AFTER = 3            # prompts in a row with no receipt: stop watching (and resending to) the device
 
 
 class PushError(Exception):
@@ -203,13 +204,18 @@ class PushStore:
                 nonce = secrets.token_urlsafe(18)
                 body = {**payload, "receipt": nonce}
             data = json.dumps(body, separators=(",", ":"))
+            if nonce is not None:       # before the send: a fast device's receipt may beat its return
+                self._expect(nonce, s, receipts, payload, ttl, attempt)
             try:
                 self._send(s, data, self._vapid_path, self._subject, ttl, urgency=urgency)
                 ok += 1
                 outcome[s["id"]] = (int(time.time()), None)
+            except BaseException as e:
                 if nonce is not None:
-                    self._expect(nonce, s, receipts, payload, ttl, attempt)
-            except PushError as e:
+                    with self._rlock:
+                        self._receipts.pop(nonce, None)
+                if not isinstance(e, PushError):
+                    raise
                 if e.status in (404, 410):
                     gone.append(s["id"])
                     errors.append("subscription expired and was removed")
@@ -237,9 +243,10 @@ class PushStore:
 
     # -- receipts and the watchdog ----------------------------------------
     def _expect(self, nonce, sub, receipts, payload, ttl, attempt):
-        # Only a device whose service worker has sent a receipt before is watched: an older worker
-        # (before receipts) would look like a device that never gets anything, and be pushed twice. Its
-        # nonce is still kept, so its first receipt is recognised and arms it.
+        # Only an armed device is watched: one whose receipt reached the broker without a sign-in cookie, which
+        # proves the receipt path is open to it whatever its session (see `confirm`). Anything else (an older
+        # worker without receipts, a proxy that still asks receipts to sign in) would look like a device that
+        # never gets anything, and be pushed twice. Its nonce is still kept, so a receipt is recognised.
         now = self.clock()
         with self._rlock:
             first = receipts.get("first", now)
@@ -261,9 +268,10 @@ class PushStore:
             time.sleep(WATCH_TICK_S)
             self.check()
 
-    def confirm(self, nonce):
+    def confirm(self, nonce, arm=True):
         """A service worker received (or showed) the push carrying `nonce`. True when the nonce was one this
-        broker issued and still waited for. The device counts as confirmed from now on."""
+        broker issued and still waited for. The device counts as confirmed from now on, and, with `arm` (the
+        receipt came without a sign-in cookie, so the path is open without one), is watched from then on."""
         if not isinstance(nonce, str) or not RECEIPT_RE.fullmatch(nonce):
             return False
         with self._rlock:
@@ -280,7 +288,9 @@ class PushStore:
             for s in data["subs"]:
                 if s["id"] == sid:
                     was = s.get("unconfirmed_since")
-                    s.update(last_confirmed=int(self.clock()), unconfirmed_since=None, receipts=True)
+                    s.update(last_confirmed=int(self.clock()), unconfirmed_since=None, missed_in_row=0)
+                    if arm:
+                        s["receipts"] = True
                     break
             else:
                 return False
@@ -296,12 +306,15 @@ class PushStore:
             for v in self._receipts.values():
                 if v["tag"] == tag:
                     v["open"] = False
+                    v["payload"] = None     # never sent again: do not keep its action token
 
     def check(self):
         """The watchdog: every watched push still unconfirmed CONFIRM_S after it was sent is audited
         `push_unconfirmed` and the device is marked `unconfirmed_since` the first push it missed; the first
         attempt is sent again once, to that device only, unless the request has settled. A receipt that
-        arrives later (up to RECEIPT_KEEP_S) still confirms the device. Never raises."""
+        arrives later (up to RECEIPT_KEEP_S) still confirms the device. A device that misses DISARM_AFTER
+        prompts in a row is no longer watched (`push_watch_stopped`; its next cookie-less receipt arms it
+        again), so a receipt path that closed cannot make every prompt arrive twice. Never raises."""
         now = self.clock()
         due = []
         with self._rlock:
@@ -310,27 +323,47 @@ class PushStore:
                     del self._receipts[k]
                 elif v["watch"] and not v["checked"] and now - v["sent"] >= CONFIRM_S:
                     v["checked"] = True
-                    due.append(dict(v))
-        for r in due:
+                    due.append((k, dict(v)))
+                    v["payload"] = None     # only a late receipt can matter now: drop the action token
+        for k, r in due:
             try:
-                resend = r["attempt"] == 1 and r["open"]
+                still_watched = self._mark_unconfirmed(r["sub"], r["first"], r["attempt"])
+                with self._rlock:       # settled or answered since the snapshot: never resend
+                    live = self._receipts.get(k)
+                    resend = (r["attempt"] == 1 and still_watched and r["payload"] is not None
+                              and live is not None and live["open"])
                 self._audit("push_unconfirmed", subscription=r["sub"], tag=r["tag"], attempt=r["attempt"],
                             after_s=CONFIRM_S, resent=resend, **({"id": r["rid"]} if r["rid"] else {}))
-                self._mark_unconfirmed(r["sub"], r["first"])
                 if resend:
                     self.send_all(r["payload"], ttl=r["ttl"], only=r["sub"], attempt=2,
                                   receipts={"rid": r["rid"], "tag": r["tag"], "first": r["first"]})
             except Exception:   # noqa: BLE001 -- one push must not stop the others
                 pass
 
-    def _mark_unconfirmed(self, sid, since):
+    def _mark_unconfirmed(self, sid, since, attempt):
+        """Marks the device unconfirmed since `since`; a first attempt also counts a prompt missed in a row.
+        Returns whether the device is still watched."""
+        stopped = None
         with self._lock:
             data = self._load()
             for s in data["subs"]:
-                if s["id"] == sid and not s.get("unconfirmed_since"):
+                if s["id"] != sid:
+                    continue
+                if not s.get("unconfirmed_since"):
                     s["unconfirmed_since"] = int(since)
-                    self._save(data)
-                    return
+                if attempt == 1:
+                    s["missed_in_row"] = int(s.get("missed_in_row") or 0) + 1
+                    if s.get("receipts") and s["missed_in_row"] >= DISARM_AFTER:
+                        s["receipts"] = False
+                        stopped = s["missed_in_row"]
+                self._save(data)
+                watched = bool(s.get("receipts"))
+                break
+            else:
+                return False
+        if stopped:
+            self._audit("push_watch_stopped", subscription=sid, missed_in_row=stopped)
+        return watched
 
 
 def _short_agent(agent):

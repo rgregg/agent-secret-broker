@@ -208,6 +208,83 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(len(sender.calls), 1)
         self.assertNotIn("id", ev(log, "push_unconfirmed")[0])
 
+    def test_a_receipt_with_a_cookie_confirms_but_does_not_arm(self):
+        s, sender, log, _ = store_with(EP)
+        self.send(s)
+        self.assertTrue(s.confirm(self.nonces(sender)[0], arm=False))
+        self.assertFalse(s._load()["subs"][0].get("receipts"))
+        sender.calls.clear()
+        self.send(s, tag="secret-r2", rid="r2")
+        s.clock.t += webpush.CONFIRM_S + 1
+        s.check()
+        self.assertEqual((len(sender.calls), ev(log, "push_unconfirmed")), (1, []))
+
+    def test_a_device_that_stops_answering_is_no_longer_watched(self):
+        # e.g. the proxy exemption went away: after a few prompts in a row, no more resends
+        s, sender, log, _ = store_with(EP)
+        self.arm(s, sender)
+        sender.calls.clear()
+        for i in range(webpush.DISARM_AFTER + 2):
+            self.send(s, tag=f"secret-{i}", rid=f"r{i}")
+            s.clock.t += webpush.CONFIRM_S + 1
+            s.check()
+            s.clock.t += webpush.CONFIRM_S + 1
+            s.check()                                               # the resend's miss, if any
+        un = [r for r in ev(log, "push_unconfirmed") if r["attempt"] == 1]
+        self.assertEqual([r["resent"] for r in un], [True] * (webpush.DISARM_AFTER - 1) + [False])
+        stopped = ev(log, "push_watch_stopped")
+        self.assertEqual([r["missed_in_row"] for r in stopped], [webpush.DISARM_AFTER])
+        self.assertIsNotNone(s.devices()[0]["unconfirmed_since"])    # still shown as not confirming
+        # a cookie-less receipt arms it again and resets the count
+        n_before = len(sender.calls)
+        self.send(s, tag="secret-back", rid="rb")
+        self.assertTrue(s.confirm(self.nonces(sender)[n_before]))
+        sub = s._load()["subs"][0]
+        self.assertEqual((sub["receipts"], sub["missed_in_row"]), (True, 0))
+
+    def test_a_receipt_that_beats_the_send_returning_counts(self):
+        s, sender, _, _ = store_with(EP)
+        real = sender.__call__
+
+        def fast(sub, data, *a, **k):
+            real(sub, data, *a, **k)
+            self.assertTrue(s.confirm(json.loads(data)["receipt"]))   # the device answers at once
+        s._send = fast
+        self.send(s)
+        self.assertIsNotNone(s.devices()[0]["last_confirmed"])
+
+    def test_a_failed_send_leaves_no_receipt_behind(self):
+        s, sender, _, _ = store_with(EP, fail={EP: 500})
+        self.send(s)
+        self.assertEqual(len(s._receipts), 0)
+
+    def test_settling_while_the_watchdog_runs_stops_the_resend(self):
+        s, sender, log, _ = store_with(EP)
+        self.arm(s, sender)
+        sender.calls.clear()
+        self.send(s)
+        mark = s._mark_unconfirmed
+
+        def settle_meanwhile(*a):
+            s.forget("secret-r1")                                   # the request is decided right now
+            return mark(*a)
+        s._mark_unconfirmed = settle_meanwhile
+        s.clock.t += webpush.CONFIRM_S + 1
+        s.check()
+        self.assertEqual(len(sender.calls), 1)
+        self.assertEqual(ev(log, "push_unconfirmed")[0]["resent"], False)
+
+    def test_action_tokens_are_not_kept_past_the_check(self):
+        s, sender, _, _ = store_with(EP)
+        self.arm(s, sender)
+        self.send(s)
+        self.send(s, tag="secret-r2", rid="r2")
+        s.forget("secret-r2")
+        self.assertEqual([v["payload"] is None for v in s._receipts.values()], [False, True])
+        s.clock.t += webpush.CONFIRM_S + 1
+        s.check()
+        self.assertTrue(all(v["payload"] is None for v in s._receipts.values() if v["checked"]))
+
     def test_bad_receipts_are_refused(self):
         s, sender, _, _ = store_with(EP)
         for bad in (None, 7, "", "short", "x" * 65, "bad chars!!!!!!!!!!", "a" * 20):
@@ -383,13 +460,84 @@ class Receipts(t.Dashboard):
         self.assertEqual(self.rc(["x"]), 400)
         self.assertIsNone(self.store.devices()[0]["last_confirmed"])   # none of those counted
 
-    def test_rate_limited_per_peer(self):
+    def test_junk_cannot_crowd_out_a_real_receipt_and_a_flood_is_audited(self):
         n = self.nonce()
         self.broker.RECEIPT_LIMIT_PER_MIN = 2
-        self.assertEqual(self.rc({"r": "B" * 24, "k": "push"}), 204)
-        self.assertEqual(self.rc({"r": "C" * 24, "k": "push"}), 204)
-        self.assertEqual(self.rc({"r": n, "k": "push"}), 204)       # over the budget: ignored
-        self.assertIsNone(self.store.devices()[0]["last_confirmed"])
+        for c in "BCDE":
+            self.assertEqual(self.rc({"r": c * 24, "k": "push"}), 204)
+        self.assertEqual(self.rc({"r": n, "k": "push"}), 204)       # still counts after the flood
+        self.assertIsNotNone(self.store.devices()[0]["last_confirmed"])
+        flood = self.events("push_receipt_flood")
+        self.assertEqual([(r["unknown"], r["limit_per_min"]) for r in flood], [(3, 2)])  # once per window
+
+    def sub_flag(self, key):
+        return self.store._load()["subs"][0].get(key)
+
+    def test_only_a_receipt_without_a_cookie_arms_the_device(self):
+        # with the SSO cookie the proxy may simply have let it through: proves nothing about later receipts
+        self.assertEqual(self.rc({"r": self.nonce(), "k": "push"}, hdr={"Cookie": "authentik_proxy=x"}), 204)
+        self.assertIsNotNone(self.store.devices()[0]["last_confirmed"])
+        self.assertFalse(self.sub_flag("receipts"))
+        self.assertEqual(self.rc({"r": self.nonce(), "k": "push"}), 204)
+        self.assertTrue(self.sub_flag("receipts"))
+
+    def test_a_body_is_required_and_capped(self):
+        import http.client
+        port = int(self.abase.rsplit(":", 1)[1])
+        origin = self.broker.cfg["approve_base_url"].rstrip("/")
+        for headers, status in (({}, 411), ({"Transfer-Encoding": "chunked"}, 411),
+                                ({"Content-Length": "257"}, 413)):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.putrequest("POST", "/push/receipt", skip_accept_encoding=True)
+            for k, v in {"Content-Type": "application/json", "X-Requested-With": "asb", "Origin": origin,
+                         **headers}.items():
+                c.putheader(k, v)
+            c.endheaders()
+            self.assertEqual(c.getresponse().status, status, headers)
+            c.close()
+
+    def test_a_body_that_never_comes_does_not_hold_a_thread(self):
+        import socket
+        port = int(self.abase.rsplit(":", 1)[1])
+        origin = self.broker.cfg["approve_base_url"].rstrip("/")
+        old = broker_mod.RECEIPT_READ_S
+        broker_mod.RECEIPT_READ_S = 0.5
+        self.addCleanup(setattr, broker_mod, "RECEIPT_READ_S", old)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.addCleanup(sock.close)
+        sock.sendall((f"POST /push/receipt HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                      f"X-Requested-With: asb\r\nOrigin: {origin}\r\nContent-Length: 200\r\n\r\n{{").encode())
+        t0 = time.time()
+        got = sock.recv(100)                    # the broker gives up and closes: EOF
+        self.assertEqual(got, b"")
+        self.assertLess(time.time() - t0, 5)
+
+    def test_get_on_the_receipt_path_never_reaches_the_identity_check(self):
+        import http.client
+        port = int(self.abase.rsplit(":", 1)[1])
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/push/receipt", headers={"X-authentik-username": "alice"})
+        self.assertEqual(c.getresponse().status, 405)
+        c.close()
+
+    def test_non_canonical_paths_are_refused_before_any_identity(self):
+        import http.client
+        port = int(self.abase.rsplit(":", 1)[1])
+        spoofed = {"X-authentik-username": "alice"}         # what a proxy exemption might let through
+        for method in ("GET", "POST"):
+            for path in ("/push//receipt", "/x/../push/receipt", "/push%2Freceipt", "/./push/receipt",
+                         "/request/abc/../../settings", "/push/receipt/..", "http://evil/push/receipt"):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request(method, path, body=b"{}" if method == "POST" else None, headers=spoofed)
+                r = c.getresponse()
+                self.assertEqual(r.status, 400, (method, path))
+                r.read()
+                c.close()
+        self.assertEqual(self.events("approval_forbidden"), [])
+        code, _ = self.get("/")                                 # canonical paths still work
+        self.assertEqual(code, 200)
+        code, _ = self.get("/settings?x=%2F..%2F")              # a query may hold anything
+        self.assertEqual(code, 200)
 
     def test_unconfirmed_device_shows_on_the_dashboard_and_settings(self):
         sid = self.store.devices()[0]["id"]
@@ -421,6 +569,28 @@ class Receipts(t.Dashboard):
         self.assertIn("receipt", json.loads(self.sender.calls[-1]["data"]))
         r = list(self.store._receipts.values())[-1]
         self.assertEqual((r["tag"], r["open"]), ("test", False))
+
+
+class CanonicalPath(unittest.TestCase):
+    def test_canonical_paths(self):
+        ok = ("/", "/settings", "/request/AbC-_9", "/credentials/my-key", "/push/receipt", "/x/",
+              "/settings?q=/../%2F", "/sw.js")
+        bad = ("", "x", "//", "/a//b", "/a/./b", "/a/../b", "/..", "/a/..", "/a%2Fb", "/a b", "/a\\b",
+               "http://h/x", "/caf\u00e9")
+        for p in ok:
+            self.assertTrue(broker_mod._canonical_path(p), p)
+        for p in bad:
+            self.assertFalse(broker_mod._canonical_path(p), p)
+
+
+class Worker(unittest.TestCase):
+    def test_receipts_are_sent_without_cookies(self):
+        js = broker_mod._SERVICE_WORKER
+        fn = js[js.index("function receipt("):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertIn("credentials:'omit'", fn)
+        self.assertIn("redirect:'manual'", fn)
+        self.assertNotIn("same-origin", fn)
 
 
 class Lines(unittest.TestCase):

@@ -29,10 +29,11 @@ struct MenuContent: View {
                     notice(error, systemImage: "exclamationmark.triangle")
                 }
                 requestList
-                if !model.missed.items.isEmpty {
-                    Divider()
-                    missedList
-                }
+            }
+            // shown signed out too: a session that lapsed keeps the list
+            if !model.missed.items.isEmpty {
+                Divider()
+                missedList
             }
             Divider()
             footer

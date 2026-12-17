@@ -4507,9 +4507,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     PRESENCE_LIMIT_PER_MIN = 120
     RECEIPT_LIMIT_PER_MIN = 240
 
-    def receipt_rate_ok(self, peer):
-        """Push receipts need no identity, so they share one per-peer budget."""
+    def receipt_unknown(self, peer):
+        """A push receipt whose code this broker did not issue (or no longer waits for). It does nothing, and a
+        real receipt is checked before this is ever reached, so junk cannot crowd one out. Counted per peer
+        only to make a flood visible: `push_receipt_flood` once when a peer passes RECEIPT_LIMIT_PER_MIN in a
+        minute, and its total when that minute ends."""
         now = time.time()
+        report = None
         with self._held_lock:
             rate = self.__dict__.setdefault("_receipt_rate", {})
             st = rate.get(peer)
@@ -4517,9 +4521,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.rate_map_make_room(rate, now)
                 st = rate[peer] = {"t": now, "n": 0}
             if now - st["t"] >= 60:
+                if st["n"] > self.RECEIPT_LIMIT_PER_MIN:
+                    report = {"unknown": st["n"], "final": True}
                 st.update(t=now, n=0)
             st["n"] += 1
-            return st["n"] <= self.RECEIPT_LIMIT_PER_MIN
+            if st["n"] == self.RECEIPT_LIMIT_PER_MIN + 1:
+                report = {"unknown": st["n"]}
+        if report is not None:
+            self.log("push_receipt_flood", peer=peer, limit_per_min=self.RECEIPT_LIMIT_PER_MIN, **report)
 
     def _resolved(self, req, status):
         """Tell the transport the request is settled (e.g. edit the chat message)."""
@@ -7633,12 +7642,13 @@ function rep(kind,x){
   }catch(e){return Promise.resolve();}
 }
 // Push receipt: the push's own receipt code goes back to the broker (POST /push/receipt), so it knows this
-// device got the push. The code is the credential, so a sign-in proxy may let this path through without the
-// SSO cookie (with it the cookie is sent too). One try; never throws or rejects.
+// device got the push. The code is the credential, and it is sent without cookies: it arrives only when the
+// sign-in proxy lets this one path through, and only then does the broker watch this device's pushes.
+// One try; never throws or rejects.
 function receipt(d,k){
   try{
     if(!d||typeof d.receipt!=='string'||!d.receipt)return Promise.resolve();
-    return fetch('/push/receipt',{method:'POST',credentials:'same-origin',keepalive:true,redirect:'manual',
+    return fetch('/push/receipt',{method:'POST',credentials:'omit',keepalive:true,redirect:'manual',
       headers:{'Content-Type':'application/json','X-Requested-With':'asb'},
       body:JSON.stringify({r:d.receipt.slice(0,64),k:k})}).then(function(){},function(){});
   }catch(e){return Promise.resolve();}
@@ -7896,6 +7906,21 @@ self.addEventListener('message',function(e){
       try{if(e.source)e.source.postMessage(m);else tell(m);}catch(x){}}));}});
 """
 _SERVICE_WORKER = _SERVICE_WORKER.replace("__SW_VERSION__", SW_VERSION)
+
+RECEIPT_BODY_MAX = 256         # bytes: {"r": <64 chars>, "k": "show"} fits several times over
+RECEIPT_READ_S = 5             # seconds an unauthenticated receipt body may take to arrive
+_PATH_CHARS = re.compile(r"/[A-Za-z0-9._~/-]*")
+
+
+def _canonical_path(raw):
+    """True when the request target's path is in canonical form: starts with "/", only unreserved characters
+    (no percent escapes), no empty segment but a trailing one, no "." or ".." segment."""
+    path = raw.split("?", 1)[0]
+    if not _PATH_CHARS.fullmatch(path):
+        return False
+    segs = path[1:].split("/")
+    return all(seg not in (".", "..") and (seg or i == len(segs) - 1) for i, seg in enumerate(segs))
+
 
 def _ago(ts, now=None):
     """`ts` (epoch seconds) for a status line: "just now", "4 min ago", "3 h ago", or a UTC date."""
@@ -10289,6 +10314,11 @@ def approval_handler(broker):
                   script=_GRANTS_JS + clientspage_mod.JS, tab="clients", badge=broker.attention(), user=user)
 
         def do_GET(self):
+            if not self._canonical_ok():
+                return
+            if self.path.split("?", 1)[0] == "/push/receipt":   # POST only, and never with an identity
+                self.close_connection = True
+                return self._json(405, {"ok": False})
             user = self._user()
             if user is None:
                 return
@@ -10526,15 +10556,18 @@ def approval_handler(broker):
             return self._json(code, {"ok": False})
 
         def _push_receipt(self):
-            """POST /push/receipt {"r": "<nonce>"}: a service worker got (or showed) a push. The nonce is the
-            credential: it was minted for that push and that device, so this needs no SSO identity, and a sign-in
-            proxy may let this one path through without it. Same peer, origin and header guards as /presence; the
-            answer is 204 whether or not the nonce was known, so it tells a caller nothing."""
+            """POST /push/receipt {"r": "<receipt code>", "k": "push"|"show"}: a service worker got (or showed) a
+            push. The code is the credential: it was minted for that push and that device, so this needs no SSO
+            identity (it never reads the identity header), and a sign-in proxy may let this one path through
+            without it. Same peer, origin and header guards as /presence; at most RECEIPT_BODY_MAX bytes, read
+            within RECEIPT_READ_S; the answer is 204 whether or not the code was known, so it tells a caller
+            nothing. `k` is informational: both kinds confirm alike. A receipt that carried no Cookie proves the
+            path is open without a sign-in, which is what arms the device's watchdog (`PushStore.confirm`)."""
             if not broker.peer_trusted(self.client_address[0]):
                 self.close_connection = True
                 return self._json(403, {"ok": False})
             try:
-                n = int(self.headers.get("Content-Length", 0))
+                n = int(self.headers.get("Content-Length", ""))
             except ValueError:
                 n = -1
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -10542,23 +10575,50 @@ def approval_handler(broker):
                     or not self._origin_strict()):
                 self.close_connection = True
                 return self._json(403, {"ok": False})
-            if n < 0 or n > 256:
+            if self.headers.get("Transfer-Encoding") or n < 0:
+                self.close_connection = True
+                return self._json(411, {"ok": False})
+            if n > RECEIPT_BODY_MAX:
                 self.close_connection = True
                 return self._json(413, {"ok": False})
             try:
-                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                self.connection.settimeout(RECEIPT_READ_S)     # a body that never comes cannot hold a thread
+                raw = self.rfile.read(n)
+            except OSError:         # socket.timeout included
+                self.close_connection = True
+                return None
+            if len(raw) != n:
+                self.close_connection = True
+                return self._json(400, {"ok": False})
+            try:
+                body = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError, RecursionError):
                 body = None
             if not isinstance(body, dict) or not isinstance(body.get("r"), str) or body.get("k") not in ("push", "show"):
                 return self._json(400, {"ok": False})
-            if broker.push is not None and broker.receipt_rate_ok(self._ip):
-                broker.push.confirm(body["r"])
+            if broker.push is not None:
+                # the code first: a real receipt is never counted, so junk cannot crowd it out
+                if not broker.push.confirm(body["r"], arm=not self.headers.get("Cookie")):
+                    broker.receipt_unknown(self._ip)
             self.send_response(204)
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
+        def _canonical_ok(self):
+            """Refuse (400) a request whose raw path is not in canonical form (`..`/`.` segments, `//`, percent
+            escapes, characters no route uses). A proxy that normalises a path before matching an
+            unauthenticated exception (see /push/receipt) then forwards the raw one cannot turn a spelling it
+            let through into a request for another route."""
+            if _canonical_path(self.path):
+                return True
+            self.close_connection = True
+            self._json(400, {"ok": False})
+            return False
+
         def do_POST(self):
-            if self.path.split("?")[0].rstrip("/") == "/push/receipt":
+            if not self._canonical_ok():
+                return
+            if self.path.split("?", 1)[0] == "/push/receipt":
                 return self._push_receipt()
             user = self._user()
             if user is None:
