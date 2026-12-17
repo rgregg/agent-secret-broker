@@ -381,7 +381,7 @@ def fingerprint(broker):
     return tuple([(r.id, feed is not None and feed.notified(r.id) is not None,
                   r.risk.get("level") if r.risk else None, r.summary is not None,
                   r.spec.get("probe"), r.spec.get("host_state"), getattr(r, "ws_shown", None) is None)
-                  for r in broker.pending()] + [("yolo", st["until"] if st else None)])
+                  for r in broker.pending()] + [("yolo", st["gen"] if st else None)])
 
 
 def token_id(claims, token):
@@ -616,7 +616,7 @@ def yolo_view(broker):
     st = broker.yolo_state()
     if st is None:
         return None
-    return {"until": int(st["until"]), "remaining_s": max(0, int(st["until"] - time.time()))}
+    return {"until": int(time.time() + st["remaining"]), "remaining_s": int(st["remaining"])}
 
 
 def _presence(h, broker, body):

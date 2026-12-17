@@ -485,7 +485,7 @@ final class AppModel {
     var yoloLine: String? {
         guard state != .signedOut, let until = yoloUntil else { return nil }
         let time = until.formatted(date: .omitted, time: .shortened)
-        return "YOLO mode is ON until \(time): every request is approved without asking."
+        return "YOLO mode is ON until \(time): almost every request is approved without asking."
     }
 
     /// Why "Open broker" is off, or nil when it is on.

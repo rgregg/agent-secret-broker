@@ -2501,6 +2501,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if a.get("summary_late") is not None:
             a["summary_late"].add_done_callback(lambda f, r=req: self._description_arrived(r, f))
         if a.get("rating_late") is not None:
+            req._rating_late = a["rating_late"]      # YOLO mode waits for it (yolo.py)
             a["rating_late"].add_done_callback(lambda f, r=req: self._rating_arrived(r, f))
         cid = req.client["id"]
         ask_key = self._ssh_ask(req)
@@ -3063,6 +3064,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if a.get("summary_late") is not None:
             a["summary_late"].add_done_callback(lambda f, r=req: self._description_arrived(r, f))
         if a.get("rating_late") is not None:
+            req._rating_late = a["rating_late"]      # YOLO mode waits for it (yolo.py)
             a["rating_late"].add_done_callback(lambda f, r=req: self._rating_arrived(r, f))
         try:
             self._push(req)

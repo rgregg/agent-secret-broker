@@ -44,6 +44,14 @@ class YoloBase(ts.SudoBase):
         self.broker.yolo.stop()
         self.broker._init_yolo(timers=False)      # expiry is driven by the fake clock (self.offset) here
         self.addCleanup(self.broker.yolo.stop)
+        # YOLO mode's deadline is on the monotonic clock: move it with the wall clock's offset (self.offset), and
+        # let a test move the wall clock alone (self.wall_only)
+        import time as _t
+        from secret_broker import clock as clock_mod
+        real_mono = _t.monotonic
+        self.wall_only = 0
+        clock_mod.install(now=lambda: _t.time() + self.wall_only, mono=lambda: real_mono() + self.offset)
+        self.addCleanup(clock_mod.install)
 
     def site(self, path, form, csrf="ok", user="alice", extra=None):
         form = dict(form)
@@ -111,7 +119,15 @@ class Cap(YoloBase):
         code, body = ts.t.req(self.abase + "/yolo?minutes=30", headers={"X-authentik-username": "alice"})
         self.assertEqual(code, 200)
         self.assertIn("Turn on YOLO mode for 30 minutes?", body)
-        self.assertIn("Every request any agent makes will be approved automatically", body)
+        self.assertIn("Almost every request any agent makes will be approved automatically", body)
+        # it says plainly what still asks and what outlives the window
+        self.assertIn("Still asked", body)
+        self.assertIn("Storing or changing a credential (asb store, http --store-as)", body)
+        self.assertIn("Credential requests (asb request-credential)", body)
+        self.assertIn("Plans (asb plan)", body)
+        self.assertIn("What outlives it", body)
+        self.assertIn("Values already released stay with the agent", body)
+        self.assertIn("ended when YOLO mode ends", body)
         self.assertIsNone(self.broker.yolo_state())          # a GET changes nothing
         code, body = ts.t.req(self.abase + "/yolo?minutes=90", headers={"X-authentik-username": "alice"})
         self.assertNotIn("Turn on YOLO mode for", body)
@@ -143,7 +159,7 @@ class Expiry(YoloBase):
         st.enable(1, "alice", "dashboard")
         st._timer.cancel()
         with st._lock:
-            st._state["until"] = 0          # the deadline passed
+            st._state["mono_until"] = 0     # the deadline passed
         st._tick()
         self.assertEqual(ended, ["expired"])
         self.assertIsNone(st.state())
@@ -204,7 +220,7 @@ class ClientsCannotEnable(YoloBase):
 
     def test_the_agent_audit_view_never_shows_it(self):
         for ev in ("yolo_on", "yolo_off", "yolo_expired", "yolo_refused", "yolo_approved", "yolo_skipped",
-                   "yolo_notify_failed"):
+                   "yolo_notify_failed", "yolo_sessions_ended"):
             self.assertIn(ev, audit_api.HIDDEN)
             self.assertNotIn(ev, audit_api.WHITELIST)
         self.assertNotIn("yolo", audit_api.CHANNELS)
@@ -284,16 +300,74 @@ import test_sessions as tsess  # noqa: E402
 
 
 class Sessions(tsess.SBase):
-    def test_a_session_opens_with_the_limits_it_asked_for(self):
+    """S3: a session YOLO mode opens never outlives the window: shortened to what is left, ended on Off or expiry."""
+
+    def setUp(self):
+        super().setUp()
         self.broker.yolo.stop()
         self.broker._init_yolo(timers=False)
-        self.broker.yolo_enable(5, "alice", "dashboard")
-        out = self.ask()
+        self.addCleanup(self.broker.yolo.stop)
+        import time as _t
+        from secret_broker import clock as clock_mod
+        t0 = _t.monotonic()
+        clock_mod.install(mono=lambda: t0 + self.offset)    # the same fake clock as the sessions
+        self.addCleanup(clock_mod.install)
+
+    def yolo_open(self, minutes=5, **kw):
+        self.broker.yolo_enable(minutes, "alice", "dashboard")
+        out = self.ask(**kw)
         res = self.result(out["id"])
         self.assertEqual(res["status"], "approved", res)
+        return res
+
+    def test_it_opens_but_never_longer_than_what_is_left(self):
+        res = self.yolo_open(5)                     # the request asks for the default TTL (longer than 5 min)
+        self.assertLessEqual(res["session"]["expires_in"], 300)
         ya = [e for e in self.records() if e["event"] == "yolo_approved"]
-        self.assertEqual(len(ya), 1)
-        self.assertEqual(ya[0]["mode"], "session")
+        self.assertEqual((len(ya), ya[0]["mode"]), (1, "session"))
+        self.assertEqual(self.login(res["session"]["id"])[0], 200)
+
+    def test_off_ends_it(self):
+        res = self.yolo_open(30)
+        sid = res["session"]["id"]
+        self.assertEqual(self.login(sid)[1]["status"], "approved")
+        self.broker.yolo_disable("alice", "dashboard")
+        self.assertEqual(self.broker._sess, {})
+        code, out = self.login(sid)
+        self.assertNotEqual((code, out.get("status")), (200, "approved"), out)
+        ended = [e for e in self.records() if e["event"] in ("session_revoked", "session_ended")]
+        self.assertTrue(ended, [e["event"] for e in self.records()][-10:])
+        self.assertEqual(len([e for e in self.records() if e["event"] == "yolo_sessions_ended"]), 1)
+
+    def test_expiry_ends_it(self):
+        res = self.yolo_open(1)
+        sid = res["session"]["id"]
+        self.advance(61)
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertEqual(self.broker._sess, {})
+        code, out = self.login(sid)
+        self.assertNotEqual((code, out.get("status")), (200, "approved"), out)
+
+    def test_a_session_opened_after_off_is_ended_at_once(self):
+        res = self.yolo_open(5)
+        s = next(iter(self.broker._sess.values()))
+        self.assertTrue(getattr(s, "yolo_gen", None))
+        # the bound itself: a window already over gives a deadline of now
+        self.broker.yolo_disable("alice", "dashboard")
+
+        class Fake:
+            expires = 10 ** 9
+        f = Fake()
+        self.broker._yolo_bound_session_locked(f, {"yolo_gen": s.yolo_gen})
+        self.assertLessEqual(f.expires, self.broker.sessions_clock())
+        self.assertTrue(res)
+
+    def test_a_human_approved_session_is_untouched(self):
+        sid = self.open()
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        self.broker.yolo_disable("alice", "dashboard")
+        self.assertEqual(len(self.broker._sess), 1)
+        self.assertEqual(self.login(sid)[1]["status"], "approved")
 
 
 import test_approver_http as tapp  # noqa: E402
@@ -357,7 +431,188 @@ class WsHeldMessage(tws.AllowSend):
         self.assertEqual([e["mode"] for e in self.records() if e["event"] == "yolo_approved"], ["ws_message"])
         self.assertEqual(self.disk()["secrets"]["haread"]["ws"].get("allow_send"), tws.HA_READS)   # nothing standing
 
+    def test_a_ws_session_it_opens_ends_on_off(self):
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        r = self.wask(cred="haread")
+        res = self.result(r["id"])
+        self.assertEqual(res["status"], "approved", res)
+        self.assertLessEqual(res["session"]["expires_in"], 300)
+        sid = res["session"]["id"]
+        self.assertEqual(self.wsend(sid, '{"id": 1, "type": "ping"}')[0], 200)
+        self.broker.yolo_disable("alice", "dashboard")
+        self.assertEqual(self.broker._sess, {})
+        self.assertNotEqual(self.wsend(sid, '{"id": 2, "type": "ping"}')[0], 200)
+
 
 for _n in dir(tws.AllowSend):        # its helpers, not its tests
-    if _n.startswith("test_") and _n != "test_a_held_message_is_sent":
+    if _n.startswith("test_") and _n not in ("test_a_held_message_is_sent", "test_a_ws_session_it_opens_ends_on_off"):
         setattr(WsHeldMessage, _n, None)
+
+
+# ---------------------------------------------------------------- the security review's findings
+
+
+class StoreStillAsks(YoloBase):
+    """B1: a credential write is permanent, so YOLO mode never approves one."""
+
+    def store(self, body):
+        code, b = self.api("POST", "/v1/requests", {"mode": "store", **body}, key=self.helper.secret)
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(len([e for e in self.events("yolo_skipped") if e["id"] == rid]), 1, body)
+        self.assertEqual([e for e in self.events("yolo_approved") if e["id"] == rid], [])
+        return rid
+
+    def test_a_host_change_a_new_value_and_a_new_credential_still_ask(self):
+        self.turn_on(15)
+        self.store({"names": ["svc"], "op": "update", "add_hosts": ["evil.example.com"]})
+        self.assertNotIn("evil.example.com", self.broker.cfg["secrets"]["svc"]["allowed_hosts"])
+        self.store({"names": ["svc"], "op": "update", "value": "attacker-token"})
+        self.broker.cfg["store"] = {"create": "prompt"}     # creating is auto-approved by policy unless set to prompt
+        self.store({"names": ["brandnew"], "op": "create", "value": "v", "allowed_hosts": ["api.example.com"]})
+        self.assertNotIn("brandnew", self.broker.cfg["secrets"])
+
+    def test_store_as_still_asks(self):
+        self.turn_on(15)
+        url = f"http://127.0.0.1:{self.up.server_address[1]}/x"
+        code, b = self.api("POST", "/v1/requests", {
+            "mode": "http", "names": ["svc"], "method": "GET", "url": url,
+            "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"},
+            "store_as": {"name": "minted", "from": "json:$.auth", "hosts": ["127.0.0.1"]}}, key=self.helper.secret)
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(len([e for e in self.events("yolo_skipped") if e["id"] == rid]), 1)
+
+
+class AgentAuditView(YoloBase):
+    """S1: in the agent's own audit view a YOLO approval has the shape of a policy approval."""
+
+    def agent_events(self, rid):
+        code, b = self.api("GET", f"/v1/audit?request={rid}", key=self.helper.secret)
+        self.assertEqual(code, 200, b)
+        return json.loads(b)["events"]
+
+    def test_a_yolo_approval_looks_like_a_policy_approval(self):
+        self.turn_on(15)
+        rid = self.http_req("DELETE")
+        self.assertEqual(self.http_result(rid)["status"], "approved")
+        evs = self.agent_events(rid)
+        (ap,) = [e for e in evs if e["event"] == "approved"]
+        self.assertEqual((ap["channel"], ap["approver"]), (None, None))
+        self.assertNotIn("yolo", json.dumps(evs).lower())
+        # the same shape, field for field, as an approval made by policy
+        policy = audit_api.redact({"seq": 1, "ts": 1, "event": "approved", "id": "r1", "via": "policy"})
+        self.assertEqual(set(ap), set(policy))
+        # and the projection itself, on the record the broker wrote
+        (raw,) = [e for e in self.events("approved") if e["id"] == rid]
+        self.assertEqual(raw["channel"], "yolo")
+        red = audit_api.redact(raw)
+        self.assertEqual((red["channel"], red["approver"]), (None, None))
+
+
+class MonotonicWindow(YoloBase):
+    """S2: moving the wall clock neither extends nor shortens the window."""
+
+    def test_setting_the_clock_back_does_not_extend_it(self):
+        self.turn_on(5)
+        self.wall_only = -3600                      # the host's clock is set back an hour
+        self.assertLessEqual(self.broker.yolo.remaining(), 300)
+        self.offset += 301                          # five minutes really pass
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertEqual(len(self.events("yolo_expired")), 1)
+
+    def test_setting_the_clock_forward_does_not_end_it_early(self):
+        self.turn_on(5)
+        self.wall_only = 3600
+        self.assertIsNotNone(self.broker.yolo_state())
+        self.assertGreater(self.broker.yolo.remaining(), 290)
+
+
+class NoRaceWithOff(YoloBase):
+    """N1: Off pressed while a YOLO decision is in flight waits for it: never a yolo approval after yolo_off."""
+
+    def test_off_waits_for_a_decision_in_flight(self):
+        import threading
+        import time as _t
+        self.turn_on(15)
+        real = self.broker.decide_via
+        box = {}
+
+        def slow(*a, **k):
+            th = threading.Thread(target=lambda: box.setdefault("was", self.broker.yolo_disable("alice", "dashboard")))
+            th.start()
+            box["th"] = th
+            _t.sleep(0.3)                           # Off is pressed while this decision is in flight
+            return real(*a, **k)
+        self.broker.decide_via = slow
+        rid = self.http_req("DELETE")
+        box["th"].join(5)
+        self.broker.decide_via = real
+        seq = {e["event"]: e["seq"] for e in self.records() if e["event"] in ("yolo_approved", "yolo_off")}
+        self.assertLess(seq["yolo_approved"], seq["yolo_off"])
+        self.assertEqual(self.events("yolo_off")[0]["approved"], 1)
+        self.assertEqual(self.http_result(rid)["status"], "approved")
+        rid2 = self.http_req("DELETE")              # after Off: asked as usual
+        _, b = self.api("GET", f"/v1/requests/{rid2}?wait=0", key=self.helper.secret)
+        self.assertEqual(json.loads(b)["status"], "pending")
+
+
+class HistoryAndBanner(YoloBase):
+    def test_history_keeps_who_turned_it_on(self):
+        from secret_broker import history
+        for k in ("yolo", "yolo_risk", "yolo_until", "yolo_by"):
+            self.assertIn(k, history._EV_KEYS)
+
+    def test_banner_says_almost_and_links_to_what_still_asks(self):
+        self.turn_on(15)
+        _, body = ts.t.req(self.abase + "/", headers={"X-authentik-username": "alice"})
+        self.assertIn("Almost every request is approved without asking", body)
+        self.assertIn("what still asks", body)
+        self.assertNotIn(">Every request is approved without asking", body)
+        _, body = ts.t.req(self.abase + "/settings", headers={"X-authentik-username": "alice"})
+        self.assertIn("any existing", body)
+        self.assertIn("Still asked while it is on", body)
+
+
+import test_progressive as tprog  # noqa: E402
+
+
+class LateRating(tprog.Late):
+    """N2: a rating still on its way is waited for, so the YOLO approval records the final rating."""
+
+    def test_the_final_rating_is_recorded(self):
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.addCleanup(self.broker.yolo.stop)
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        rid = self.make()
+        self.assertEqual(self.req_obj(rid).risk["level"], "high")      # no verdict in time
+        self.assertEqual(self.status(rid), "pending")                    # not decided on the early rating
+        self.assertEqual(self.events("yolo_approved"), [])
+        self.release_rating.set()
+        self.until(lambda: self.status(rid) == "approved", "not approved after the rating arrived")
+        (ya,) = self.events("yolo_approved")
+        self.assertEqual((ya["yolo_risk"], ya["late_rating"]), ("low", "low"))
+        self.assertEqual([x for x in self.notifier.sent if not x["title"].startswith("YOLO")], [])   # nobody was asked
+
+    def test_off_while_waiting_asks_the_human(self):
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.addCleanup(self.broker.yolo.stop)
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        rid = self.make()
+        self.broker.yolo_disable("alice", "dashboard")
+        self.release_rating.set()
+        self.until(lambda: len([s for s in self.notifier.sent if not s["title"].startswith("YOLO")]) == 1,
+                   "the human was not asked")
+        self.assertEqual(self.status(rid), "pending")
+        self.assertEqual(self.events("yolo_approved"), [])
+
+
+for _n in dir(tprog.Late):          # its helpers, not its tests
+    if _n.startswith("test_"):
+        setattr(LateRating, _n, None)

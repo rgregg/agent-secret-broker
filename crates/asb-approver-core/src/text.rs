@@ -85,7 +85,7 @@ pub const OPEN_BROKER_MENU: &str = "Open Broker";
 /// YOLO mode (turned on on the approval site only): the line both apps show while the broker approves everything.
 /// `until` is the local time it ends by itself, e.g. "14:05".
 pub fn yolo_on(until: &str) -> String {
-    format!("YOLO mode is ON until {until}: every request is approved without asking.")
+    format!("YOLO mode is ON until {until}: almost every request is approved without asking.")
 }
 /// The button that turns YOLO mode off (the apps can never turn it on).
 pub const YOLO_OFF: &str = "Turn YOLO mode off";

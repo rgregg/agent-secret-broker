@@ -1,16 +1,22 @@
-"""YOLO mode: for a short, human-chosen time, every request is approved without asking.
+"""YOLO mode: for a short, human-chosen time, almost every request is approved without asking.
 
 While it is on, a request that would have gone to the human (an approval prompt) is approved at once, whatever
 its risk level, mode or policy (a client set to never auto-approve and an SSH key set to ask every time included).
-It is still rated by the risk model first, and every approval is audited as `yolo_approved` with that risk, beside
-the usual `decided` event (channel `yolo`). Nothing standing is ever created from it: no Always, timed grant, SSH
-rule or pinned host key, so when it ends the broker behaves exactly as before.
+It is still rated by the risk model first (a rating that arrives late is waited for), and every approval is audited
+as `yolo_approved` with that risk, beside the usual `decided` event (channel `yolo`). Nothing standing is created
+from it: no Always, timed grant, SSH rule or pinned host key, no credential written; a session it opens ends when the
+window ends. What it cannot take back: values already released to the agent (env, http responses, downloads) and
+what a command already did.
 
-Not covered (they still wait for the human, see EXCLUDED):
+Not covered (they still wait for the human, see EXCLUDED; audited as `yolo_skipped`):
+  store       `asb store` (a new credential, a new value, a host change) and `http --store-as`: permanent.
   credential  the human types the value on the approval page; there is nothing to approve without it.
   rules       an agent's proposal to change the broker's own approval rules: it would outlive the window.
   guidance    an agent's proposal to change the notes the risk model reads: the same.
   plan        a plan pre-approves calls for up to hours: longer than the window.
+
+The agent cannot tell: a YOLO approval looks like a policy approval in its audit view (no channel, no approver),
+and every `yolo_*` event is hidden from it.
 
 Who can turn it on: only the signed-in approver, on the approval site (SSO + CSRF + origin checks), after a red
 confirmation step. The agent API, the asb CLI, notification buttons and the approver apps cannot: the apps may only
@@ -25,6 +31,7 @@ from . import clock
 MAX_MINUTES = 60
 CHOICES = (5, 15, 30, 60)       # what the dashboard offers
 EXCLUDED = {
+    "store": "storing or changing a credential (its value, hosts or a new one) is permanent",
     "credential": "the value is typed by the human on the approval page",
     "rules": "a change to the broker's own approval rules outlives YOLO mode",
     "guidance": "a change to the notes the risk model reads outlives YOLO mode",
@@ -39,43 +46,71 @@ def minutes_ok(minutes):
 
 class YoloState:
     """The in-memory on/off state. `on_end(state, reason, by)` is called exactly once per window that ends, reason
-    "off" (turned off; `by` says who) or "expired" (its deadline passed), outside the lock."""
+    "off" (turned off; `by` says who) or "expired" (its deadline passed).
+
+    The deadline is kept on the monotonic clock (clock.mono): moving the wall clock (an NTP step, a resumed VM,
+    anyone who can set the host's time) can neither extend nor shorten a window. The wall-clock `until` is for
+    display and the audit only.
+
+    Locks: `gate` (reentrant) serializes the end of a window with the broker's YOLO decisions, so no request is
+    approved on the `yolo` channel after `yolo_off` / `yolo_expired` was reported (`on_end` runs under it).
+    `_lock` is a leaf: nothing else is taken while it is held; `peek` takes only it."""
 
     def __init__(self, on_end=None, timers=True):
+        self.gate = threading.RLock()
         self._lock = threading.Lock()
-        self._state = None          # {"since", "until", "minutes", "by", "channel", "gen"}
+        self._state = None          # {"since", "until", "mono_until", "minutes", "by", "channel", "gen"}
         self._gen = 0
         self._timer = None
         self._timers = timers       # tests may drive expiry by calling sweep() themselves
         self.on_end = on_end
 
-    def _ended_locked(self, now):
-        s = self._state
-        if s is not None and now >= s["until"]:
-            self._state = None
-            return s
-        return None
+    def _view_locked(self):
+        """A copy of the live window with its time left (`remaining`, seconds, from the monotonic deadline)."""
+        st = dict(self._state)
+        st["remaining"] = max(0.0, st["mono_until"] - clock.mono())
+        return st
 
     def sweep(self):
         """End the window if its deadline has passed (reporting it once). Returns the ended state or None."""
-        with self._lock:
-            ended = self._ended_locked(clock.now())
-        if ended is not None and self.on_end:
-            self.on_end(dict(ended), "expired", None)
+        with self.gate:
+            with self._lock:
+                s = self._state
+                ended = s if s is not None and clock.mono() >= s["mono_until"] else None
+                if ended is not None:
+                    self._state = None
+            if ended is not None and self.on_end:
+                self.on_end(dict(ended), "expired", None)
         return ended
 
     def state(self):
-        """A copy of the current window, or None when off. Ends (and reports) an expired one first."""
+        """A copy of the current window (with `remaining`), or None when off. Ends (and reports) an expired one
+        first."""
         self.sweep()
         with self._lock:
-            return dict(self._state) if self._state else None
+            return self._view_locked() if self._state else None
+
+    def peek(self, gen=None):
+        """Seconds left in the live window (`gen` given: only if it is still that window), else 0. Takes only the
+        leaf lock and reports nothing: safe to call while holding any other lock."""
+        with self._lock:
+            s = self._state
+            if s is None or (gen is not None and s["gen"] != gen):
+                return 0.0
+            return max(0.0, s["mono_until"] - clock.mono())
 
     def active(self):
         return self.state() is not None
 
     def remaining(self):
         s = self.state()
-        return 0 if s is None else max(0, int(s["until"] - clock.now()))
+        return 0 if s is None else int(s["remaining"])
+
+    def count(self, gen):
+        """One more request approved in window `gen` (for yolo_off's `approved`)."""
+        with self._lock:
+            if self._state is not None and self._state["gen"] == gen:
+                self._state["approved"] = self._state.get("approved", 0) + 1
 
     def enable(self, minutes, by, channel):
         """Turn it on for `minutes` from now (a fresh window even when it is already on). Raises ValueError for a
@@ -83,26 +118,27 @@ class YoloState:
         if not minutes_ok(minutes):
             raise ValueError(f"minutes must be a whole number from 1 to {MAX_MINUTES}")
         self.sweep()
-        now = clock.now()
+        now, mono = clock.now(), clock.mono()
         with self._lock:
             prev = dict(self._state) if self._state else None
             self._gen += 1
-            self._state = {"since": now, "until": now + minutes * 60, "minutes": minutes, "by": by,
-                           "channel": channel, "gen": self._gen}
-            st = dict(self._state)
+            self._state = {"since": now, "until": now + minutes * 60, "mono_until": mono + minutes * 60,
+                           "minutes": minutes, "by": by, "channel": channel, "gen": self._gen}
+            st = self._view_locked()
             self._arm_locked(minutes * 60)
         return st, prev
 
     def disable(self, by):
         """Turn it off now. Returns the window that ended, or None when it was already off."""
-        self.sweep()
-        with self._lock:
-            ended, self._state = self._state, None
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
-        if ended is not None and self.on_end:
-            self.on_end(dict(ended), "off", by)
+        with self.gate:
+            self.sweep()
+            with self._lock:
+                ended, self._state = self._state, None
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+            if ended is not None and self.on_end:
+                self.on_end(dict(ended), "off", by)
         return ended
 
     def _arm_locked(self, delay):
@@ -117,12 +153,12 @@ class YoloState:
         self._timer = t
 
     def _tick(self):
-        """The timer: end the window, or (the wall clock moved) wait again for what is left of it."""
+        """The timer: end the window, or (it fired early) wait again for what is left of it."""
         if self.sweep() is None:
             with self._lock:
                 if self._state is not None:
                     self._timer = None
-                    self._arm_locked(max(1.0, self._state["until"] - clock.now()))
+                    self._arm_locked(max(1.0, self._state["mono_until"] - clock.mono()))
 
     def stop(self):
         """Cancel the expiry timer (shutdown). The state is dropped with the process."""
@@ -158,7 +194,7 @@ class YoloMixin:
         self.log("yolo_on", minutes=minutes, until=_iso(st["until"]), channel=channel, user=user, peer=peer,
                  client_ip=client_ip, **({"replaced_until": _iso(prev["until"])} if prev else {}))
         self._yolo_notify("yolo-on", "YOLO mode is ON",
-                          f"Every request is approved without asking until {_hm(st['until'])} ({minutes} min), "
+                          f"Almost every request is approved without asking until {_hm(st['until'])} ({minutes} min), "
                           "whatever its risk. Turn it off on the approval site or in the Approver app.", st["until"])
         self._yolo_bump()
         return st
@@ -176,6 +212,9 @@ class YoloMixin:
         else:
             self.log("yolo_expired", until=_iso(st["until"]), minutes=st["minutes"], by=st["by"])
             text = "Its time ran out. Requests ask for approval again."
+        n = self._yolo_end_sessions(st["gen"]) if hasattr(self, "_sess") else 0
+        if n:
+            self.log("yolo_sessions_ended", sessions=n, gen=st["gen"])
         self._yolo_notify("yolo-off", "YOLO mode is off", text, None)
         self._yolo_bump()
 
@@ -202,35 +241,106 @@ class YoloMixin:
                 self.log("yolo_notify_failed", warning="the YOLO mode notification could not be sent")
         self._notify_submit(send)
 
+    def _yolo_excluded(self, req):
+        """Why `req` still goes to the human while YOLO mode is on, or None."""
+        if req.mode in EXCLUDED:
+            return EXCLUDED[req.mode]
+        if req.mode == "http" and req.spec.get("store_as"):
+            return EXCLUDED["store"]                # --store-as creates a credential, as `asb store` does
+        return None
+
     def _yolo_take(self, req):
         """Called where a request would go to the human. While YOLO mode is on, approve it on the `yolo` channel
-        instead and return True. False (the human is asked as usual) when it is off, for an EXCLUDED mode, or when
-        the decision could not be taken (e.g. a remote command whose host check failed)."""
-        st = self.yolo.state()
-        if st is None:
+        instead and return True. False (the human is asked as usual) when it is off, for an excluded kind, or when
+        the decision could not be taken (e.g. a remote command whose host check failed).
+
+        A rating still on its way (the model answered after the verdict deadline) is waited for first, off the
+        request thread, so `yolo_risk` is the request's final rating; the request is decided (or pushed to the
+        human, if YOLO mode ended meanwhile) when it arrives."""
+        if getattr(req, "_yolo_checked", False):
             return False
-        risk = req.risk["level"] if req.risk else None
-        if req.mode in EXCLUDED:
-            self.audit("yolo_skipped", req, reason=EXCLUDED[req.mode], yolo_until=_iso(st["until"]))
+        if self.yolo.peek() <= 0 and self.yolo.state() is None:
             return False
-        kw = {}
-        if req.mode == "session":
-            kw["session_limits"] = None             # the limits it asked for: the approver may only shorten them
-        if req.mode == "exec" and req.spec.get("host_state"):
-            kw["exec_host"] = "once"                # run it, but never pin (or replace) a host key
-        req._sent_to = []                           # no prompt went out: no transport is told it settled
-        code, done = self.decide_via("yolo", req.id, "approve", "yolo", yolo=True, yolo_risk=risk,
-                                     yolo_until=_iso(st["until"]), yolo_by=st["by"], **kw)
-        if done is None:
-            req._sent_to = None                     # it goes to the human after all: every transport, as usual
-            self.audit("yolo_skipped", req, reason=f"the decision was refused ({code})",
-                       yolo_until=_iso(st["until"]))
-            return False
-        with self.yolo._lock:
-            if self.yolo._state is not None and self.yolo._state["gen"] == st["gen"]:
-                self.yolo._state["approved"] = self.yolo._state.get("approved", 0) + 1
-        self.audit("yolo_approved", req, yolo_risk=risk, yolo_until=_iso(st["until"]), yolo_by=st["by"])
-        return True
+        late = getattr(req, "_rating_late", None)
+        if late is not None and not late.done() and self._yolo_excluded(req) is None:
+            req._rating_late = None
+            threading.Thread(target=self._yolo_after_rating, args=(req, late), daemon=True).start()
+            return True                             # settled later, by the thread
+        return self._yolo_decide(req)
+
+    def _yolo_after_rating(self, req, fut):
+        import time
+        try:
+            level = fut.result(timeout=max(1.0, min(RATING_WAIT_S, req.expires - time.time() - 5)))[0]
+            if level in ("low", "medium", "high"):
+                req.late_rating = level             # its done-callback (_rating_arrived) may not have run yet
+        except Exception:  # noqa: BLE001 -- no rating: the one already taken stands
+            pass
+        try:
+            if not self._yolo_decide(req):
+                req._yolo_checked = True            # the human is asked as usual
+                self._push(req)
+        except Exception as e:  # noqa: BLE001 -- a request must always settle
+            self._fail_notify(req, e)
+
+    def _yolo_decide(self, req):
+        with self.yolo.gate:                        # the window cannot end (and be reported) while this decides
+            st = self.yolo.state()
+            if st is None or req.status != "pending":
+                return False
+            why = self._yolo_excluded(req)
+            if why is not None:
+                self.audit("yolo_skipped", req, reason=why, yolo_until=_iso(st["until"]))
+                return False
+            late = getattr(req, "late_rating", None)
+            risk = late or (req.risk["level"] if req.risk else None)
+            kw = {}
+            if req.mode == "session":
+                # never longer than what is left of the window (and the session ends with it: _yolo_ended)
+                left = int(st["remaining"])
+                kw["session_limits"] = {"ttl_s": max(sessions_floor(), min(left, req.spec["ttl_s"]))}
+            if req.mode == "exec" and req.spec.get("host_state"):
+                kw["exec_host"] = "once"            # run it, but never pin (or replace) a host key
+            req._sent_to = []                       # no prompt went out: no transport is told it settled
+            code, done = self.decide_via("yolo", req.id, "approve", "yolo", yolo=True, yolo_risk=risk,
+                                         yolo_until=_iso(st["until"]), yolo_by=st["by"], yolo_gen=st["gen"],
+                                         **kw)
+            if done is None:
+                req._sent_to = None                 # it goes to the human after all: every transport, as usual
+                self.audit("yolo_skipped", req, reason=f"the decision was refused ({code})",
+                           yolo_until=_iso(st["until"]))
+                return False
+            self.yolo.count(st["gen"])
+            self.audit("yolo_approved", req, yolo_risk=risk, yolo_until=_iso(st["until"]), yolo_by=st["by"],
+                       **({"late_rating": late} if late else {}))
+            return True
+
+    def _yolo_bound_session_locked(self, s, who):
+        """A session opened by a YOLO approval (under the sessions lock): it ends with the window. Its deadline is
+        moved to the window's end (now, if the window already ended), and _yolo_ended ends it early on Off."""
+        gen = who.get("yolo_gen")
+        if gen is None:
+            return
+        s.yolo_gen = gen
+        left = self.yolo.peek(gen)                  # leaf lock only: safe under the sessions lock
+        s.expires = min(s.expires, self.sessions_clock() + left)
+
+    def _yolo_end_sessions(self, gen):
+        """End every session a window opened (Off, or its deadline). Returns how many."""
+        now = self.sessions_clock()
+        with self._sess_lock:
+            mine = [x for x in self._sess.values() if getattr(x, "yolo_gen", None) == gen]
+            for x in mine:
+                self._sess_end_locked(x, "revoked", now, actor="yolo_ended")
+        return len(mine)
+
+
+RATING_WAIT_S = 30          # how long a YOLO decision waits for a late rating before using the one it has
+
+
+def sessions_floor():
+    from . import sessions as sessions_mod
+    return sessions_mod.TTL_FLOOR
 
 
 def _iso(t):
@@ -284,8 +394,13 @@ def _esc(s):
 
 
 def _left(st, now):
-    left = max(0, int(st["until"] - now))
+    left = max(0, int(st["remaining"]))
     return f"{left // 60}:{left % 60:02d}"
+
+
+def _until_attr(st, now):
+    """The countdown's end for the browser: now plus the monotonic time left (a moved wall clock cannot stretch it)."""
+    return int(now + st["remaining"])
 
 
 def banner_html(st, csrf, now):
@@ -294,22 +409,47 @@ def banner_html(st, csrf, now):
         return ""
     return ("<div class=yolo-banner role=alert>"
             "<b>&#9888; YOLO MODE IS ON</b>"
-            "<span>Every request is approved without asking, whatever its risk.</span>"
-            f"<span>Ends in <span class=yolo-left data-yolo-until='{int(st['until'])}'>{_left(st, now)}</span></span>"
+            "<span>Almost every request is approved without asking, whatever its risk "
+            "(<a href='/settings#yolo' style='color:#fff'>what still asks</a>).</span>"
+            f"<span>Ends in <span class=yolo-left data-yolo-until='{_until_attr(st, now)}'>{_left(st, now)}</span></span>"
             "<form method=post action=/yolo/off>"
             f"<input type=hidden name=csrf value='{_esc(csrf)}'>"
             "<button type=submit>Turn YOLO mode off</button></form></div>")
 
 
+def _still_asks_html():
+    return "".join(f"<li>{_esc(_KIND_LABEL[m])}: {_esc(why)}</li>" for m, why in EXCLUDED.items())
+
+
+_KIND_LABEL = {
+    "store": "Storing or changing a credential (asb store, http --store-as)",
+    "credential": "Credential requests (asb request-credential)",
+    "rules": "Rule proposals",
+    "guidance": "Guidance proposals",
+    "plan": "Plans (asb plan)",
+}
+
+_OUTLIVES = ("<ul>"
+             "<li><b>Values already released stay with the agent</b>: a secret given to a command (env), an http "
+             "response or a download cannot be taken back.</li>"
+             "<li><b>What a command already did stays done</b>: root (sudo) and remote (exec) commands, http calls "
+             "that changed something.</li>"
+             "<li>Sessions and WebSocket sessions it opens are <b>ended when YOLO mode ends</b> (they never run "
+             "longer than what is left of it).</li>"
+             "<li>It writes nothing standing: no Always, timed grant, SSH rule, pinned host key or credential "
+             "change.</li></ul>")
+
+
 def settings_card_html(st, csrf, now):
     """The Settings tab's YOLO mode card: the duration picker (it leads to the red confirmation) or the Off button."""
     head = ("<section class='card yolo-card' id=yolo><h2>YOLO mode</h2>"
-            "<p class=muted>For a short time, approve <b>every</b> request without asking: any credential, any "
-            "risk, any agent, root and remote commands included. Each one is still rated and recorded in the "
-            f"audit log. At most {MAX_MINUTES} minutes; it ends by itself and on a broker restart.</p>")
+            "<p class=muted>For a short time, approve almost every request without asking: any existing "
+            "credential, any risk, any agent, root and remote commands included. Each one is still rated and "
+            f"recorded in the audit log. At most {MAX_MINUTES} minutes; it ends by itself and on a broker restart."
+            "</p><p class=muted>Still asked while it is on:</p><ul class=muted>" + _still_asks_html() + "</ul>")
     if st is not None:
         return (head + "<div class=yolo-row><b>On.</b> Ends in "
-                f"<span class=yolo-left data-yolo-until='{int(st['until'])}'>{_left(st, now)}</span>"
+                f"<span class=yolo-left data-yolo-until='{_until_attr(st, now)}'>{_left(st, now)}</span>"
                 f" (turned on by {_esc(st['by'])})."
                 "<form method=post action=/yolo/off>"
                 f"<input type=hidden name=csrf value='{_esc(csrf)}'>"
@@ -322,21 +462,21 @@ def settings_card_html(st, csrf, now):
 
 def confirm_html(minutes, csrf, st, now):
     """The red confirmation step. Nothing is turned on until this form is posted with the box ticked."""
-    excluded = "".join(f"<li>{_esc(m)}: {_esc(why)}</li>" for m, why in EXCLUDED.items())
     again = (f"<p><b>It is already on</b> (ends in {_left(st, now)}). Turning it on again starts a new "
              f"{minutes}-minute window from now.</p>") if st is not None else ""
     return ("<div class=yolo-confirm>"
             f"<h1>&#9888; Turn on YOLO mode for {minutes} minutes?</h1>"
-            "<p><b>Every request any agent makes will be approved automatically, without asking you.</b> "
+            "<p><b>Almost every request any agent makes will be approved automatically, without asking you.</b> "
             "That means:</p><ul>"
-            "<li>any credential can be used, sent to any of its allowed hosts, with any method;</li>"
+            "<li>any existing credential can be used, sent to any of its allowed hosts, with any method;</li>"
             "<li>root (sudo) and remote (exec) commands run, including on hosts whose key changed (once, never pinned);</li>"
             "<li>SSH signatures, sessions and WebSocket messages are approved, even for clients and keys set to "
             "always ask;</li>"
             "<li>high-risk requests are approved too. The risk model still rates each one, but nothing is blocked.</li>"
             "</ul>"
-            "<p>Still asked (they outlive YOLO mode or need you to type a value):</p>"
-            f"<ul>{excluded}</ul>"
+            "<h2>Still asked</h2><p>These still come to you as approval prompts:</p>"
+            f"<ul>{_still_asks_html()}</ul>"
+            "<h2>What outlives it</h2>" + _OUTLIVES +
             f"<p>It ends by itself after {minutes} minutes, when you turn it off, or when the broker restarts. "
             "Every approval is recorded in the audit log, tagged yolo with its risk. "
             "You get one notification now and one when it ends.</p>" + again +
@@ -344,6 +484,7 @@ def confirm_html(minutes, csrf, st, now):
             f"<input type=hidden name=csrf value='{_esc(csrf)}'>"
             f"<input type=hidden name=minutes value='{minutes}'>"
             "<label><input type=checkbox name=confirm value=yes required> "
-            "I understand: every request will be approved without asking me.</label>"
+            "I understand: almost every request will be approved without asking me, and what is already released "
+            "or done cannot be taken back.</label>"
             "<div class=yolo-row><button class='btn deny' type=submit>Turn on YOLO mode</button>"
             "<a class=btn href=/settings>Cancel</a></div></form></div>")

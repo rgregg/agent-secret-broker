@@ -427,7 +427,7 @@ class Wait(Base):
                          ((req.id, True, "low", True, None, None, True), ("yolo", None)))
         st = self.broker.yolo_enable(5, "alice", "dashboard")    # YOLO mode wakes the app's poll too
         self.addCleanup(self.broker.yolo.stop)
-        self.assertEqual(approver_api.fingerprint(self.broker)[-1], ("yolo", st["until"]))
+        self.assertEqual(approver_api.fingerprint(self.broker)[-1], ("yolo", st["gen"]))
 
     def test_finish_bumps(self):
         req = self.pushed()

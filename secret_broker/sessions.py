@@ -1447,6 +1447,7 @@ class SessionsMixin:
                 sid = secrets.token_urlsafe(24)
             s = Session(sid, sid[:8], req.client, req.names[0], sp["hosts"], sp["methods"], ttl, calls, now,
                         sp["purpose"], who.get("approver"), lambda: self.sessions_clock())
+            self._yolo_bound_session_locked(s, who)     # opened by YOLO mode: it ends with the window
             self._sess[self._skey(sid)] = s
         self.audit("session_opened", req, session=s.pid, hosts=sp["hosts"], methods=sp["methods"], ttl_s=ttl,
                    max_calls=calls, expires_at=int(clock_mod.now() + ttl), shortened=(ttl, calls) != (sp["ttl_s"], sp["max_calls"]))
