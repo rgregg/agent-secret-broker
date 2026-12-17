@@ -600,7 +600,8 @@ class YoloNotices(t.Dashboard):
         self.broker.yolo_enable(5, "alice", "dashboard")
         self.broker.yolo_disable("alice", "dashboard")
         got = self.pushes(2)
-        self.assertEqual([d["title"] for d in got], ["YOLO mode is ON", "YOLO mode is off"])
+        # sent on the notify worker pool: in either order
+        self.assertEqual(sorted(d["title"] for d in got), ["YOLO mode is ON", "YOLO mode is off"])
         for d in got:
             self.assertNotIn("receipt", d)
             self.assertNotIn("actions", d)
