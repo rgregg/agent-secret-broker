@@ -353,7 +353,8 @@ impl Ui {
             } else if n.do_not_disturb() {
                 notices.push((
                     "notifications-disabled-symbolic",
-                    "Do Not Disturb is on: you count as away, so every push is sent at once.".into(),
+                    "Do Not Disturb is on: you count as away, so every push is sent at once."
+                        .into(),
                 ));
             }
             if let Some(e) = &s.decide_error {
