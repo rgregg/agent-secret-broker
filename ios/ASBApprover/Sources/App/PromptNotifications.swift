@@ -57,29 +57,27 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// Removes the notifications of these requests (a prompt's notification carries its request id in `asb.id`).
     nonisolated static func removeDelivered(requestIDs: Set<String>, then done: (@Sendable () -> Void)? = nil) {
-        let center = UNUserNotificationCenter.current()
-        center.getDeliveredNotifications { delivered in
+        UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
             let ids = delivered.filter { note in
                 if case .prompt(let p) = PushPayload(userInfo: note.request.content.userInfo) {
                     return requestIDs.contains(p.requestID)
                 }
                 return requestIDs.contains(note.request.identifier)
             }.map { $0.request.identifier }
-            center.removeDeliveredNotifications(withIdentifiers: ids)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
             done?()
         }
     }
 
     /// Removes prompts whose request is no longer pending (decided elsewhere, expired).
     nonisolated static func removeDelivered(notIn pending: Set<String>) {
-        let center = UNUserNotificationCenter.current()
-        center.getDeliveredNotifications { delivered in
+        UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
             let stale = delivered.compactMap { note -> String? in
                 guard case .prompt(let p) = PushPayload(userInfo: note.request.content.userInfo) else { return nil }
                 return pending.contains(p.requestID) ? nil : note.request.identifier
             }
             if !stale.isEmpty {
-                center.removeDeliveredNotifications(withIdentifiers: stale)
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
             }
         }
     }

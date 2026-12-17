@@ -168,7 +168,16 @@ class H2Sender:
         return host, 443
 
     def __call__(self, host, path, headers, body):
+        """POST and return (status, headers, body). A kept-open connection the service has since closed (APNs drops
+        idle ones) fails on first use: that is retried once on a new connection."""
         with self._locks[host]:
+            reused = host in self._conns
+            try:
+                return self._post(host, path, headers, body)
+            except Exception:
+                self._close(host)
+                if not reused:
+                    raise
             try:
                 return self._post(host, path, headers, body)
             except Exception:
@@ -366,6 +375,7 @@ class ApnsNotifier:
         self._clock = clock
         self._autostart = autostart
         self._log = None
+        self.action_policy = None       # None: the global notify_actions (notify.build sets the app banner policy)
         self.category_for = None        # (rid, action ids, risk) -> category id; set by attach
         self._lock = threading.Lock()
         self._waiting = collections.OrderedDict()   # (rid, device id) -> {"nonce", "t", "sent", "attempt", "n"}

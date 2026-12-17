@@ -120,6 +120,18 @@ class Config(unittest.TestCase):
         self.assertEqual(notify.transport_type(n), "apns")
         self.assertFalse(n.carries_token)
 
+    def test_buttons_follow_the_app_banner_policy(self):
+        store = apns.DeviceStore(os.path.join(tempfile.mkdtemp(), "d.json"))
+        n = notify.build({"notify": [spec()], "approver_api": {"actions": {"approve_max_risk": "medium"}}},
+                         lambda p: _PEM, apns_store=store)
+        self.assertEqual(n.action_policy, {"approve_max_risk": "medium", "deny": True})
+        own = notify.build({"notify": [spec(actions={"approve_max_risk": "low"})],
+                            "approver_api": {"actions": {"approve_max_risk": "medium"}}}, lambda p: _PEM,
+                           apns_store=store)
+        self.assertEqual(own.action_policy["approve_max_risk"], "low")      # its own `actions` wins
+        self.assertIsNone(notify.build({"notify": [spec()], "approver_api": {}}, lambda p: _PEM,
+                                       apns_store=store).action_policy)
+
     def test_presence_holds_apns_like_webpush(self):
         self.assertIn("apns", presence.parse_config(None)["transports"])
 
@@ -479,6 +491,15 @@ class H2(unittest.TestCase):
         self.addCleanup(srv.close)
         status, _, data = self.sender(srv)("localhost", "/3/device/x", {}, b"{}")
         self.assertEqual((status, json.loads(data)["reason"]), (400, "BadDeviceToken"))
+
+    def test_a_dropped_idle_connection_is_retried_once(self):
+        srv = H2Server()
+        self.addCleanup(srv.close)
+        s = self.sender(srv)
+        s("localhost", "/3/device/x", {}, b"{}")
+        s._conns["localhost"][0].close()        # the service closed it while idle
+        status, _, _ = s("localhost", "/3/device/x", {}, b"{}")
+        self.assertEqual((status, srv.accepted), (200, 2))
 
     def test_untrusted_certificate_refused(self):
         srv = H2Server()

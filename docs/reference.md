@@ -1348,7 +1348,8 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
   read once at startup (a key that is not EC P-256 is refused, naming the field). `topic`: the app's bundle id.
 - `receipt_s` (5..300, default 30): how long the broker waits for a prompt's delivery receipt. `resend_unconfirmed`
   (default true): a prompt with no receipt by then is sent once more (same collapse id, so it replaces the first).
-- `actions`: this transport's action policy, as for any transport. The buttons follow the Mac app's banner rules
+- `actions`: this transport's action policy, as for any transport; without it, `approver_api.actions` (the app
+  banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. The buttons follow the Mac app's banner rules
   (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
   gets Review… (or Open to enter value) and Deny. A high (or unrated) request's Approve opens the app for Face ID.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,

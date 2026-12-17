@@ -468,7 +468,7 @@ final class AppModel {
             }
             guard request.bannerActions.contains(decision), request.actions.contains(decision),
                   decision == .deny || request.review == nil else {
-                open(id)
+                PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
                 return
             }
             let result = try await api.decide(id: id, decision, device: device)
