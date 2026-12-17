@@ -1,0 +1,152 @@
+# XcodeGen spec for the ASB Approver iPhone app. The .xcodeproj, Info.plists and entitlements are generated, never
+# checked in:
+#   brew install xcodegen
+#   xcodegen --spec ios/ASBApprover/project.yml
+#   xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
+#     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+#
+# For a signed build on your own iPhone pass your team (and, for your own App IDs, the ids):
+#   xcodebuild ... DEVELOPMENT_TEAM=ABCDE12345 ASB_IOS_BUNDLE_ID=com.example.asb-approver.ios \
+#     ASB_APP_GROUP=group.com.example.asb-approver
+# The extension's bundle id is always $(ASB_IOS_BUNDLE_ID).receipt. See README.md for the portal setup.
+name: ASBApprover
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "0.0.0-dev"
+    CURRENT_PROJECT_VERSION: "1"
+    ASB_IOS_BUNDLE_ID: io.github.rgregg.asb-approver.ios
+    ASB_APP_GROUP: group.io.github.rgregg.asb-approver
+    CODE_SIGN_STYLE: Automatic
+
+packages:
+  ASBApproverKit:
+    path: ../../macos/ASBApproverKit
+
+targets:
+  ASBApprover:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/App
+      - path: Resources
+    dependencies:
+      - package: ASBApproverKit
+        product: ASBApproverKit
+      - target: ASBApproverReceipt
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID)
+        PRODUCT_NAME: ASBApprover
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    entitlements:
+      path: Generated/ASBApprover.entitlements
+      properties:
+        # Xcode's distribution export turns this into "production" for TestFlight.
+        aps-environment: development
+        # Breaks through Focus (a checkbox on the App ID; no request to Apple).
+        com.apple.developer.usernotifications.time-sensitive: true
+        # Shared with the extension: the broker URL it posts receipts to.
+        com.apple.security.application-groups:
+          - $(ASB_APP_GROUP)
+    info:
+      path: Generated/ASBApprover-Info.plist
+      properties:
+        CFBundleDisplayName: ASB Approver
+        CFBundleName: ASB Approver
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIApplicationSupportsIndirectInputEvents: true
+        # A silent push tells the app a prompt was decided elsewhere, so it removes the stale notification.
+        UIBackgroundModes:
+          - remote-notification
+        NSFaceIDUsageDescription: Face ID confirms it is you before an approval is sent to your broker.
+        # The broker's client URL is often a LAN or tailnet name.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        ASBAppGroup: $(ASB_APP_GROUP)
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleTypeRole: Viewer
+            # The OIDC redirect (asb-approver://callback) and the approval site's link page
+            CFBundleURLSchemes:
+              - asb-approver
+
+  # The Notification Service Extension: posts the delivery receipt for each prompt (and may switch an Approve/Deny
+  # prompt to the category that asks for Face ID). It holds no token.
+  ASBApproverReceipt:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/Receipt
+    dependencies:
+      - package: ASBApproverKit
+        product: ASBApproverKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID).receipt
+        PRODUCT_NAME: ASBApproverReceipt
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+    entitlements:
+      path: Generated/ASBApproverReceipt.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(ASB_APP_GROUP)
+    info:
+      path: Generated/ASBApproverReceipt-Info.plist
+      properties:
+        CFBundleDisplayName: ASB Approver Receipt
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ASBAppGroup: $(ASB_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+
+  ASBApproverTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: ASBApprover
+      - package: ASBApproverKit
+        product: ASBApproverKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID).tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/ASBApprover.app/ASBApprover
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  ASBApprover:
+    build:
+      targets:
+        ASBApprover: all
+        ASBApproverReceipt: all
+    test:
+      config: Debug
+      targets:
+        - ASBApproverTests
+    run:
+      config: Debug
+    archive:
+      config: Release

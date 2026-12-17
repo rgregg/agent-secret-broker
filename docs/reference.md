@@ -1332,6 +1332,41 @@ delivered if at least one succeeds.
   can be approved from inside the chat. The message is edited to
   APPROVED/DENIED/EXPIRED when settled, which removes the buttons.
 - `webpush`: browser push, described under Web Push below.
+- `apns`: approval prompts to the iPhone app through Apple's push service, described under APNs below.
+
+### APNs (the iPhone app)
+
+The `apns` transport pushes each prompt to every iPhone registered through the approver API
+(`ios/ASBApprover/README.md` has the app, the Apple portal steps and the first run; the design is
+`docs/proposals/ios-approver.md`). It needs `approver_api` (the app registers and decides through it):
+
+    {"type": "apns", "team_id": "ABCDE12345", "key_id": "KEY1234567", "key_file": "/run/secrets/apns-key.p8",
+     "topic": "io.github.rgregg.asb-approver.ios", "receipt_s": 30, "resend_unconfirmed": true,
+     "actions": {"approve_max_risk": "high"}}
+
+- `team_id`, `key_id`: the Apple team and APNs key ids (10 characters each). `key_file`: the `.p8` key Apple gave,
+  read once at startup (a key that is not EC P-256 is refused, naming the field). `topic`: the app's bundle id.
+- `receipt_s` (5..300, default 30): how long the broker waits for a prompt's delivery receipt. `resend_unconfirmed`
+  (default true): a prompt with no receipt by then is sent once more (same collapse id, so it replaces the first).
+- `actions`: this transport's action policy, as for any transport. The buttons follow the Mac app's banner rules
+  (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
+  gets Review… (or Open to enter value) and Deny. A high (or unrated) request's Approve opens the app for Face ID.
+- Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
+  `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
+  tag. Each device's pushes go to the APNs service its token belongs to (sandbox for development builds).
+- The payload carries the title, the credential names, the request id, its risk level, the device id and a receipt
+  nonce. Never the summary, target, details, URL or the shared action token: the app decides through
+  `/v1/approver/decide` with its OIDC token (it never carries the token, like the approver app's own target).
+- When a request settles, each iPhone that got it is sent a silent background push so the app removes the prompt.
+- A device Apple reports gone (410, `BadDeviceToken`, `Unregistered`, `DeviceTokenNotForTopic`) is dropped.
+- Devices live in `apns_devices.json` next to the audit log (mode 0600); their tokens are never shown or logged.
+- `notify_presence` holds `apns` like `webpush` while an approval page or the Mac app shows the request.
+
+Audit (all hidden from the agent audit API): `apns_device_registered` (`device`, `environment`, `created`, `name`,
+`peer`), `apns_device_removed`, `apns_device_unregistered` (`status`, `reason`), `apns_send_failed` (`device`,
+`status`, Apple's `reason` or the exception class, `attempt`), `apns_delivered` (`device`, `alert`, `after_ms`,
+`attempt`) and `apns_unconfirmed` (`device`, `attempt`, `after_s`, `resent`). `apns_unconfirmed` means no receipt
+reached the broker: the iPhone may have had the prompt while it could not reach the client API (no Tailscale).
 
 ### Notifier contract
 
@@ -1661,10 +1696,14 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 
 | Request | Auth | Answer |
 | --- | --- | --- |
-| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url"}`, so the app only needs the broker URL. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
+| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url", "apns_topic"}`, so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
 | `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
+| `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
+| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?}` -> `{"ok": true, "id"}`; the same token again updates it; 400 bad body, 409 over 10 devices |
+| `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
+| `POST /v1/approver/receipt` | none (the nonce in the push) | `{"id", "device", "receipt", "alert"}` from the app's notification service extension -> 200 `{"ok": true}` when it matches a push (a repeat too), 404 otherwise; `alert` is `shown`, `breaks_focus`, `silenced` or `unknown`. Shares the refused-token rate bucket; the agent client key is refused (401) |
 
 #### Finding the client API
 
@@ -2227,7 +2266,7 @@ the request simply appears on the page (cards refresh as usual).
 
 ```json
 "notify_presence": {"enabled": true, "ttl_s": 25, "fallback_s": 60,
-                    "transports": ["ticker", "telegram", "webpush"], "require_focus": false}
+                    "transports": ["ticker", "telegram", "webpush", "apns"], "require_focus": false}
 ```
 
 - `enabled` (default true). False restores the old behavior exactly: everything is
@@ -2235,7 +2274,7 @@ the request simply appears on the page (cards refresh as usual).
 - `ttl_s` (10..120, default 25): a visible beat counts as presence for this long.
 - `fallback_s` (5..3600 or `null`, default 60): a held notification is sent this many seconds
   after the request was created if it is still waiting. `null` means never: pure suppression.
-- `transports` (default all three): the transport `type`s to hold. Types not listed (and
+- `transports` (default all four): the transport `type`s to hold. Types not listed (and
   any other transport) are sent immediately as usual. `[]` holds nothing.
 - `require_focus` (default false): the page also needs `document.hasFocus()` to count as
   present (a visible but unfocused window then does not hold notifications).
@@ -4581,7 +4620,7 @@ enrollment body for a proxy to log. The hash cannot be used as a credential.
 
 ### Enrollment endpoint
 
-`POST /v1/enroll` and `GET /v1/enroll/<id>` on the client API are the only unauthenticated paths (apart from `GET /v1/approver/config`, public settings served only when `approver_api` is set).
+`POST /v1/enroll` and `GET /v1/enroll/<id>` on the client API are the only unauthenticated paths (apart from `GET /v1/approver/config`, public settings served only when `approver_api` is set, and `POST /v1/approver/receipt`, which only marks an APNs push delivered and needs the nonce that push carried).
 Body `{"name", "hash", "claim"}`: exactly those keys, at most 1024 bytes. It creates one thing: a
 pending enrollment (never a request: no notification button, link, token or Home Assistant hook can
 decide it). The reply is `{id, code, expires_in, interval}`; `id` is a 128-bit random token only the

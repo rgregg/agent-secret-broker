@@ -31,7 +31,7 @@ public enum APIError: Error, Equatable, Sendable {
 public actor APIClient {
     public nonisolated let baseURL: URL
     private let tokens: any TokenProvider
-    private let session: URLSession
+    let session: URLSession
 
     public init(baseURL: URL, tokens: any TokenProvider, session: URLSession = .shared) {
         self.baseURL = baseURL
@@ -117,7 +117,7 @@ public actor APIClient {
 
     /// Sends with the current token; on 401 refreshes once and retries once. A second 401 means
     /// the broker refuses this identity even with a fresh token: sign in again.
-    private func authorized(_ make: @Sendable (String) -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func authorized(_ make: @Sendable (String) -> URLRequest) async throws -> (Data, HTTPURLResponse) {
         let token = try await tokens.accessToken()
         let first = try await Self.send(make(token), session: session)
         guard first.1.statusCode == 401 else { return first }

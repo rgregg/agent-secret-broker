@@ -12,7 +12,7 @@ import re
 import threading
 import time
 
-TRANSPORT_TYPES = ("ticker", "telegram", "webpush")
+TRANSPORT_TYPES = ("ticker", "telegram", "webpush", "apns")
 DEFAULTS = {"enabled": True, "ttl_s": 25, "fallback_s": 60,
             "transports": list(TRANSPORT_TYPES), "require_focus": False}
 MIN_LIFE_MARGIN_S = 10      # never hold a request that expires before fallback_s + this

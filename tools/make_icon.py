@@ -6,6 +6,7 @@ Writes:
   secret_broker/icon.py                                  180x180 home-screen icon (apple-touch-icon), from logo-square.svg
   macos/ASBApprover/Resources/Assets.xcassets/AppIcon.appiconset/   the Mac app icon (also what its banners show), from logo.svg
   macos/ASBApprover/Resources/Assets.xcassets/MenuBarIcon.imageset/ the 18 pt menu bar template image, from glyph.svg
+  ios/ASBApprover/Resources/Assets.xcassets/AppIcon.appiconset/     the iOS app icon (one opaque 1024 px image), from logo-square.svg
 
 The dashboard favicon (_ICON in secret_broker/broker.py) is a small inline SVG copy of logo-square.svg,
 edited by hand.
@@ -87,7 +88,21 @@ def menu_bar_glyph():
     print(d + ": 2 images")
 
 
+def ios_app_icon():
+    # iOS wants one 1024 px image with no alpha channel; the system rounds the corners itself.
+    d = "ios/ASBApprover/Resources/Assets.xcassets/AppIcon.appiconset"
+    os.makedirs(d, exist_ok=True)
+    with open(f"{d}/icon_1024.png", "wb") as f:
+        f.write(png_bytes(render(f"{LOGO}/logo-square.svg", 1024).convert("RGB")))
+    write_json(f"{d}/Contents.json", {
+        "images": [{"filename": "icon_1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+        "info": {"author": "xcode", "version": 1}})
+    write_json("ios/ASBApprover/Resources/Assets.xcassets/Contents.json", {"info": {"author": "xcode", "version": 1}})
+    print(d + ": 1 image")
+
+
 if __name__ == "__main__":
     home_screen_icon()
     mac_app_icon()
     menu_bar_glyph()
+    ios_app_icon()

@@ -100,7 +100,7 @@ class Config(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(presence.parse_config(None), {
             "enabled": True, "ttl_s": 25, "fallback_s": 60,
-            "transports": ["ticker", "telegram", "webpush"], "require_focus": False})
+            "transports": ["ticker", "telegram", "webpush", "apns"], "require_focus": False})
         self.assertEqual(presence.parse_config({"fallback_s": None})["fallback_s"], None)
         self.assertEqual(presence.parse_config({"transports": []})["transports"], [])
 

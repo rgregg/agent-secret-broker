@@ -79,7 +79,14 @@ def main():
     if any(sp.get("type") == "webpush" for sp in cfg.get("notify") or []):
         from .webpush import store_from_config
         push = store_from_config(cfg)
-    notifier = notify.build(cfg, _read, push_store=push)
+    apns_store = None
+    if any(sp.get("type") == "apns" for sp in cfg.get("notify") or []):
+        from .apns import store_from_config as apns_store_from_config
+        apns_store = apns_store_from_config(cfg)
+    try:
+        notifier = notify.build(cfg, _read, push_store=push, apns_store=apns_store)
+    except ValueError as e:
+        raise SystemExit(f"config error: {e}") from None
     summarizer = None
     sc = cfg.get("summary")
     if sc:

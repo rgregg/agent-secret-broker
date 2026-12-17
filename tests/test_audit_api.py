@@ -44,7 +44,7 @@ def event_names_in_broker():
     src = ""
     # modules that emit audit events (notify.py is not one: its poller's `log` takes a
     # fixed label that broker.py wraps in a telegram_poll_error event)
-    for mod in ("broker.py", "sshrules.py", "sessions.py", "approver_api.py", "oidc.py"):
+    for mod in ("broker.py", "sshrules.py", "sessions.py", "approver_api.py", "oidc.py", "apns.py"):
         with open(os.path.join(ROOT, "secret_broker", mod)) as f:
             src += f.read()
     # self.log(...), self._log(...), log(...) and _log(...) forms

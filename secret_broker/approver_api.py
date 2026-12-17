@@ -34,6 +34,7 @@ import threading
 import time
 import urllib.parse
 
+from . import apns as apns_mod
 from . import approver_review as review_mod
 from . import execmode as exec_mod
 from . import notify, oidc, standing
@@ -58,6 +59,8 @@ REFUSAL_WINDOW_S = 60
 API_VERSION = 3               # 2: reviews; 3: approval options (see the module docstring)
 API_LEVELS = (1, 2, 3)
 _PRESENCE_KEYS = frozenset({"active", "device"})
+_DEVICE_KEYS = frozenset({"token", "environment", "name"})
+_RECEIPT_KEYS = frozenset({"id", "device", "receipt", "alert"})
 _TAB_BAD = re.compile(r"[^A-Za-z0-9_-]")
 _QINT = re.compile(r"^[0-9]{1,12}$")
 
@@ -316,6 +319,23 @@ def _script_binding(req):
     return standing.script_binding(req.spec)
 
 
+def apns_category(broker, rid, ids, risk):
+    """The iOS notification category for request `rid`, whose APNs push may offer the action ids `ids` (its action
+    policy's): the buttons the Mac app's banner would have (`banner_actions` and `PendingRequest.bannerButtons`).
+    A kind with a review, or one only a page decides, keeps Deny only and gets Review (or Open to enter value)."""
+    with broker._lock:
+        req = broker._by_id.get(rid)
+    if req is None:
+        return apns_mod.category_for_buttons(ids, risk)
+    rv = review_mod.review(broker, req)
+    actions = offered_actions(broker, req, API_LEVELS[-1], rv)
+    banner = list(ids)
+    if rv is not None or browser_only(req):
+        banner = [a for a in banner if a == "deny"]
+    return apns_mod.category_for_buttons(banner, risk, review=rv is not None and "approve" in actions,
+                                         entry=review_mod.needs_value(req), approvable="approve" in actions)
+
+
 def _details(broker, req):
     if req.mode == "http":
         return broker.details_view(req)         # masked; None when request_details is off
@@ -483,7 +503,9 @@ def _web_url(base):
 
 
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
-           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST"}
+           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST",
+           PREFIX + "/devices": ("GET", "POST"), PREFIX + "/devices/remove": "POST", PREFIX + "/receipt": "POST"}
+_APNS_ROUTES = (PREFIX + "/devices", PREFIX + "/devices/remove", PREFIX + "/receipt")     # 404 without `apns`
 _BAD = object()             # a body or query read that already answered / was invalid
 
 
@@ -623,6 +645,62 @@ def _presence(h, broker, body):
     _reply(h, 200, {"ok": True})
 
 
+def _devices(h, broker, method, body, user):
+    """`GET /v1/approver/devices` lists the iPhones registered for APNs (never their tokens); `POST` registers one:
+    `{"token": <hex>, "environment": "production"|"sandbox", "name"?}` -> `{"ok": true, "id": <device id>}`. The same
+    token again updates its entry. 400 for a bad body, 409 over the device limit."""
+    store = broker.apns.store
+    if method == "GET":
+        return _reply(h, 200, {"devices": store.view(user)})
+    if (not isinstance(body, dict) or set(body) - _DEVICE_KEYS or not isinstance(body.get("token"), str)
+            or not isinstance(body.get("environment"), str)
+            or ("name" in body and not isinstance(body["name"], str))):
+        return _reply(h, 400, {"ok": False})
+    try:
+        did, created = store.add(user, body["token"], body["environment"], body.get("name"))
+    except ValueError as e:
+        if str(e) == "too_many":
+            return _reply(h, 409, {"ok": False, "error": "too many devices; remove one first"})
+        return _reply(h, 400, {"ok": False})
+    broker.log("apns_device_registered", device=did, environment=body["environment"], created=created,
+               name=apns_mod.clean_name(body.get("name")), peer=h._ip)
+    _reply(h, 200, {"ok": True, "id": did})
+
+
+def _devices_remove(h, broker, body, user):
+    """`POST /v1/approver/devices/remove` `{"id"}`: stop pushing to that iPhone (the app calls it on sign-out)."""
+    if (not isinstance(body, dict) or set(body) != {"id"} or not isinstance(body["id"], str)
+            or not apns_mod.DEVICE_ID_RE.fullmatch(body["id"])):
+        return _reply(h, 400, {"ok": False})
+    removed = broker.apns.store.remove(body["id"], user)
+    if removed:
+        broker.log("apns_device_removed", device=body["id"], peer=h._ip)
+    _reply(h, 200, {"ok": True, "removed": removed})
+
+
+def _receipt(h, broker):
+    """`POST /v1/approver/receipt` `{"id", "device", "receipt", "alert"}`, from the iOS app's notification service
+    extension when a prompt arrives. No bearer token: the receipt nonce came in that very push (128 bits, one per
+    device and request), and a receipt can do nothing but mark that push delivered. Every call shares the refused-token
+    bucket (no per-source state). 200 when it matched, 404 otherwise (whatever was wrong)."""
+    peer = h._ip
+    if h.headers.get("X-Client-Key") is not None:
+        h.close_connection = True
+        return _reply(h, 401, {"error": "unauthorized"})
+    if not broker.app_unauth_ok(peer):
+        h.close_connection = True
+        return _reply(h, 429, {"error": "rate limited"}, {"Retry-After": "60"})
+    body = _read_json(h)
+    if body is _BAD:
+        return
+    if (not isinstance(body, dict) or set(body) != _RECEIPT_KEYS
+            or not all(isinstance(body[k], str) for k in _RECEIPT_KEYS)
+            or not 0 < len(body["id"]) <= 64 or not apns_mod.DEVICE_ID_RE.fullmatch(body["device"])):
+        return _reply(h, 400, {"ok": False})
+    ok = broker.apns.receipt(body["id"], body["device"], body["receipt"], body["alert"])
+    _reply(h, 200 if ok else 404, {"ok": ok})
+
+
 def handle(h, broker, method, path):
     """Answer `path` if it is an approver API path; True when it was. Without `approver_api`
     configured every such path is 404 and nothing else happens."""
@@ -632,10 +710,10 @@ def handle(h, broker, method, path):
         return False
     app = broker.approver
     want = _ROUTES.get(p)
-    if app is None or want is None:
+    if app is None or want is None or (p in _APNS_ROUTES and broker.apns is None):
         _reply(h, 404, {"error": "not found"})
         return True
-    if method != want:
+    if method not in (want if isinstance(want, tuple) else (want,)):
         _reply(h, 405, {"error": "method not allowed"})
         return True
     if p == PREFIX + "/config":
@@ -647,7 +725,12 @@ def handle(h, broker, method, path):
         web = _web_url(broker.cfg.get("approve_base_url"))
         if web:
             body["web_url"] = web
+        if broker.apns is not None:     # the iOS app registers for push only where the broker can send it
+            body["apns_topic"] = broker.apns.topic
         _reply(h, 200, body)
+        return True
+    if p == PREFIX + "/receipt":
+        _receipt(h, broker)
         return True
     auth = _authenticate(h, broker, app)
     if auth is None:
@@ -656,14 +739,24 @@ def handle(h, broker, method, path):
     if p == PREFIX + "/pending":
         _pending(h, broker, app, u.query)
         return True
+    user = claims.get(app.cfg["username_claim"])
+    if p == PREFIX + "/devices" and method == "GET":
+        _devices(h, broker, method, None, user)
+        return True
     body = _read_json(h)
     if body is _BAD:
         return True
     if p == PREFIX + "/presence":
         _presence(h, broker, body)
         return True
+    if p == PREFIX + "/devices":
+        _devices(h, broker, method, body, user)
+        return True
+    if p == PREFIX + "/devices/remove":
+        _devices_remove(h, broker, body, user)
+        return True
     rid = body.get("id") if isinstance(body, dict) else None
-    code, out = decide(broker, rid, body, claims.get(app.cfg["username_claim"]), h._ip,
+    code, out = decide(broker, rid, body, user, h._ip,
                        token_id(claims, token))
     _reply(h, code, out)
     return True
