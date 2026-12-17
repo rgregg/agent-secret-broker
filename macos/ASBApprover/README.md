@@ -77,12 +77,44 @@ than this, signed in at the client URL), the button is off and its tooltip says 
 the approval site's address.
 
 The broker URL and the provider settings are kept in the app's preferences; the tokens only in the
-Keychain. The app counts as "presence" (so the phone push can wait) only while its notifications
-are allowed in System Settings, the screen is unlocked and you used the keyboard or mouse in the
-last 2 minutes. With notifications turned off it tells the broker you are away once and stops
-reporting presence until they are allowed again (checked when the app becomes active or its window
-opens). Focus and Do Not Disturb are not visible to the app: with notifications allowed but
-silenced by a Focus, you still count as present, so the phone push waits for the presence fallback.
+Keychain. The app counts as "presence" (so the web push can wait) only while its notifications
+are allowed in System Settings, the screen is unlocked, you used the keyboard or mouse in the
+last 2 minutes, and it is long-polling the broker. With notifications turned off it tells the broker
+you are away once and stops reporting presence until they are allowed again (checked when the app
+becomes active or its window opens).
+
+### Approval prompts and Focus
+
+Every banner this app posts is an approval prompt, so it is posted as **time-sensitive**: it breaks
+through a Focus (Do Not Disturb, Sleep, Work, ...) that allows time-sensitive notifications.
+
+- That needs the `com.apple.developer.usernotifications.time-sensitive` entitlement, which macOS
+  accepts only from an app signed with a provisioning profile that grants it. A Developer ID release
+  built with the `MACOS_PROVISION_PROFILE` secret carries it (see "Time-sensitive entitlement" below).
+  Local and ad-hoc builds do not (a restricted entitlement without a profile stops the app from
+  launching), so their banners are delivered at the normal level and a Focus hides them.
+- With the entitlement, System Settings > Notifications > ASB Approver has a **Time Sensitive
+  Notifications** switch (on by default), and each Focus has **Allow time-sensitive notifications**
+  (System Settings > Focus > the Focus > Options). Both must be on. Adding ASB Approver to a Focus's
+  allowed apps works too.
+
+Presence alone never keeps the web push back for long. macOS does not tell an app whether a Focus is
+on, so after posting a banner the app tells the broker (`POST /v1/approver/displayed`) whether it can
+break through: `breaks_focus` when time-sensitive delivery is on, otherwise `unknown`. Only
+`breaks_focus` holds the web push; with `unknown` (or no answer within a few seconds) it is sent at
+once.
+
+### Time-sensitive entitlement (once, Apple Developer account)
+
+1. In Certificates, Identifiers & Profiles > Identifiers, open the App ID `io.github.rgregg.asb-approver`
+   (create it as a macOS App ID if it is missing) and tick **Time Sensitive Notifications**. Save.
+2. Profiles > **+** > Distribution > **Developer ID**, for that App ID and the Developer ID certificate
+   CI signs with. Download it.
+3. `base64 -i ASBApprover.provisionprofile | pbcopy` and store it as the repository secret
+   `MACOS_PROVISION_PROFILE`.
+4. The next build signs the app with the entitlement and embeds the profile (`sign-app.sh`, 4th
+   argument), and CI starts the app once to check macOS accepts it. If the profile is ever
+   regenerated (a new certificate, a changed capability), update the secret.
 
 The broker URL must be `https://`, except for a broker on this Mac (`http://127.0.0.1`,
 `http://[::1]` or `http://localhost`).
@@ -200,10 +232,16 @@ author). CI only proves the app builds.
    setup ask once more. Approving runs it once. Deny on the banner denies it (the row leaves the popover).
 5. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
    disappears from the popover within a few seconds and its banner is removed, with no error.
-6. **Presence.** With `notify_presence` configured and the Mac in use, a new request produces the
-   Mac banner and no phone push until the presence fallback; lock the screen (Ctrl-Cmd-Q), make
-   another request, and the phone push arrives at once.
-7. **Plain text.** Make a request whose summary or URL contains Markdown, for example
+6. **Presence.** With `notify_presence` configured and the Mac in use (a release with the
+   time-sensitive entitlement), a new request produces the Mac banner, and the web push waits until
+   the presence fallback; the request's history shows `notify_display_ack` with `alert: breaks_focus`
+   and `outcome: holding`. Lock the screen (Ctrl-Cmd-Q), make another request, and the web push
+   arrives within a few seconds.
+7. **Focus.** Turn on Do Not Disturb (or Sleep) and make a request: the banner still appears,
+   marked Time Sensitive. Turn off **Time Sensitive Notifications** for ASB Approver and make
+   another: no banner, and the web push arrives within a few seconds (history: `alert: unknown`,
+   `notify_released` `reason: no_device_can_alert`).
+8. **Plain text.** Make a request whose summary or URL contains Markdown, for example
    `**bold** [link](https://example.com)`: the popover shows the asterisks and brackets literally,
    with no link.
 

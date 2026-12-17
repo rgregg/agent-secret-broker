@@ -104,9 +104,35 @@ impl Drop for BeatSender {
     }
 }
 
+/// The display ack for a banner the Linux app just posted at critical urgency (GNotification priority `Urgent`).
+/// GNOME Shell shows a critical banner even with Do Not Disturb on, so Do Not Disturb alone does not hide it; this
+/// app's own banners turned off in Settings does. Outside GNOME (no settings to read) nothing is known.
+pub fn linux_alert(
+    gnome: bool,
+    app_banners_allowed: bool,
+    do_not_disturb: bool,
+) -> crate::api::Alert {
+    use crate::api::Alert;
+    match (gnome, app_banners_allowed, do_not_disturb) {
+        (false, _, _) => Alert::Unknown,
+        (true, false, _) => Alert::Silenced,
+        (true, true, true) => Alert::BreaksFocus,
+        (true, true, false) => Alert::Shown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_alerts() {
+        use crate::api::Alert;
+        assert_eq!(linux_alert(true, true, false), Alert::Shown);
+        assert_eq!(linux_alert(true, true, true), Alert::BreaksFocus);
+        assert_eq!(linux_alert(true, false, false), Alert::Silenced);
+        assert_eq!(linux_alert(false, true, false), Alert::Unknown);
+    }
 
     #[test]
     fn gate_beats_while_active_and_once_on_leaving() {

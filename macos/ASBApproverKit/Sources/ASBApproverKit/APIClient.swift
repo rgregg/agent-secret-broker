@@ -27,16 +27,43 @@ public enum APIError: Error, Equatable, Sendable {
     }
 }
 
+/// What a display ack says about the banner just posted (the broker's `presence.ALERTS`). Only `.shown`
+/// and `.breaksFocus` let the broker keep the other notifications (the phone's) back.
+public enum DisplayAlert: String, Sendable, Equatable {
+    /// Posted, and nothing (a Focus, Do Not Disturb) is known to hide it.
+    case shown
+    /// Posted at a level that gets through Focus (time-sensitive, allowed in System Settings).
+    case breaksFocus = "breaks_focus"
+    /// Posted, but a Focus or the notification settings hide it.
+    case silenced
+    /// Posted, and whether a Focus hides it is not known.
+    case unknown
+
+    /// The ack for a banner the Mac app just posted as time-sensitive. `authorized`: notifications are allowed
+    /// (not provisional, which delivers quietly); `alertsOn`: their style is not "None"; `timeSensitive`: the
+    /// app may break through Focus (System Settings > Notifications > ASB Approver > Time Sensitive
+    /// Notifications, which needs the entitlement). macOS does not tell an app whether a Focus is on, so
+    /// without time-sensitive delivery the answer is `.unknown`, and the broker sends the phone's notification.
+    public static func forMacBanner(authorized: Bool, alertsOn: Bool, timeSensitive: Bool) -> DisplayAlert {
+        guard authorized, alertsOn else { return .silenced }
+        return timeSensitive ? .breaksFocus : .unknown
+    }
+}
+
 /// The broker's `/v1/approver/*` API on its client listener.
 public actor APIClient {
     public nonisolated let baseURL: URL
     private let tokens: any TokenProvider
     private let session: URLSession
+    /// Sent as `device=` on every long poll when it is a valid label, so the broker knows this device is
+    /// polling: only then can its presence keep the phone's notification back.
+    private let device: String?
 
-    public init(baseURL: URL, tokens: any TokenProvider, session: URLSession = .shared) {
+    public init(baseURL: URL, tokens: any TokenProvider, session: URLSession = .shared, device: String? = nil) {
         self.baseURL = baseURL
         self.tokens = tokens
         self.session = session
+        self.device = device.flatMap { Self.isValidDevice($0) ? $0 : nil }
     }
 
     /// `GET /v1/approver/config` (no auth), before any token exists.
@@ -62,6 +89,9 @@ public actor APIClient {
         }
         query.append(URLQueryItem(name: "wait", value: String(w)))
         query.append(URLQueryItem(name: "api", value: String(Self.apiLevel)))
+        if let device {
+            query.append(URLQueryItem(name: "device", value: device))
+        }
         let items = query
         let base = baseURL
         let (data, resp) = try await authorized { token in
@@ -111,6 +141,22 @@ public actor APIClient {
             Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/presence", token: token, body: body)
         }
         guard (200..<300).contains(resp.statusCode) else { throw Self.failure(resp) }
+    }
+
+    /// `POST /v1/approver/displayed` with `{"id", "device", "alert"}`: the banner for `id` was posted.
+    /// Returns whether the broker now holds the other notifications for this device. Sends nothing (and
+    /// returns false) without a valid device label.
+    @discardableResult
+    public func displayed(id: String, device: String, alert: DisplayAlert) async throws -> Bool {
+        guard Self.isValidDevice(device) else { return false }
+        let body = try JSONSerialization.data(withJSONObject: ["id": id, "device": device, "alert": alert.rawValue])
+        let base = baseURL
+        let (data, resp) = try await authorized { token in
+            Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/displayed", token: token, body: body)
+        }
+        guard (200..<300).contains(resp.statusCode) else { throw Self.failure(resp) }
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return obj?["held"] as? Bool ?? false
     }
 
     // MARK: - Internals

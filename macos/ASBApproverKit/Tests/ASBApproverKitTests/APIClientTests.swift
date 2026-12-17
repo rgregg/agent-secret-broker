@@ -149,6 +149,42 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(bodies[1]["device"])
     }
 
+    func testPendingNamesTheDevice() async throws {
+        let body = try Fixtures.data("pending")
+        let s = server { _ in .raw(200, body) }
+        let api = APIClient(baseURL: s.baseURL, tokens: StaticTokens(), session: s.session, device: "mac-1")
+        _ = try await api.pending(since: nil, wait: 0)
+        let bad = APIClient(baseURL: s.baseURL, tokens: StaticTokens(), session: s.session, device: "bad device!")
+        _ = try await bad.pending(since: nil, wait: 0)
+        let recs = s.recorded(path: "/v1/approver/pending")
+        XCTAssertEqual(recs[0].query, ["wait": "0", "api": "3", "device": "mac-1"])
+        XCTAssertEqual(recs[1].query, ["wait": "0", "api": "3"])
+    }
+
+    func testDisplayedBodyAndAnswer() async throws {
+        let s = server { rec in
+            rec.path == "/v1/approver/displayed" ? .json(200, ["ok": true, "held": true]) : .json(404, [:])
+        }
+        let api = client(s)
+        let held = try await api.displayed(id: "r1", device: "mac-1", alert: .breaksFocus)
+        XCTAssertTrue(held)
+        let skipped = try await api.displayed(id: "r1", device: "bad device!", alert: .shown)
+        XCTAssertFalse(skipped)
+        let recs = s.recorded(path: "/v1/approver/displayed")
+        XCTAssertEqual(recs.count, 1)
+        XCTAssertEqual(recs[0].request.httpMethod, "POST")
+        XCTAssertEqual(recs[0].authorization, "Bearer tok")
+        XCTAssertEqual(recs[0].json["id"] as? String, "r1")
+        XCTAssertEqual(recs[0].json["device"] as? String, "mac-1")
+        XCTAssertEqual(recs[0].json["alert"] as? String, "breaks_focus")
+        XCTAssertEqual(DisplayAlert.unknown.rawValue, "unknown")
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, timeSensitive: true), .breaksFocus)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: true, timeSensitive: false), .unknown)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: true, alertsOn: false, timeSensitive: true), .silenced)
+        XCTAssertEqual(DisplayAlert.forMacBanner(authorized: false, alertsOn: true, timeSensitive: true), .silenced)
+        XCTAssertEqual(DisplayAlert.silenced.rawValue, "silenced")
+    }
+
     func testConfigNeedsNoToken() async throws {
         let body: [String: Any] = ["issuer": "https://idp.example.test/o/asb/", "client_id": "cid",
                                    "scopes": ["openid", "offline_access"], "api_version": 1]

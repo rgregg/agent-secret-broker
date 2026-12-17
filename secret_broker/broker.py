@@ -15,6 +15,7 @@ Everything, including auto-approved use and rejected attempts, is audited.
 """
 import base64
 import binascii
+import collections
 import copy
 import dataclasses
 import hashlib
@@ -347,9 +348,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.presence_clock = time.time         # injectable (tests)
         self.presence = presence_mod.Presence(self.presence_cfg["ttl_s"],
                                               clock=lambda: self.presence_clock())
-        self.presence_tick_s = 2.0
+        self.presence_tick_s = 1.0              # the ack wait (ack_s) ends within a second of its deadline
         self._presence_autostart = True         # tests drive presence_tick() themselves
         self._held = {}                         # rid -> held notification; in memory only
+        self._acks = collections.OrderedDict()  # rid -> {tab: (alert, device)}: display acks; <= MAX_ACKED
         self._held_lock = threading.Lock()
         self._presence_thread = None
         self._nq = queue.Queue()                # notification sends, run off the request thread
@@ -4178,7 +4180,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             except Exception as e:      # noqa: BLE001
                 ok, err = False, e
             if ok:
-                self.audit("notified", req)
+                # path: how the notification went out. "immediate": nothing was held (nobody present, presence
+                # off, or a short-lived request); "not_held": only the transports presence does not hold
+                # (the held ones follow as notify_released + notified path=released).
+                self.audit("notified", req, path="immediate" if rest is None else "not_held")
             elif rest is None:          # nothing delivered and nothing held: fail like a sync send
                 self._fail_notify(req, err)
         finally:
@@ -4203,11 +4208,25 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             req.action_hash = None
         self._finish(req, "failed", error="could not notify")
 
-    # -- presence: hold push notifications while an approval page is open ----
-    # Every request is treated alike (SSH signing and high risk included): while
-    # the approver is looking at the page, a buzz adds nothing. A held
-    # notification is released when presence lapses or `fallback_s` after the
-    # request was created, so an unattended open tab cannot swallow a request.
+    # -- presence: hold push notifications only while a device shows the request -------------
+    # Presence alone is not enough: an app may report its user present while a Focus hides its banners, and
+    # Apple's push is then the only thing that could reach them. So presence (a visible approval page, or an
+    # approver app that is long-polling and whose user is at the computer) only starts a short wait, `ack_s`,
+    # for a display ack: a device confirming that it shows this very request, and that it can be seen (an
+    # on-screen page, a banner with no Focus in the way, or one that breaks through Focus). With such an ack
+    # the notification stays held while that device stays present, up to `fallback_s` after the request was
+    # created; without one it is sent when the wait ends (or at once, when every present device has said it
+    # cannot alert). Every request is treated alike (SSH signing and high risk included).
+    MAX_ACKED = 512
+
+    def _eligible_tabs(self, user):
+        """Present tabs whose presence may hold a notification: approval pages, and app devices that are
+        long-polling the feed right now. An app that is not polling never holds anything."""
+        tabs = self.presence.present_tabs(user)
+        app = self.approver
+        return {t for t in tabs if not t.startswith(presence_mod.APP_TAB_PREFIX)
+                or (app is not None and app.feed.polling(t))}
+
     def _presence_hold_set(self, req):
         """The leaf transports to hold for this request ([] = send everything now)."""
         pc = self.presence_cfg
@@ -4216,23 +4235,92 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         fb = pc["fallback_s"]
         if fb is not None and req.expires - self.presence_clock() < fb + presence_mod.MIN_LIFE_MARGIN_S:
             return []           # would expire (nearly) before the fallback could fire
-        if not self.presence.present(self.cfg.get("allowed_user")):
+        if not self._eligible_tabs(self.cfg.get("allowed_user")):
             return []
         return [t for t in notify_mod.leaves(self.notifier)
                 if notify_mod.transport_type(t) in pc["transports"]]
 
+    @staticmethod
+    def _ack_device(tab, device):
+        return device if tab.startswith(presence_mod.APP_TAB_PREFIX) and device else (
+            "app" if tab.startswith(presence_mod.APP_TAB_PREFIX) else "page")
+
     def _hold(self, req, n, held):
         rest = [t for t in notify_mod.leaves(self.notifier) if all(t is not h for h in held)]
         req._sent_to = list(rest)
+        eligible = self._eligible_tabs(self.cfg.get("allowed_user"))
         with self._held_lock:
-            self._held[req.id] = {"req": req, "n": n, "leaves": list(held),
-                                  "created": req.created}
-        self.audit("notify_held", req, transports=sorted(
-            {notify_mod.transport_type(t) or "?" for t in held}), reason="presence")
+            # a page may have shown the card (and acked it) while the request was still being assessed
+            early = [(tab, a, d) for tab, (a, d) in (self._acks.get(req.id) or {}).items()
+                     if tab in eligible and a in presence_mod.ALERTS_THAT_HOLD]
+            acked = early[0] if early else None
+            self._held[req.id] = {"req": req, "n": n, "leaves": list(held), "created": req.created,
+                                  "deadline": self.presence_clock() + self.presence_cfg["ack_s"],
+                                  "acked": acked[0] if acked else None, "refused": set()}
+        kinds = sorted({notify_mod.transport_type(t) or "?" for t in held})
+        self.audit("notify_held", req, transports=kinds,
+                   reason="display_ack" if acked else "awaiting_display_ack", ack_s=self.presence_cfg["ack_s"],
+                   present=sorted({self._ack_device(t, None) for t in eligible}))
+        if acked:
+            self.audit("notify_display_ack", req, device=self._ack_device(acked[0], acked[2]), alert=acked[1],
+                       outcome="holding")
         self._presence_start()
         if rest:
             req._notify_state = "queued"
             self._notify_submit(lambda: self._notify_job(req, n, rest))
+
+    def display_ack(self, user, rid, tab, alert, device=None):
+        """A device says it shows request `rid` (`alert`: presence.ALERTS). True when the request's notification
+        is now held for that device. An ack that comes before the hold is kept for `_hold` to find; one for an
+        unknown or settled request is ignored. Audited only when it changes something."""
+        if not self.presence_cfg["enabled"] or alert not in presence_mod.ALERTS:
+            return False
+        req = self._by_id.get(rid) if isinstance(rid, str) else None
+        if req is None or req.status != "pending" or (user is not None and user != self.cfg.get("allowed_user")):
+            return False
+        eligible = self._eligible_tabs(self.cfg.get("allowed_user"))
+        good = alert in presence_mod.ALERTS_THAT_HOLD and tab in eligible
+        release = False
+        with self._held_lock:
+            acks = self._acks.get(rid)
+            if acks is None:
+                while len(self._acks) >= self.MAX_ACKED:
+                    self._acks.popitem(last=False)
+                acks = self._acks[rid] = {}
+            if tab not in acks and len(acks) >= presence_mod.Presence.MAX_TABS:
+                return False
+            changed = acks.get(tab, (None,))[0] != alert
+            acks[tab] = (alert, device)
+            h = self._held.get(rid)
+            if h is None:
+                return False
+            if h["acked"] is not None:
+                return h["acked"] == tab or good
+            if good:
+                h["acked"] = tab
+                h["refused"].discard(tab)
+            elif tab not in h["refused"]:
+                h["refused"].add(tab)
+                changed = True
+                release = not (eligible - h["refused"])
+            else:
+                changed = False
+        if good or changed:
+            why = {} if good else {"why": alert if alert not in presence_mod.ALERTS_THAT_HOLD else "not_present"}
+            self.audit("notify_display_ack", req, device=self._ack_device(tab, device), alert=alert,
+                       outcome="holding" if good else "ignored", **why)
+        if release:                     # every device present has said it cannot alert: send now
+            self._release_held(req, "no_device_can_alert")
+        return good
+
+    def _reack(self, rid, h, eligible):
+        """The device that acked is gone: hand the hold to another present device that acked it too, if any."""
+        with self._held_lock:
+            for tab, (alert, _) in (self._acks.get(rid) or {}).items():
+                if tab in eligible and alert in presence_mod.ALERTS_THAT_HOLD:
+                    h["acked"] = tab
+                    return True
+        return False
 
     def _presence_start(self):
         if not self._presence_autostart or self._presence_thread is not None:
@@ -4256,7 +4344,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if not items:
                 return
             now = self.presence_clock()
-            present = self.presence.present(self.cfg.get("allowed_user"))
+            eligible = self._eligible_tabs(self.cfg.get("allowed_user"))
             fb = self.presence_cfg["fallback_s"]
             for h in items:
                 try:
@@ -4265,8 +4353,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         continue
                     if req.status != "pending" or now > req.expires:
                         self._drop_held(req, req.status if req.status != "pending" else "expired")
-                    elif not present:
-                        self._release_held(req, "presence_lapsed")
+                    elif h["acked"] is None:            # still waiting for a display ack
+                        if not eligible - h["refused"]:
+                            self._release_held(req, "presence_lapsed")
+                        elif now >= h["deadline"]:
+                            self._release_held(req, "no_display_ack")
+                    elif h["acked"] not in eligible and not self._reack(req.id, h, eligible):
+                        self._release_held(req, "presence_lapsed")     # the device that showed it is gone
                     elif fb is not None and now - h["created"] >= fb:
                         self._release_held(req, "fallback")
                 except Exception:       # noqa: BLE001 -- one request must not stop the others
@@ -4278,6 +4371,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """The request settled while held: forget the notification, never send it late."""
         with self._held_lock:
             h = self._held.pop(req.id, None)
+            self._acks.pop(req.id, None)
         if h is not None:
             self.audit("notify_dropped", req, outcome=outcome)
 
@@ -4315,7 +4409,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         getattr(t, "counts_as_delivery", True) for t in before):
                     self.approver.on_undelivered(h["n"], getattr(e, "failures", None) or [])   # only the app has it
             else:
-                self.audit("notified", req)
+                self.audit("notified", req, path="released", reason=reason)
         finally:
             with self._held_lock:
                 req._held_sending = False
@@ -4350,6 +4444,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return False
         self.presence.beat(user, visible, tab)
         return True
+
+    def page_shown(self, user, tab, rids):
+        """An approval page that is on screen shows these pending requests: a display ack for each."""
+        for rid in rids:
+            self.display_ack(user, rid, tab, "shown")
 
     PRESENCE_LIMIT_PER_MIN = 120
 
@@ -7028,17 +7127,23 @@ _SESSION_JS = r'''
 '''
 
 # Presence heartbeat: POST /presence while this tab is visible (and focused, when the broker
-# is configured with require_focus). The config object is prepended by _page().
+# is configured with require_focus). The config object is prepended by _page(). A visible beat
+# also lists the pending request cards on the page (`shown`): the page's display ack, without
+# which presence holds no notification for more than `ack_s`. The dashboard calls
+# window.asbPresenceNow() when its cards change, so a new card is acked within one card poll.
 _PRESENCE_JS = r'''
 (function(){
   var cfg=window.ASB_PRESENCE||{}, every=cfg.every||10000, dead=false, was=false, timer=null, A=window.asbAuth||{},
       tab=(Math.random().toString(36).slice(2,10)+Date.now().toString(36)).slice(0,24);
   function vis(){try{return document.visibilityState==='visible'&&(!cfg.focus||document.hasFocus());}
     catch(e){return false;}}
+  function shown(){var o=[];try{var l=document.querySelectorAll('article.req[data-id]');
+    for(var i=0;i<l.length&&o.length<20;i++)o.push(l[i].getAttribute('data-id'));}catch(e){}return o;}
   function beat(v){if(dead||A.out)return;try{
+    var b={v:v,tab:tab};if(v){var s=shown();if(s.length)b.shown=s;}
     fetch('/presence',{method:'POST',credentials:'same-origin',keepalive:true,redirect:'manual',
       headers:{'Content-Type':'application/json','X-Requested-With':'asb'},
-      body:JSON.stringify({v:v,tab:tab})}).then(function(r){
+      body:JSON.stringify(b)}).then(function(r){
         if(A.expired&&A.expired(r))A.mark();
         else if(r&&r.status===404)dead=true;}).catch(function(){});}catch(x){}}
   function sync(){var v=vis();if(v){beat(true);was=true;}else if(was){beat(false);was=false;}}
@@ -7046,6 +7151,7 @@ _PRESENCE_JS = r'''
   document.addEventListener('visibilitychange',sync);
   window.addEventListener('focus',sync);window.addEventListener('blur',sync);
   window.addEventListener('pagehide',function(){if(was){beat(false);was=false;}});
+  window.asbPresenceNow=tick;
   sync();timer=setInterval(function(){if(dead)clearInterval(timer);else tick();},every);
 })();
 '''
@@ -7295,7 +7401,8 @@ _DASH_JS = r'''
         if(c.getAttribute('data-version')!==last){
           last=c.getAttribute('data-version');var wasopen=asbOpenKeys(cards),wasck=asbChecked(cards);
           cards.innerHTML=c.innerHTML;asbReopen(cards,wasopen);asbRecheck(cards,wasck);asbGSync(cards);bind();
-          track(ids(c));}
+          track(ids(c));
+          if(window.asbPresenceNow)window.asbPresenceNow();}   // the display ack for a new card
         if(hl&&nl&&seq===hseq&&nl.innerHTML!==hl.innerHTML)hl.innerHTML=nl.innerHTML;
         refreshdetail();
         off.hidden=true;secs();title();})
@@ -10221,7 +10328,8 @@ def approval_handler(broker):
             self.end_headers()
 
         def _presence(self, user):
-            """POST /presence {"v": bool, "tab": "<id>"}: the page is (not) visible. Same guard
+            """POST /presence {"v": bool, "tab": "<id>", "shown"?: [request ids]}: the page is (not) visible,
+            and which pending request cards it shows (its display ack, see Broker.display_ack). Same guard
             as /push/event; only this SSO listener can reach it, never the client API."""
             try:
                 n = int(self.headers.get("Content-Length", 0))
@@ -10232,7 +10340,7 @@ def approval_handler(broker):
                     or not self._origin_strict()):
                 self.close_connection = True
                 return self._json(403, {"ok": False})
-            if n < 0 or n > 256:
+            if n < 0 or n > 2048:
                 self.close_connection = True
                 return self._json(413, {"ok": False})
             try:
@@ -10240,8 +10348,12 @@ def approval_handler(broker):
             except (ValueError, UnicodeDecodeError, RecursionError):
                 body = None
             tab = body.get("tab", "") if isinstance(body, dict) else None
+            shown = body.get("shown", []) if isinstance(body, dict) else None
             if (not isinstance(body, dict) or not isinstance(body.get("v"), bool)
-                    or not isinstance(tab, str) or (tab and not presence_mod.TAB_RE.match(tab))):
+                    or not isinstance(tab, str) or (tab and not presence_mod.TAB_RE.fullmatch(tab))
+                    or tab.startswith(presence_mod.APP_TAB_PREFIX)      # the approver apps' tabs
+                    or not isinstance(shown, list) or len(shown) > 20
+                    or not all(isinstance(x, str) and 0 < len(x) <= 64 for x in shown)):
                 return self._json(400, {"ok": False})
             if not broker.presence_cfg["enabled"]:
                 self.send_response(204)         # nothing is held: accept and ignore
@@ -10249,6 +10361,8 @@ def approval_handler(broker):
                 return self.end_headers()
             if not broker.presence_beat(user, body["v"], tab, self._ip):
                 return self._json(429, {"ok": False})
+            if body["v"] and shown:
+                broker.page_shown(user, tab, shown)
             self.send_response(204)
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

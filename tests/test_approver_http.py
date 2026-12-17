@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -422,21 +423,134 @@ class AppPresence(Base):
         self.broker.notifier = notify.MultiNotifier([self.wp])
         self.broker._presence_autostart = False
 
-    def test_presence_active_holds_phone_and_inactive_releases(self):
-        code, _, got = self.app("POST", P + "/presence", {"active": True, "device": "ryans-mac.local:1"})
+    MAC = "ryans-mac.local:1"
+    TAB = "app-ryans-mac_local_1"
+
+    def active(self, v=True, device=MAC):
+        code, _, got = self.app("POST", P + "/presence", {"active": v, "device": device})
         self.assertEqual((code, got), (200, {"ok": True}))
-        self.assertEqual(list(self.broker.presence._users["alice"]), ["app-ryans-mac_local_1"])
+
+    def poll(self, device=MAC):
+        q = "?wait=0&api=3" + ("&device=" + urllib.parse.quote(device) if device is not None else "")
+        code, _, _ = self.app("GET", P + "/pending" + q)
+        self.assertEqual(code, 200)
+
+    def displayed(self, rid, alert, device=MAC):
+        return self.app("POST", P + "/displayed", {"id": rid, "device": device, "alert": alert})
+
+    def held_rid(self):
+        self.active()
+        self.poll()
         rid = self.ask()
         self.broker.flush_notifications(10)
         self.assertEqual(self.wp.sent, [])
         self.assertIn(rid, self.broker._held)
+        self.assertEqual(self.events("notify_held")[-1]["reason"], "awaiting_display_ack")
+        return rid
+
+    def test_presence_from_an_app_that_is_not_polling_holds_nothing(self):
+        self.active()
+        self.assertEqual(list(self.broker.presence._users["alice"]), [self.TAB])
+        self.poll(device=None)                      # an older app: polls without saying which device it is
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(self.wp.sent), 1)      # sent at once
+        self.assertNotIn(rid, self.broker._held)
+        self.assertEqual(self.events("notify_held"), [])
+        self.assertEqual(self.events("notified")[-1]["path"], "immediate")
+
+    def test_polling_lapses_after_the_grace(self):
+        self.active()
+        self.poll()
+        feed = self.broker.approver.feed
+        self.assertTrue(feed.polling(self.TAB))
+        real = feed._clock
+        feed._clock = lambda: real() + approver_api.POLL_GRACE_S + 1
+        self.assertFalse(feed.polling(self.TAB))
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        self.assertEqual(len(self.wp.sent), 1)
+        self.assertNotIn(rid, self.broker._held)
+
+    def test_display_ack_that_breaks_focus_holds_until_the_app_is_inactive(self):
+        rid = self.held_rid()
+        code, _, got = self.displayed(rid, "breaks_focus")
+        self.assertEqual((code, got), (200, {"ok": True, "held": True}))
+        (a,) = self.events("notify_display_ack")
+        self.assertEqual((a["id"], a["device"], a["alert"], a["outcome"]), (rid, self.MAC, "breaks_focus", "holding"))
+        self.broker.presence_clock = lambda: time.time() + 10      # well past ack_s: the ack keeps it held
+        self.active()
+        self.poll()
         self.broker.presence_tick()
         self.assertEqual(self.wp.sent, [])
-        code, _, got = self.app("POST", P + "/presence", {"active": False, "device": "ryans-mac.local:1"})
-        self.assertEqual((code, got), (200, {"ok": True}))
+        self.active(False)
         self.broker.presence_tick()
         self.assertEqual(len(self.wp.sent), 1)
         self.assertNotIn(rid, self.broker._held)
+        self.assertEqual(self.events("notify_released")[-1]["reason"], "presence_lapsed")
+        n = self.events("notified")[-1]
+        self.assertEqual((n["path"], n["reason"]), ("released", "presence_lapsed"))
+
+    def test_no_display_ack_sends_after_ack_s(self):
+        rid = self.held_rid()
+        self.broker.presence_tick()
+        self.assertEqual(self.wp.sent, [])                      # still inside the ack wait
+        self.broker.presence_clock = lambda: time.time() + 5    # ack_s
+        self.active()
+        self.poll()
+        self.broker.presence_tick()
+        self.assertEqual(len(self.wp.sent), 1)
+        self.assertEqual(self.events("notify_released")[-1]["reason"], "no_display_ack")
+        self.assertEqual(self.events("notified")[-1]["path"], "released")
+        code, _, got = self.displayed(rid, "shown")                 # a late ack changes nothing
+        self.assertEqual((code, got), (200, {"ok": True, "held": False}))
+        self.assertEqual(len(self.wp.sent), 1)
+
+    def test_a_banner_hidden_by_focus_sends_at_once(self):
+        for alert in ("silenced", "unknown"):
+            rid = self.held_rid()
+            code, _, got = self.displayed(rid, alert)
+            self.assertEqual((code, got), (200, {"ok": True, "held": False}))
+            self.broker.flush_notifications(10)
+            self.assertNotIn(rid, self.broker._held)
+            a = self.events("notify_display_ack")[-1]
+            self.assertEqual((a["alert"], a["outcome"], a["why"]), (alert, "ignored", alert))
+            self.assertEqual(self.events("notify_released")[-1]["reason"], "no_device_can_alert")
+            self.wp.sent.clear()
+
+    def test_a_silenced_app_does_not_stop_a_page_that_shows_it(self):
+        self.broker.presence.beat("alice", True, "page1")
+        rid = self.held_rid()
+        self.displayed(rid, "silenced")
+        self.assertIn(rid, self.broker._held)                   # the page may still ack
+        self.assertTrue(self.broker.display_ack("alice", rid, "page1", "shown"))
+        self.assertEqual(self.events("notify_display_ack")[-1]["device"], "page")
+        self.broker.presence_clock = lambda: time.time() + 10
+        self.broker.presence.beat("alice", True, "page1")
+        self.broker.presence_tick()
+        self.assertEqual(self.wp.sent, [])
+
+    def test_ack_from_a_device_that_is_not_present_does_not_hold(self):
+        rid = self.held_rid()
+        code, _, got = self.displayed(rid, "shown", device="other-pc")
+        self.assertEqual((code, got), (200, {"ok": True, "held": False}))
+        self.assertEqual(self.events("notify_display_ack")[-1]["why"], "not_present")
+
+    def test_displayed_rejects_bad_bodies(self):
+        rid = self.ask()
+        for body in ({}, {"id": rid, "device": self.MAC}, {"id": rid, "device": self.MAC, "alert": "loud"},
+                     {"id": rid, "alert": "shown"}, {"id": rid, "device": "bad device!", "alert": "shown"},
+                     {"id": 5, "device": self.MAC, "alert": "shown"}, {"id": "", "device": self.MAC, "alert": "shown"},
+                     {"id": rid, "device": self.MAC, "alert": "shown", "x": 1}, [rid]):
+            self.assertEqual(self.app("POST", P + "/displayed", body)[0], 400, body)
+        self.assertEqual(self.app("POST", P + "/displayed", {"id": rid, "device": self.MAC, "alert": "shown"},
+                                  token=None)[0], 401)
+        self.assertEqual(self.app("GET", P + "/displayed")[0], 405)
+
+    def test_pending_rejects_a_bad_device(self):
+        for d in ("bad device!", "x" * 65, "a\n"):
+            code, _, _ = self.app("GET", P + "/pending?wait=0&device=" + urllib.parse.quote(d))
+            self.assertEqual(code, 400, d)
 
     def test_presence_tab_ids(self):
         self.assertEqual(approver_api.presence_tab(None), "app-unknown")

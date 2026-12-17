@@ -1662,9 +1662,10 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | Request | Auth | Answer |
 | --- | --- | --- |
 | `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url"}`, so the app only needs the broker URL. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
-| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
+| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...]}`, oldest first. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence) |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
+| `POST /v1/approver/displayed` | bearer token | `{"ok": true, "held": bool}` (200), 400 for a bad body. The display ack, see Presence |
 
 #### Finding the client API
 
@@ -1774,7 +1775,7 @@ the app) and a `notify_failed` warning is logged with the transport types and er
 
 #### Presence
 
-While you are active at the Mac, the app counts as presence for `notify_presence`: the screen is
+While you are active at the computer, the app counts as presence for `notify_presence`: the screen is
 unlocked and there was keyboard or mouse input within the last 120 s. The app sends
 `POST /v1/approver/presence` with `{"active": true, "device"?}` about every 10 s while active, and
 `{"active": false}` at once when you go idle or lock the screen. It follows the same expiry rules as
@@ -1782,6 +1783,23 @@ the approval page's heartbeat, shares its per-user rate limit (429 when exceeded
 presence merely because the app is running. With `notify_presence.enabled` false the call is
 accepted and ignored. The endpoint needs the approver's OIDC token, so an agent's client key cannot
 fake presence.
+
+An app's presence counts only while that device is long-polling: its `/pending` names it with `device=`, and
+a poll is open or was answered in the last 10 s. An app that is signed out, asleep or offline, or an older app
+that does not send `device`, holds nothing however recently it said it was active.
+
+Presence alone holds a notification for at most `notify_presence.ack_s` (5 s). After posting its banner the
+app sends the display ack `POST /v1/approver/displayed` with `{"id", "device", "alert"}`, where `alert` says
+whether the banner can be seen:
+
+- `shown`: posted, and nothing is known to hide it (Linux: GNOME with Do Not Disturb off);
+- `breaks_focus`: posted at a level that gets through Focus / Do Not Disturb (macOS: time-sensitive, with the
+  entitlement and allowed in System Settings; Linux: critical urgency on GNOME);
+- `silenced`: posted, but notifications are off or hidden for this app;
+- `unknown`: posted, and the app cannot tell whether a Focus hides it (macOS without time-sensitive delivery).
+
+Only `shown` and `breaks_focus`, from a device that is present and long-polling, keep the other
+notifications held (`"held": true`); see "Holding notifications while a page is open".
 
 #### Audit
 
@@ -2143,6 +2161,14 @@ the same panel; **Send a test push** checks the whole path.
   may revoke a subscription that shows none, hence the show-then-close. Existing
   devices pick the new worker up automatically (version 8); Settings shows the
   running version.
+- Approval prompts are sent with `Urgency: high` (RFC 8030), so the push service and the device
+  deliver them at once even when saving battery; the "settled" notices above go out at
+  `Urgency: normal`. That is all Web Push lets a site ask for: it has no time-sensitive or critical
+  level, so **a Focus on the iPhone (Sleep, Work, Do Not Disturb, ...) hides approval prompts unless
+  the broker's web app is allowed in that Focus**. In Settings > Focus > each Focus > Apps, add the
+  Home Screen web app (it is listed under its own name, not Safari). The broker never holds the push
+  on presence alone (see `notify_presence`), so an allowed web app is what makes the iPhone a
+  reliable fallback.
 - Delivery is weaker than the Home Assistant transport: a push service accepting
   a message is not proof that you saw it. Keep another transport configured as a
   backup; with several, a request is delivered if any one succeeds.
@@ -2221,18 +2247,33 @@ and rely on the audit log: every push decision is recorded with the SSO user.
 
 ### Holding notifications while a page is open (`notify_presence`)
 
-If you are looking at an approval page, a push notification adds nothing. While at least
-one approval tab is visible, the broker holds the configured transports back and
-the request simply appears on the page (cards refresh as usual).
+If you are looking at an approval page, or an approver app's banner is in front of you, a push
+notification adds nothing. But presence is not proof that you saw the request: a Mac in a Focus
+still reports you at the keyboard while it hides the banner, and then the phone was the only way
+to reach you. So the broker holds a notification back only while a device has **confirmed it shows
+that very request** and can be seen:
+
+1. When a request is created and someone is present (a visible approval tab, or an approver app
+   that is long-polling and whose user is at the computer), the configured transports wait up to
+   `ack_s` seconds for a display ack.
+2. A display ack comes from an approval page that lists the request's card while visible (its
+   heartbeat carries `shown`), or from an approver app that posted the banner with `alert`
+   `shown` or `breaks_focus` (see "Approver app API", Presence).
+3. With such an ack the notification stays held while that device stays present, until
+   `fallback_s` after the request was created. Without one it is sent when `ack_s` ends, and at
+   once when every present device has said it cannot alert (`silenced` or `unknown`).
 
 ```json
-"notify_presence": {"enabled": true, "ttl_s": 25, "fallback_s": 60,
+"notify_presence": {"enabled": true, "ttl_s": 25, "ack_s": 5, "fallback_s": 60,
                     "transports": ["ticker", "telegram", "webpush"], "require_focus": false}
 ```
 
 - `enabled` (default true). False restores the old behavior exactly: everything is
   sent at once, and the pages stop sending heartbeats. `POST /presence` still answers 204.
 - `ttl_s` (10..120, default 25): a visible beat counts as presence for this long.
+- `ack_s` (1..30, default 5): how long presence alone holds a notification while waiting for a
+  display ack. The dashboard's cards refresh every 3 s, and an app acks as soon as its long poll
+  wakes, so the default leaves room for both.
 - `fallback_s` (5..3600 or `null`, default 60): a held notification is sent this many seconds
   after the request was created if it is still waiting. `null` means never: pure suppression.
 - `transports` (default all three): the transport `type`s to hold. Types not listed (and
@@ -2243,11 +2284,13 @@ the request simply appears on the page (cards refresh as usual).
 Heartbeat protocol: every approval page (any page with the shared chrome: Requests,
 Policies, Settings, the approval link page) sends `POST /presence` on the approval listener
 with `X-Requested-With: asb`, `Content-Type: application/json` and a body
-`{"v": true|false, "tab": "<random id>"}` (`tab` optional). It sends `v: true` about every
+`{"v": true|false, "tab": "<random id>", "shown": ["<request id>", ...]}` (`tab` and `shown` optional;
+`shown` lists at most 20 pending request cards on the page, sent only with `v: true`, and is the page's
+display ack; a `tab` starting `app-` is refused, those are the apps'). It sends `v: true` about every
 10 s while the tab is visible (and focused, with `require_focus`), at once on
-`visibilitychange`/`focus`/`blur`, and a final `v: false` when the tab becomes hidden or the
+`visibilitychange`/`focus`/`blur`, and when the dashboard's cards change, and a final `v: false` when the tab becomes hidden or the
 page is left (fetch `keepalive`; it never throws and never blocks the page). The answer is 204
-(403 guard/identity, 413 over 256 bytes, 400 bad body, 429 over 120 per minute per user).
+(403 guard/identity, 413 over 2048 bytes, 400 bad body, 429 over 120 per minute per user).
 It sits behind the same SSO identity and trusted-peer checks as the other approval POSTs, has no CSRF
 form token, and is not on the client API port, so an agent cannot fake presence. The approver app's
 `POST /v1/approver/presence` (see "Approver app API") is on the client port but needs the approver's OIDC
@@ -2260,12 +2303,14 @@ Rules:
 - Every request is treated alike: SSH signing and high-risk requests are held too. The fallback
   keeps an unattended open tab from swallowing a request forever.
 - Not held (sent at once) when the request would expire before `fallback_s` + 10 s
-  (with `fallback_s: null` this check does not apply), or when nobody is present.
+  (with `fallback_s: null` this check does not apply), or when nobody is present (an app that is
+  not long-polling is nobody).
 - The Notification is built once as usual (same action token, hash kept on the request), so
   an Approve/Deny button on a late-released notification works.
-- A monitor thread (daemon, 2 s tick, never raises) releases a held notification when presence
-  lapses (no visible beat within `ttl_s`, or a hidden beat and no other visible tab) or at the
-  fallback. One transport failing does not stop the others; if nothing was ever delivered and
+- A monitor thread (daemon, 1 s tick, never raises) releases a held notification when `ack_s`
+  passes with no display ack, when the device that acked is no longer present (no visible beat
+  within `ttl_s`, a hidden or inactive beat, or an app that stopped polling) and no other present
+  device acked it, or at the fallback. One transport failing does not stop the others; if nothing was ever delivered and
   every released transport fails, the request fails with "could not notify" as it does today.
 - A request decided, denied, expired or failed while held has its notification dropped, never sent
   late, and transports that never sent get no `resolved` call. After a release the normal
@@ -2281,9 +2326,14 @@ Rules:
   before its queued send starts is never sent; a send already in flight completes and `resolved` is
   called after it. `notified` is audited after at least one successful send.
 
-Audit events (all hidden from the agent audit API): `notify_held` (`transports`,
-`reason: presence`), `notify_released` (`transports`, `reason: presence_lapsed|fallback`),
-`notify_dropped` (`outcome`: how the request ended). They show in the history timeline of the
+Audit events (all hidden from the agent audit API), which together show the path each request took:
+`notify_held` (`transports`, `ack_s`, `present`: `page`/`app`, `reason: awaiting_display_ack`, or
+`display_ack` when a page had already acked it), `notify_display_ack` (`device`: `page` or the app's
+label, `alert`, `outcome: holding|ignored`, and for an ignored ack `why`: `silenced`, `unknown` or
+`not_present`), `notify_released` (`transports`, `reason: no_display_ack|no_device_can_alert|presence_lapsed|fallback`),
+`notify_dropped` (`outcome`: how the request ended), and `notified` with `path`: `immediate`
+(nothing held), `not_held` (the transports presence does not hold, while the others wait) or
+`released` (with the release `reason`). They show in the history timeline of the
 request. The agent sees nothing about presence: no field in results, status, discovery or the
 audit API. Settings > Broker shows the configured behavior.
 

@@ -86,6 +86,9 @@ final class AppModel {
                 self.focus(id)
             }
         }
+        notifications.onPosted = { [weak self] id in
+            self?.sendDisplayed(id)
+        }
     }
 
     // MARK: - Launch
@@ -253,7 +256,7 @@ final class AppModel {
     @discardableResult
     private func install(_ saved: SavedBroker) -> OIDCClient {
         let client = OIDCClient(config: saved.config, endpoints: saved.endpoints, store: KeychainTokenStore())
-        let api = APIClient(baseURL: saved.brokerURL, tokens: client)
+        let api = APIClient(baseURL: saved.brokerURL, tokens: client, device: device)
         let feed = PendingFeed(api: api)
         webURL = saved.webURL
         hasBroker = true
@@ -512,6 +515,18 @@ final class AppModel {
                 self?.refreshNotificationAuthorization()
             }
         })
+    }
+
+    /// Tells the broker the banner for `id` was posted (its display ack): with an alert that gets
+    /// through Focus, the broker keeps the phone's notification back while this Mac is in use.
+    func sendDisplayed(_ id: String) {
+        guard let api else { return }
+        let device = self.device
+        Task {
+            let alert = await Notifications.displayAlert()
+            // Best effort: without the ack the broker sends the phone's notification after a few seconds.
+            _ = try? await api.displayed(id: id, device: device, alert: alert)
+        }
     }
 
     private func sendPresence(_ active: Bool) async {

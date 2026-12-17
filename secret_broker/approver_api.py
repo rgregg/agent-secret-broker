@@ -37,6 +37,7 @@ import urllib.parse
 from . import approver_review as review_mod
 from . import execmode as exec_mod
 from . import notify, oidc, standing
+from . import presence as presence_mod
 from . import request_details as details_mod
 
 FETCH_JSON = None           # the verifier's fetch_json (None: oidc.default_fetch_json); tests patch this
@@ -53,11 +54,14 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
 WAIT_MAX = 25               # seconds a long poll may block
+POLL_GRACE_S = 10           # an app device counts as long-polling this long after its last poll answered
+MAX_POLLERS = 64
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
 API_VERSION = 3               # 2: reviews; 3: approval options (see the module docstring)
 API_LEVELS = (1, 2, 3)
 _PRESENCE_KEYS = frozenset({"active", "device"})
+_DISPLAYED_KEYS = frozenset({"id", "device", "alert"})
 _TAB_BAD = re.compile(r"[^A-Za-z0-9_-]")
 _QINT = re.compile(r"^[0-9]{1,12}$")
 
@@ -85,6 +89,7 @@ class AppFeed:
         self._fp = None                 # the pending set's fingerprint when last observed
         self._waiting = 0
         self._notified = collections.OrderedDict()     # rid -> banner action ids
+        self._polls = collections.OrderedDict()        # presence tab -> {"n": polls open, "t": last answered}
 
     @property
     def version(self):
@@ -121,6 +126,35 @@ class AppFeed:
     def forget(self, rid):
         with self._cv:
             self._notified.pop(rid, None)
+
+    def poll_started(self, tab):
+        """A long poll from the app device whose presence tab is `tab` came in."""
+        with self._cv:
+            st = self._polls.get(tab)
+            if st is None:
+                while len(self._polls) >= MAX_POLLERS:
+                    idle = [k for k, v in self._polls.items() if v["n"] <= 0]
+                    if not idle:
+                        return
+                    del self._polls[idle[0]]
+                st = self._polls[tab] = {"n": 0, "t": self._clock()}
+            st["n"] += 1
+            self._polls.move_to_end(tab)
+
+    def poll_ended(self, tab):
+        with self._cv:
+            st = self._polls.get(tab)
+            if st is not None:
+                st["n"] = max(st["n"] - 1, 0)
+                st["t"] = self._clock()
+
+    def polling(self, tab):
+        """True while that app device has a long poll open, or had one answered in the last POLL_GRACE_S.
+        Presence from an app that is not polling (signed out, asleep, offline, an older app that does not say
+        which device polls) never holds a notification."""
+        with self._cv:
+            st = self._polls.get(tab)
+            return st is not None and (st["n"] > 0 or self._clock() - st["t"] <= POLL_GRACE_S)
 
     def _observe(self, fingerprint):
         """Compare the pending set with the last look; bump when it changed. True if it bumped.
@@ -483,7 +517,7 @@ def _web_url(base):
 
 
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
-           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST"}
+           PREFIX + "/decide": "POST", PREFIX + "/presence": "POST", PREFIX + "/displayed": "POST"}
 _BAD = object()             # a body or query read that already answered / was invalid
 
 
@@ -595,11 +629,22 @@ def _pending(h, broker, app, query):
     since, wait, api = _qint(q, "since"), _qint(q, "wait"), _qint(q, "api")
     if since is _BAD or wait is _BAD or api is _BAD:
         return _reply(h, 400, {"error": "bad request"})
+    devices = q.get("device") or []
+    device = devices[-1] if devices else None
+    if device is not None and not notify.DEVICE_RE.fullmatch(device):
+        return _reply(h, 400, {"error": "bad request"})
     api = min(max(api or 1, 1), API_LEVELS[-1])     # a newer app than this broker gets this broker's newest
     wait = min(wait or 0, WAIT_MAX)
     since = -1 if since is None else since          # never a version: answers at once
     t0 = time.monotonic()
-    version = app.feed.wait(since, wait, lambda: fingerprint(broker))
+    tab = presence_tab(device) if device is not None else None
+    if tab is not None:                 # this device is polling: its presence may hold a notification
+        app.feed.poll_started(tab)
+    try:
+        version = app.feed.wait(since, wait, lambda: fingerprint(broker))
+    finally:
+        if tab is not None:
+            app.feed.poll_ended(tab)
     headers = {}
     # Asked to wait, got nothing new, and was not made to wait: the waiter cap was hit. Ask the
     # app to back off rather than let it spin.
@@ -621,6 +666,21 @@ def _presence(h, broker, body):
                                     presence_tab(device), h._ip):
             return _reply(h, 429, {"ok": False})
     _reply(h, 200, {"ok": True})
+
+
+def _displayed(h, broker, body):
+    """`POST /v1/approver/displayed` {"id", "device", "alert"}: the app posted its banner for this request. `alert`
+    says whether the banner can be seen (presence.ALERTS). Only an ack whose alert is `shown` or `breaks_focus`, from
+    a device that is present and long-polling, keeps the other notifications held (Broker.display_ack)."""
+    if (not isinstance(body, dict) or set(body) - _DISPLAYED_KEYS or not isinstance(body.get("id"), str)
+            or not 0 < len(body["id"]) <= 64 or body.get("alert") not in presence_mod.ALERTS
+            or not isinstance(body.get("device"), str) or not notify.DEVICE_RE.fullmatch(body["device"])):
+        return _reply(h, 400, {"ok": False})
+    held = False
+    if broker.presence_cfg["enabled"]:
+        held = broker.display_ack(broker.cfg["allowed_user"], body["id"], presence_tab(body["device"]),
+                                  body["alert"], device=body["device"])
+    _reply(h, 200, {"ok": True, "held": bool(held)})
 
 
 def handle(h, broker, method, path):
@@ -661,6 +721,9 @@ def handle(h, broker, method, path):
         return True
     if p == PREFIX + "/presence":
         _presence(h, broker, body)
+        return True
+    if p == PREFIX + "/displayed":
+        _displayed(h, broker, body)
         return True
     rid = body.get("id") if isinstance(body, dict) else None
     code, out = decide(broker, rid, body, claims.get(app.cfg["username_claim"]), h._ip,

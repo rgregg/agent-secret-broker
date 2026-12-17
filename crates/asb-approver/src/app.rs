@@ -424,11 +424,12 @@ impl App {
     /// Builds the feed and presence for a session and starts them.
     fn install(&self, saved: &SavedBroker, oidc: Arc<OidcClient>) {
         let gen = self.next_gen();
-        let api = Arc::new(ApiClient::new(
-            &saved.broker_url,
-            oidc.clone(),
-            self.transport.clone(),
-        ));
+        // Naming the device on the long poll lets the broker count this app's presence (only a polling app's can
+        // keep the phone's notification back).
+        let api = Arc::new(
+            ApiClient::new(&saved.broker_url, oidc.clone(), self.transport.clone())
+                .with_device(&self.device),
+        );
         let tx = self.tx.clone();
         let feed = PendingFeed::new(
             api.clone(),
@@ -879,10 +880,14 @@ impl App {
     /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", an opening button when the
     /// request needs one (Review…, or Open to enter value) and the request's banner buttons (at most Approve and
     /// Deny). Clicking it opens the window on the request.
+    ///
+    /// An approval prompt is someone waiting on you, so it is posted at critical urgency (`Urgent`): GNOME shows it
+    /// even with Do Not Disturb on. Then the broker is told it was posted (a display ack, `linux_alert`), which is
+    /// what lets it keep the phone's notification back while you are here.
     fn post(&self, r: &PendingRequest) {
         let n = gio::Notification::new(&text::banner_title(r));
         n.set_body(Some(&text::banner_body(r)));
-        n.set_priority(gio::NotificationPriority::High);
+        n.set_priority(gio::NotificationPriority::Urgent);
         n.set_default_action_and_target_value("app.focus", Some(&r.id.to_variant()));
         if let Some(link) = text::banner_link(r) {
             let action = match link {
@@ -905,6 +910,18 @@ impl App {
         }
         self.app.send_notification(Some(&r.id), &n);
         self.shown.borrow_mut().insert(r.id.clone());
+        let alert = asb_approver_core::presence::linux_alert(
+            self.notifications.available(),
+            self.notifications.app_banners_allowed(),
+            self.notifications.do_not_disturb(),
+        );
+        if let Some(api) = self.live.borrow().as_ref().map(|l| l.feed.api().clone()) {
+            let (id, device) = (r.id.clone(), self.device.clone());
+            // Best effort: without the ack the broker sends the phone's notification after a few seconds.
+            spawn_worker(move || {
+                let _ = api.displayed(&id, &device, alert);
+            });
+        }
     }
 
     fn withdraw_all(&self) {

@@ -8,6 +8,12 @@ import ASBApproverKit
 /// Banner text approximates the Web Push title and text line, composed from the request view
 /// (the broker does not send the push text): title "Secret request [RISK]", body "<credentials>
 /// from <client>". Never the summary, target or details.
+///
+/// Every banner here is an approval prompt, someone waiting on an answer, so it is posted as
+/// time-sensitive: it breaks through a Focus that allows time-sensitive notifications. That needs the
+/// `com.apple.developer.usernotifications.time-sensitive` entitlement, which only a build signed with a
+/// provisioning profile carries (see README, "Approval prompts and Focus"); without it macOS delivers the
+/// banner at the normal level, and `displayAlert()` says so, so the broker does not hold the phone's push.
 @MainActor
 final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     static let approveDenyCategory = "ASB_APPROVE_DENY"
@@ -29,6 +35,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: ((String) -> Void)?
     /// The banner's Open to enter value button: request id.
     var onEnterValue: ((String) -> Void)?
+    /// A banner was posted (or was already showing): request id. The model sends the display ack.
+    var onPosted: ((String) -> Void)?
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
@@ -80,6 +88,14 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// The display ack for a banner posted now (`DisplayAlert.forMacBanner`).
+    nonisolated static func displayAlert() async -> DisplayAlert {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        return DisplayAlert.forMacBanner(authorized: settings.authorizationStatus == .authorized,
+                                         alertsOn: settings.alertSetting == .enabled && settings.alertStyle != .none,
+                                         timeSensitive: settings.timeSensitiveSetting == .enabled)
+    }
+
     // MARK: - Content
 
     /// The banner's category: `PendingRequest.bannerButtons` (Deny only when the broker offers one on banners).
@@ -119,15 +135,27 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         content.body = Self.body(for: request)
         content.categoryIdentifier = Self.category(for: request)
         content.sound = .default
+        // An approval prompt: break through Focus where allowed (see the type's comment).
+        content.interruptionLevel = .timeSensitive
+        content.relevanceScore = 1
         let id = request.id
         let note = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         // After a relaunch every notified request is "new" to the feed: do not alert twice for a
         // banner that is still on screen.
         center.getDeliveredNotifications { delivered in
             let shown = delivered.contains { $0.request.identifier == id }
-            guard !shown else { return }
             Task { @MainActor [weak self] in
-                self?.center.add(note) { _ in }
+                guard let self else { return }
+                if shown {
+                    self.onPosted?(id)
+                    return
+                }
+                self.center.add(note) { error in
+                    guard error == nil else { return }      // not posted: no ack, so the phone gets it
+                    Task { @MainActor [weak self] in
+                        self?.onPosted?(id)
+                    }
+                }
             }
         }
     }
