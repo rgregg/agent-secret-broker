@@ -616,3 +616,49 @@ class LateRating(tprog.Late):
 for _n in dir(tprog.Late):          # its helpers, not its tests
     if _n.startswith("test_"):
         setattr(LateRating, _n, None)
+
+
+import test_presence as tpres  # noqa: E402
+
+
+class WithPresenceHold(tpres.Base):
+    """YOLO mode and the presence hold (display ack) side by side: an approver who is present never holds a
+    YOLO-approved request's prompt (none is made), the YOLO notices themselves go out at once, and a display ack
+    for one of them is ignored. Requests YOLO mode still asks about are held as usual."""
+
+    def setUp(self):
+        super().setUp()
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.addCleanup(self.broker.yolo.stop)
+
+    def on(self):
+        self.broker.yolo_enable(15, "alice", "site")
+        self.broker.flush_notifications(10)
+
+    def test_present_approver_holds_nothing_and_the_notices_go_out(self):
+        self.here()
+        self.on()
+        self.assertEqual([len(x.sent) for x in (self.tick, self.tele, self.wp)], [1, 1, 1])   # "YOLO mode is ON"
+        self.assertTrue(all(x.sent[0]["title"].startswith("YOLO") for x in (self.tick, self.tele, self.wp)))
+        rid = self.ask()
+        _, b = self.api("GET", f"/v1/requests/{rid}?wait=5")
+        self.assertEqual(json.loads(b)["status"], "approved")
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.broker._held, {})
+        self.assertEqual(self.ev("notify_held"), [])
+        self.assertEqual(self.counts(), [1, 1, 1])                  # no prompt was made for it
+        self.assertFalse(self.broker.display_ack("alice", "yolo-on", "t1", "shown"))
+        self.assertTrue(self.broker.yolo_disable("alice", "site"))
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.counts(), [2, 2, 2])                  # "YOLO mode is off", not held either
+
+    def test_what_yolo_still_asks_is_held_as_usual(self):
+        self.on()
+        self.here()
+        code, b = self.api("POST", "/v1/requests", {"mode": "store", "names": ["svc"], "op": "update",
+                                                    "add_hosts": ["evil.example.com"]})
+        self.assertEqual(code, 202, b)
+        rid = json.loads(b)["id"]
+        self.assertIn(rid, self.broker._held)
+        self.assertEqual([e["id"] for e in self.ev("yolo_skipped")], [rid])

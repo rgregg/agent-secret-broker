@@ -23,6 +23,32 @@ pub struct ApiClient {
     base_url: String,
     tokens: Arc<dyn TokenProvider>,
     transport: Arc<dyn Transport>,
+    device: Option<String>,
+}
+
+/// What a display ack says about the banner just posted (the broker's `presence.ALERTS`). Only `Shown` and
+/// `BreaksFocus` let the broker keep the other notifications (the phone's) back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    /// Posted, and nothing (Do Not Disturb, a Focus) is known to hide it.
+    Shown,
+    /// Posted at a level that gets through Do Not Disturb / Focus.
+    BreaksFocus,
+    /// Posted, but Do Not Disturb hides it.
+    Silenced,
+    /// Posted, and whether something hides it is not known.
+    Unknown,
+}
+
+impl Alert {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Alert::Shown => "shown",
+            Alert::BreaksFocus => "breaks_focus",
+            Alert::Silenced => "silenced",
+            Alert::Unknown => "unknown",
+        }
+    }
 }
 
 impl ApiClient {
@@ -35,7 +61,15 @@ impl ApiClient {
             base_url: base_url.to_string(),
             tokens,
             transport,
+            device: None,
         }
+    }
+
+    /// Names this computer on every long poll (`device=`), so the broker knows this device is polling: only then
+    /// can its presence keep the phone's notification back. An invalid label is not sent.
+    pub fn with_device(mut self, device: &str) -> ApiClient {
+        self.device = is_valid_device(device).then(|| device.to_string());
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -72,6 +106,9 @@ impl ApiClient {
         }
         query.push(("wait", wait.to_string()));
         query.push(("api", API_LEVEL.to_string()));
+        if let Some(d) = &self.device {
+            query.push(("device", d.clone()));
+        }
         let url = endpoint(&self.base_url, "/v1/approver/pending", &query);
         let resp = self.authorized(|token| {
             Request::new("GET", url.clone())
@@ -147,6 +184,33 @@ impl ApiClient {
             return Err(failure(&resp));
         }
         Ok(())
+    }
+
+    /// `POST /v1/approver/displayed` with `{"id", "device", "alert"}`: the banner for `id` was posted. Returns
+    /// whether the broker now holds the other notifications for this device. Needs a valid device label.
+    pub fn displayed(&self, id: &str, device: &str, alert: Alert) -> Result<bool, Error> {
+        if !is_valid_device(device) {
+            return Ok(false);
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id, "device": device, "alert": alert.as_str()
+        }))
+        .expect("a JSON object");
+        let url = endpoint(&self.base_url, "/v1/approver/displayed", &[]);
+        let resp = self.authorized(|token| {
+            Request::new("POST", url.clone())
+                .header("Authorization", &format!("Bearer {token}"))
+                .body("application/json", body.clone())
+        })?;
+        if !resp.ok() {
+            return Err(failure(&resp));
+        }
+        #[derive(serde::Deserialize)]
+        struct Held {
+            #[serde(default)]
+            held: bool,
+        }
+        Ok(decode::<Held>(&resp).map(|h| h.held).unwrap_or(false))
     }
 
     /// Sends with the current token; on 401 refreshes once and retries once. A second 401 means the broker
@@ -464,6 +528,86 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(t.requests()[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"active": true, "device": "pc"}));
+    }
+
+    #[test]
+    fn pending_names_the_device_and_displayed_sends_the_ack() {
+        let t = FakeTransport::new(|r| {
+            if r.url.ends_with("/displayed") {
+                json(200, r#"{"ok": true, "held": true}"#)
+            } else {
+                json(200, r#"{"version": 1, "requests": []}"#)
+            }
+        });
+        let api = ApiClient::new("https://b", tok(false), t.clone()).with_device("my-pc");
+        api.pending(None, 0).unwrap();
+        assert_eq!(
+            t.requests()[0].url,
+            "https://b/v1/approver/pending?wait=0&api=3&device=my-pc"
+        );
+        assert!(api.displayed("r1", "my-pc", Alert::BreaksFocus).unwrap());
+        let req = &t.requests()[1];
+        assert_eq!(req.url, "https://b/v1/approver/displayed");
+        assert_eq!(req.header_value("authorization"), Some("Bearer old"));
+        let body: serde_json::Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"id": "r1", "device": "my-pc", "alert": "breaks_focus"})
+        );
+        // no valid label: nothing is sent, and the long poll names no device
+        assert!(!api.displayed("r1", "bad label!", Alert::Shown).unwrap());
+        assert_eq!(t.requests().len(), 2);
+        let plain = ApiClient::new("https://b", tok(false), t.clone()).with_device("bad label!");
+        plain.pending(None, 0).unwrap();
+        assert!(t.requests()[2].url.ends_with("/pending?wait=0&api=3"));
+        assert_eq!(Alert::Silenced.as_str(), "silenced");
+        assert_eq!(Alert::Unknown.as_str(), "unknown");
+        assert_eq!(Alert::Shown.as_str(), "shown");
+    }
+
+    /// The app's wiring after posting a banner (`presence::ack_posted`): the alert worked out at post time goes to
+    /// the broker, and any failure means "not held" rather than an error.
+    #[test]
+    fn ack_posted_sends_the_alert_and_swallows_failures() {
+        let t = FakeTransport::new(|r| {
+            let body: serde_json::Value = serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+            match body["id"].as_str() {
+                Some("held") => json(200, r#"{"ok": true, "held": true}"#),
+                Some("down") => json(503, r#"{"error": "unavailable"}"#),
+                _ => json(200, r#"{"ok": true, "held": false}"#),
+            }
+        });
+        let api = ApiClient::new("https://b", tok(false), t.clone());
+        let alert = crate::presence::linux_alert(true, true, false);
+        assert!(crate::presence::ack_posted(&api, "held", "pc", alert));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "other",
+            "pc",
+            Alert::Silenced
+        ));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "down",
+            "pc",
+            Alert::Shown
+        ));
+        assert!(!crate::presence::ack_posted(
+            &api,
+            "held",
+            "bad label!",
+            Alert::Shown
+        ));
+        let alerts: Vec<String> = t
+            .requests()
+            .iter()
+            .map(|r| {
+                let v: serde_json::Value =
+                    serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+                v["alert"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(alerts, ["shown", "silenced", "shown"]); // no request for the bad label
     }
 
     #[test]

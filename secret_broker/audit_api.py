@@ -196,7 +196,7 @@ HIDDEN = frozenset({
     # the agent sees `requested` (name, mode, kind) and `stored` (the name) and the outcome
     "credential_provided", "credential_refused",
     # notification holding while the approver has a page open: presence is approval context
-    "notify_held", "notify_released", "notify_dropped",
+    "notify_held", "notify_released", "notify_dropped", "notify_display_ack",
     # standing per-host SSH rules are approval policy: a rule-approved request shows as plain "approved",
     # and the agent must never learn which servers have rules
     "auto_rule_used", "vault_sync_failed", "ssh_rule_created", "ssh_rule_used", "ssh_rule_revoked", "ssh_rule_expired", "ssh_rule_refused",

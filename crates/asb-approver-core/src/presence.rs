@@ -104,9 +104,46 @@ impl Drop for BeatSender {
     }
 }
 
+/// The display ack for a banner the Linux app just posted at critical urgency (GNotification priority `Urgent`).
+/// GNOME Shell shows critical banners even with Do Not Disturb on, but this errs toward sending the push: with Do
+/// Not Disturb on (when the app also counts as away) or this app's banners off, the ack says `Silenced`. Outside
+/// GNOME (no settings to read) nothing is known.
+pub fn linux_alert(
+    gnome: bool,
+    app_banners_allowed: bool,
+    do_not_disturb: bool,
+) -> crate::api::Alert {
+    use crate::api::Alert;
+    match (gnome, app_banners_allowed, do_not_disturb) {
+        (false, _, _) => Alert::Unknown,
+        (true, true, false) => Alert::Shown,
+        (true, _, _) => Alert::Silenced,
+    }
+}
+
+/// Sends the display ack for a banner just posted: whether the broker now holds the other notifications. Best
+/// effort: an error (or a device label the broker would refuse) means no ack, so the push goes out after `ack_s`.
+pub fn ack_posted(
+    api: &crate::api::ApiClient,
+    id: &str,
+    device: &str,
+    alert: crate::api::Alert,
+) -> bool {
+    api.displayed(id, device, alert).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_alerts() {
+        use crate::api::Alert;
+        assert_eq!(linux_alert(true, true, false), Alert::Shown);
+        assert_eq!(linux_alert(true, true, true), Alert::Silenced);
+        assert_eq!(linux_alert(true, false, false), Alert::Silenced);
+        assert_eq!(linux_alert(false, true, false), Alert::Unknown);
+    }
 
     #[test]
     fn gate_beats_while_active_and_once_on_leaving() {

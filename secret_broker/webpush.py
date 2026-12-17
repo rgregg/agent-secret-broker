@@ -44,7 +44,14 @@ def _host_ok(host, allowed):
     return any(host == h or host.endswith("." + h) for h in allowed)
 
 
-def _send_with_pywebpush(sub, data, key_path, subject, ttl):
+# The Urgency header (RFC 8030 5.3): an approval prompt is "high", so the push service and the device deliver it
+# at once even on battery saving; a "this was settled" notice is "normal". Web Push has no way to ask for a
+# Focus / Do Not Disturb breakthrough: on an iPhone the web app must be allowed in the Focus itself.
+URGENCY_PROMPT = "high"
+URGENCY_INFO = "normal"
+
+
+def _send_with_pywebpush(sub, data, key_path, subject, ttl, urgency=URGENCY_PROMPT):
     from pywebpush import WebPushException, webpush   # imported lazily: only when sending
     import requests
     session = requests.Session()
@@ -52,7 +59,7 @@ def _send_with_pywebpush(sub, data, key_path, subject, ttl):
     try:
         webpush(subscription_info={"endpoint": sub["endpoint"], "keys": sub["keys"]},
                 data=data, vapid_private_key=key_path, vapid_claims={"sub": subject},
-                ttl=ttl, headers={"Urgency": "high", "X-Secret-Broker-Egress": "1"}, timeout=10,
+                ttl=ttl, headers={"Urgency": urgency, "X-Secret-Broker-Egress": "1"}, timeout=10,
                 requests_session=session)
     except WebPushException as e:
         resp = getattr(e, "response", None)
@@ -156,8 +163,8 @@ class PushStore:
         return [{k: s.get(k) for k in ("id", "user", "agent", "created", "last_ok", "last_error")}
                 for s in self._load()["subs"]]
 
-    def send_all(self, payload, ttl=300):
-        """Push `payload` to every subscription. Returns (delivered, errors).
+    def send_all(self, payload, ttl=300, urgency=URGENCY_PROMPT):
+        """Push `payload` to every subscription at `urgency`. Returns (delivered, errors).
         Gone subscriptions (404/410) are dropped."""
         data = json.dumps(payload, separators=(",", ":"))
         with self._lock:
@@ -165,7 +172,7 @@ class PushStore:
         ok, errors, gone, outcome = 0, [], [], {}
         for s in subs:
             try:
-                self._send(s, data, self._vapid_path, self._subject, ttl)
+                self._send(s, data, self._vapid_path, self._subject, ttl, urgency=urgency)
                 ok += 1
                 outcome[s["id"]] = (int(time.time()), None)
             except PushError as e:
@@ -252,7 +259,7 @@ class WebPushNotifier:
             return
         try:
             self.store.send_all({"type": "resolved", "tag": n.tag, "status": status,
-                                 "name": name}, ttl=RESOLVED_TTL)
+                                 "name": name}, ttl=RESOLVED_TTL, urgency=URGENCY_INFO)
         except Exception:       # noqa: BLE001 -- best effort, never raises
             pass
 
