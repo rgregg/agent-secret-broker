@@ -57,6 +57,10 @@ BODY_MAX = 4096
 WAIT_MAX = 25               # seconds a long poll may block
 POLL_GRACE_S = 10           # an app device counts as long-polling this long after its last poll answered
 MAX_POLLERS = 64
+SILENT_S = 60               # an app device that has not polled for this long has gone silent (audited once)
+SWEEP_S = 15                # how often the check-in monitor looks for silent devices
+SETTLED_KEEP_S = 900        # settled requests the app was notified of are reported this long (`settled`)
+MAX_SETTLED = 50
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
 API_VERSION = 3               # 2: reviews; 3: approval options (see the module docstring)
@@ -92,7 +96,9 @@ class AppFeed:
         self._fp = None                 # the pending set's fingerprint when last observed
         self._waiting = 0
         self._notified = collections.OrderedDict()     # rid -> banner action ids
-        self._polls = collections.OrderedDict()        # presence tab -> {"n": polls open, "t": last answered}
+        # presence tab -> {"n": polls open, "t": last poll started or answered, "device": label, "silent": bool}
+        self._polls = collections.OrderedDict()
+        self._settled = collections.OrderedDict()      # rid -> {"id", "status", "t"}: notified, then settled
 
     @property
     def version(self):
@@ -130,19 +136,68 @@ class AppFeed:
         with self._cv:
             self._notified.pop(rid, None)
 
-    def poll_started(self, tab):
-        """A long poll from the app device whose presence tab is `tab` came in."""
+    def poll_started(self, tab, device=None):
+        """A long poll from the app device whose presence tab is `tab` came in. Returns the check-in to audit:
+        None, or {"device", "first": bool, "silent_s": seconds since its last poll} when the device is new
+        since the broker started or comes back after going silent."""
+        now = self._clock()
         with self._cv:
             st = self._polls.get(tab)
+            event = None
             if st is None:
                 while len(self._polls) >= MAX_POLLERS:
                     idle = [k for k, v in self._polls.items() if v["n"] <= 0]
                     if not idle:
-                        return
+                        return None
                     del self._polls[idle[0]]
-                st = self._polls[tab] = {"n": 0, "t": self._clock()}
+                st = self._polls[tab] = {"n": 0, "t": now, "device": device or tab, "silent": False}
+                event = {"device": st["device"], "first": True}
+            elif st["silent"] or (st["n"] <= 0 and now - st["t"] > SILENT_S):
+                event = {"device": device or st["device"], "first": False, "silent_s": int(now - st["t"])}
             st["n"] += 1
+            st["t"] = now
+            st["silent"] = False
+            if device:
+                st["device"] = device
             self._polls.move_to_end(tab)
+            return event
+
+    def sweep_silent(self):
+        """App devices that stopped polling more than SILENT_S ago and are not yet marked silent: marks them
+        and returns [{"device", "last_seen"}], each once per silence."""
+        now = self._clock()
+        out = []
+        with self._cv:
+            for st in self._polls.values():
+                if not st["silent"] and st["n"] <= 0 and now - st["t"] > SILENT_S:
+                    st["silent"] = True
+                    out.append({"device": st["device"], "last_seen": int(st["t"])})
+        return out
+
+    def devices(self):
+        """[{"device", "last_seen", "polling"}] for every app device seen since the broker started, latest first."""
+        now = self._clock()
+        with self._cv:
+            rows = [{"device": st["device"], "last_seen": now if st["n"] > 0 else st["t"],
+                     "polling": st["n"] > 0 or now - st["t"] <= POLL_GRACE_S} for st in self._polls.values()]
+        return sorted(rows, key=lambda r: -r["last_seen"])
+
+    def settled(self, rid, status):
+        """A request the app was notified of settled: remembered for SETTLED_KEEP_S, so the app can tell
+        "expired" from "decided elsewhere" when the row leaves its list."""
+        with self._cv:
+            if rid not in self._notified:
+                return
+            self._settled[rid] = {"id": rid, "status": status, "t": self._clock()}
+            self._settled.move_to_end(rid)
+            while len(self._settled) > MAX_SETTLED:
+                self._settled.popitem(last=False)
+
+    def recent_settled(self):
+        now = self._clock()
+        with self._cv:
+            return [{"id": v["id"], "status": v["status"]} for v in self._settled.values()
+                    if now - v["t"] <= SETTLED_KEEP_S]
 
     def poll_ended(self, tab):
         with self._cv:
@@ -222,6 +277,7 @@ class AppNotifier:
 
     def resolved(self, n, status):
         try:
+            self.feed.settled(n.rid, status)
             self.feed.forget(n.rid)
             self.feed.bump()
         except Exception:   # noqa: BLE001
@@ -237,6 +293,38 @@ class Approver:
         self.clock = time.time          # the refusal-audit window's clock (tests replace it)
         self._refused = {}              # reason -> {"t": window start, "n": suppressed in it}
         self._refused_lock = threading.Lock()
+        self._monitor = None            # the check-in monitor thread, started by the first app poll
+        self._monitor_lock = threading.Lock()
+
+    def check_in(self, tab, device, peer):
+        """An app device's long poll started: audit `approver_app_connected` when it is new since the broker
+        started or back after going silent (coalesced: one line per connection, not per poll)."""
+        ev = self.feed.poll_started(tab, device)
+        self._start_monitor()
+        if ev is not None and self._log is not None:
+            extra = {} if ev["first"] else {"silent_s": ev["silent_s"]}
+            self._log("approver_app_connected", device=ev["device"], first=ev["first"], peer=peer, **extra)
+
+    def sweep(self):
+        """Audit `approver_app_silent` once for each app device that stopped polling more than SILENT_S ago."""
+        for ev in self.feed.sweep_silent():
+            if self._log is not None:
+                self._log("approver_app_silent", device=ev["device"], last_seen=ev["last_seen"], silent_after_s=SILENT_S)
+
+    def _start_monitor(self):
+        with self._monitor_lock:
+            if self._monitor is not None:
+                return
+            self._monitor = threading.Thread(target=self._monitor_loop, daemon=True, name="asb-app-checkin")
+        self._monitor.start()
+
+    def _monitor_loop(self):
+        while True:
+            time.sleep(SWEEP_S)
+            try:
+                self.sweep()
+            except Exception:   # noqa: BLE001 -- the monitor never dies
+                pass
 
     def refused(self, reason, peer):
         """Audit one token refusal, coalesced: at most one `approver_auth_refused` line per reason
@@ -663,7 +751,7 @@ def _pending(h, broker, app, query):
     t0 = time.monotonic()
     tab = presence_tab(device) if device is not None else None
     if tab is not None:                 # this device is polling: its presence may hold a notification
-        app.feed.poll_started(tab)
+        app.check_in(tab, device, h._ip)
     try:
         version = app.feed.wait(since, wait, lambda: fingerprint(broker))
     finally:
@@ -675,7 +763,10 @@ def _pending(h, broker, app, query):
     if wait > 0 and version == since and time.monotonic() - t0 < min(1.0, wait / 2):
         headers["Retry-After"] = RETRY_AFTER_BUSY
     rows = [request_view(broker, r, api) for r in broker.pending()]     # oldest first
-    _reply(h, 200, {"version": version, "requests": rows, "yolo": yolo_view(broker)}, headers)
+    # `settled`: requests the app was notified of that settled lately, with how they ended, so the app can turn
+    # their banner into "Expired: ..." (and keep it in its missed list) instead of removing it silently
+    _reply(h, 200, {"version": version, "requests": rows, "settled": app.feed.recent_settled(),
+                    "yolo": yolo_view(broker)}, headers)
 
 
 def yolo_view(broker):

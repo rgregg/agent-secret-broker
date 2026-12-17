@@ -32,6 +32,12 @@ RESOLVED_STATUSES = ("approved", "denied", "expired", "failed", "released")
 RESOLVED_TTL = 120          # a stale "it's settled" is worthless after a couple of minutes
 MAX_TRACKED = 500           # notified-and-still-open tags remembered (oldest dropped)
 _B64 = re.compile(r"^[A-Za-z0-9_=-]{8,256}$")
+RECEIPT_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")   # fullmatch: a per-push receipt nonce
+CONFIRM_S = 30              # a push with no receipt within this long is unconfirmed (push_unconfirmed, resent once)
+WATCH_TICK_S = 5            # how often the watchdog looks
+MAX_RECEIPTS = 1000         # outstanding receipts remembered (oldest dropped)
+RECEIPT_KEEP_S = 900        # a late receipt still confirms the device this long after the push
+DISARM_AFTER = 3            # prompts in a row with no receipt: stop watching (and resending to) the device
 
 
 class PushError(Exception):
@@ -77,6 +83,21 @@ class PushStore:
         self._send = sender or _send_with_pywebpush
         self._lock = threading.Lock()
         self._public = None
+        self.log = None                 # the broker's audit log (Broker sets it): send failures, removals, watchdog
+        self.clock = time.time          # the watchdog's clock (tests replace it)
+        # receipt nonce -> {"sub", "tag", "rid", "sent", "attempt", "payload", "ttl", "first"}: pushes sent with a
+        # receipt and not confirmed yet. In memory only (a restart forgets them).
+        self._receipts = collections.OrderedDict()
+        self._rlock = threading.Lock()
+        self.watchdog_autostart = True  # tests drive check() themselves
+        self._watchdog = None
+
+    def _audit(self, event, **fields):
+        if self.log is not None:
+            try:
+                self.log(event, **fields)
+            except Exception:   # noqa: BLE001 -- auditing never breaks a send
+                pass
 
     # -- persistence -----------------------------------------------------
     def _load(self):
@@ -159,29 +180,53 @@ class PushStore:
             return True
 
     def devices(self):
-        """What the UI may show: no endpoint, no keys."""
-        return [{k: s.get(k) for k in ("id", "user", "agent", "created", "last_ok", "last_error")}
+        """What the UI may show: no endpoint, no keys. `unconfirmed_since`: the device has not confirmed an
+        approval prompt pushed since then (see the watchdog); None when its last one was confirmed."""
+        return [{k: s.get(k) for k in ("id", "user", "agent", "created", "last_ok", "last_error",
+                                        "last_confirmed", "unconfirmed_since")}
                 for s in self._load()["subs"]]
 
-    def send_all(self, payload, ttl=300, urgency=URGENCY_PROMPT):
-        """Push `payload` to every subscription at `urgency`. Returns (delivered, errors).
-        Gone subscriptions (404/410) are dropped."""
-        data = json.dumps(payload, separators=(",", ":"))
+    def send_all(self, payload, ttl=300, urgency=URGENCY_PROMPT, receipts=None, only=None, attempt=1):
+        """Push `payload` to every subscription (or just the one whose id is `only`) at `urgency`. Returns
+        (delivered, errors). Gone subscriptions (404/410) are dropped and audited
+        (`webpush_subscription_removed`); any other refusal is audited per subscription (`webpush_send_failed`).
+        With `receipts` ({"rid", "tag"}), each subscription's copy carries its own receipt nonce, which its
+        service worker posts back (`confirm`); the watchdog (`check`) follows up on the ones that never come."""
         with self._lock:
             subs = self._load()["subs"]
+        if only is not None:
+            subs = [s for s in subs if s["id"] == only]
         ok, errors, gone, outcome = 0, [], [], {}
         for s in subs:
+            body = payload
+            nonce = None
+            if receipts is not None:
+                nonce = secrets.token_urlsafe(18)
+                body = {**payload, "receipt": nonce}
+            data = json.dumps(body, separators=(",", ":"))
+            if nonce is not None:       # before the send: a fast device's receipt may beat its return
+                self._expect(nonce, s, receipts, payload, ttl, attempt)
             try:
                 self._send(s, data, self._vapid_path, self._subject, ttl, urgency=urgency)
                 ok += 1
                 outcome[s["id"]] = (int(time.time()), None)
-            except PushError as e:
+            except BaseException as e:
+                if nonce is not None:
+                    with self._rlock:
+                        self._receipts.pop(nonce, None)
+                if not isinstance(e, PushError):
+                    raise
                 if e.status in (404, 410):
                     gone.append(s["id"])
                     errors.append("subscription expired and was removed")
+                    self._audit("webpush_subscription_removed", subscription=s["id"], status=e.status,
+                                agent=_short_agent(s.get("agent")))
                 else:
                     outcome[s["id"]] = (None, f"HTTP {e.status}" if e.status else str(e)[:80])
                     errors.append(f"push service refused ({e.status or 'network'})")
+                    self._audit("webpush_send_failed", subscription=s["id"], status=e.status,
+                                error="network" if e.status is None else "refused",
+                                agent=_short_agent(s.get("agent")), **({"tag": receipts["tag"]} if receipts else {}))
         if gone or outcome:
             with self._lock:
                 data2 = self._load()
@@ -195,6 +240,134 @@ class PushStore:
                             s["last_error"] = err
                 self._save(data2)
         return ok, errors
+
+    # -- receipts and the watchdog ----------------------------------------
+    def _expect(self, nonce, sub, receipts, payload, ttl, attempt):
+        # Only an armed device is watched: one whose receipt reached the broker without a sign-in cookie, which
+        # proves the receipt path is open to it whatever its session (see `confirm`). Anything else (an older
+        # worker without receipts, a proxy that still asks receipts to sign in) would look like a device that
+        # never gets anything, and be pushed twice. Its nonce is still kept, so a receipt is recognised.
+        now = self.clock()
+        with self._rlock:
+            first = receipts.get("first", now)
+            self._receipts[nonce] = {"sub": sub["id"], "tag": receipts.get("tag"), "rid": receipts.get("rid"),
+                                     "sent": now, "attempt": attempt, "payload": payload, "ttl": ttl,
+                                     "first": first, "watch": attempt > 1 or bool(sub.get("receipts")),
+                                     "checked": False,
+                                     "open": receipts.get("resend", True)}
+            while len(self._receipts) > MAX_RECEIPTS:
+                self._receipts.popitem(last=False)
+            start = self.watchdog_autostart and self._watchdog is None
+            if start:
+                self._watchdog = threading.Thread(target=self._watch_loop, daemon=True, name="asb-push-watchdog")
+        if start:
+            self._watchdog.start()
+
+    def _watch_loop(self):
+        while True:
+            time.sleep(WATCH_TICK_S)
+            self.check()
+
+    def confirm(self, nonce, arm=True):
+        """A service worker received (or showed) the push carrying `nonce`. True when the nonce was one this
+        broker issued and still waited for. The device counts as confirmed from now on, and, with `arm` (the
+        receipt came without a sign-in cookie, so the path is open without one), is watched from then on."""
+        if not isinstance(nonce, str) or not RECEIPT_RE.fullmatch(nonce):
+            return False
+        with self._rlock:
+            r = self._receipts.pop(nonce, None)
+            if r is not None:       # a resend of the same push is answered too
+                for k in [k for k, v in self._receipts.items() if v["sub"] == r["sub"] and v["tag"] == r["tag"]]:
+                    del self._receipts[k]
+        if r is None:
+            return False
+        sid = r["sub"]
+        with self._lock:
+            data = self._load()
+            was = None
+            for s in data["subs"]:
+                if s["id"] == sid:
+                    was = s.get("unconfirmed_since")
+                    s.update(last_confirmed=int(self.clock()), unconfirmed_since=None, missed_in_row=0)
+                    if arm:
+                        s["receipts"] = True
+                    break
+            else:
+                return False
+            self._save(data)
+        if was:
+            self._audit("push_confirmed", subscription=sid, unconfirmed_since=was, tag=r["tag"])
+        return True
+
+    def forget(self, tag):
+        """The request settled: its pushes are not sent again, but a missing receipt still counts against the
+        device (it may have been decided elsewhere because this device never showed it)."""
+        with self._rlock:
+            for v in self._receipts.values():
+                if v["tag"] == tag:
+                    v["open"] = False
+                    v["payload"] = None     # never sent again: do not keep its action token
+
+    def check(self):
+        """The watchdog: every watched push still unconfirmed CONFIRM_S after it was sent is audited
+        `push_unconfirmed` and the device is marked `unconfirmed_since` the first push it missed; the first
+        attempt is sent again once, to that device only, unless the request has settled. A receipt that
+        arrives later (up to RECEIPT_KEEP_S) still confirms the device. A device that misses DISARM_AFTER
+        prompts in a row is no longer watched (`push_watch_stopped`; its next cookie-less receipt arms it
+        again), so a receipt path that closed cannot make every prompt arrive twice. Never raises."""
+        now = self.clock()
+        due = []
+        with self._rlock:
+            for k, v in list(self._receipts.items()):
+                if now - v["sent"] >= RECEIPT_KEEP_S:
+                    del self._receipts[k]
+                elif v["watch"] and not v["checked"] and now - v["sent"] >= CONFIRM_S:
+                    v["checked"] = True
+                    due.append((k, dict(v)))
+                    v["payload"] = None     # only a late receipt can matter now: drop the action token
+        for k, r in due:
+            try:
+                still_watched = self._mark_unconfirmed(r["sub"], r["first"], r["attempt"])
+                with self._rlock:       # settled or answered since the snapshot: never resend
+                    live = self._receipts.get(k)
+                    resend = (r["attempt"] == 1 and still_watched and r["payload"] is not None
+                              and live is not None and live["open"])
+                self._audit("push_unconfirmed", subscription=r["sub"], tag=r["tag"], attempt=r["attempt"],
+                            after_s=CONFIRM_S, resent=resend, **({"id": r["rid"]} if r["rid"] else {}))
+                if resend:
+                    self.send_all(r["payload"], ttl=r["ttl"], only=r["sub"], attempt=2,
+                                  receipts={"rid": r["rid"], "tag": r["tag"], "first": r["first"]})
+            except Exception:   # noqa: BLE001 -- one push must not stop the others
+                pass
+
+    def _mark_unconfirmed(self, sid, since, attempt):
+        """Marks the device unconfirmed since `since`; a first attempt also counts a prompt missed in a row.
+        Returns whether the device is still watched."""
+        stopped = None
+        with self._lock:
+            data = self._load()
+            for s in data["subs"]:
+                if s["id"] != sid:
+                    continue
+                if not s.get("unconfirmed_since"):
+                    s["unconfirmed_since"] = int(since)
+                if attempt == 1:
+                    s["missed_in_row"] = int(s.get("missed_in_row") or 0) + 1
+                    if s.get("receipts") and s["missed_in_row"] >= DISARM_AFTER:
+                        s["receipts"] = False
+                        stopped = s["missed_in_row"]
+                self._save(data)
+                watched = bool(s.get("receipts"))
+                break
+            else:
+                return False
+        if stopped:
+            self._audit("push_watch_stopped", subscription=sid, missed_in_row=stopped)
+        return watched
+
+
+def _short_agent(agent):
+    return str(agent or "")[:60]
 
 
 def parse_actions(wp):
@@ -235,7 +408,9 @@ class WebPushNotifier:
         payload = {"title": n.title, "body": body[:200], "tag": n.tag}
         if n.actions and n.action_token and n.rid:
             payload.update(actions=[a.id for a in n.actions], rid=n.rid, token=n.action_token)
-        ok, errors = self.store.send_all(payload)
+        # only an approval prompt carries a receipt (and so may be followed up and resent); a notice never does
+        prompt = getattr(n, "prompt", True)
+        ok, errors = self.store.send_all(payload, receipts={"rid": n.rid, "tag": n.tag} if prompt else None)
         if not ok:
             raise NotifyError("; ".join(errors[:3]) or "push delivery failed")
         if n.tag:
@@ -255,6 +430,7 @@ class WebPushNotifier:
             return
         with self._open_lock:
             name = self._open.pop(n.tag, None)
+        self.store.forget(n.tag)
         if name is None:
             return
         try:

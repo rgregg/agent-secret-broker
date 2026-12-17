@@ -2323,7 +2323,10 @@ class HistoryPage(Harness):
         for bad in ("nosuchid12345678", "../../etc/passwd", "a", "x" * 200, "%2e%2e%2fsecret", "id%3Brm",
                     "id%20with%20space", "..%5C..%5Cwin", "abc/def"):
             code, d = self.detail(bad)
-            self.assertEqual(code, 404, bad)
+            # a non-canonical path (traversal, escapes) is refused before routing: 400
+            self.assertIn(code, (400, 404), bad)
+            if any(x in bad for x in ("..", "%")):
+                self.assertEqual(code, 400, bad)
             self.assertNotIn("Traceback", d)
         self.assertEqual(self.detail("")[0], 404)
         self.decision = None

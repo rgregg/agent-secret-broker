@@ -8,13 +8,14 @@ use crate::tray::{self, HostEvent, TrayAction, TrayHost};
 use crate::window::Ui;
 use adw::prelude::*;
 use asb_approver_core::api::ApiClient;
+use asb_approver_core::applog::AppLog;
 use asb_approver_core::feed::{FeedEvent, PendingFeed};
 use asb_approver_core::http::{Transport, UreqTransport};
 use asb_approver_core::link::{self, Probe};
 use asb_approver_core::oidc::{self, OidcClient};
 use asb_approver_core::pkce::{random_url_safe, Pkce};
 use asb_approver_core::presence::{BeatSender, Gate, IDLE_LIMIT};
-use asb_approver_core::session::{Effect, Phase, Session};
+use asb_approver_core::session::{Effect, Phase, Session, Settled};
 use asb_approver_core::store::TokenStore;
 use asb_approver_core::{text, update, DecideResult, Decision, Error, PendingRequest, Reviewed};
 use async_channel::Sender;
@@ -129,6 +130,8 @@ pub struct Inner {
     ui: RefCell<Option<Ui>>,
     /// Banners this run posted and has not withdrawn.
     shown: RefCell<HashSet<String>>,
+    /// The app's own log (`~/.local/state/asb-approver/approver.log`): ids and outcomes, never tokens.
+    pub log: Arc<AppLog>,
     tray: RefCell<Option<tray::Handle>>,
     pub tray_host: Cell<TrayHost>,
     pub autostart_error: RefCell<Option<String>>,
@@ -234,6 +237,7 @@ impl App {
             attempt: Cell::new(0),
             ui: RefCell::new(None),
             shown: RefCell::new(HashSet::new()),
+            log: Arc::new(AppLog::open_default()),
             tray: RefCell::new(None),
             tray_host: Cell::new(TrayHost::Starting),
             autostart_error: RefCell::new(None),
@@ -680,6 +684,7 @@ impl App {
     }
 
     pub fn sign_out(&self) {
+        self.log.line("session: signed out by the user");
         let was_in = self.session.borrow().phase != Phase::SignedOut;
         match self.end_live(was_in) {
             Some(o) => spawn_worker(move || o.sign_out()),
@@ -716,6 +721,19 @@ impl App {
         match m {
             Msg::Feed(gen, e) => {
                 if gen == self.gen.get() {
+                    let was = self.session.borrow().phase;
+                    match &e {
+                        FeedEvent::Unreachable if was != Phase::Unreachable => {
+                            self.log.line("feed: cannot reach the broker; retrying")
+                        }
+                        FeedEvent::Page(_) if was == Phase::Unreachable => {
+                            self.log.line("feed: broker reachable again")
+                        }
+                        FeedEvent::SignInRequired => {
+                            self.log.line("feed: the broker wants a new sign-in")
+                        }
+                        _ => {}
+                    }
                     let fx = self.session.borrow_mut().handle(e);
                     self.apply(fx);
                 }
@@ -727,6 +745,10 @@ impl App {
                 result,
             } => {
                 if gen == self.gen.get() {
+                    if let Err(e) = &result {
+                        self.log
+                            .line(&format!("decision on {id} failed: {}", text::describe(e)));
+                    }
                     let fx = self
                         .session
                         .borrow_mut()
@@ -739,9 +761,11 @@ impl App {
                     return; // a sign-in started meanwhile
                 }
                 if oidc.is_signed_in() {
+                    self.log.line("session: signed in (stored session)");
                     self.install(&saved, oidc);
                     self.refresh();
                 } else {
+                    self.log.line("session: signed out");
                     let fx = self.session.borrow_mut().no_session();
                     self.apply(fx);
                 }
@@ -761,9 +785,13 @@ impl App {
                             s.store();
                         }
                         *self.sign_in_error.borrow_mut() = None;
+                        self.log.line("session: signed in");
                         self.install(&saved, oidc);
                     }
-                    Err(e) => *self.sign_in_error.borrow_mut() = Some(e),
+                    Err(e) => {
+                        self.log.line(&format!("session: sign-in failed: {e}"));
+                        *self.sign_in_error.borrow_mut() = Some(e);
+                    }
                 }
                 self.refresh();
             }
@@ -831,6 +859,7 @@ impl App {
                     }
                 }
                 Effect::WithdrawAll => self.withdraw_all(),
+                Effect::Settle(st) => self.settle(&st),
                 Effect::Send {
                     id,
                     decision,
@@ -931,13 +960,48 @@ impl App {
             self.notifications.app_banners_allowed(),
             self.notifications.do_not_disturb(),
         );
+        self.log
+            .line(&format!("banner posted for {} ({})", r.id, alert.as_str()));
         if let Some(api) = self.live.borrow().as_ref().map(|l| l.feed.api().clone()) {
-            let (id, device) = (r.id.clone(), self.device.clone());
-            // Best effort: without the ack the broker sends the phone's notification after a few seconds.
+            let (id, device, log) = (r.id.clone(), self.device.clone(), self.log.clone());
+            // Best effort: without the ack the broker sends the push after a few seconds.
             spawn_worker(move || {
-                asb_approver_core::presence::ack_posted(&api, &id, &device, alert);
+                if !asb_approver_core::presence::ack_posted(&api, &id, &device, alert) {
+                    log.line(&format!("display ack for {id} not delivered"));
+                }
             });
         }
+    }
+
+    /// The request behind a banner settled without a decision from this app: the banner now says how it ended
+    /// ("Expired: ...", "Approved elsewhere: ..."), with no buttons and at normal priority, instead of vanishing.
+    fn settle(&self, st: &Settled) {
+        let n = gio::Notification::new(&st.title);
+        n.set_body(Some(&st.body));
+        n.set_priority(gio::NotificationPriority::Normal);
+        n.set_default_action_and_target_value("app.focus", Some(&st.id.to_variant()));
+        self.app.send_notification(Some(&st.id), &n);
+        self.shown.borrow_mut().insert(st.id.clone());
+        self.log
+            .line(&format!("{} settled: {}", st.id, st.outcome.label()));
+        if !st.outcome.missed() {
+            // Decided elsewhere: nothing left to do here, so the note goes away instead of staying on the lock
+            // screen. Only an expired one stays (and is listed under Missed).
+            let (a, id) = (self.clone(), st.id.clone());
+            glib::timeout_add_seconds_local_once(
+                asb_approver_core::session::SETTLED_NOTE_S,
+                move || {
+                    if a.shown.borrow_mut().remove(&id) {
+                        a.app.withdraw_notification(&id);
+                    }
+                },
+            );
+        }
+    }
+
+    pub fn clear_missed(&self) {
+        self.session.borrow_mut().clear_missed();
+        self.refresh();
     }
 
     fn withdraw_all(&self) {

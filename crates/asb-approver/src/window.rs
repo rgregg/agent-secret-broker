@@ -6,10 +6,11 @@
 use crate::app::App;
 use crate::desktop;
 use adw::prelude::*;
-use asb_approver_core::session::Phase;
+use asb_approver_core::session::{Phase, Settled};
 use asb_approver_core::{text, update, Decision, PendingRequest};
 use gtk::{glib, pango};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 const CSS: &str = "
@@ -60,6 +61,9 @@ pub struct Ui {
     rows: gtk::Box,
     empty: adw::StatusPage,
     empty_open_broker: gtk::Button,
+    /// Requests that expired with nobody answering (`Session::missed`), under the list.
+    missed: gtk::Box,
+    missed_key: RefCell<Vec<(String, i64)>>,
     // footer
     autostart: gtk::CheckButton,
     open_broker: gtk::Button,
@@ -269,6 +273,15 @@ impl Ui {
         footer.append(&version_row);
 
         let notices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let missed = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(12)
+            .margin_end(12)
+            .visible(false)
+            .build();
         let yolo = adw::Banner::builder()
             .button_label(text::YOLO_OFF)
             .revealed(false)
@@ -282,6 +295,7 @@ impl Ui {
         content.append(&yolo);
         content.append(&notices);
         content.append(&stack);
+        content.append(&missed);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&footer);
 
@@ -312,6 +326,8 @@ impl Ui {
             rows,
             empty,
             empty_open_broker,
+            missed,
+            missed_key: RefCell::new(Vec::new()),
             autostart,
             open_broker,
             sign_out,
@@ -467,6 +483,8 @@ impl Ui {
         if signed_out {
             *self.rendered.borrow_mut() = None;
         }
+        // shown signed out too: a session that lapsed keeps it (`Session::missed`)
+        self.update_missed(app, Some(&s.missed));
 
         // Open broker: whether or not anything is waiting; off, with the reason, when the address isn't known.
         let web_url = app.web_url();
@@ -487,6 +505,43 @@ impl Ui {
         self.version
             .set_label(&format!("Version {}", update::current_version()));
         self.updating.set(false);
+    }
+
+    /// The missed list: "Expired: <credentials>" and when, newest first, with a Clear button. Rebuilt only when
+    /// it changes.
+    fn update_missed(&self, app: &App, missed: Option<&VecDeque<Settled>>) {
+        let key: Vec<(String, i64)> = missed
+            .map(|all| all.iter().map(|m| (m.id.clone(), m.at as i64)).collect())
+            .unwrap_or_default();
+        if *self.missed_key.borrow() == key {
+            return;
+        }
+        clear(&self.missed);
+        self.missed.set_visible(!key.is_empty());
+        if !key.is_empty() {
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let title = label("Missed");
+            title.add_css_class("heading");
+            title.set_hexpand(true);
+            head.append(&title);
+            let clear_button = gtk::Button::with_label("Clear");
+            clear_button.add_css_class("flat");
+            {
+                let a = app.clone();
+                clear_button.connect_clicked(move |_| a.clear_missed());
+            }
+            head.append(&clear_button);
+            self.missed.append(&head);
+            for m in missed.into_iter().flatten() {
+                let when = glib::DateTime::from_unix_local(m.at as i64)
+                    .and_then(|d| d.format("%H:%M"))
+                    .map(|g| g.to_string())
+                    .unwrap_or_default();
+                self.missed
+                    .append(&caption(&format!("{} · {} · {when}", m.title, m.body)));
+            }
+        }
+        *self.missed_key.borrow_mut() = key;
     }
 
     fn build_rows(&self, app: &App, key: &RowsKey, now: f64) {
