@@ -221,7 +221,8 @@ class WebPushNotifier:
         return action_ids_for(self.actions, risk, self.supports_actions)
 
     def send(self, n):
-        body = ", ".join(n.names) if n.names else "A secret was requested"
+        # a request that names no credential (a root command, a policy proposal) is not "a secret": say what it needs
+        body = ", ".join(n.names) if n.names else "Waiting for your approval: open it to read and decide"
         if not self.store.devices():
             raise NotifyError("no browser is subscribed for push notifications")
         payload = {"title": n.title, "body": body[:200], "tag": n.tag}

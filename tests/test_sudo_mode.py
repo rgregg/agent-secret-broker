@@ -297,6 +297,91 @@ class Contract(SudoBase):
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
+class SudoTickets(SudoBase):
+    """`asb sudo` gets a single-use ticket with the agent's own key and the helper sends it with the request, so the
+    agent's client can follow the request in its audit view. The ticket decides nothing and shows nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.agent = self.mk("agent-box")
+
+    def ticket(self, c=None):
+        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=(c or self.agent).secret)
+        self.assertEqual(code, 200, b)
+        return json.loads(b)["ticket"]
+
+    def audit_of(self, c, rid=None):
+        q = f"?request={rid}" if rid else "?since=1h"
+        code, b = self.api("GET", "/v1/audit" + q, key=c.secret)
+        self.assertEqual(code, 200, b)
+        return json.loads(b)["events"]
+
+    def test_the_agent_sees_its_ticketed_request_and_the_outcome(self):
+        rid = self.pending(ticket=self.ticket())
+        self.decide(rid, "deny")
+        evs = self.audit_of(self.agent, rid)
+        kinds = [e["event"] for e in evs]
+        self.assertIn("requested", kinds)
+        self.assertIn("denied", kinds)
+        req = next(e for e in evs if e["event"] == "requested")
+        self.assertEqual((req["mode"], req["argv"]), ("sudo", ARGV))
+        # the helper still sees it too, and a third client does not
+        self.assertIn("requested", [e["event"] for e in self.audit_of(self.helper, rid)])
+        self.assertEqual(self.audit_of(self.other, rid), [])
+
+    def test_without_a_ticket_the_agent_sees_nothing(self):
+        rid = self.pending()
+        self.assertEqual(self.audit_of(self.agent, rid), [])
+
+    def test_a_ticket_is_single_use(self):
+        t = self.ticket()
+        first = self.pending(ticket=t)
+        second = self.pending(ticket=t)
+        self.assertTrue(self.audit_of(self.agent, first))
+        self.assertEqual(self.audit_of(self.agent, second), [])
+
+    def test_an_unknown_malformed_or_expired_ticket_is_ignored_not_an_error(self):
+        t = self.ticket()
+        self.broker._sudo_tickets[t]["expires"] = 0
+        for bad in (t, "x" * 30, "short", 7, None):
+            rid = self.pending(ticket=bad)
+            self.assertEqual(self.audit_of(self.agent, rid), [], bad)
+            self.decide(rid, "deny")        # stay under the per-client pending cap
+        self.assertEqual(self.broker._sudo_tickets, {})
+
+    def test_a_ticket_decides_nothing(self):
+        rid = self.pending(ticket=self.ticket())
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(self.events("approved"), [])
+        # the agent's key cannot read the answer even for a request made on its behalf
+        code, _ = self.api("GET", f"/v1/requests/{rid}?wait=0", key=self.agent.secret)
+        self.assertNotEqual(code, 200)
+
+    def test_a_refusal_is_shown_to_the_agent_and_names_the_client_to_add(self):
+        code, b = self.ask(c=self.other, ticket=self.ticket())
+        self.assertEqual(code, 403, b)
+        self.assertIn(self.other.id, b)
+        self.assertIn("sudo.clients", b)
+        rej = [e for e in self.audit_of(self.agent) if e["event"] == "rejected"]
+        self.assertEqual(len(rej), 1)
+        self.assertIn("may not make sudo requests", rej[0]["reason"])
+        self.assertEqual(rej[0]["mode"], "sudo")
+
+    def test_tickets_need_sudo_on_and_an_enrolled_client(self):
+        self.broker.sudo_cfg = sudomode.parse_config(None)
+        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=self.agent.secret)
+        self.assertEqual(code, 403, b)
+        self.enable()
+        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=t.KEY)
+        self.assertEqual(code, 403, b)
+        self.assertEqual(self.broker._sudo_tickets, {})
+
+    def test_the_ticket_store_is_capped(self):
+        for _ in range(sudomode.MAX_TICKETS + 5):
+            self.broker.sudo_ticket({"id": self.agent.id, "name": "agent-box"})
+        self.assertEqual(len(self.broker._sudo_tickets), sudomode.MAX_TICKETS)
+
+
 class RustClient(SudoBase):
     """The real Rust client (crates/asb-client, example sudo_ask) against this real broker."""
     binary = None

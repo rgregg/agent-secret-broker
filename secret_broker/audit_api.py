@@ -562,7 +562,8 @@ class AuditView:
             scanned += 1
             last = rec.get("seq")
             ev = redact(rec, show_client=scope is not None)
-            if scope is not None and rec.get("client_id") != scope:
+            # a sudo request made by this machine's root helper on this agent's behalf (its ticket) is the agent's own
+            if scope is not None and rec.get("client_id") != scope and rec.get("for_client_id") != scope:
                 ev = None
             if ev is not None and self._matches(p, ev, rec):
                 events.append(ev)

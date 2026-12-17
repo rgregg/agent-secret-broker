@@ -458,6 +458,8 @@ tools. Do not put your broker's URL or key in a public repository.
     - To run something on another machine use `asb exec NAME HOST -- cmd`, not ssh
       (`asb help exec`; exit 10: the broker cannot reach that server, nothing ran:
       follow the hint it prints).
+    - Need root on this machine? `asb sudo -- /full/path/cmd args`: the human approves
+      the exact command. Never use root ssh, plain sudo or ask for a sudo password.
     - Every use asks the user to approve. A denial or timeout is final: stop and
       tell them what you needed.
     - Run `asb guide` for the full manual (store/update, exit codes).

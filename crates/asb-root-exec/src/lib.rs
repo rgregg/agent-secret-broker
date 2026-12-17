@@ -286,22 +286,41 @@ fn load_config(policy: &Policy) -> Result<(Config, Access), Failure> {
     }))
 }
 
+pub const USAGE: &str = "usage: asb-root-exec [--ticket TICKET] -- COMMAND [ARGS...]";
+
+/// What `asb-root-exec --version` prints. `asb sudo` runs that (as the agent, without sudo) and passes `--ticket`
+/// only to a helper whose answer names `tickets`: an older helper refuses the option.
+pub const VERSION_LINE: &str = concat!("asb-root-exec ", env!("CARGO_PKG_VERSION"), " (tickets)");
+
+/// An optional leading `--ticket TICKET` -> (the ticket, the rest). The ticket comes from the agent's own `asb` and
+/// only lets that agent's client follow the request in its audit view, so a wrong one costs nothing; a malformed one
+/// is still a usage error, so a typo is not silently dropped.
+fn split_ticket(args: &[String]) -> Result<(Option<String>, &[String]), Failure> {
+    match args {
+        [flag, t, rest @ ..] if flag == "--ticket" => {
+            if asb_proto::valid_ticket(t) {
+                Ok((Some(t.clone()), rest))
+            } else {
+                Err(fail(exit::USAGE, "--ticket: not a ticket"))
+            }
+        }
+        [flag, ..] if flag == "--ticket" => Err(fail(exit::USAGE, USAGE)),
+        _ => Ok((None, args)),
+    }
+}
+
 /// Check, ask the broker, and return what to run. `args` is everything after the program name and
-/// must start with `--`. `note` receives progress lines.
+/// must start with `--` (after an optional `--ticket TICKET`). `note` receives progress lines.
 pub fn prepare(
     policy: &Policy,
     args: &[String],
     ctx: &Context,
     note: impl FnMut(&str),
 ) -> Result<Plan, Failure> {
-    let (dashes, command) = args
-        .split_first()
-        .ok_or_else(|| fail(exit::USAGE, "usage: asb-root-exec -- COMMAND [ARGS...]"))?;
+    let (ticket, args) = split_ticket(args)?;
+    let (dashes, command) = args.split_first().ok_or_else(|| fail(exit::USAGE, USAGE))?;
     if dashes != "--" || command.is_empty() {
-        return Err(fail(
-            exit::USAGE,
-            "usage: asb-root-exec -- COMMAND [ARGS...]",
-        ));
+        return Err(fail(exit::USAGE, USAGE));
     }
     let (cfg, access) = load_config(policy)?;
     let cwd = ctx
@@ -339,7 +358,8 @@ pub fn prepare(
     .chars()
     .take(80)
     .collect();
-    let request = SudoRequest::new(argv.clone(), Some(cwd), ctx.invoker.clone(), source);
+    let mut request = SudoRequest::new(argv.clone(), Some(cwd), ctx.invoker.clone(), source);
+    request.ticket = ticket;
     request.check().map_err(|m| fail(exit::USAGE, m))?;
 
     Client::new(cfg)

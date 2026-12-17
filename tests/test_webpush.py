@@ -148,6 +148,19 @@ class Notifier(unittest.TestCase):
         for leak in ("SEKRIT", "NONCE123", "secrets.example", "x.example"):
             self.assertNotIn(leak, blob)
 
+    def test_a_request_with_no_names_says_it_waits_for_approval_not_a_secret(self):
+        sender = Sender()
+        s = make_store(sender)
+        s.add("alice", EP, P256DH, AUTH)
+        webpush.WebPushNotifier(s).send(t.N("Root command requested [HIGH]", "run as root: /usr/bin/id",
+                                            "https://secrets.example/a/N", "secret-abcd1234", names=[]))
+        data = json.loads(sender.calls[0]["data"])
+        self.assertEqual(data["title"], "Root command requested [HIGH]")
+        self.assertIn("Waiting for your approval", data["body"])
+        self.assertNotIn("secret", data["body"].lower())
+        self.assertNotIn("phone", data["body"].lower())
+        self.assertNotIn("/usr/bin/id", sender.calls[0]["data"])     # still title and names only
+
     def test_no_devices_is_a_delivery_failure(self):
         with self.assertRaises(NotifyError):
             webpush.WebPushNotifier(make_store()).send(t.N("t", "m", "u", "tag", names=["a"]))
