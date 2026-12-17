@@ -35,6 +35,17 @@ pub struct SudoRequest {
     pub user: String,
     pub invoker: Option<String>,
     pub source: String,
+    /// A single-use ticket the agent's own `asb` got from the broker (`POST /v1/sudo/ticket`), so the agent's client
+    /// can follow this request in its audit view. It decides nothing. Left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+}
+
+/// Whether `t` looks like a sudo ticket (the broker's own check is the same).
+pub fn valid_ticket(t: &str) -> bool {
+    (20..=64).contains(&t.len())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 impl SudoRequest {
@@ -51,6 +62,7 @@ impl SudoRequest {
             user: "root".into(),
             invoker,
             source,
+            ticket: None,
         }
     }
 

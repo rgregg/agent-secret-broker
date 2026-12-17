@@ -8,7 +8,30 @@ fn die(code: i32, msg: &str) -> ! {
     std::process::exit(code)
 }
 
+/// The failure line, with what the agent should do next for the outcomes it must not retry around.
+fn explain(f: &asb_root_exec::Failure) -> String {
+    match f.code {
+        exit::DENIED => format!(
+            "{}: the human did not approve this root command; nothing ran. A denial is final: stop and tell them what you needed",
+            f.message
+        ),
+        exit::EXPIRED => format!(
+            "{}: nobody approved this root command in time; nothing ran. Tell the human what you need before asking again",
+            f.message
+        ),
+        _ => f.message.clone(),
+    }
+}
+
 fn main() {
+    // Answered before anything else, as any user: `asb sudo` asks this without sudo to learn what the helper accepts.
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--version")])
+    {
+        println!("{}", asb_root_exec::VERSION_LINE);
+        return;
+    }
     // While we hold the broker key: no core dumps, no ptrace. The command gets a plain umask.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -53,7 +76,7 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "asb-root-exec: {m}");
     }) {
         Ok(p) => p,
-        Err(f) => die(f.code, &f.message),
+        Err(f) => die(f.code, &explain(&f)),
     };
     let err = exec(&plan);
     die(

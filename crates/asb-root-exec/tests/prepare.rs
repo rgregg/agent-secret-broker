@@ -886,3 +886,68 @@ fn parse_access_reads_the_documented_forms() {
     );
     assert!(parse_access("not json").is_err());
 }
+
+const TICKET: &str = "tkt_0123456789abcdefghijKL";
+
+#[test]
+fn a_ticket_goes_into_the_request_and_nothing_else_changes() {
+    let t = Tree::new();
+    t.program("svc", "true");
+    let broker = MockBroker::start(approve_replies());
+    t.config(&broker.url);
+    let mut a = vec!["--ticket".to_string(), TICKET.to_string()];
+    a.extend(args(&["svc", "restart"]));
+    let plan = prepare(&t.policy(), &a, &t.ctx(), |_| {}).unwrap();
+    assert_eq!(plan.args, ["restart"]);
+    let body: serde_json::Value = serde_json::from_str(&broker.requests()[0].body).unwrap();
+    assert_eq!(body["ticket"], TICKET);
+    assert_eq!(body["argv"][1], "restart");
+}
+
+#[test]
+fn without_a_ticket_the_request_has_no_ticket_field() {
+    let t = Tree::new();
+    t.program("svc", "true");
+    let broker = MockBroker::start(approve_replies());
+    run(&t, &broker, &["svc"]).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&broker.requests()[0].body).unwrap();
+    assert!(body.get("ticket").is_none(), "{body}");
+}
+
+#[test]
+fn a_malformed_or_missing_ticket_is_a_usage_error_and_asks_nobody() {
+    let t = Tree::new();
+    t.program("svc", "true");
+    let broker = MockBroker::start(approve_replies());
+    t.config(&broker.url);
+    for a in [
+        vec!["--ticket", "short", "--", "svc"],
+        vec!["--ticket", "has space in it 0123456789", "--", "svc"],
+        vec!["--ticket"],
+        vec!["--ticket", TICKET],
+        vec!["--ticket", TICKET, "svc"],
+    ] {
+        let a: Vec<String> = a.into_iter().map(String::from).collect();
+        let e = prepare(&t.policy(), &a, &t.ctx(), |_| {}).unwrap_err();
+        assert_eq!(e.code, 2, "{a:?}");
+    }
+    assert!(broker.requests().is_empty());
+}
+
+#[test]
+fn the_waiting_line_says_your_approval_names_the_request_and_never_a_phone() {
+    let t = Tree::new();
+    t.program("svc", "true");
+    let broker = MockBroker::start(approve_replies());
+    t.config(&broker.url);
+    let mut notes = Vec::new();
+    prepare(&t.policy(), &args(&["svc"]), &t.ctx(), |m| {
+        notes.push(m.to_string())
+    })
+    .unwrap();
+    let line = notes.join("\n");
+    assert!(line.contains("waiting for your approval"), "{line}");
+    assert!(line.contains("rid_1"), "{line}");
+    assert!(line.contains("asb audit --request rid_1"), "{line}");
+    assert!(!line.to_lowercase().contains("phone"), "{line}");
+}

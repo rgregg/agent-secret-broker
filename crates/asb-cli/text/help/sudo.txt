@@ -10,4 +10,12 @@ SCRIPT first and root-owned (a script in your home directory is refused: copy it
 wrapper commands (env, xargs, timeout, ...) are refused. A denial or timeout is final: stop and tell the human
 what you needed. Exit codes: the command's own, or 2 usage, 3 broker, 4 denied, 5 expired, 10 refused locally
 (not allowed, or an unsafe file, config or directory), 11 approved but could not start.
-example: asb sudo -- /usr/bin/systemctl restart nginx
+Use this for root on this machine: never root ssh, plain sudo or a sudo password. It waits for the human for up
+to about 5 minutes (the broker's sudo.ttl_s), so give it a long timeout or run it in the background. While it
+waits it prints the request id; `asb audit --request ID` shows the request and its outcome (a refusal by the
+broker, for example a helper client that is not allowed, shows there too).
+To edit a file under /etc: write the new version in your directory, then e.g.
+  asb sudo -- /usr/bin/install -m 0644 -o root -g root ./nginx.conf /etc/nginx/nginx.conf
+(or /usr/bin/cp, /usr/bin/tee, /usr/bin/sed -i), if the admin allowed that program.
+examples: asb sudo -- /usr/bin/systemctl restart nginx
+          asb sudo -- /usr/bin/growpart /dev/sda 1   then   asb sudo -- /usr/sbin/resize2fs /dev/sda1

@@ -223,6 +223,9 @@ class Request:
         self.plan_id = None       # mode "plan": the plan this card would start
         self.names = names
         self.aliases_used = {}    # {alias: canonical} when the agent asked by a former name
+        # sudo: the agent's own client, named by a single-use ticket it got before running the root helper
+        # ({"id", "name"} or None). Its only effect: that client also sees this request's audit events.
+        self.watcher = None
         self.spec = spec
         self.source = source      # client-claimed
         self.peer = peer          # actual socket peer
@@ -370,6 +373,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.proposals_cfg = proposals_mod.parse_config(config.get("guidance_proposals"))
         self.credreq_cfg = credreq_mod.parse_config(config.get("credential_requests"))
         self.sudo_cfg = sudo_mod.parse_config(config.get("sudo"))
+        self._sudo_tickets = {}                 # ticket -> {"client": {"id", "name"}, "expires"}; under _lock
         self.exec_cfg = exec_mod.parse_config(config.get("exec"))        # (a property: sizes the run slots)
         self.downloads_cfg = downloads_mod.parse_config(config.get("downloads"))
         self.downloads = downloads_mod.Tickets(self.downloads_cfg["ticket_ttl_s"],    # its own lock
@@ -1091,6 +1095,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def audit(self, event, req, **extra):
         rec = {"id": req.id, "mode": req.mode, "names": req.names, "client_id": req.client["id"],
                "client_name": req.client["name"], "source": req.source, "peer": req.peer, **extra}
+        if req.watcher is not None:     # sudo: the agent that asked the root helper may read these events too
+            rec["for_client_id"] = req.watcher["id"]
         if event == "requested" and req.aliases_used:
             rec["aliases_used"] = dict(req.aliases_used)
         if req.summary:
@@ -2226,8 +2232,41 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                      **self._client_fields(client))
         return names, used
 
+    def sudo_ticket(self, client):
+        """A single-use ticket for `client` (the agent's own) to hand to the root helper, so the helper's sudo
+        request is also shown in this client's audit view. It grants nothing else: it cannot make, see or decide
+        a request by itself. PermissionError when sudo requests are off or for the shared legacy key."""
+        if not self.sudo_cfg["enabled"]:
+            raise PermissionError("sudo requests are disabled")
+        c = client or clients_mod.ClientStore.LEGACY_VIEW
+        if c.get("legacy") or c["id"] == clients_mod.LEGACY_ID:
+            raise PermissionError("the shared key cannot follow sudo requests: enroll this machine")
+        ticket, now = secrets.token_urlsafe(24), time.time()
+        with self._lock:
+            for t in [t for t, v in self._sudo_tickets.items() if v["expires"] <= now]:
+                del self._sudo_tickets[t]
+            while len(self._sudo_tickets) >= sudo_mod.MAX_TICKETS:
+                del self._sudo_tickets[next(iter(self._sudo_tickets))]     # the oldest
+            self._sudo_tickets[ticket] = {"client": {"id": c["id"], "name": c["name"]},
+                                          "expires": now + sudo_mod.TICKET_TTL_S}
+        return {"ticket": ticket, "expires_in": sudo_mod.TICKET_TTL_S}
+
+    def _sudo_ticket_claim(self, ticket):
+        """The client a sudo ticket names ({"id", "name"}), spending it; None for no, an unknown, a malformed or
+        an expired ticket (the request goes on without a watcher: a ticket never decides anything)."""
+        if not (isinstance(ticket, str) and sudo_mod.TICKET_RE.fullmatch(ticket)):
+            return None
+        with self._lock:
+            v = self._sudo_tickets.pop(ticket, None)
+        if v is None or v["expires"] <= time.time() or not self.clients.is_active(v["client"]["id"]):
+            return None
+        return v["client"]
+
     def create(self, mode, names, spec, source, peer=None, client=None):
         names, aliased = self._resolve_request_names(mode, names, source, peer, client)
+        watcher = (self._sudo_ticket_claim(spec.pop("ticket", None))
+                   if mode == "sudo" and isinstance(spec, dict) else None)
+        watch = {"for_client_id": watcher["id"]} if watcher else {}
         if mode == "http" and "plan" in spec:       # a plan call: matched, released or refused; never a prompt
             return self._plan_call(names, spec, source, peer, client)
         if mode == "http" and isinstance(spec, dict) and spec.get("session") is not None:
@@ -2305,7 +2344,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if hit is not None:
                 self._log_internal_refusal(hit, mode, source, peer, client)
             self.log("rejected", reason=httpcheck.clip(e), names=names, mode=mode, source=source, peer=peer,
-                     **self._client_fields(client),
+                     **self._client_fields(client), **watch,
                      url=spec.get("url") if isinstance(spec, dict) and mode == "http" else None)
             raise
         with self._lock:
@@ -2375,13 +2414,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if err is None:
                 req = Request(mode, names, spec, source, ttl, peer, client)
                 req.aliases_used = aliased
+                req.watcher = watcher
                 # these go straight to a human; every other mode is rated (and may be released) first
                 req.routing = mode not in ("sudo", "guidance", "rules", "credential", "session")
                 self._by_id[req.id] = req
                 self._by_nonce[req.nonce] = req
         if err:
             self.log("rejected", reason=err, names=names, mode=mode, source=source, peer=peer,
-                     **self._client_fields(client))
+                     **self._client_fields(client), **watch)
             raise PermissionError(err)
         self.audit("requested", req)
         self._retain_details(req)
@@ -8879,6 +8919,11 @@ def client_handler(broker, client_key):
                 return
             if self.path.split("?")[0] in ("/v1/ws/send", "/v1/ws/recv"):
                 return self._ws_api(self.path.split("?")[0])
+            if self.path.split("?")[0] == "/v1/sudo/ticket":
+                try:
+                    return _json(self, 200, broker.sudo_ticket(self.client))
+                except PermissionError as e:
+                    return _json(self, 403, {"error": str(e)})
             if self.path != "/v1/requests":
                 # the client API has one request endpoint plus the plan and ws endpoints; none takes a secret value
                 return _json(self, 404, {"error": "not found"})
@@ -8954,7 +8999,7 @@ def client_handler(broker, client_key):
                     if body.get("names"):
                         raise ValueError("a sudo request names no credential")
                     spec = {"argv": body.get("argv"), "cwd": body.get("cwd"), "user": body.get("user", "root"),
-                            "invoker": body.get("invoker")}
+                            "invoker": body.get("invoker"), "ticket": body.get("ticket")}
                 elif mode == "exec":
                     # only these fields: nothing else the agent sends can reach an ssh option or the broker's state
                     if set(body) - {"mode", "names", "source", "host", "user", "port", "command", "script", "timeout_s"}:

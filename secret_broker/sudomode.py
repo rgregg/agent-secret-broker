@@ -39,6 +39,9 @@ AUDIT_ARGS, AUDIT_ARG_CHARS = 50, 300
 TARGET_USERS = ("root",)                    # v1: root only
 _BAD_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")      # tab and newline are legal inside an argument
 _INVOKER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+TICKET_TTL_S = 600                          # `asb sudo` gets one just before it runs the helper
+MAX_TICKETS = 256
+TICKET_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 REASON = "root commands always need a human to read the exact command; always high"
 WARNING = ("A helper on the requesting machine asked to run this command as root. The command text is "
            "what the client sent: the broker cannot see what it will really do. Approve only a command "
@@ -80,7 +83,10 @@ def check_allowed(cfg, client):
         raise PermissionError("sudo requests are disabled")
     cid = (client or {}).get("id")
     if (client or {}).get("legacy") or cid not in cfg["clients"]:
-        raise PermissionError("this client may not make sudo requests")
+        # names only the requesting client itself (never the list), so its admin knows which id to add
+        who = f" ({client.get('name')}, {cid})" if client and not client.get("legacy") else ""
+        raise PermissionError(f"this client{who} may not make sudo requests: an admin can add its id to "
+                              "sudo.clients in the broker config")
 
 
 def validate(spec):

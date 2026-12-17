@@ -45,7 +45,7 @@ MUTATIONS = [
  ("P12","secret_broker/broker.py",'or match.mode in ("guidance", "credential", "plan", "session", "sudo")):','or match.mode in ("guidance", "credential", "plan", "session")):',"py","token cannot decide"),
  ("P13","secret_broker/broker.py",'for r in self._by_id.values()) >= self.sudo_cfg["max_pending_per_client"]:','for r in self._by_id.values()) > self.sudo_cfg["max_pending_per_client"]:',"py","pending cap"),
  ("P15","secret_broker/destguard.py",'opener.addheaders = [("User-Agent", USER_AGENT)]','pass',"py","User-Agent default"),
- ("P16","client/asb",'return subprocess.run(["sudo", "-n", helper, "--"] + cmd).returncode','return subprocess.run(["sudo", helper, "--"] + cmd).returncode',"py","asb sudo uses sudo -n"),
+ ("P16","client/asb",'code = subprocess.run(["sudo", "-n", helper] + extra + ["--"] + cmd).returncode','code = subprocess.run(["sudo", helper] + extra + ["--"] + cmd).returncode',"py","asb sudo uses sudo -n"),
  ("R1","crates/asb-root-exec/src/trust.rs",'& 0o022 != 0','& 0o002 != 0',"rs","group-writable refused"),
  ("R2","crates/asb-root-exec/src/lib.rs",'if list.iter().any(|p| p == real) {','if true {',"rs","allow-list enforced"),
  ("R3","crates/asb-root-exec/src/lib.rs",'if again != resolved {','if false {',"rs","re-check the program after approval"),

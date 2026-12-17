@@ -302,7 +302,7 @@ impl Client {
                 )))
             }
         }
-        note("waiting for approval...");
+        note(&waiting_note(&created.id, created.expires_in));
         let deadline = Instant::now()
             + Duration::from_secs((created.expires_in.max(0) + EXPIRY_SLACK_S) as u64);
         let path = format!("/v1/requests/{}?wait={}", created.id, POLL_WAIT_S);
@@ -354,6 +354,18 @@ impl Client {
         }
         Err(Error::Expired)
     }
+}
+
+/// The line shown while a root command waits for the human: the request id (to look it up in `asb audit`) and how
+/// long it can wait. Never "phone": the human may answer in an approver app, on the approval page or from a push.
+pub fn waiting_note(id: &str, expires_in: i64) -> String {
+    let mins = (expires_in.max(0) + 59) / 60;
+    format!(
+        "waiting for your approval of request {} (expires in {} min; nothing runs unless it is approved; `asb audit --request {}` shows it)...",
+        clean(id, 64),
+        mins,
+        clean(id, 64)
+    )
 }
 
 /// An unauthenticated JSON call, for enrollment (which happens before the client has a key). `Err` is the CLASS of a

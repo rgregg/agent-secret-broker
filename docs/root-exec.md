@@ -9,13 +9,30 @@ No account password exists anywhere. The design and what it does not protect aga
 ## How it fits together
 
     agent --> asb sudo -- CMD...
-                 `--> sudo -n /usr/local/sbin/asb-root-exec -- CMD...     (the one passwordless sudoers rule)
+                 |--> broker: a single-use ticket, with the agent's own key (so the agent can follow the request)
+                 `--> sudo -n /usr/local/sbin/asb-root-exec --ticket T -- CMD...   (the one passwordless sudoers rule)
                           `--> broker (its own enrolled client key, readable only by root)
-                                 you approve the exact command on the approval page
+                                 you get a push / approver-app banner and approve the exact command on the approval page
                           `--> exec CMD as root: clean environment, fixed PATH, no shell
 
 The helper asks the broker itself, with a key the agent cannot read, so the agent cannot approve its
 own request or replay an old one. If the broker is down, denies, or does not answer in time, nothing runs.
+
+While it waits the helper prints `waiting for your approval of request ID (expires in 5 min; ...)`. Because the
+request is made with the helper's key, the agent's own `asb audit` would not show it; the ticket fixes that: the
+broker stamps the request's audit events with the agent's client too, so `asb audit --request ID` shows the request,
+a refusal and its reason, and the outcome. The ticket decides nothing (reference.md, "Root commands"). A helper or
+broker older than this feature simply works without it.
+
+## For agents
+
+Use `asb sudo -- /full/path/cmd args` whenever you need root on the machine you are running on. Do not use root SSH
+(`asb exec ... --user root` to this machine), plain `sudo`, or ask the human for a sudo password. It waits up to the
+broker's `sudo.ttl_s` (5 minutes by default) for the human, so run it with a tool timeout longer than that or in the
+background. Exit 4 (denied) and 5 (expired) are final: stop and tell the human what you needed. Exit 10 means the
+helper refused locally (not on the allow-list, or an unsafe file): nothing was sent; tell the human which program you
+need. To change a file under `/etc`, write the new version in your own directory and copy it with an allowed program:
+`asb sudo -- /usr/bin/install -m 0644 -o root -g root ./x.conf /etc/x.conf` (or `cp`, `tee`, `sed -i`).
 
 ## Install (once per machine, as root)
 
@@ -80,9 +97,60 @@ own request or replay an old one. If the broker is down, denies, or does not ans
    This is the only passwordless rule needed. Do not add `SETENV`, and do not allow arguments to be
    edited by wildcards: the helper takes the whole command after `--`.
 
-5. **Try it.** With `/usr/bin/id` in `allow`, `asb sudo -- /usr/bin/id` should send an approval card;
-   approve it and it prints `uid=0(root)...`; deny it and it exits 4. A program that is not allowed is refused
-   at once (exit 10) without sending anything for approval.
+5. **Try it.** With `/usr/bin/id` in `allow`, `asb sudo -- /usr/bin/id` should send an approval card (a "Root
+   command requested [HIGH]" push and an approver-app banner, both opening the card); approve it and it prints
+   `uid=0(root)...`; deny it and it exits 4. A program that is not allowed is refused at once (exit 10) without
+   sending anything for approval. If nothing reaches you, see "When nothing reaches you" below.
+
+## A starting allow-list for routine admin
+
+A list that covers disk growth, packages, services, logs and editing files under `/etc`. Every entry must be the real
+path on your machine, so build the list from `readlink -f` rather than copying paths:
+
+    sudo python3 - <<'PY'
+    import json, os, shutil
+    p = "/etc/secret-broker/root-exec.json"
+    want = ["id", "growpart", "resize2fs", "xfs_growfs", "lsblk", "apt-get", "apt", "dpkg", "systemctl",
+            "journalctl", "install", "cp", "mv", "tee", "sed", "mkdir", "chown", "chmod", "ln"]
+    found = [os.path.realpath(shutil.which(c, path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"))
+             for c in want if shutil.which(c, path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")]
+    c = json.load(open(p))
+    c["allow"] = sorted(set(c.get("allow", []) + found))
+    c.pop("mode", None)          # back to an allow-list if allow_all was set
+    json.dump(c, open(p, "w"), indent=2)
+    print("\n".join(c["allow"]))
+    PY
+
+On Ubuntu 24.04 that gives `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/chmod`, `/usr/bin/chown`, `/usr/bin/cp`,
+`/usr/bin/dpkg`, `/usr/bin/growpart`, `/usr/bin/id`, `/usr/bin/install`, `/usr/bin/journalctl`, `/usr/bin/ln`,
+`/usr/bin/lsblk`, `/usr/bin/mkdir`, `/usr/bin/mv`, `/usr/bin/sed`, `/usr/bin/systemctl`, `/usr/bin/tee`,
+`/usr/sbin/resize2fs`, `/usr/sbin/xfs_growfs`. What each costs you to read on a card:
+
+- `cp`, `mv`, `install`, `tee` and `sed -i` can overwrite any file, including `/etc/sudoers` and this helper's config.
+  Read the destination on every card. That is the price of "editing /etc files"; leave them out if you would rather
+  make such edits yourself.
+- `apt`/`apt-get` run package maintainer scripts as root: approve only packages you recognise. Agents should pass
+  `-y` (there is no interactive terminal).
+- `systemctl` can start any unit, including one the agent wrote under `/etc/systemd/system` with `cp` first.
+- Leave out shells and interpreters (`bash`, `python3`), editors, `find`, `env` and `docker`: each can run anything
+  and the card shows only its text.
+
+`"mode": "allow_all"` stays available for when you would rather judge every card on its own.
+
+## When nothing reaches you
+
+The helper says `waiting for your approval of request ID` only after the broker accepted the request (202), so it
+reached *a* broker. If you get no push, no approver-app banner and nothing on the dashboard:
+
+1. **Is the helper talking to the broker you use?** `sudo python3 -c 'import json; print(json.load(open("/etc/secret-broker/root-exec.json"))["url"])'`
+   must print the same URL as `url` in your own `~/.config/secret-broker/client.json` (the client API, not the
+   approval page). A helper set up against another or an older broker files its requests there, where nobody is
+   notified.
+2. **Is its client the one on `sudo.clients`?** The Clients tab lists the helper's client (enrolled as
+   `HOSTNAME-root-exec`); its id must be in `sudo.clients`. A client that is not listed is refused at once, and the
+   helper prints the client's name and id to add.
+3. **Is the broker the one that answered?** With a current helper and `asb`, `asb audit --request ID` (from the
+   agent's machine) shows the request if, and only if, this broker has it.
 
 ## What the helper does and refuses
 
@@ -148,7 +216,9 @@ but the command could not be started.
   and not writable by group or others (check with `namei -m /path/to/script`). `/opt` is group-writable on some
   systems, for example GitHub's hosted runners, and the helper will refuse a script under it.
 - v1 runs as root only (no `-u USER`), has no interactive terminal handling beyond inheriting stdio, and
-  never auto-approves: there is no "always" for a root command.
+  never auto-approves: the card offers Approve and Deny only, never a timed grant or an "Always" (the broker refuses
+  one, 400, and claims nothing). The allow-list is the standing decision about what root may run; each card is the
+  decision about this one command.
 - Linux only.
 
 ## Testing it without trusting a real machine

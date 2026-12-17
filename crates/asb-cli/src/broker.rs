@@ -13,17 +13,22 @@ pub const USER_AGENT: &str = "asb/1.2 (+https://github.com/rgregg/agent-secret-b
 
 /// `SECRET_BROKER_URL` and `SECRET_BROKER_KEY`, else `~/.config/secret-broker/client.json`.
 pub fn config() -> Result<Config, Die> {
+    config_quiet().ok_or_else(|| {
+        die(
+            "no broker config (set SECRET_BROKER_URL/KEY or ~/.config/secret-broker/client.json)",
+            crate::exit::USAGE,
+        )
+    })
+}
+
+/// The same config as `config`, or `None` without saying anything (for a best-effort call).
+pub fn config_quiet() -> Option<Config> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let (url, key) = match (env("SECRET_BROKER_URL"), env("SECRET_BROKER_KEY")) {
         (Some(u), Some(k)) => (u, k),
-        _ => from_file().ok_or_else(|| {
-            die(
-                "no broker config (set SECRET_BROKER_URL/KEY or ~/.config/secret-broker/client.json)",
-                crate::exit::USAGE,
-            )
-        })?,
+        _ => from_file()?,
     };
-    Ok(Config {
+    Some(Config {
         url: url.trim_end_matches('/').to_string(),
         key,
     })

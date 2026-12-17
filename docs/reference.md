@@ -3425,6 +3425,18 @@ the whole result.
   `{"status": "released"}`; denial and expiry are final, as for every mode.
 - Audit: `requested` carries `argv` (first 50 words, each clipped to 300), `argc`, `cwd`, `target_user`
   and `invoker`; no environment is ever sent or logged. History shows the mode as "root command".
+- Following a request from the agent's own client (`ticket`). The helper asks with its own key, so the agent's
+  `asb audit` would never see the request. `asb sudo` therefore first calls `POST /v1/sudo/ticket` (body `{}`) with
+  the agent's key and gets `{"ticket": "...", "expires_in": 600}`; it passes the ticket to the helper
+  (`asb-root-exec --ticket T -- CMD...`, only when the helper's `--version` says `(tickets)`), which sends it as
+  `"ticket"` in the request. The broker spends the ticket (single use, 10 minutes, at most 256 outstanding) and stamps
+  every audit event of that request, and a `rejected` event for it, with the agent's client id, so the agent sees
+  `requested`, `rejected` (with the reason), `approved`, `denied`, `expired` and `delivered` in `asb audit`. A ticket
+  decides nothing: it cannot create, read or answer a request, and an unknown, malformed or expired one is ignored (the
+  request goes ahead without a follower). Tickets need `sudo.enabled` and an enrolled client (403 otherwise); the
+  agent's own client should not be on `sudo.clients`.
+- A refusal names the requesting client: `this client (NAME, c-1a2b3c4d) may not make sudo requests: an admin can add
+  its id to sudo.clients in the broker config`. It never shows the list.
 
 ## Remote commands (request mode `exec`)
 

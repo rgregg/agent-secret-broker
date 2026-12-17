@@ -41,7 +41,7 @@ Which command? (decision rule)
   A program that needs the secret itself (an official CLI, a library)   env mode: asb NAME -- command
   A call that mints a new key or token (a management API)   asb http MGMT ... --store-as NEW=json:$.key --hosts H
   Copy a secret into another system (a Komodo variable)     env mode, a script that prints only status (below)
-  A command that needs root (the helper only runs what its admin allowed)  asb sudo -- command
+  A command that needs root on THIS machine (never root ssh, plain sudo or a sudo password)  asb sudo -- command
   Use for any command you would otherwise ssh for: asb exec NAME HOST -- command (see "Remote commands" below).
   The broker runs it over SSH and returns the output; plain read-only commands can be approved without a human.
   Not for an interactive session, scp/rsync/git over ssh or port forwarding (those stay on asb ssh-agent).
