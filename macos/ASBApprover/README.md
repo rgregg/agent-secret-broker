@@ -83,6 +83,20 @@ last 2 minutes, and it is long-polling the broker. With notifications turned off
 you are away once and stops reporting presence until they are allowed again (checked when the app
 becomes active or its window opens).
 
+### Missed approval prompts and the app's log
+
+When a request whose banner is up leaves the list without a decision from this Mac, the banner is
+replaced, not removed: **Expired: <credentials>**, **Approved elsewhere: ...** or **Denied elsewhere:
+...**, quietly (no sound, no buttons). Expired ones are also listed under **Missed** at the bottom of the
+popover, newest first, with the time; **Clear** empties the list (signing out does too).
+
+The app logs to the unified log, subsystem `io.github.rgregg.asb-approver`: the feed losing or regaining
+the broker, sign-in state, each banner posted or replaced, and display acks that failed. Ids and outcomes
+only, never a token. Read it in Console.app or with
+`log show --last 1h --info --predicate 'subsystem == "io.github.rgregg.asb-approver"'`. The broker's side
+of the same story is in its audit log (`approver_app_connected`, `approver_app_silent`) and on the
+Requests page ("Approver app last seen ...").
+
 ### Approval prompts and Focus
 
 Every banner this app posts is an approval prompt, so it is posted as **time-sensitive**: it breaks
@@ -232,8 +246,10 @@ author). CI only proves the app builds.
    The row's Approve button appears once the row is expanded and shows the exact text the approval
    page shows; a root command, a changed host key, a high plan, a proposal and a widening WebSocket
    setup ask once more. Approving runs it once. Deny on the banner denies it (the row leaves the popover).
-5. **Decided elsewhere.** Approve or deny a pending request on the phone (or the dashboard): it
-   disappears from the popover within a few seconds and its banner is removed, with no error.
+5. **Decided elsewhere.** Approve or deny a pending request from a web push notification (or the
+   dashboard): it disappears from the popover within a few seconds and its banner turns into
+   "Approved elsewhere: ..." (or "Denied elsewhere: ..."), with no error. Let another request expire
+   unanswered: its banner turns into "Expired: ..." and it is listed under **Missed**.
 6. **Presence.** With `notify_presence` configured and the Mac in use (a release with the
    time-sensitive entitlement), a new request produces the Mac banner, and the web push waits about
    20 s (`app_hold_s`); the request's history shows `notify_display_ack` with `alert: breaks_focus`

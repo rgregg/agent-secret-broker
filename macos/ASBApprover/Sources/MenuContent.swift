@@ -29,6 +29,10 @@ struct MenuContent: View {
                     notice(error, systemImage: "exclamationmark.triangle")
                 }
                 requestList
+                if !model.missed.items.isEmpty {
+                    Divider()
+                    missedList
+                }
             }
             Divider()
             footer
@@ -127,6 +131,30 @@ struct MenuContent: View {
                 }
             }
         }
+    }
+
+    /// Requests that expired with a banner up and nobody answering, newest first.
+    private var missedList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Missed")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("Clear") {
+                    model.clearMissed()
+                }
+                .buttonStyle(.link)
+            }
+            ForEach(model.missed.items) { item in
+                Text(verbatim: "\(item.title) · \(item.body) · "
+                     + Date(timeIntervalSince1970: item.at).formatted(date: .omitted, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private func scroll(_ proxy: ScrollViewProxy, to id: String?) {

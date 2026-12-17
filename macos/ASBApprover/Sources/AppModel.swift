@@ -2,7 +2,13 @@ import AppKit
 import AuthenticationServices
 import Foundation
 import Observation
+import os
 import ASBApproverKit
+
+/// The app's log (Console.app, or `log show --predicate 'subsystem == "io.github.rgregg.asb-approver"'`): feed
+/// state, sign-in state, banners posted or replaced and display acks that failed. Ids and outcomes only, never a
+/// token or a request's details.
+let appLog = Logger(subsystem: "io.github.rgregg.asb-approver", category: "approver")
 
 /// The app's state: the broker session, the pending list, and the decisions sent from the popover
 /// and from banners. One instance (`AppModel.shared`), on the main actor.
@@ -42,6 +48,11 @@ final class AppModel {
     var webURL: URL?
     /// Whether a broker has been set up (signed in at least once), for "Open broker"'s hint.
     var hasBroker = false
+    /// Requests that expired with a banner up and nobody answering (shown under the list).
+    var missed = MissedList()
+    /// Banners replaced by "Expired: ..." / "Approved elsewhere: ..." (`SettledBanner`): kept on screen, not
+    /// removed as stale.
+    @ObservationIgnored private var settledBannerIDs: [String] = []
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private(set) var oidc: OIDCClient?
@@ -115,6 +126,7 @@ final class AppModel {
             Task { [weak self] in
                 guard let self else { return }
                 if await client.isSignedIn() {
+                    appLog.info("session: signed in (stored session)")
                     self.state = .ready
                     self.startFeed()
                 } else {
@@ -210,16 +222,19 @@ final class AppModel {
             needsSignInAgain = false
             decideError = nil
             state = .ready
+            appLog.info("session: signed in")
             startFeed()
         } catch {
             if let e = error as? ASWebAuthenticationSessionError, e.code == .canceledLogin {
                 return
             }
             signInError = Self.describe(error)
+            appLog.error("session: sign-in failed: \(Self.describe(error), privacy: .public)")
         }
     }
 
     func signOut() {
+        appLog.info("session: signed out by the user")
         Task { [weak self] in
             guard let self else { return }
             if self.state != .signedOut {
@@ -249,7 +264,13 @@ final class AppModel {
         requests = []
         expandedIDs = []
         busyIDs = []
+        missed.clear()
+        settledBannerIDs = []
         notifications.removeAllDelivered()
+    }
+
+    func clearMissed() {
+        missed.clear()
     }
 
     /// Builds the clients for a broker. Tokens come from the Keychain item, if any.
@@ -285,8 +306,15 @@ final class AppModel {
         switch event {
         case .page(let page):
             guard state != .signedOut else { return }
+            if state == .unreachable {
+                appLog.info("feed: broker reachable again")
+            }
             let ids = Set(page.requests.map(\.id))
-            let gone = requests.map(\.id).filter { !ids.contains($0) }
+            // A banner whose request settled without a decision from here says how it ended instead of vanishing.
+            let settled = SettledBanner.settled(previous: requests, page: page, deciding: busyIDs,
+                                                now: Date().timeIntervalSince1970)
+            let settledIDs = Set(settled.map(\.id))
+            let gone = requests.map(\.id).filter { !ids.contains($0) && !settledIDs.contains($0) }
             requests = page.requests
             expandedIDs.formIntersection(ids)
             busyIDs.formIntersection(ids)
@@ -294,8 +322,15 @@ final class AppModel {
             if !gone.isEmpty {
                 notifications.removeDelivered(gone)
             }
+            for banner in settled {
+                notifications.postSettled(banner)
+                appLog.info("\(banner.id, privacy: .public) settled: \(banner.outcome.label, privacy: .public)")
+            }
+            missed.add(settled)
+            settledBannerIDs = Array((settledBannerIDs.filter { !settledIDs.contains($0) } + settled.map(\.id))
+                .suffix(100))
             // Also banners left over from an earlier run, or posted for rows that vanished meanwhile.
-            notifications.removeDelivered(notIn: ids)
+            notifications.removeDelivered(notIn: ids.union(settledBannerIDs))
             if !receivedFirstPage {
                 receivedFirstPage = true
                 applyQueuedBannerActions()
@@ -304,14 +339,19 @@ final class AppModel {
             guard state != .signedOut else { return }
             for request in notified {
                 notifications.post(request)
+                appLog.info("banner posted for \(request.id, privacy: .public)")
             }
         case .unreachable:
             // Kept until the next `.page`; `PendingFeed.stop()`/`start()` (sleep and wake) do not
             // reset it, and neither does this model.
+            if state == .ready {
+                appLog.error("feed: cannot reach the broker; retrying")
+            }
             if state != .signedOut {
                 state = .unreachable
             }
         case .signInRequired:
+            appLog.error("feed: the broker wants a new sign-in")
             presence.stop()
             if let feed {
                 Task { await feed.stop() }      // already stopped when the feed reported it
@@ -323,6 +363,8 @@ final class AppModel {
             busyIDs = []
             dropQueuedBannerActions()
             receivedFirstPage = true        // stopped feed: later banner actions find no row and are dropped
+            missed.clear()
+            settledBannerIDs = []
             notifications.removeAllDelivered()
         }
     }
@@ -424,6 +466,7 @@ final class AppModel {
             } catch {
                 guard let self else { return }
                 self.busyIDs.remove(id)
+                appLog.error("decision on \(id, privacy: .public) failed: \(Self.describe(error), privacy: .public)")
                 if (error as? OIDCError) == .signInRequired {
                     self.handle(.signInRequired)
                 } else {
@@ -526,7 +569,11 @@ final class AppModel {
                                           send: { id, alert in try await api.displayed(id: id, device: device, alert: alert) })
         Task {
             // Best effort: without the ack the broker sends the push after a few seconds.
-            await reporter.posted(id)
+            if let alert = await reporter.posted(id) {
+                appLog.info("display ack for \(id, privacy: .public): \(alert.rawValue, privacy: .public)")
+            } else {
+                appLog.error("display ack for \(id, privacy: .public) not delivered")
+            }
         }
     }
 

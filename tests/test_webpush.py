@@ -142,6 +142,8 @@ class Notifier(unittest.TestCase):
             "Secret request [LOW]", "svc from host\nGET https://x.example/p?token=SEKRIT",
             "https://secrets.example/a/NONCE123", "secret-abcd1234", names=["svc", "other"]))
         data = json.loads(sender.calls[0]["data"])
+        receipt = data.pop("receipt")                  # the per-push receipt nonce: random, nothing else
+        self.assertRegex(receipt, r"^[A-Za-z0-9_-]{24}$")
         self.assertEqual(data, {"title": "Secret request [LOW]", "body": "svc, other",
                                 "tag": "secret-abcd1234"})
         blob = sender.calls[0]["data"]
@@ -465,7 +467,7 @@ class Listener(t.Dashboard):
         self.ask("/path-with-detail?token=SEKRIT")
         _fast.wait_until(lambda: self.sender.calls, 5, "the push to be sent")
         data = json.loads(self.sender.calls[0]["data"])
-        self.assertEqual(sorted(data), ["actions", "body", "rid", "tag", "title", "token"])
+        self.assertEqual(sorted(data), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
         self.assertEqual(data["body"], "svc")
         self.assertNotIn("SEKRIT", self.sender.calls[0]["data"])
         self.assertNotIn("path-with-detail", self.sender.calls[0]["data"])
@@ -564,7 +566,7 @@ class PushDecide(t.Dashboard):
     def test_payload_has_actions_rid_and_token_but_no_details(self):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
-        self.assertEqual(sorted(d), ["actions", "body", "rid", "tag", "title", "token"])
+        self.assertEqual(sorted(d), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
         self.assertEqual(d["actions"], ["deny", "approve"])
         self.assertEqual(d["rid"], rid)
         self.assertEqual(d["body"], "svc")
@@ -592,7 +594,7 @@ class PushDecide(t.Dashboard):
         self.set_actions(approve_max_risk="none", deny=False)
         self.ask()
         d = self.pushed()
-        self.assertEqual(sorted(d), ["body", "tag", "title"])
+        self.assertEqual(sorted(d), ["body", "receipt", "tag", "title"])
 
     def test_approve_by_push_delivers_and_is_audited_as_push(self):
         rid = self.ask()
@@ -720,8 +722,8 @@ class PushDecide(t.Dashboard):
         import urllib.request
         js = urllib.request.urlopen(urllib.request.Request(
             self.abase + "/sw.js", headers={"X-authentik-username": "alice"})).read().decode()
-        self.assertEqual(broker_mod.SW_VERSION, "15")
-        self.assertIn("SW_VERSION='15'", js)
+        self.assertEqual(broker_mod.SW_VERSION, "16")
+        self.assertIn("SW_VERSION='16'", js)
         for needle in ("/push/decide", "X-Requested-With", "credentials:'same-origin'",
                        "redirect:'manual'", "action_click", "action_decide",
                        "Could not '+verb+' - tap to review", "'Approved'", "'Denied'",
@@ -1344,8 +1346,8 @@ new Function(src).call(global);
         self.assertTrue(n["o"]["silent"])
 
     def test_version_bumped_and_old_version_gone(self):
-        self.assertEqual(broker_mod.SW_VERSION, "15")
-        self.assertIn("SW_VERSION='15'", broker_mod._SERVICE_WORKER)
+        self.assertEqual(broker_mod.SW_VERSION, "16")
+        self.assertIn("SW_VERSION='16'", broker_mod._SERVICE_WORKER)
         self.assertNotIn("SW_VERSION='9'", broker_mod._SERVICE_WORKER)
 
     def test_source_has_replace_then_close_logic(self):

@@ -332,6 +332,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self._tg_lock = threading.Lock()
         # the macOS approver app (approver_api.py): None, or {cfg, verifier, feed} plus an `app` notify leaf
         self.approver = approver_mod.setup(config.get("approver_api"), config.get("allowed_user"), self.log)
+        if self.push is not None:       # send failures, removed subscriptions and the receipt watchdog are audited
+            self.push.log = self.log
         self.notifier = self._notifier              # adds the app leaf when configured
         if self.ha_hook is not None and not self.ha_hook["allowed_devices"]:
             self.log("ha_hook_any_device", warning="ha_hook.allowed_devices is empty: "
@@ -4503,6 +4505,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self.display_ack(user, rid, tab, "shown")
 
     PRESENCE_LIMIT_PER_MIN = 120
+    RECEIPT_LIMIT_PER_MIN = 240
+
+    def receipt_rate_ok(self, peer):
+        """Push receipts need no identity, so they share one per-peer budget."""
+        now = time.time()
+        with self._held_lock:
+            rate = self.__dict__.setdefault("_receipt_rate", {})
+            st = rate.get(peer)
+            if st is None:
+                self.rate_map_make_room(rate, now)
+                st = rate[peer] = {"t": now, "n": 0}
+            if now - st["t"] >= 60:
+                st.update(t=now, n=0)
+            st["n"] += 1
+            return st["n"] <= self.RECEIPT_LIMIT_PER_MIN
 
     def _resolved(self, req, status):
         """Tell the transport the request is settled (e.g. edit the chat message)."""
@@ -7545,7 +7562,7 @@ _DASH_JS = _KEEP_JS + _DASH_JS + proposals_mod.JS_INIT + rulesprop_mod.JS_INIT
 
 # Single source of truth for the worker version: rendered into the worker, the
 # X-SW-Version header on /sw.js, and the Settings page ("expected" version).
-SW_VERSION = "15"
+SW_VERSION = "16"
 
 _SERVICE_WORKER = r"""
 var SW_VERSION='__SW_VERSION__';
@@ -7613,6 +7630,17 @@ function rep(kind,x){
         if(r.status!==204&&r.status!==200)throw new Error('http '+r.status);
       }).catch(function(){if(Q.length<20)Q.push(o);});
     }))).catch(function(){});
+  }catch(e){return Promise.resolve();}
+}
+// Push receipt: the push's own receipt code goes back to the broker (POST /push/receipt), so it knows this
+// device got the push. The code is the credential, so a sign-in proxy may let this path through without the
+// SSO cookie (with it the cookie is sent too). One try; never throws or rejects.
+function receipt(d,k){
+  try{
+    if(!d||typeof d.receipt!=='string'||!d.receipt)return Promise.resolve();
+    return fetch('/push/receipt',{method:'POST',credentials:'same-origin',keepalive:true,redirect:'manual',
+      headers:{'Content-Type':'application/json','X-Requested-With':'asb'},
+      body:JSON.stringify({r:d.receipt.slice(0,64),k:k})}).then(function(){},function(){});
   }catch(e){return Promise.resolve();}
 }
 function em(e){return String(e&&(e.name||'')+(e&&e.message?': '+e.message:'')||e).slice(0,120);}
@@ -7689,7 +7717,7 @@ self.addEventListener('push',function(e){
   if(parsed&&d.type==='resolved'){e.waitUntil(resolvedPush(d));return;}
   tag=String(d.tag||'secret-request');var t0=Date.now();T0[tag]=t0;
   tell({type:'diag',what:'push received',v:SW_VERSION});
-  var r1=rep('push',{ok:parsed,tag:tag});
+  var r1=Promise.all([rep('push',{ok:parsed,tag:tag}),receipt(d,'push')]);
   // Buttons: only what the payload lists (Deny, Approve), then Review, capped to
   // what this browser/platform allows. The notification body click always opens.
   var data={url:HOME_URL(),names:String(d.body||'').slice(0,200)};
@@ -7710,7 +7738,7 @@ self.addEventListener('push',function(e){
     data:data,actions:acts,renotify:true,
     timestamp:t0});}).then(function(){
       // hold the event open (Chromium) while the diag row is written; see hold()
-      return Promise.all([hold(),rep('show',{ok:true,tag:tag,ms:Date.now()-t0,persist:PERSIST,
+      return Promise.all([hold(),receipt(d,'show'),rep('show',{ok:true,tag:tag,ms:Date.now()-t0,persist:PERSIST,
         note:acts.map(function(a){return a.action;}).join(',')})]);},
     function(err){
       // e.g. unsupported option: still show a plain one rather than let Chrome add its own
@@ -7868,6 +7896,38 @@ self.addEventListener('message',function(e){
       try{if(e.source)e.source.postMessage(m);else tell(m);}catch(x){}}));}});
 """
 _SERVICE_WORKER = _SERVICE_WORKER.replace("__SW_VERSION__", SW_VERSION)
+
+def _ago(ts, now=None):
+    """`ts` (epoch seconds) for a status line: "just now", "4 min ago", "3 h ago", or a UTC date."""
+    now = time.time() if now is None else now
+    d = max(0, now - (ts or 0))
+    if d < 60:
+        return "just now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return f"{int(d // 3600)} h ago"
+    return time.strftime("on %Y-%m-%d at %H:%M UTC", time.gmtime(ts or 0))
+
+
+def _delivery_lines(broker, now=None):
+    """Plain-text lines on how approval prompts reach the approver: when each approver app device last
+    checked in, and each push device that stopped confirming. [] when there is nothing to say."""
+    out = []
+    if broker.approver is not None:
+        devs = broker.approver.feed.devices()
+        for d in devs[:5]:
+            out.append(f"Approver app last seen {d['device']} "
+                       f"{'now (connected)' if d['polling'] else _ago(d['last_seen'], now)}.")
+        if not devs:
+            out.append("No approver app has checked in since the broker started.")
+    if broker.push is not None:
+        for d in broker.push.devices():
+            if d.get("unconfirmed_since"):
+                out.append(f"{_agent_label(d['agent'])} ({d['user']}) has not confirmed pushes since "
+                           f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(d['unconfirmed_since']))}.")
+    return out
+
 
 def _agent_label(ua):
     ua = ua or ""
@@ -9486,8 +9546,15 @@ def approval_handler(broker):
                   f"<div id=flash class=flash{'' if msg else ' hidden'}>{html.escape(msg)}</div>"
                   "<div id=offline class='flash offline' hidden>Cannot reach the broker. "
                   "Retrying; reload this page if it does not recover.</div><h3 style='margin-top:0'>Waiting for you</h3>"
-                  + block + recent + self._detail_dialog(), script=_DASH_JS, tab="requests",
+                  + block + self._delivery_html() + recent + self._detail_dialog(), script=_DASH_JS, tab="requests",
                   badge=attn, user=user)
+
+        def _delivery_html(self):
+            lines = _delivery_lines(broker)
+            if not lines:
+                return ""
+            return ("<p id=delivery class=cnote><small class=muted>"
+                    + "<br>".join(html.escape(x) for x in lines) + "</small></p>")
 
         def _hist_args(self, q):
             """History list state from a query string: view=all turns on the search
@@ -9836,6 +9903,9 @@ def approval_handler(broker):
                   "level); set in the broker config (risk.auto_approve_max).</small></div></div>"
                   "<div class=srow><div class=t><b>Notifications</b><small class=muted>"
                   f"{html.escape(presence_mod.describe(broker.presence_cfg))}</small></div></div>"
+                  + ("<div class=srow><div class=t><b>Approval prompt delivery</b><small class=muted id=delivery-settings>"
+                     + "<br>".join(html.escape(x) for x in _delivery_lines(broker)) + "</small></div></div>"
+                     if _delivery_lines(broker) else "") +
                   "<div class=srow><div class=t><b>Plans</b><small class=muted>"
                   f"{html.escape(plans_mod.describe_config(broker.plans_cfg))}. Set in the broker config "
                   "(plans); a plan lasts at most until its deadline and ends on a restart.</small></div></div>"
@@ -9900,7 +9970,10 @@ def approval_handler(broker):
             for d in broker.push.devices():
                 when = time.strftime("%Y-%m-%d", time.gmtime(d["created"] or 0))
                 ok = d["last_ok"]
-                status = ("<span class='pill ok'>last delivery OK</span>" if ok else
+                status = (f"<span class='pill bad'>has not confirmed pushes since "
+                          f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(d['unconfirmed_since']))}</span>"
+                          if d.get("unconfirmed_since") else
+                          "<span class='pill ok'>last delivery OK</span>" if ok else
                           f"<span class='pill bad'>{html.escape(str(d['last_error']))[:60]}</span>"
                           if d["last_error"] else "<span class='pill plain'>not used yet</span>")
                 rows.append(
@@ -10321,9 +10394,12 @@ def approval_handler(broker):
                            removed=gone, peer=peer, client_ip=fwd)
                 return self._redirect("/settings?note=push_removed")
             if path == "/push/test":
+                # with receipts: a device whose worker answers is confirmed (and from then on watched), but a
+                # test push is never sent twice
                 ok, errors = broker.push.send_all({"title": "Test notification",
                                                    "body": "Push notifications work on this device.",
-                                                   "tag": "test"})
+                                                   "tag": "test"},
+                                                  receipts={"rid": None, "tag": "test", "resend": False})
                 broker.log("push_test", user=user, delivered=ok, errors=errors[:3], peer=peer,
                            client_ip=fwd)
                 return self._redirect("/settings?note=" + ("push_test_ok" if ok else "push_failed"))
@@ -10449,7 +10525,41 @@ def approval_handler(broker):
                 return self._json(200, {"ok": True, "decision": body["decision"]})
             return self._json(code, {"ok": False})
 
+        def _push_receipt(self):
+            """POST /push/receipt {"r": "<nonce>"}: a service worker got (or showed) a push. The nonce is the
+            credential: it was minted for that push and that device, so this needs no SSO identity, and a sign-in
+            proxy may let this one path through without it. Same peer, origin and header guards as /presence; the
+            answer is 204 whether or not the nonce was known, so it tells a caller nothing."""
+            if not broker.peer_trusted(self.client_address[0]):
+                self.close_connection = True
+                return self._json(403, {"ok": False})
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                n = -1
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if (self.headers.get("X-Requested-With") != "asb" or ctype != "application/json"
+                    or not self._origin_strict()):
+                self.close_connection = True
+                return self._json(403, {"ok": False})
+            if n < 0 or n > 256:
+                self.close_connection = True
+                return self._json(413, {"ok": False})
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                body = None
+            if not isinstance(body, dict) or not isinstance(body.get("r"), str) or body.get("k") not in ("push", "show"):
+                return self._json(400, {"ok": False})
+            if broker.push is not None and broker.receipt_rate_ok(self._ip):
+                broker.push.confirm(body["r"])
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
         def do_POST(self):
+            if self.path.split("?")[0].rstrip("/") == "/push/receipt":
+                return self._push_receipt()
             user = self._user()
             if user is None:
                 return

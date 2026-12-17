@@ -424,17 +424,22 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
 public struct PendingPage: Codable, Equatable, Sendable {
     public var version: Int
     public var requests: [PendingRequest]
+    /// Requests this app was notified of that settled lately, with how they ended (`expired`, `approved`,
+    /// `denied`, ...). Older brokers omit it.
+    public var settled: [SettledRequest]
     /// The response's `Retry-After` (seconds), when the broker asked the app to back off before
     /// polling again (the long-poll waiter cap). Not part of the JSON body.
     public var retryAfter: TimeInterval?
 
     enum CodingKeys: String, CodingKey {
-        case version, requests
+        case version, requests, settled
     }
 
-    public init(version: Int, requests: [PendingRequest], retryAfter: TimeInterval? = nil) {
+    public init(version: Int, requests: [PendingRequest], settled: [SettledRequest] = [],
+                retryAfter: TimeInterval? = nil) {
         self.version = version
         self.requests = requests
+        self.settled = settled
         self.retryAfter = retryAfter
     }
 
@@ -442,6 +447,18 @@ public struct PendingPage: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
         requests = try c.decode([PendingRequest].self, forKey: .requests)
+        settled = try c.decodeIfPresent([SettledRequest].self, forKey: .settled) ?? []
         retryAfter = nil
+    }
+}
+
+/// One entry of `PendingPage.settled`.
+public struct SettledRequest: Codable, Equatable, Sendable {
+    public var id: String
+    public var status: String
+
+    public init(id: String, status: String) {
+        self.id = id
+        self.status = status
     }
 }
