@@ -7,6 +7,7 @@
 //! the app runs them on worker threads.
 
 pub mod api;
+pub mod applog;
 pub mod error;
 pub mod feed;
 pub mod http;

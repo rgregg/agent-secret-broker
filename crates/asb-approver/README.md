@@ -119,6 +119,19 @@ request whose value you type gets **Open to enter value**, which opens that page
 banners whenever the broker's banner policy allows it (`approver_api.actions`), and it is sent like any other Deny. A banner button
 works even after the app was quit, because GNOME starts it over D-Bus. The action is held until the first page of
 requests arrives and is checked against it.
+### Missed approval prompts and the app's log
+
+When a request whose notification is up leaves the list without a decision from this app, the notification is
+replaced, not withdrawn: **Expired: <credentials>**, **Approved elsewhere: ...** or **Denied elsewhere: ...**, at
+normal priority and without buttons. Expired ones are also listed under **Missed** at the bottom of the window,
+newest first, with the time; **Clear** empties the list (signing out does too; a session that
+lapses keeps it). A "decided elsewhere" notification goes away after 10 s; an expired one stays until dismissed.
+
+The app keeps a log in `~/.local/state/asb-approver/approver.log` (`$XDG_STATE_HOME/asb-approver/` when set): the
+feed losing or regaining the broker, sign-in state, each notification posted or replaced, and display acks that
+failed. Ids and outcomes only, never a token; the file is 0600 in a 0700 directory. It is capped at 512 KB; the previous file is `approver.log.1`. The
+broker's side of the same story is in its audit log (`approver_app_connected`, `approver_app_silent`) and on the
+Requests page ("Approver app last seen ...").
 
 ### Approval prompts and Do Not Disturb
 
@@ -223,8 +236,10 @@ the app builds and its logic passes its tests.
    first page arrives.
 4. **Browser-only mode.** Start an `asb request-credential ...` request. Its row shows only Deny and "Open in
    browser", and its banner has at most Deny.
-5. **Decided elsewhere.** Approve or deny a pending request on the phone or the dashboard. It disappears from
-   the window within a few seconds and its notification is withdrawn, with no error.
+5. **Decided elsewhere.** Approve or deny a pending request from a web push notification or the dashboard. It
+   disappears from the window within a few seconds and its notification turns into "Approved elsewhere: ..." (or
+   "Denied elsewhere: ..."), with no error. Let another request expire unanswered: its notification turns into
+   "Expired: ..." and it is listed under **Missed**.
 6. **Presence.** With `notify_presence` configured and the computer in use, a new request produces the desktop
    notification and no phone push until the presence fallback; the request's history shows `notify_display_ack`
    with `outcome: holding`. Then try each of these and make another request: lock the screen (Super+L), turn on

@@ -163,12 +163,32 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                     return
                 }
                 self.center.add(note) { error in
+                    if let error {
+                        appLog.error("banner for \(id, privacy: .public) not posted: \(error.localizedDescription, privacy: .public)")
+                    }
                     // not posted: no ack, so the broker sends the push
                     guard DisplayAckReporter.shouldAck(alreadyShown: false, addFailed: error != nil) else { return }
                     Task { @MainActor [weak self] in
                         self?.onPosted?(id)
                     }
                 }
+            }
+        }
+    }
+
+    /// Replaces the banner of a request that settled without a decision from this app with one saying how it
+    /// ended ("Expired: ...", "Approved elsewhere: ..."): no buttons, no sound, not time-sensitive. Clicking it
+    /// opens the popover, where an expired one is listed under Missed.
+    func postSettled(_ banner: SettledBanner) {
+        let content = UNMutableNotificationContent()
+        content.title = banner.title
+        content.body = banner.body
+        content.categoryIdentifier = Self.noneCategory
+        content.interruptionLevel = .passive
+        let note = UNNotificationRequest(identifier: banner.id, content: content, trigger: nil)
+        center.add(note) { error in
+            if let error {
+                appLog.error("settled banner for \(banner.id, privacy: .public) not posted: \(error.localizedDescription, privacy: .public)")
             }
         }
     }

@@ -452,6 +452,9 @@ public struct YoloMode: Codable, Equatable, Sendable {
 public struct PendingPage: Codable, Equatable, Sendable {
     public var version: Int
     public var requests: [PendingRequest]
+    /// Requests this app was notified of that settled lately, with how they ended (`expired`, `approved`,
+    /// `denied`, ...). Older brokers omit it.
+    public var settled: [SettledRequest]
     /// YOLO mode, when it is on (an older broker never sends it).
     public var yolo: YoloMode?
     /// The response's `Retry-After` (seconds), when the broker asked the app to back off before
@@ -459,12 +462,14 @@ public struct PendingPage: Codable, Equatable, Sendable {
     public var retryAfter: TimeInterval?
 
     enum CodingKeys: String, CodingKey {
-        case version, requests, yolo
+        case version, requests, settled, yolo
     }
 
-    public init(version: Int, requests: [PendingRequest], yolo: YoloMode? = nil, retryAfter: TimeInterval? = nil) {
+    public init(version: Int, requests: [PendingRequest], settled: [SettledRequest] = [], yolo: YoloMode? = nil,
+                retryAfter: TimeInterval? = nil) {
         self.version = version
         self.requests = requests
+        self.settled = settled
         self.yolo = yolo
         self.retryAfter = retryAfter
     }
@@ -473,7 +478,19 @@ public struct PendingPage: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
         requests = try c.decode([PendingRequest].self, forKey: .requests)
+        settled = try c.decodeIfPresent([SettledRequest].self, forKey: .settled) ?? []
         yolo = try c.decodeIfPresent(YoloMode.self, forKey: .yolo)
         retryAfter = nil
+    }
+}
+
+/// One entry of `PendingPage.settled`.
+public struct SettledRequest: Codable, Equatable, Sendable {
+    public var id: String
+    public var status: String
+
+    public init(id: String, status: String) {
+        self.id = id
+        self.status = status
     }
 }

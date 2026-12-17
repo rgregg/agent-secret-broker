@@ -4,9 +4,86 @@
 
 use crate::error::Error;
 use crate::feed::FeedEvent;
-use crate::models::{DecideResult, Decision, PendingRequest, Reviewed};
+use crate::models::{DecideResult, Decision, PendingRequest, Reviewed, SettledRequest};
 use crate::text;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+/// How many missed requests the window keeps.
+pub const MAX_MISSED: usize = 20;
+
+/// Seconds a "decided elsewhere" banner stays before it is withdrawn. An expired one stays until dismissed.
+pub const SETTLED_NOTE_S: u32 = 10;
+
+/// How a request this app posted a banner for ended, when it was not decided here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Expired,
+    ApprovedElsewhere,
+    DeniedElsewhere,
+    /// Failed, released, or not known (an older broker that does not report `settled`).
+    Closed,
+}
+
+impl Outcome {
+    /// From the broker's `settled` status, or (without one) from the request's expiry time.
+    pub fn from_status(status: Option<&str>, expires: f64, now: f64) -> Outcome {
+        match status {
+            Some("expired") => Outcome::Expired,
+            Some("approved") => Outcome::ApprovedElsewhere,
+            Some("denied") => Outcome::DeniedElsewhere,
+            Some(_) => Outcome::Closed,
+            None if expires <= now + 2.0 => Outcome::Expired,
+            None => Outcome::Closed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Expired => "Expired",
+            Outcome::ApprovedElsewhere => "Approved elsewhere",
+            Outcome::DeniedElsewhere => "Denied elsewhere",
+            Outcome::Closed => "No longer pending",
+        }
+    }
+
+    /// Nobody answered it: it goes on the window's missed list.
+    pub fn missed(self) -> bool {
+        self == Outcome::Expired
+    }
+}
+
+/// A banner whose request settled without a decision from this app: the banner is replaced by this one
+/// (no buttons, normal priority), and an expired one is kept on the missed list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settled {
+    pub id: String,
+    pub outcome: Outcome,
+    /// "Expired: <credentials>".
+    pub title: String,
+    /// "<credentials> from <client>".
+    pub body: String,
+    /// Unix seconds, when the app noticed.
+    pub at: f64,
+}
+
+impl Settled {
+    fn of(r: &PendingRequest, outcome: Outcome, at: f64) -> Settled {
+        Settled {
+            id: r.id.clone(),
+            outcome,
+            title: format!("{}: {}", outcome.label(), text::credential_line(r)),
+            body: text::banner_body(r),
+            at,
+        }
+    }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -27,6 +104,8 @@ pub enum Effect {
     Withdraw(Vec<String>),
     /// Remove every banner this app posted.
     WithdrawAll,
+    /// Replace this banner with one saying how its request ended (`Settled::title`), without buttons.
+    Settle(Settled),
     /// Send this decision (then report back with `decision_done`).
     Send {
         id: String,
@@ -71,6 +150,10 @@ pub struct Session {
     queued: Vec<(String, Decision)>,
     /// Banners this run posted and has not removed.
     posted: HashSet<String>,
+    /// Requests that expired with a banner up and nobody answering, newest first (at most `MAX_MISSED`).
+    pub missed: VecDeque<Settled>,
+    /// The clock (tests replace it).
+    pub clock: fn() -> f64,
 }
 
 impl Default for Session {
@@ -95,6 +178,8 @@ impl Session {
             received_first_page: false,
             queued: Vec::new(),
             posted: HashSet::new(),
+            missed: VecDeque::new(),
+            clock: unix_now,
         }
     }
 
@@ -135,8 +220,10 @@ impl Session {
         fx
     }
 
+    /// The user signed out: the missed list goes too (a new sign-in after a lapsed session keeps it).
     pub fn sign_out(&mut self) -> Vec<Effect> {
         let fx = self.end_session();
+        self.missed.clear();
         self.needs_sign_in_again = false;
         self.phase = Phase::SignedOut;
         fx
@@ -151,11 +238,8 @@ impl Session {
                 }
                 let ids: HashSet<String> = page.requests.iter().map(|r| r.id.clone()).collect();
                 self.yolo_until = page.yolo.map(|y| y.until);
-                self.requests = page.requests;
-                self.expanded.retain(|id| ids.contains(id));
-                self.busy.retain(|id| ids.contains(id));
-                self.phase = Phase::Ready;
-                // Banners for rows that left, or posted for rows that vanished meanwhile.
+                // Banners for rows that left, or posted for rows that vanished meanwhile. One this app is deciding
+                // is withdrawn; any other says how its request ended instead of vanishing.
                 let mut stale: Vec<String> = self
                     .posted
                     .iter()
@@ -163,7 +247,22 @@ impl Session {
                     .cloned()
                     .collect();
                 stale.sort();
-                fx.extend(self.withdraw(stale));
+                let old = std::mem::replace(&mut self.requests, page.requests);
+                let now = (self.clock)();
+                let mut gone = Vec::new();
+                for id in stale {
+                    match old.iter().find(|r| r.id == id) {
+                        Some(r) if !self.busy.contains(&id) => {
+                            let status = page.settled.iter().find(|s| s.id == id);
+                            fx.push(self.settle(r, status, now));
+                        }
+                        _ => gone.push(id),
+                    }
+                }
+                fx.extend(self.withdraw(gone));
+                self.expanded.retain(|id| ids.contains(id));
+                self.busy.retain(|id| ids.contains(id));
+                self.phase = Phase::Ready;
                 if !self.received_first_page {
                     self.received_first_page = true;
                     let queued = std::mem::take(&mut self.queued);
@@ -197,6 +296,7 @@ impl Session {
                 // The stopped feed delivers no page: later banner actions find no row and are dropped.
                 self.received_first_page = true;
                 self.posted.clear();
+                // `missed` stays: a session that lapsed while you were away is when it matters most.
                 fx.push(Effect::WithdrawAll);
             }
         }
@@ -344,6 +444,23 @@ impl Session {
         fx
     }
 
+    /// Forget the missed list (the window's Clear button).
+    pub fn clear_missed(&mut self) {
+        self.missed.clear();
+    }
+
+    fn settle(&mut self, r: &PendingRequest, status: Option<&SettledRequest>, now: f64) -> Effect {
+        let outcome = Outcome::from_status(status.map(|s| s.status.as_str()), r.expires, now);
+        let s = Settled::of(r, outcome, now);
+        self.posted.remove(&r.id);
+        if outcome.missed() {
+            self.missed.retain(|m| m.id != r.id);
+            self.missed.push_front(s.clone());
+            self.missed.truncate(MAX_MISSED);
+        }
+        Effect::Settle(s)
+    }
+
     fn drop_queued(&mut self) -> Vec<Effect> {
         let ids: Vec<String> = std::mem::take(&mut self.queued)
             .into_iter()
@@ -366,7 +483,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::PendingPage;
+    use crate::models::{PendingPage, SettledRequest};
 
     #[test]
     fn yolo_follows_the_page_and_ends_with_the_session() {
@@ -376,6 +493,7 @@ mod tests {
         s.handle(FeedEvent::Page(PendingPage {
             version: 2,
             requests: vec![],
+            settled: vec![],
             retry_after: None,
             yolo: Some(crate::models::Yolo {
                 until: 1_900_000_000,
@@ -388,6 +506,7 @@ mod tests {
         s.handle(FeedEvent::Page(PendingPage {
             version: 3,
             requests: vec![],
+            settled: vec![],
             retry_after: None,
             yolo: Some(crate::models::Yolo {
                 until: 5,
@@ -402,6 +521,7 @@ mod tests {
         FeedEvent::Page(PendingPage {
             version: 1,
             requests: ids.iter().map(|i| PendingRequest::sample(i)).collect(),
+            settled: vec![],
             retry_after: None,
             yolo: None,
         })
@@ -539,19 +659,125 @@ mod tests {
     }
 
     #[test]
-    fn banners_of_rows_that_left_are_withdrawn() {
+    fn banners_of_rows_that_left_say_how_they_ended() {
         let mut s = ready();
+        s.clock = || 1000.0;
         s.handle(page(&["a", "b"]));
         let fx = s.handle(FeedEvent::NewlyNotified(vec![
             PendingRequest::sample("a"),
             PendingRequest::sample("b"),
         ]));
         assert_eq!(fx.len(), 2);
+        let fx = s.handle(page(&["b"]));
+        let [Effect::Settle(st)] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        assert_eq!(st.id, "a");
+        assert_eq!(st.outcome, Outcome::Expired); // no `settled` from the broker: its expiry has passed
+        assert!(st.title.starts_with("Expired: "), "{}", st.title);
+        assert_eq!(st.at, 1000.0);
+        assert_eq!(s.missed.len(), 1);
+        assert_eq!(s.handle(page(&["b"])), vec![]); // once
+    }
+
+    fn page_settled(ids: &[&str], settled: &[(&str, &str)]) -> FeedEvent {
+        FeedEvent::Page(PendingPage {
+            version: 1,
+            requests: ids.iter().map(|i| PendingRequest::sample(i)).collect(),
+            settled: settled
+                .iter()
+                .map(|(id, st)| SettledRequest {
+                    id: id.to_string(),
+                    status: st.to_string(),
+                })
+                .collect(),
+            retry_after: None,
+            yolo: None,
+        })
+    }
+
+    #[test]
+    fn decided_elsewhere_is_said_and_not_missed() {
+        let mut s = ready();
+        s.handle(page(&["a", "b"]));
+        s.handle(FeedEvent::NewlyNotified(vec![
+            PendingRequest::sample("a"),
+            PendingRequest::sample("b"),
+        ]));
+        let fx = s.handle(page_settled(&[], &[("a", "approved"), ("b", "denied")]));
+        let got: Vec<(String, Outcome)> = fx
+            .iter()
+            .map(|e| match e {
+                Effect::Settle(st) => (st.id.clone(), st.outcome),
+                other => panic!("{other:?}"),
+            })
+            .collect();
         assert_eq!(
-            s.handle(page(&["b"])),
+            got,
+            vec![
+                ("a".into(), Outcome::ApprovedElsewhere),
+                ("b".into(), Outcome::DeniedElsewhere)
+            ]
+        );
+        assert!(s.missed.is_empty());
+    }
+
+    #[test]
+    fn a_banner_this_app_is_deciding_is_withdrawn_not_settled() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("a")]));
+        assert_eq!(s.decide_from_banner("a", Decision::Deny).len(), 1);
+        assert_eq!(
+            s.handle(page_settled(&[], &[("a", "denied")])),
             vec![Effect::Withdraw(vec!["a".into()])]
         );
-        assert_eq!(s.handle(page(&["b"])), vec![]);
+        assert!(s.missed.is_empty());
+    }
+
+    #[test]
+    fn the_missed_list_is_newest_first_bounded_and_cleared() {
+        let mut s = ready();
+        for i in 0..(MAX_MISSED + 3) {
+            let id = format!("r{i}");
+            s.handle(page(&[&id]));
+            s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample(&id)]));
+            s.handle(page_settled(&[], &[(&id, "expired")]));
+        }
+        assert_eq!(s.missed.len(), MAX_MISSED);
+        assert_eq!(s.missed[0].id, format!("r{}", MAX_MISSED + 2));
+        s.clear_missed();
+        assert!(s.missed.is_empty());
+        s.handle(page(&["x"]));
+        s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("x")]));
+        s.handle(page(&[]));
+        assert_eq!(s.missed.len(), 1);
+        // a lapsed session keeps it; only a sign-out (or Clear) forgets it
+        s.handle(FeedEvent::SignInRequired);
+        assert_eq!(s.missed.len(), 1);
+        s.end_session(); // signing in again
+        assert_eq!(s.missed.len(), 1);
+        s.sign_out();
+        assert!(s.missed.is_empty());
+    }
+
+    #[test]
+    fn outcome_from_status() {
+        use Outcome::*;
+        assert_eq!(Outcome::from_status(Some("expired"), 9e9, 0.0), Expired);
+        assert_eq!(
+            Outcome::from_status(Some("approved"), 0.0, 9.0),
+            ApprovedElsewhere
+        );
+        assert_eq!(
+            Outcome::from_status(Some("denied"), 0.0, 9.0),
+            DeniedElsewhere
+        );
+        assert_eq!(Outcome::from_status(Some("failed"), 0.0, 9.0), Closed);
+        assert_eq!(Outcome::from_status(None, 10.0, 9.0), Expired); // within 2 s of its expiry
+        assert_eq!(Outcome::from_status(None, 100.0, 9.0), Closed);
+        assert_eq!(Closed.label(), "No longer pending");
+        assert!(Expired.missed() && !ApprovedElsewhere.missed() && !Closed.missed());
     }
 
     #[test]
@@ -606,6 +832,7 @@ mod tests {
         FeedEvent::Page(PendingPage {
             version: 1,
             requests: vec![r],
+            settled: vec![],
             retry_after: None,
             yolo: None,
         })

@@ -1663,7 +1663,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | Request | Auth | Answer |
 | --- | --- | --- |
 | `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url"}`, so the app only needs the broker URL. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
-| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "yolo": null \| {"until", "remaining_s"}}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence) |
+| `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "settled": [...], "yolo": null \| {"until", "remaining_s"}}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence). `settled` lists `{"id", "status"}` for requests the app was notified of that settled in the last 15 minutes (at most 50), so the apps can say how a banner's request ended (see "The app as a notification target") |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
 | `POST /v1/approver/displayed` | bearer token | `{"ok": true, "held": bool}` (200), 400 for a bad body. The display ack, see Presence |
@@ -1775,6 +1775,45 @@ decision from the app goes through the `app` channel (see Decision channels). If
 transport fails but the app received the request, the request stays pending (you can decide it in
 the app) and a `notify_failed` warning is logged with the transport types and error classes.
 
+When a request leaves the list and the app did not decide it, its banner is not just removed: both apps
+replace it with one that says how it ended, from `settled` (`Expired: <credentials>`, `Approved elsewhere:
+...`, `Denied elsewhere: ...`, or `No longer pending: ...`; without `settled`, an older broker, a request
+past its expiry counts as expired). The replacement has no buttons and does not alert again. A "decided
+elsewhere" one is removed after 10 s, so the outcome does not sit on a locked screen; an expired one stays
+until dismissed, and is also kept under **Missed** in the app's window (newest first, at most 20, until
+**Clear** or sign-out; a session that lapses keeps it, so the list, with the credential names of those
+requests, stays in the window while signed out until **Clear**), so a prompt that came and went while you were away
+is still visible. The Linux app's log is created 0600 in a 0700 directory.
+
+Check-ins: each device's long polls are tracked (in memory). The first poll from a device since the broker
+started, or the first after it went quiet, writes `approver_app_connected`; a device with no poll open for
+more than 60 s writes `approver_app_silent` once (a monitor thread looks every 15 s). The Requests page
+shows "Approver app last seen <device> <time>" for up to five devices (or that none has checked in since
+the broker started), and Settings > Broker shows the same under **Approval prompt delivery**.
+
+Each app keeps its own log of the same story from its side: the feed losing or regaining the broker,
+sign-in state, each banner posted or replaced and display acks that failed. Ids and outcomes only, never
+a token or a request's details. On the Mac it goes to the unified log (subsystem
+`io.github.rgregg.asb-approver`: Console.app, or `log show --last 1h --predicate 'subsystem ==
+"io.github.rgregg.asb-approver"'`); on Linux to `~/.local/state/asb-approver/approver.log`
+(`$XDG_STATE_HOME` when set), capped at 512 KB with one older file (`approver.log.1`).
+
+To see the polls from the proxy's side, turn on its access log for the client API's site. In Caddy:
+
+```caddyfile
+broker-api.example {
+    log {
+        output file /var/log/caddy/asb-api.log
+    }
+    reverse_proxy 127.0.0.1:8800
+}
+```
+
+Caddy logs request headers, but since v2.5 it blanks `Authorization`, `Proxy-Authorization`, `Cookie`
+and `Set-Cookie` unless the global `log_credentials` option is on. Check both before turning it on,
+since every app call carries a bearer token. This is a change to your proxy, not to the broker. A healthy app shows a
+`GET /v1/approver/pending` about every 25 s.
+
 #### Presence
 
 While you are active at the computer, the app counts as presence for `notify_presence`: the screen is
@@ -1824,6 +1863,9 @@ agent audit API:
 - `approver_api_discovery_failed`: startup discovery failed.
 - `approver_link`: the approval site's `/approver/link` page answered an app (`status`, `peer`, `client_ip`).
 - `notify_failed`: only the app received a request and the real transports failed.
+- `approver_app_connected`: `device`, `peer`, `first` (new since the broker started), and `silent_s` when
+  it comes back after going quiet. One line per connection, not per poll.
+- `approver_app_silent`: `device`, `last_seen` (Unix seconds), `silent_after_s` (60).
 
 #### Example: Authentik
 
@@ -2177,6 +2219,27 @@ the same panel; **Send a test push** checks the whole path.
   Home Screen web app (it is listed under its own name, not Safari). The broker never holds the push
   on presence alone (see `notify_presence`), so an allowed web app is what makes the iPhone a
   reliable fallback.
+- Each approval prompt carries a receipt code minted for that push and that device (`receipt` in the
+  payload). The service worker posts it back (`POST /push/receipt`, below) when the push arrives and
+  again once the notification is shown, **without cookies**. A device is watched only once one of its
+  receipts has reached the broker without a cookie, which proves the sign-in proxy lets receipts through
+  whatever the state of the device's session (see "Push receipts"); a receipt that carried a cookie
+  confirms the push but does not arm the device. A watched device: when one of its approval prompts has no
+  receipt 30 s after it was sent, the broker writes
+  `push_unconfirmed` and sends that prompt once more, to that device only (not when the request has
+  settled meanwhile, and never a test push). The device is then marked as not confirming since the first
+  push it missed. The Requests page, Settings > Broker (**Approval prompt delivery**) and the device's
+  row under **Devices receiving push** show "<browser> (<user>) has not confirmed pushes since <time>"
+  until a receipt (even a late one, up to 15 minutes) clears it, which writes `push_confirmed`. After 3
+  prompts in a row with no receipt the device is no longer watched (`push_watch_stopped`; it stays marked
+  as not confirming, and its next cookie-less receipt arms it again), so a receipt path that closed later
+  cannot make every prompt arrive twice. Devices on a worker from before receipts (version 15 and older)
+  are never resent to. Receipts are in memory (a restart forgets the ones still outstanding), and a
+  prompt's copy kept for the resend, with its action token, is dropped once it is checked or settles.
+- A push service refusing a push is audited per subscription: `webpush_send_failed` (`subscription`,
+  `status`, `error`: `refused` or `network`, `agent`, and the prompt's `tag`), or for 404/410
+  `webpush_subscription_removed` (`subscription`, `status`, `agent`), and the subscription is dropped.
+  Endpoints are never logged.
 - Delivery is weaker than the Home Assistant transport: a push service accepting
   a message is not proof that you saw it. Keep another transport configured as a
   backup; with several, a request is delivered if any one succeeds.
@@ -2376,6 +2439,81 @@ CORS, which is never granted). Bodies over 2 KB are refused; the answer is 204.
 - `client_event_dropped`: more than 120 events per user per minute are
   discarded; one line is written when dropping starts (`dropped: 1`) and, if
   more were dropped, a final count (`final: true`) when the next window opens.
+
+### Push receipts (`POST /push/receipt`)
+
+The service worker's receipt for an approval prompt (see Web Push): `POST /push/receipt` with
+`{"r": "<receipt code>", "k": "push"|"show"}` (`k` is informational: both confirm alike),
+`X-Requested-With: asb`, `Content-Type: application/json` and a `Content-Length` of at most 256 bytes
+(411 without one or when chunked, 413 over it), from a trusted peer with a same-origin `Origin`. The body
+must arrive within 5 s or the connection is closed. It needs **no SSO identity** and never reads the
+identity header: the receipt code (144 random bits, one per push and device, single use) is the
+credential, and the answer is 204 whether or not the code was known, so it tells the caller nothing.
+Known codes are checked first, so junk never crowds out a real receipt; a peer sending more than 240
+unknown codes in a minute is audited once as `push_receipt_flood`, and its total for that minute when its
+next unknown code arrives after the minute (a flood that simply stops gets no total line). `peer` is the
+address the broker sees: without `approval_trusted_proxies` that is the proxy's (the outpost's), so every
+source shares one count and the line cannot name the real one. Nothing is refused either way.
+`GET /push/receipt` answers 405 before any identity check.
+
+The approval listener also refuses (400, before any identity check) every request whose raw path is not in
+canonical form: a `.` or `..` segment, `//`, a percent escape, or a character no route uses. So a proxy that
+normalises a path before matching an exemption, then forwards the raw one, cannot turn a spelling it let
+through into a request for another route. (Python's server already folds a leading `//`.)
+
+The sign-in proxy must let exactly this path through without a sign-in, because the worker sends receipts
+without cookies. Until it does, receipts never arrive, no device is watched, and nothing is resent: the
+same as before receipts.
+
+**Authentik proxy outpost** (the usual setup: the outpost sits in front of the approval site in proxy
+mode). In the admin interface, Applications > Providers > the approval site's proxy provider > Edit >
+Advanced protocol settings > **Unauthenticated Paths**, add one line:
+
+```text
+^/push/receipt$
+```
+
+In proxy mode this is matched against the request path, case-sensitively; anchor it at both ends. It cannot
+limit the method or the body size, which is why the broker does both (POST only, 256 bytes, 5 s) and never
+looks at an identity on this path. Do this for each proxy provider in front of the approval site (each
+hostname). In domain-level forward-auth mode the regex is matched against the full URL instead
+(`^https://broker\.example\.com/push/receipt$`).
+
+**Caddy with `forward_auth`.** Caddy sorts `forward_auth` ahead of `handle` whatever the order in the file,
+so the protected part must be in its own fallback `handle`. Its `path` matcher is case-insensitive and
+matches a decoded, cleaned path, so match the raw request target exactly instead:
+
+```caddyfile
+broker.example.com {
+    @receipt `{method} == "POST" && {uri} == "/push/receipt"`
+    handle @receipt {
+        request_body {
+            max_size 256
+        }
+        request_header -X-authentik-*        # a client never supplies the identity
+        reverse_proxy 127.0.0.1:8801
+    }
+    handle {
+        forward_auth authentik-outpost:9000 {
+            uri /outpost.goauthentik.io/auth/caddy
+            copy_headers X-authentik-username X-authentik-groups X-authentik-email
+            trusted_proxies private_ranges
+        }
+        reverse_proxy 127.0.0.1:8801
+    }
+}
+```
+
+If the broker uses `approval_proxy_secret_file`, the receipt route's `reverse_proxy` needs the secret too
+(`header_up X-ASB-Proxy-Secret {$ASB_PROXY_SECRET}`, as in the fallback route), or receipts get 403.
+
+- `push_unconfirmed`: `subscription`, `tag`, `id` (the request, if any), `attempt` (1 or 2), `after_s`
+  (30), `resent`.
+- `push_confirmed`: `subscription`, `unconfirmed_since`, `tag`: a device that had stopped confirming
+  confirmed again.
+- `push_watch_stopped`: `subscription`, `missed_in_row`: a device stopped being watched.
+- `push_receipt_flood`: `peer`, `limit_per_min`, `unknown`, and `final` on the minute's total (written late,
+  see above).
 
 ## Request history
 
@@ -4979,7 +5117,9 @@ decision. Hidden on purpose:
   `approval_viewed`, `request_detail_viewed`, `approval_stale`, `approval_forbidden`,
   `csrf_refused`, `dashboard_viewed`, `history_viewed`, `push_subscribed`, `push_revoked`,
   `push_refused`, `push_test`, `ha_decide_dropped`, `approver_auth_refused`, `approver_rate_limited`,
-  `approver_api_discovery_failed`, `approver_link`, `notify_failed`.
+  `approver_api_discovery_failed`, `approver_link`, `notify_failed`, `approver_app_connected`,
+  `approver_app_silent`, `webpush_send_failed`, `webpush_subscription_removed`, `push_unconfirmed`,
+  `push_confirmed`, `push_watch_stopped`, `push_receipt_flood`.
 - Server-identity policy: `ssh_hosts_changed`, `ssh_hosts_change_refused`, `ssh_hosts_change_failed`,
   `ssh_sign_refused` (a key's `ssh_hosts.allowed_hosts` is approval
   policy; the refusal itself is already returned to the client without the allowed list).

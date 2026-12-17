@@ -333,6 +333,10 @@ pub struct Yolo {
 pub struct PendingPage {
     pub version: i64,
     pub requests: Vec<PendingRequest>,
+    /// Requests this app was notified of that settled lately, with how they ended (`expired`, `approved`,
+    /// `denied`, ...): a banner whose row left the list says so instead of vanishing. Older brokers omit it.
+    #[serde(default)]
+    pub settled: Vec<SettledRequest>,
     /// YOLO mode, when it is on (an older broker never sends it).
     #[serde(default)]
     pub yolo: Option<Yolo>,
@@ -340,6 +344,13 @@ pub struct PendingPage {
     /// (the long-poll waiter cap). Not part of the JSON body.
     #[serde(skip)]
     pub retry_after: Option<f64>,
+}
+
+/// One entry of `PendingPage::settled`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SettledRequest {
+    pub id: String,
+    pub status: String,
 }
 
 /// The OIDC tokens the app holds (stored as this JSON in the Secret Service item, like the Mac's Keychain item).
@@ -536,5 +547,22 @@ mod tests {
     #[test]
     fn a_page_without_requests_does_not_decode() {
         assert!(serde_json::from_str::<PendingPage>(r#"{"version": 1}"#).is_err());
+    }
+
+    #[test]
+    fn settled_is_optional() {
+        let p: PendingPage = serde_json::from_str(r#"{"version": 1, "requests": []}"#).unwrap();
+        assert!(p.settled.is_empty());
+        let p: PendingPage = serde_json::from_str(
+            r#"{"version": 1, "requests": [], "settled": [{"id": "a", "status": "expired"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.settled,
+            vec![SettledRequest {
+                id: "a".into(),
+                status: "expired".into()
+            }]
+        );
     }
 }

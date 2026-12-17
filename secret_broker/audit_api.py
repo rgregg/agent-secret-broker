@@ -197,6 +197,10 @@ HIDDEN = frozenset({
     "credential_provided", "credential_refused",
     # notification holding while the approver has a page open: presence is approval context
     "notify_held", "notify_released", "notify_dropped", "notify_display_ack",
+    # delivery health: when approver apps check in, push send failures and removals, unconfirmed pushes.
+    # Approver activity and device state, never for the agent (it could time requests for when nobody looks).
+    "approver_app_connected", "approver_app_silent", "webpush_send_failed", "webpush_subscription_removed", "push_receipt_flood", "push_watch_stopped",
+    "push_unconfirmed", "push_confirmed",
     # standing per-host SSH rules are approval policy: a rule-approved request shows as plain "approved",
     # and the agent must never learn which servers have rules
     "auto_rule_used", "vault_sync_failed", "ssh_rule_created", "ssh_rule_used", "ssh_rule_revoked", "ssh_rule_expired", "ssh_rule_refused",
