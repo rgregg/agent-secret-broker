@@ -571,6 +571,52 @@ class Receipts(t.Dashboard):
         self.assertEqual((r["tag"], r["open"]), ("test", False))
 
 
+class YoloNotices(t.Dashboard):
+    """YOLO mode's on/off notices have no buttons and are not approval prompts: web push sends them without a
+    receipt code, so the watchdog never follows them up or resends them."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.broker.yolo.stop)
+        self.sender = Sender()
+        self.store = make_store(self.sender)
+        self.store.watchdog_autostart = False
+        self.store.clock = Clock(time.time())
+        self.broker.push = self.store
+        self.store.add("alice", EP, P256DH, AUTH, "Mozilla/5.0 (iPhone) Safari/605")
+        with self.store._lock:                       # an armed device: a prompt to it would be watched
+            data = self.store._load()
+            data["subs"][0]["receipts"] = True
+            self.store._save(data)
+        self.broker.notifier = webpush.WebPushNotifier(self.store, webpush.parse_actions({}))
+
+    def pushes(self, n):
+        end = time.time() + 5
+        while len(self.sender.calls) < n and time.time() < end:
+            time.sleep(0.05)
+        return [json.loads(c["data"]) for c in self.sender.calls]
+
+    def test_yolo_notices_carry_no_receipt_and_are_never_resent(self):
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        self.broker.yolo_disable("alice", "dashboard")
+        got = self.pushes(2)
+        self.assertEqual([d["title"] for d in got], ["YOLO mode is ON", "YOLO mode is off"])
+        for d in got:
+            self.assertNotIn("receipt", d)
+            self.assertNotIn("actions", d)
+            self.assertNotIn("token", d)
+        self.assertEqual(len(self.store._receipts), 0)
+        self.store.clock.t += webpush.CONFIRM_S + 1
+        self.store.check()
+        self.assertEqual(len(self.sender.calls), 2)
+        self.assertEqual(self.events("push_unconfirmed"), [])
+        self.assertIsNone(self.store.devices()[0]["unconfirmed_since"])
+
+    def test_a_prompt_still_carries_one(self):
+        self.ask()
+        self.assertIn("receipt", self.pushes(1)[0])
+
+
 class CanonicalPath(unittest.TestCase):
     def test_canonical_paths(self):
         ok = ("/", "/settings", "/request/AbC-_9", "/credentials/my-key", "/push/receipt", "/x/",

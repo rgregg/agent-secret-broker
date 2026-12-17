@@ -408,7 +408,9 @@ class WebPushNotifier:
         payload = {"title": n.title, "body": body[:200], "tag": n.tag}
         if n.actions and n.action_token and n.rid:
             payload.update(actions=[a.id for a in n.actions], rid=n.rid, token=n.action_token)
-        ok, errors = self.store.send_all(payload, receipts={"rid": n.rid, "tag": n.tag})
+        # only an approval prompt carries a receipt (and so may be followed up and resent); a notice never does
+        prompt = getattr(n, "prompt", True)
+        ok, errors = self.store.send_all(payload, receipts={"rid": n.rid, "tag": n.tag} if prompt else None)
         if not ok:
             raise NotifyError("; ".join(errors[:3]) or "push delivery failed")
         if n.tag:

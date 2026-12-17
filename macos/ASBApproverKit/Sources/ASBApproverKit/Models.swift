@@ -420,26 +420,57 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var expiresDate: Date { Date(timeIntervalSince1970: expires) }
 }
 
-/// `GET /v1/approver/pending`: `{"version": n, "requests": [...]}`, oldest first.
+/// YOLO mode as the broker reports it (`"yolo"` on the pending page; absent or null when it is off). While
+/// it is on the broker approves every request without asking. The app can only turn it off
+/// (`APIClient.yoloOff`); turning it on is the approval site's alone.
+public struct YoloMode: Codable, Equatable, Sendable {
+    /// When it ends by itself (Unix seconds).
+    public var until: Int
+    /// Seconds left when the page was sent.
+    public var remainingS: Int
+
+    // `remaining_s` arrives as `remainingS`: `JSONDecoder.approverAPI()` converts from snake case.
+    enum CodingKeys: String, CodingKey {
+        case until, remainingS
+    }
+
+    public init(until: Int, remainingS: Int) {
+        self.until = until
+        self.remainingS = remainingS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        until = try c.decode(Int.self, forKey: .until)
+        remainingS = try c.decodeIfPresent(Int.self, forKey: .remainingS) ?? 0
+    }
+
+    public var untilDate: Date { Date(timeIntervalSince1970: TimeInterval(until)) }
+}
+
+/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null}`, oldest first.
 public struct PendingPage: Codable, Equatable, Sendable {
     public var version: Int
     public var requests: [PendingRequest]
     /// Requests this app was notified of that settled lately, with how they ended (`expired`, `approved`,
     /// `denied`, ...). Older brokers omit it.
     public var settled: [SettledRequest]
+    /// YOLO mode, when it is on (an older broker never sends it).
+    public var yolo: YoloMode?
     /// The response's `Retry-After` (seconds), when the broker asked the app to back off before
     /// polling again (the long-poll waiter cap). Not part of the JSON body.
     public var retryAfter: TimeInterval?
 
     enum CodingKeys: String, CodingKey {
-        case version, requests, settled
+        case version, requests, settled, yolo
     }
 
-    public init(version: Int, requests: [PendingRequest], settled: [SettledRequest] = [],
+    public init(version: Int, requests: [PendingRequest], settled: [SettledRequest] = [], yolo: YoloMode? = nil,
                 retryAfter: TimeInterval? = nil) {
         self.version = version
         self.requests = requests
         self.settled = settled
+        self.yolo = yolo
         self.retryAfter = retryAfter
     }
 
@@ -448,6 +479,7 @@ public struct PendingPage: Codable, Equatable, Sendable {
         version = try c.decode(Int.self, forKey: .version)
         requests = try c.decode([PendingRequest].self, forKey: .requests)
         settled = try c.decodeIfPresent([SettledRequest].self, forKey: .settled) ?? []
+        yolo = try c.decodeIfPresent(YoloMode.self, forKey: .yolo)
         retryAfter = nil
     }
 }

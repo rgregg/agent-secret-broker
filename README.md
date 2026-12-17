@@ -79,8 +79,14 @@ shows where you stand. The agent is told to ask you first and never to update on
 `https://<your approval site>/` has these tabs: **Requests** (what is waiting, and
 recent history), **Policies** (only policies that cover several credentials, each with Revoke),
 **Credentials** (open a credential to edit its hosts, TLS pin and approval mode and its values on **Settings**, and on **Policies** its standing approvals, auto-approve rules, risk guidance and SSH host policy and rules, without opening the vault), and
-**Settings** (browser and push notifications). It follows your system light or
+**Settings** (browser and push notifications, and **YOLO mode**). It follows your system light or
 dark setting and works on small screens.
+
+**YOLO mode** (Settings, after a red confirmation) approves almost every request without asking for up to 60
+minutes, whatever its risk: a red banner counts down on every page, it ends by itself, on a restart or when you turn
+it off (also from the Approver apps), sessions it opened end with it, and every request is still rated and audited,
+tagged `yolo`. Credential writes (`asb store`, `--store-as`), credential requests, proposals and plans still ask.
+Agents can't turn it on or tell that it is on. See [YOLO mode](docs/reference.md#yolo-mode-approve-everything-for-a-while).
 
 ## Documentation
 

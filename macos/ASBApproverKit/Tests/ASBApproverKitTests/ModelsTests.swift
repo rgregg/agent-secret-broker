@@ -172,4 +172,15 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder.approverAPI().decode(ApproverConfig.self, from: Data(odd.utf8)).webUrl,
                        "not a url")
     }
+
+    func testYoloModeIsReadWhenOnAndNilOtherwise() throws {
+        let on = #"{"version": 4, "requests": [], "yolo": {"until": 1900000000, "remaining_s": 120}}"#
+        let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(on.utf8))
+        XCTAssertEqual(page.yolo, YoloMode(until: 1_900_000_000, remainingS: 120))
+        XCTAssertEqual(page.yolo?.untilDate, Date(timeIntervalSince1970: 1_900_000_000))
+        let off = #"{"version": 4, "requests": [], "yolo": null}"#
+        XCTAssertNil(try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(off.utf8)).yolo)
+        let older = #"{"version": 4, "requests": []}"#
+        XCTAssertNil(try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(older.utf8)).yolo)
+    }
 }

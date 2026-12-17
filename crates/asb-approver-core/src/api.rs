@@ -150,6 +150,22 @@ impl ApiClient {
         }
     }
 
+    /// `POST /v1/approver/yolo/off` with `{}`: turns YOLO mode off. `Ok(true)` when it was on. There is no way to
+    /// turn it on from the app: that is the approval site's alone.
+    pub fn yolo_off(&self) -> Result<bool, Error> {
+        let url = endpoint(&self.base_url, "/v1/approver/yolo/off", &[]);
+        let resp = self.authorized(|token| {
+            Request::new("POST", url.clone())
+                .header("Authorization", &format!("Bearer {token}"))
+                .body("application/json", b"{}".to_vec())
+        })?;
+        if !resp.ok() {
+            return Err(failure(&resp));
+        }
+        let v: serde_json::Value = decode(&resp)?;
+        Ok(v.get("was_on").and_then(|w| w.as_bool()).unwrap_or(false))
+    }
+
     /// `POST /v1/approver/presence` with `{"active", "device"?}`.
     pub fn presence(&self, active: bool, device: &str) -> Result<(), Error> {
         let mut obj = serde_json::Map::new();

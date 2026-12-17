@@ -317,7 +317,18 @@ impl PendingRequest {
     }
 }
 
-/// `GET /v1/approver/pending`: `{"version": n, "requests": [...]}`, oldest first.
+/// YOLO mode as the broker reports it (`"yolo"` on the pending page; absent or null when it is off). While it is on
+/// the broker approves every request without asking. The app can only turn it off (`Api::yolo_off`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Yolo {
+    /// When it ends by itself (Unix seconds).
+    pub until: i64,
+    /// Seconds left when the page was sent.
+    #[serde(default)]
+    pub remaining_s: i64,
+}
+
+/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null}`, oldest first.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PendingPage {
     pub version: i64,
@@ -326,6 +337,9 @@ pub struct PendingPage {
     /// `denied`, ...): a banner whose row left the list says so instead of vanishing. Older brokers omit it.
     #[serde(default)]
     pub settled: Vec<SettledRequest>,
+    /// YOLO mode, when it is on (an older broker never sends it).
+    #[serde(default)]
+    pub yolo: Option<Yolo>,
     /// The response's `Retry-After` (seconds), when the broker asked the app to pause before polling again
     /// (the long-poll waiter cap). Not part of the JSON body.
     #[serde(skip)]
@@ -454,6 +468,26 @@ mod tests {
         );
         assert_eq!(r.grant_labels["exact"], "this exact request again");
         assert!(r.grant_confirm["any"].starts_with("Approve anything"));
+    }
+
+    #[test]
+    fn yolo_is_read_when_present_and_none_otherwise() {
+        let page: PendingPage = serde_json::from_str(
+            r#"{"version": 1, "requests": [], "yolo": {"until": 1900000000, "remaining_s": 120}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            page.yolo,
+            Some(Yolo {
+                until: 1_900_000_000,
+                remaining_s: 120
+            })
+        );
+        let off: PendingPage =
+            serde_json::from_str(r#"{"version": 1, "requests": [], "yolo": null}"#).unwrap();
+        assert_eq!(off.yolo, None);
+        let old: PendingPage = serde_json::from_str(r#"{"version": 1, "requests": []}"#).unwrap();
+        assert_eq!(old.yolo, None);
     }
 
     #[test]
