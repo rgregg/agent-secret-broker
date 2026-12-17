@@ -160,5 +160,16 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(cfg, ApproverConfig(issuer: URL(string: "https://idp.example.test/application/o/asb-approver/")!,
                                            clientId: "abc", scopes: ["openid", "profile", "offline_access"],
                                            apiVersion: 1))
+        XCTAssertNil(cfg.webUrl)
+    }
+
+    func testConfigWebURLDecodes() throws {
+        let json = #"{"issuer": "https://idp.example.test/", "client_id": "abc", "scopes": ["openid"], "api_version": 3, "web_url": "https://broker.example"}"#
+        let cfg = try JSONDecoder.approverAPI().decode(ApproverConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(cfg.webUrl, "https://broker.example")
+        // An odd value is the broker's mistake, not a reason to refuse the config.
+        let odd = json.replacingOccurrences(of: "https://broker.example", with: "not a url")
+        XCTAssertEqual(try JSONDecoder.approverAPI().decode(ApproverConfig.self, from: Data(odd.utf8)).webUrl,
+                       "not a url")
     }
 }

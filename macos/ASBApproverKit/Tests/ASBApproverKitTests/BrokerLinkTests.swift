@@ -105,6 +105,24 @@ final class BrokerLinkTests: XCTestCase {
         }
     }
 
+    func testTheWebPageIsTheReportedSiteThenTheTypedOne() {
+        let typed = URL(string: "https://typed.example")!
+        XCTAssertEqual(BrokerLink.webURL(reported: "https://broker.example", typedSite: typed)?.absoluteString,
+                       "https://broker.example")
+        XCTAssertEqual(BrokerLink.webURL(reported: nil, typedSite: typed), typed)
+        XCTAssertEqual(BrokerLink.webURL(reported: "https://broker.example/asb", typedSite: nil)?.absoluteString,
+                       "https://broker.example/asb")
+        XCTAssertEqual(BrokerLink.webURL(reported: "http://127.0.0.1:8080", typedSite: nil)?.absoluteString,
+                       "http://127.0.0.1:8080")
+        XCTAssertNil(BrokerLink.webURL(reported: nil, typedSite: nil))
+        // A reported address that isn't plain is skipped, not opened.
+        for bad in ["javascript:alert(1)", "http://broker.example", "https://u@broker.example",
+                    "https://broker.example/?x", "https://broker.example/#x", "broker.example", ""] {
+            XCTAssertNil(BrokerLink.webURL(reported: bad, typedSite: nil), bad)
+            XCTAssertEqual(BrokerLink.webURL(reported: bad, typedSite: typed), typed, bad)
+        }
+    }
+
     func testLinkURLCarriesTheState() {
         XCTAssertEqual(BrokerLink.linkURL(site: URL(string: "https://broker.example.test/")!, state: "abc_-1")
                            .absoluteString,

@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Tells the broker when the user is really at this Mac, so the phone push can wait.
+/// Tells the broker when the user is really at this Mac, so the push can wait.
 ///
 /// Active means: this app's banners can be shown (notification authorization is granted; see
 /// `bannersAllowed`), the screen is unlocked (and not asleep, and this login session is the one on

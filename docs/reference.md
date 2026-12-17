@@ -1661,7 +1661,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 
 | Request | Auth | Answer |
 | --- | --- | --- |
-| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 2}`, so the app only needs the broker URL |
+| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 3, "web_url"}`, so the app only needs the broker URL. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
 | `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>` | bearer token | `{"version": n, "requests": [...]}`, oldest first |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |

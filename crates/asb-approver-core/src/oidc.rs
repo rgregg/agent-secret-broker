@@ -367,6 +367,7 @@ mod tests {
             client_id: "client 1".into(),
             scopes: vec!["openid".into(), "offline_access".into()],
             api_version: 1,
+            web_url: None,
         }
     }
 

@@ -114,6 +114,9 @@ To sign in, type the broker's address: the approval site you open in a browser, 
 there, after you sign in to that site in the browser. That needs `approver_api.api_url` set to the client URL in
 the broker config; without it, type the client URL.
 
+**Open broker** (in the popover and the right-click menu) opens the broker's web page in your browser, whether or
+not anything is waiting.
+
 **Updates install themselves.** Once a day the app reads the newest release's `appcast.xml`, downloads the new
 zip and installs it. It only installs a zip signed with the project's update key and built by the same
 Developer ID team. You never reinstall by hand.
@@ -152,7 +155,8 @@ Without the repository, download `asb-approver_<version>_<arch>.deb` and its `.s
 
 The tray icon needs the Ubuntu AppIndicators extension, which stock Ubuntu turns on. On GNOME a click on the icon
 opens its menu (**Open ASB Approver** is first) and a double click opens the window; GNOME's extension doesn't let
-a single click open it. The broker and identity provider setup is the same as for the Mac app, and so is signing
+a single click open it. **Open Broker** in that menu, and **Open broker** in the window, open the broker's web page
+in your browser, whether or not anything is waiting. The broker and identity provider setup is the same as for the Mac app, and so is signing
 in: type the approval site's address (with `approver_api.api_url` set) or the client URL. The app's guide is
 [crates/asb-approver/README.md](../crates/asb-approver/README.md).
 

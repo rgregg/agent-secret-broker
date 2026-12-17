@@ -38,6 +38,10 @@ final class AppModel {
     var focusedRequestID: String?
     /// Requests with a decision in flight (their buttons are disabled).
     var busyIDs: Set<String> = []
+    /// The broker's web page for "Open broker" (`BrokerLink.webURL`); nil when it isn't known.
+    var webURL: URL?
+    /// Whether a broker has been set up (signed in at least once), for "Open broker"'s hint.
+    var hasBroker = false
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private(set) var oidc: OIDCClient?
@@ -104,6 +108,7 @@ final class AppModel {
 
         if let saved = SavedBroker.load() {
             let client = install(saved)
+            refreshWebURL(saved)
             Task { [weak self] in
                 guard let self else { return }
                 if await client.isSignedIn() {
@@ -154,6 +159,8 @@ final class AppModel {
         isSigningIn = true
         defer { isSigningIn = false }
         let config: ApproverConfig
+        // The typed address, when it turns out to be the approval site: "Open broker" opens it.
+        var site: URL?
         do {
             // The typed address is tried as the client API first; anything that answers like the
             // approval site instead (a sign-in proxy's login page) is asked where the client API is.
@@ -169,6 +176,7 @@ final class AppModel {
                 let apiURL = try BrokerLink.apiURL(from: answer, expectedState: linkState)
                 // It must answer as the client API itself: no second lookup.
                 config = try await APIClient.fetchConfig(baseURL: apiURL)
+                site = url
                 url = apiURL
                 brokerURLText = apiURL.absoluteString
             }
@@ -181,7 +189,7 @@ final class AppModel {
         }
         do {
             let endpoints = try await OIDCClient.discover(issuer: config.issuer)
-            let saved = SavedBroker(brokerURL: url, config: config, endpoints: endpoints)
+            let saved = SavedBroker(brokerURL: url, config: config, endpoints: endpoints, siteURL: site)
             // A client only to build the authorize URL; its token state is replaced on exchange.
             let pkce = PKCE.make()
             let stateParam = PKCE.randomURLSafe()
@@ -247,6 +255,8 @@ final class AppModel {
         let client = OIDCClient(config: saved.config, endpoints: saved.endpoints, store: KeychainTokenStore())
         let api = APIClient(baseURL: saved.brokerURL, tokens: client)
         let feed = PendingFeed(api: api)
+        webURL = saved.webURL
+        hasBroker = true
         self.oidc = client
         self.api = api
         self.feed = feed
@@ -446,6 +456,34 @@ final class AppModel {
         NSWorkspace.shared.open(url)
     }
 
+    /// "Open broker": the broker's web page in the browser, whether or not anything is waiting.
+    func openBroker() {
+        guard let url = webURL else { return }
+        closePopover?()
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Why "Open broker" is off, or nil when it is on.
+    var openBrokerHint: String? {
+        guard webURL == nil else { return nil }
+        return hasBroker
+            ? "The broker didn't give its web address. Sign out, then sign in with the address you open in your browser."
+            : "Sign in to open the broker from here."
+    }
+
+    /// Asks the broker for its config again, for a `web_url` it reports now but didn't at sign-in
+    /// (a broker updated since). Best effort: only that field is taken, for the broker still saved.
+    private func refreshWebURL(_ saved: SavedBroker) {
+        Task { [weak self] in
+            guard let config = try? await APIClient.fetchConfig(baseURL: saved.brokerURL),
+                  var current = SavedBroker.load(), current.brokerURL == saved.brokerURL,
+                  current.config.webUrl != config.webUrl else { return }
+            current.config.webUrl = config.webUrl
+            current.store()
+            self?.webURL = current.webURL
+        }
+    }
+
     func openInBrowser(_ request: PendingRequest) {
         guard let url = request.browserUrl, let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else { return }
@@ -456,7 +494,7 @@ final class AppModel {
 
     /// Re-reads the notification authorization (the user can change it in System Settings at any
     /// time). Presence is reported as active only while banners can be shown: a Mac whose banners
-    /// are off must not hold back the phone push. Called at launch, when the popover opens and when
+    /// are off must not hold back the push. Called at launch, when the popover opens and when
     /// the app becomes active.
     func refreshNotificationAuthorization() {
         Task { [weak self] in
@@ -481,7 +519,7 @@ final class AppModel {
         do {
             try await api.presence(active: active, device: device)
         } catch {
-            // Best effort: a lapsed beat only means the phone may get a push. The feed reports
+            // Best effort: a lapsed beat only means a push may be sent. The feed reports
             // sign-in and reachability problems.
         }
     }
@@ -651,6 +689,14 @@ struct SavedBroker: Codable {
     var brokerURL: URL
     var config: ApproverConfig
     var endpoints: OIDCEndpoints
+    /// The address typed at sign-in when it turned out to be the approval site (the client API was
+    /// looked up there). Absent in settings saved before it existed.
+    var siteURL: URL?
+
+    /// The broker's web page, for "Open broker".
+    var webURL: URL? {
+        BrokerLink.webURL(reported: config.webUrl, typedSite: siteURL)
+    }
 
     static let key = "savedBroker"
 

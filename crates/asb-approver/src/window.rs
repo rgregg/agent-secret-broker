@@ -55,8 +55,11 @@ pub struct Ui {
     // list page
     list_stack: gtk::Stack,
     rows: gtk::Box,
+    empty: adw::StatusPage,
+    empty_open_broker: gtk::Button,
     // footer
     autostart: gtk::CheckButton,
+    open_broker: gtk::Button,
     sign_out: gtk::Button,
     version: gtk::Label,
     updating: Rc<Cell<bool>>,
@@ -179,9 +182,20 @@ impl Ui {
             .vexpand(true)
             .child(&rows)
             .build();
+        // Nothing waiting is when the broker's web page (requests, grants, credentials) is most likely wanted.
+        let empty_open_broker = gtk::Button::builder()
+            .label(text::OPEN_BROKER)
+            .halign(gtk::Align::Center)
+            .build();
+        empty_open_broker.add_css_class("pill");
+        {
+            let a = app.clone();
+            empty_open_broker.connect_clicked(move |_| a.open_broker());
+        }
         let empty = adw::StatusPage::builder()
             .icon_name("asb-approver-symbolic")
             .title("Nothing is waiting for you")
+            .child(&empty_open_broker)
             .vexpand(true)
             .build();
         let list_stack = gtk::Stack::new();
@@ -207,6 +221,11 @@ impl Ui {
                 }
             });
         }
+        let open_broker = gtk::Button::with_label(text::OPEN_BROKER);
+        {
+            let a = app.clone();
+            open_broker.connect_clicked(move |_| a.open_broker());
+        }
         let sign_out = gtk::Button::with_label("Sign out");
         {
             let a = app.clone();
@@ -227,6 +246,7 @@ impl Ui {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         footer_row.append(&spacer);
+        footer_row.append(&open_broker);
         footer_row.append(&sign_out);
         footer_row.append(&quit);
         let version = caption("");
@@ -276,7 +296,10 @@ impl Ui {
             wait_label,
             list_stack,
             rows,
+            empty,
+            empty_open_broker,
             autostart,
+            open_broker,
             sign_out,
             version,
             updating,
@@ -320,7 +343,7 @@ impl Ui {
             if !n.available() {
                 notices.push((
                     "dialog-warning-symbolic",
-                    "This isn't a GNOME session, so the app can't tell whether you're here: your phone gets each push at once.".into(),
+                    "This isn't a GNOME session, so the app can't tell whether you're here: every push is sent at once.".into(),
                 ));
             } else if !n.app_banners_allowed() {
                 notices.push((
@@ -330,7 +353,8 @@ impl Ui {
             } else if n.do_not_disturb() {
                 notices.push((
                     "notifications-disabled-symbolic",
-                    "Do Not Disturb is on: you count as away, so your phone gets each push at once.".into(),
+                    "Do Not Disturb is on: you count as away, so every push is sent at once."
+                        .into(),
                 ));
             }
             if let Some(e) = &s.decide_error {
@@ -418,6 +442,19 @@ impl Ui {
         if signed_out {
             *self.rendered.borrow_mut() = None;
         }
+
+        // Open broker: whether or not anything is waiting; off, with the reason, when the address isn't known.
+        let web_url = app.web_url();
+        let hint = (web_url.is_none())
+            .then(|| text::open_broker_hint(app.settings.borrow().saved.is_some()));
+        self.open_broker.set_sensitive(web_url.is_some());
+        self.open_broker.set_tooltip_text(Some(
+            web_url
+                .as_deref()
+                .unwrap_or_else(|| hint.unwrap_or_default()),
+        ));
+        self.empty_open_broker.set_visible(web_url.is_some());
+        self.empty.set_description(hint);
 
         // Footer.
         self.autostart.set_active(desktop::autostart_enabled());

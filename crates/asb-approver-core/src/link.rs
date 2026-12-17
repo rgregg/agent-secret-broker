@@ -90,6 +90,18 @@ pub fn api_url(uri: &str, expected_state: &str) -> Result<String, Error> {
     }
 }
 
+/// The broker's web page, for "Open broker": the approval site's address the broker reports (`web_url` in its
+/// config), else the address the user typed when it turned out to be the approval site. The client API URL the
+/// app signs in at is not it. Each must be an exact `https://` address (or `http://` to this computer), as an
+/// `api_url` must; anything else counts as unknown.
+pub fn web_url(reported: Option<&str>, typed_site: Option<&str>) -> Option<String> {
+    [reported, typed_site]
+        .into_iter()
+        .flatten()
+        .filter(|u| is_exact_api_url(u))
+        .find_map(|u| crate::text::parse_broker_url(u).ok())
+}
+
 fn is_exact_api_url(a: &str) -> bool {
     (a.starts_with("https://") || a.starts_with("http://"))
         && a.bytes()
@@ -110,6 +122,57 @@ mod tests {
             headers: vec![("Content-Type".into(), "text/html".into())],
             body: b"<!doctype html><title>Sign in</title>".to_vec(),
         })
+    }
+
+    #[test]
+    fn the_web_page_is_the_reported_site_then_the_typed_one() {
+        assert_eq!(
+            web_url(
+                Some("https://broker.example"),
+                Some("https://typed.example/")
+            )
+            .as_deref(),
+            Some("https://broker.example/")
+        );
+        assert_eq!(
+            web_url(None, Some("https://typed.example/")).as_deref(),
+            Some("https://typed.example/")
+        );
+        assert_eq!(
+            web_url(Some("https://broker.example/asb"), None).as_deref(),
+            Some("https://broker.example/asb")
+        );
+        assert_eq!(web_url(None, None), None);
+        // A reported address that isn't plain is skipped, not opened.
+        for bad in [
+            "javascript:alert(1)",
+            "http://broker.example",
+            "https://u@broker.example",
+            "https://broker.example/?x",
+            "https://broker.example/#x",
+            "broker.example",
+            "",
+        ] {
+            assert_eq!(web_url(Some(bad), None), None, "{bad}");
+            assert_eq!(
+                web_url(Some(bad), Some("https://typed.example/")).as_deref(),
+                Some("https://typed.example/"),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            web_url(Some("http://127.0.0.1:8080"), None).as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+    }
+
+    #[test]
+    fn a_config_without_web_url_still_parses() {
+        let c: crate::ApproverConfig = serde_json::from_str(CONFIG).unwrap();
+        assert_eq!(c.web_url, None);
+        let with = CONFIG.replace("}", r#", "web_url": "https://broker.example"}"#);
+        let c: crate::ApproverConfig = serde_json::from_str(&with).unwrap();
+        assert_eq!(c.web_url.as_deref(), Some("https://broker.example"));
     }
 
     #[test]

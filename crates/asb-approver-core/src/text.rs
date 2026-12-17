@@ -77,6 +77,21 @@ impl BannerLink {
 }
 
 /// The label of the button that opens a credential request's entry page.
+/// Opens the broker's web page (`link::web_url`) in the browser: a button in the window, an item in the tray menu.
+pub const OPEN_BROKER: &str = "Open broker";
+/// The tray menu's title-case form.
+pub const OPEN_BROKER_MENU: &str = "Open Broker";
+
+/// Why "Open broker" is off: no broker yet, or one that doesn't say where its web page is (an older broker, signed
+/// in at its client URL).
+pub fn open_broker_hint(has_broker: bool) -> &'static str {
+    if has_broker {
+        "The broker didn't give its web address. Sign out, then sign in with the address you open in your browser."
+    } else {
+        "Sign in to open the broker from here."
+    }
+}
+
 pub const ENTER_VALUE: &str = "Open to enter value";
 
 /// The banner's opening button, shown before its decision buttons: Review for a request the app approves after
