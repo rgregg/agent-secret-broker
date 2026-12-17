@@ -551,7 +551,7 @@ class MultiNotifier:
                     pass
 
 
-def build(cfg, read_secret, push_store=None):
+def build(cfg, read_secret, push_store=None, apns_store=None):
     """Build the notifier from config. `read_secret(path)` returns file text.
 
     New style:  "notify": [{"type": "ticker", ...}, {"type": "telegram", ...}]
@@ -591,6 +591,17 @@ def build(cfg, read_secret, push_store=None):
                 override = parse_actions(cfg.get("webpush"))      # backward-compatible location
             out.append(WebPushNotifier(push_store, override))
             override = None
+        elif kind == "apns":
+            if apns_store is None:
+                raise ValueError("apns transport needs a device store")
+            if cfg.get("approver_api") is None:
+                raise ValueError(f"notify[{i}]: the apns transport needs approver_api (the iPhone app registers "
+                                 "and decides through it)")
+            from .apns import ApnsNotifier, parse_config as parse_apns
+            out.append(ApnsNotifier(apns_store, parse_apns(sp, f"notify[{i}]", read_secret)))
+            if override is None and (cfg["approver_api"] or {}).get("actions") is not None:
+                # the app's banner policy: its buttons and the app's own check (`banner_actions`) then agree
+                override = parse_action_policy(cfg["approver_api"]["actions"], "approver_api.actions")
         else:
             raise ValueError(f"unknown notify transport {kind!r}")
         if override is not None:

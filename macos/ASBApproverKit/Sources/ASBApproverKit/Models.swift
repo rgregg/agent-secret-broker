@@ -13,7 +13,7 @@ extension JSONDecoder {
     }
 }
 
-/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version", "web_url"}`.
+/// `GET /v1/approver/config`: `{"issuer", "client_id", "scopes", "api_version", "web_url", "apns_topic"}`.
 public struct ApproverConfig: Codable, Equatable, Sendable {
     public var issuer: URL
     public var clientId: String
@@ -22,13 +22,18 @@ public struct ApproverConfig: Codable, Equatable, Sendable {
     /// The approval site's address (`approve_base_url`), for "Open broker"; older brokers leave it
     /// out. A string, checked by `BrokerLink.webURL`, so an odd value can't fail the whole config.
     public var webUrl: String?
+    /// The iOS app's bundle id when the broker sends APNs prompts (its `apns` transport); nil when it does not, and
+    /// the iOS app then registers no device.
+    public var apnsTopic: String?
 
-    public init(issuer: URL, clientId: String, scopes: [String], apiVersion: Int, webUrl: String? = nil) {
+    public init(issuer: URL, clientId: String, scopes: [String], apiVersion: Int, webUrl: String? = nil,
+                apnsTopic: String? = nil) {
         self.issuer = issuer
         self.clientId = clientId
         self.scopes = scopes
         self.apiVersion = apiVersion
         self.webUrl = webUrl
+        self.apnsTopic = apnsTopic
     }
 }
 

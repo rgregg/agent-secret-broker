@@ -1,0 +1,125 @@
+# ASB Approver for iPhone
+
+An iPhone app (iOS 17 or later) that gets the broker's approval prompts through Apple's push service (APNs), lets you
+approve or deny them from the notification, and shows the pending list with the approval card's choices (how long,
+what it covers). It signs in with the same OpenID Connect client as the Mac app and shares its code
+(`macos/ASBApproverKit`). The design, and why it replaces the Home Screen web app, is in
+`docs/proposals/ios-approver.md`.
+
+**Anyone who can unlock this iPhone can approve your agents' requests from it.**
+
+## How it works
+
+- The broker's `apns` notify transport pushes each prompt straight to Apple: title and credential names only, as
+  time-sensitive (it gets through Focus). The buttons are the Mac banner's: Approve and Deny where the prompt allows
+  them, Review… or Open to enter value otherwise.
+- Approve from a notification needs the iPhone unlocked (iOS asks for Face ID or the passcode only if it is
+  locked), at every risk level: on an unlocked iPhone a high-risk Approve is one tap. Deny needs no unlock, so anyone
+  holding the locked iPhone can deny a pending request (a plain deny, never Always or a rule); that is accepted.
+- On the Lock Screen, iOS's default **Show Previews: When Unlocked** hides the credential names ("Approval needed").
+  With **Always**, the names show there.
+- YOLO mode and client enrollments arrive as plain notices: no buttons, no receipt, never resent.
+- The app's Notification Service Extension posts a delivery receipt for each prompt, so the broker's audit shows
+  `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more). The banner waits at
+  most 2 seconds for that post. The broker follows up only an iPhone whose receipts reach it, and stops after 3
+  missed prompts in a row until the next receipt, so with Tailscale off prompts are not sent twice.
+- Decisions, the list and its details go to the broker's client API with your OIDC token, like the Mac app.
+
+### Away from home
+
+The client API is LAN-only, so away from home the iPhone reaches it through **Tailscale**. Install Tailscale, sign in
+to the tailnet, and turn on **VPN On Demand** in the Tailscale app so it reconnects by itself. Prompts arrive without
+it; viewing and deciding need it. Without it, a notification button posts "Not sent" and the app shows **Can't reach
+the broker**. The broker URL is a setting (sign out and in again to change it), so a public route can replace the LAN
+one later without a new build.
+
+## Build
+
+Xcode 16 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen). The project, Info.plists and entitlements
+are generated, never checked in.
+
+    brew install xcodegen
+    xcodegen --spec ios/ASBApprover/project.yml
+    open ios/ASBApprover/ASBApprover.xcodeproj
+
+CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's unit tests on an iOS simulator and
+builds the app for a device without signing.
+
+The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
+`ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extension
+`$(ASB_IOS_ID_PREFIX).ios.receipt` and the app group `group.$(ASB_IOS_ID_PREFIX)`. The Mac app keeps its own bundle id,
+`io.github.rgregg.asb-approver` (`ASB_BUNDLE_ID`): changing it would break its updates and notification settings,
+so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_ID_PREFIX` in
+`macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
+
+## Apple developer portal (once)
+
+Everything goes under **TaskTask LLC (`2J65944APQ`)**, the team of the Mac app and the TaskTask iOS app. The ids
+come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **Certificates, Identifiers & Profiles**; about
+15 minutes. Where an identifier already exists, reuse it and just check its capabilities.
+
+| Create | Identifier | Capabilities |
+|---|---|---|
+| App Group | `group.com.ryangregg.asb-approver` | n/a |
+| App ID (App) | `com.ryangregg.asb-approver.ios` | Push Notifications, Time Sensitive Notifications, App Groups (the group above) |
+| App ID (App) | `com.ryangregg.asb-approver.ios.receipt` | App Groups (the group above) |
+| Key | `ASB APNs` | Apple Push Notification service: Sandbox & Production, Team Scoped |
+| Device | your iPhone's UDID | n/a |
+
+1. **Identifiers, +, App Groups.** Description `ASB Approver`, identifier from the table. Register.
+2. **Identifiers, +, App IDs, App.** Explicit bundle id `com.ryangregg.asb-approver.ios`, tick the three
+   capabilities. Register, open it again, **App Groups, Configure**, tick the group, Save.
+3. The same for `com.ryangregg.asb-approver.ios.receipt` with **App Groups** only (configure the same group).
+4. **Keys, +.** Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**: Sandbox &
+   Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**. A key
+   of its own, rather than one TaskTask already uses, means revoking either never breaks the other.
+5. **Devices, +.** The iPhone's UDID (Finder shows it when the iPhone is connected: click the line under its name).
+   Skip it if the iPhone is already registered for TaskTask development.
+
+The Mac app keeps its own App ID, `io.github.rgregg.asb-approver` (`macos/ASBApprover/README.md`); nothing here changes it. No
+provisioning profiles by hand: in Xcode, Settings, Accounts, add the Apple ID that is in the team; Xcode's automatic
+signing makes them on the first Run.
+
+### Put the key on the broker
+
+Copy the `.p8` next to the broker's other secrets (on VM 122, `/opt/stacks/secret-broker/secrets/apns-key.p8`,
+mode 0600, readable by the broker's user) and add a transport beside `webpush`; `key_file` is the path the broker
+sees, inside its container:
+
+    "notify": [
+      {"type": "webpush"},
+      {"type": "apns", "team_id": "2J65944APQ", "key_id": "<Key ID>",
+       "key_file": "/run/secrets/apns-key.p8", "topic": "com.ryangregg.asb-approver.ios"}
+    ]
+
+`approver_api` must be configured (the app registers and decides through it). Restart the broker;
+`GET /v1/approver/config` now includes `apns_topic`.
+
+## Install
+
+**From Xcode (first):** connect the iPhone, pick it as the run destination, Run (the team is already set).
+A development build uses the APNs sandbox and lasts a year; the app tells the broker which service its token
+belongs to.
+
+**TestFlight (later):** App Store Connect, Apps, **+**, New App: iOS, name `ASB Approver` (any free name), bundle id
+`com.ryangregg.asb-approver.ios`, SKU `asb-approver-ios`, access Full. Then Product, Archive in Xcode, Distribute
+App, TestFlight Internal Only. Internal testers need no review; builds expire after 90 days. A CI upload needs an App
+Store Connect API key with the **App Manager** role (not built yet).
+
+## First run
+
+1. Tailscale on (VPN On Demand), or be on the home network.
+2. Open the app, type the approval site's address (`https://broker.dibbleapps.com`) or the client URL, sign in.
+3. Allow notifications. In Settings, Notifications, ASB Approver, check **Time Sensitive Notifications** is on.
+4. In the app's Settings, **Approval prompts** lists this iPhone. Trigger a request from an agent: the prompt
+   arrives, and the broker's audit log shows `apns_delivered` for it.
+5. Once it has been reliable for a while, revoke the old Home Screen web app's push subscription on the broker's
+   Settings page.
+
+## Manual checks
+
+- Lock the iPhone, send a request: Approve asks to unlock before it is sent; Deny does not.
+- Unlocked, a high-risk request: Approve sends at once, with no extra Face ID step.
+- A Focus (Sleep) on: the prompt still shows (Time Sensitive).
+- Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
+- Decide on the dashboard: the iPhone's notification disappears.

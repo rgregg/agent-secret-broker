@@ -3,14 +3,18 @@
 #   xcodegen --spec macos/ASBApprover/project.yml
 #   xcodebuild -project macos/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release build
 #
-# The bundle id is the ASB_BUNDLE_ID build setting; override it for your own signed build, for
-# example `xcodebuild ... ASB_BUNDLE_ID=com.example.asb-approver DEVELOPMENT_TEAM=ABCDE12345`.
+# The team and bundle id come from macos/Signing.xcconfig (shared with the iPhone app); override them for your own
+# signed build, for example `xcodebuild ... ASB_BUNDLE_ID=com.example.asb-approver DEVELOPMENT_TEAM=ABCDE12345`.
 name: ASBApprover
 options:
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
   generateEmptyDirectories: false
+
+configFiles:
+  Debug: ../Signing.xcconfig
+  Release: ../Signing.xcconfig
 
 settings:
   base:
@@ -44,7 +48,6 @@ targets:
         product: Sparkle
     settings:
       base:
-        ASB_BUNDLE_ID: io.github.rgregg.asb-approver
         # Updates: the appcast of the newest release, and the Sparkle EdDSA public key its updates must be
         # signed with (the private key is the SPARKLE_ED_PRIVATE_KEY CI secret). An empty key turns
         # updates off. A fork publishing its own builds overrides both.

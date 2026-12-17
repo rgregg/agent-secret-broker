@@ -467,6 +467,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         value = notify_mod.adapt(value)             # signature detection happens once, here
         ap = getattr(self, "approver", None)
         self._notifier = value if ap is None else approver_mod.with_app_leaf(value, ap.notifier, ap.on_undelivered)
+        for leaf in notify_mod.leaves(self._notifier):
+            if notify_mod.transport_type(leaf) == "apns" and hasattr(leaf, "attach"):
+                leaf.attach(self)       # audits through the broker, picks each prompt's buttons from the request
+
+    @property
+    def apns(self):
+        """The `apns` notify transport (apns.ApnsNotifier), or None when it is not configured."""
+        return next((leaf for leaf in notify_mod.leaves(self._notifier)
+                     if notify_mod.transport_type(leaf) == "apns"), None)
 
     def _initial_load(self, locked=True):
         try:
@@ -1037,7 +1046,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         specs = self.cfg.get("notify")
         kinds = ([sp.get("type") for sp in specs] if specs is not None
                  else (["ticker"] if self.cfg.get("ha_url") else []))
-        notifiers = sorted({k for k in kinds if k in ("ticker", "telegram", "webpush")})
+        notifiers = sorted({k for k in kinds if k in ("ticker", "telegram", "webpush", "apns")})
         btype = self.backend.kind
         now = time.time()
         with self._cfg_lock:

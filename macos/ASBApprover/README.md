@@ -20,7 +20,9 @@ is generated, not checked in.
       -configuration Release -derivedDataPath macos/ASBApprover/build build
 
 The app lands in `macos/ASBApprover/build/Build/Products/Release/ASBApprover.app`. Local builds are
-signed ad hoc ("Sign to Run Locally"). To sign with your own team and bundle id:
+signed ad hoc ("Sign to Run Locally"). The team and bundle id are in `macos/Signing.xcconfig`, shared with the
+iPhone app (`ASB_TEAM_ID`, `ASB_BUNDLE_ID`). To sign with your own, set them in `macos/Signing.local.xcconfig`
+(gitignored) or per build:
 
     xcodebuild ... ASB_BUNDLE_ID=com.example.asb-approver DEVELOPMENT_TEAM=ABCDE12345
 

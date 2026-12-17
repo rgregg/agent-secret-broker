@@ -18,7 +18,7 @@ import re
 import threading
 import time
 
-TRANSPORT_TYPES = ("ticker", "telegram", "webpush")
+TRANSPORT_TYPES = ("ticker", "telegram", "webpush", "apns")
 DEFAULTS = {"enabled": True, "ttl_s": 25, "fallback_s": 60, "ack_s": 5, "app_hold_s": 20,
             "transports": list(TRANSPORT_TYPES), "require_focus": False}
 # What a display ack says about the device's alert. Only the first two let it hold the notification:

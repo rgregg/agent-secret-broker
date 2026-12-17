@@ -1,16 +1,18 @@
 name: macos
 
-# The macOS approver app (macos/). Runs when that code or this workflow changes, and on every tag push
+# The macOS approver app (macos/) and the iOS approver app (ios/). Runs when that code or this workflow changes, and on every tag push
 # (GitHub does not evaluate path filters for tags). On v* tags its ASBApprover-macos artifact (zip, checksum,
 # appcast) is what the ci workflow's release job attaches to the release; this workflow writes nothing.
 on:
   push:
     paths:
       - "macos/**"
+      - "ios/**"
       - ".github/workflows/macos.yml"
   pull_request:
     paths:
       - "macos/**"
+      - "ios/**"
       - ".github/workflows/macos.yml"
   workflow_dispatch:
 
@@ -32,6 +34,69 @@ jobs:
       - uses: actions/checkout@v7
       - run: swift --version
       - run: swift test --package-path macos/ASBApproverKit
+
+  # The iPhone app (ios/ASBApprover, generated with XcodeGen; it shares ASBApproverKit). On an iOS simulator: the
+  # Kit's tests, the app's unit tests, and builds of the app with its Notification Service Extension for the
+  # simulator and (unsigned) for a device. Nothing is signed or uploaded yet: a TestFlight upload needs the App
+  # Store Connect app record and its API key (ios/ASBApprover/README.md).
+  ios:
+    name: ASBApprover iOS
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","rgregg-mac"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: xcodebuild -version
+      - name: install XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+      # The newest available iPhone simulator (names change with every Xcode).
+      - name: pick a simulator
+        run: |
+          xcrun simctl list runtimes
+          SIM="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devs = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in devs if "iOS" in k), key=lambda k: [int(x) for x in k.rsplit("iOS-", 1)[-1].split("-")])
+          for runtime in reversed(ios):
+              phones = [d for d in devs[runtime] if d["name"].startswith("iPhone")]
+              if phones:
+                  print(phones[0]["udid"])
+                  break
+          ')"
+          test -n "$SIM" || { echo "no iPhone simulator available"; exit 1; }
+          echo "SIM=$SIM" >> "$GITHUB_ENV"
+      - name: ASBApproverKit tests on the iOS simulator
+        working-directory: macos/ASBApproverKit
+        run: |
+          xcodebuild test -scheme ASBApproverKit -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/kit-ios" \
+            CODE_SIGNING_ALLOWED=NO
+      - name: generate the Xcode project
+        run: xcodegen --spec ios/ASBApprover/project.yml
+      - name: app unit tests (simulator)
+        run: |
+          xcodebuild test -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
+            -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
+      - name: device build (unsigned)
+        run: |
+          xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \
+            -destination "generic/platform=iOS" -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
+      - name: check the extension is embedded
+        run: |
+          APP=ios/ASBApprover/build/Build/Products/Release-iphoneos/ASBApprover.app
+          test -f "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
+            "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" | grep -qx com.apple.usernotifications.service
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
+      # The ids come from macos/Signing.xcconfig (shared with the Mac app, whose bundle id differs), not the iOS project.
+      - name: check the ids
+        run: |
+          APP=ios/ASBApprover/build/Build/Products/Release-iphoneos/ASBApprover.app
+          get() { /usr/libexec/PlistBuddy -c "Print :$1" "$2"; }
+          test "$(get CFBundleIdentifier "$APP/Info.plist")" = com.ryangregg.asb-approver.ios
+          test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
+          test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
+          test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
+          xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
+            -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 
   # The ASBApprover menu bar app (macos/ASBApprover, generated with XcodeGen). Without signing secrets
   # the build is ad-hoc signed and uploaded as an artifact. With MACOS_SIGNING_CERT (a base64 .p12
@@ -71,6 +136,8 @@ jobs:
             -configuration Release -derivedDataPath macos/ASBApprover/build \
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO build
+          # The bundle id comes from macos/Signing.xcconfig.
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = io.github.rgregg.asb-approver
       - name: ad-hoc sign (no signing secret)
         if: env.HAS_SIGNING != 'true'
         run: macos/ASBApprover/sign-app.sh "$APP" -
@@ -99,6 +166,11 @@ jobs:
         run: |
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
           test -n "$IDENTITY" || { echo "no Developer ID Application identity in MACOS_SIGNING_CERT"; exit 1; }
+          # The certificate must belong to the team in macos/Signing.xcconfig, which the iPhone app signs with too.
+          TEAM="$(xcodebuild -project macos/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
+            -showBuildSettings 2>/dev/null | awk '$1 == "ASB_TEAM_ID" {print $3; exit}')"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "$IDENTITY" | grep -qF "($TEAM)" \
+            || { echo "MACOS_SIGNING_CERT is not team $TEAM (ASB_TEAM_ID in macos/Signing.xcconfig)"; exit 1; }
           PROFILE=""
           if [ "$HAS_PROFILE" = true ]; then
             PROFILE="$RUNNER_TEMP/asb.provisionprofile"

@@ -7,7 +7,10 @@ cffi==2.1.1
 charset-normalizer==3.5.2
 cryptography==50.0.2
 frozenlist==1.8.0
+h2==4.4.1
+hpack==4.2.0
 http_ece==1.2.1
+hyperframe==6.1.0
 idna==3.20
 multidict==7.1.0
 propcache==0.5.4

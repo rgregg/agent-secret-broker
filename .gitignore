@@ -22,3 +22,11 @@ macos/ASBApprover/build/
 tla/states/
 tla/*.out
 tla/tla2tools.jar
+
+# XcodeGen output and local builds (ios/ASBApprover)
+ios/ASBApprover/*.xcodeproj/
+ios/ASBApprover/Generated/
+ios/ASBApprover/build/
+
+# Local signing overrides (macos/Signing.xcconfig)
+macos/Signing.local.xcconfig
