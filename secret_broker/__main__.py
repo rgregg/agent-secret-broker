@@ -13,7 +13,7 @@ import threading
 
 from .backends import BackendConfigError, registry
 from .broker import Broker, parse_extra_origins, parse_trusted_proxies, serve
-from . import destguard, downloads, clients, sessions, credreq, sudomode, execmode, grants, notify, plans, presence, proposals, request_details, risk, riskmodel, watchdog
+from . import destguard, downloads, clients, sessions, credreq, sudomode, execmode, grants, localtime, notify, plans, presence, proposals, request_details, risk, riskmodel, watchdog
 
 
 def _read(path):
@@ -74,6 +74,10 @@ def main():
         from .webpush import parse_actions
         parse_actions(cfg["webpush"])       # fail at startup on a bad webpush.actions
     presence.parse_config(cfg.get("notify_presence"))   # fail at startup, naming the field
+    try:
+        localtime.parse_config(cfg.get("display_timezone"))
+    except ValueError as e:
+        raise SystemExit(f"config error: {e}") from None
     notify.parse_ha_hook(cfg.get("ha_hook"), _read)     # fail at startup, naming the field
     push = None
     if any(sp.get("type") == "webpush" for sp in cfg.get("notify") or []):

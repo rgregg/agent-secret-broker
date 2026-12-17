@@ -44,6 +44,7 @@ from .backends import BackendError
 from .backends.base import BackendConflict, BackendInvalid, BackendNotFound
 from .backends import base as backend_base
 from . import audit_api
+from . import localtime as localtime_mod
 from . import clientver
 from . import destguard
 from . import downloads as downloads_mod
@@ -351,6 +352,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.details_cfg, self.log)
             self.details.start()
         self.presence_cfg = presence_mod.parse_config(config.get("notify_presence"))
+        self.display_tz = localtime_mod.parse_config(config.get("display_timezone"))   # push text has no browser
         self.presence_clock = time.time         # injectable (tests)
         self.presence = presence_mod.Presence(self.presence_cfg["ttl_s"],
                                               clock=lambda: self.presence_clock())
@@ -5606,7 +5608,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """Every standing approval for the Policies pages, soonest-expiring first, then
         Always, then legacy whole-credential allows. Each row: kind (timed|always|
         legacy), id, name (legacy), secrets, mode, scope, covers, expires_at (None =
-        never), left_s, created_by, created_at (text), modes (legacy)."""
+        never), left_s, created_by, created_at (epoch or UTC text; localtime.tag shows it), modes (legacy)."""
         rows = []
         for g in self.active_grants():
             rows.append({"kind": "timed", "id": g["id"], "secrets": g["secrets"], "names": list(g["secrets"]),
@@ -5614,7 +5616,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                          "client": g["client"], "scope": g.get("kind", "any"), "grant_kind": g.get("kind"),
                          "covers": self.grant_covers_label(g),
                          "expires_at": g["expires_at"], "left_s": g["left_s"],
-                         "created_by": g["created_by"], "created_at": _utc(g["created_at"]),
+                         "created_by": g["created_by"], "created_at": g["created_at"],
                          "minutes": g["minutes"]})
         with self._cfg_lock:
             secrets_now = sorted(self.cfg["secrets"].items())
@@ -5630,7 +5632,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                              "client": e.get("client", clients_mod.ANY), "scope": e["scope"], "covers": covers
                              + (" (not active: mode not enabled)" if off else ""),
                              "expires_at": None, "left_s": None, "created_by": e["created_by"],
-                             "created_at": e["created_at"].replace("T", " ").replace("Z", " UTC")})
+                             "created_at": e["created_at"]})
         for name, sc in secrets_now:
             if sc.get("approval", "prompt") != "allow":
                 continue
@@ -5641,7 +5643,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                          "mode": None,
                          "client": clients_mod.ANY, "scope": "any", "covers": f"whole credential, any method, any covered mode ({modes})",
                          "expires_at": None, "left_s": None, "created_by": ch.get("by") or "",
-                         "created_at": at.replace("T", " ").replace("Z", " UTC")})
+                         "created_at": at})
         rows.sort(key=lambda r: (r["kind"] != "timed", r["expires_at"] or 0))
         return rows
 
@@ -7482,7 +7484,8 @@ _DASH_JS = r'''
       .then(function(r){if(A.expired(r,true)){A.mark();return null;}if(!r.ok)throw 0;return r.text();})
       .then(function(h){if(h===null)return;
         var d=parse(h),c=d.getElementById('cards'),nl=d.getElementById('hlist');
-        if(!c){A.mark();return;}      // a 200 without the cards is the login page
+        if(!c){A.mark();return;}
+        if(window.asbLT)window.asbLT(d);      // local times first, so the comparison below sees like with like      // a 200 without the cards is the login page
         badge(c.getAttribute('data-attention'));
         if(c.getAttribute('data-version')!==last){
           last=c.getAttribute('data-version');var wasopen=asbOpenKeys(cards),wasck=asbChecked(cards);
@@ -7943,22 +7946,31 @@ def _ago(ts, now=None):
     return time.strftime("on %Y-%m-%d at %H:%M UTC", time.gmtime(ts or 0))
 
 
+def _ago_html(ts, now=None):
+    """_ago as markup: a time over a day old is a <time> in the viewer's zone (UTC without JavaScript)."""
+    now = time.time() if now is None else now
+    if ts and now - ts >= 86400:
+        return "on " + localtime_mod.tag(ts, "dt")
+    return html.escape(_ago(ts, now))
+
+
 def _delivery_lines(broker, now=None):
-    """Plain-text lines on how approval prompts reach the approver: when each approver app device last
+    """HTML lines (escaped) on how approval prompts reach the approver: when each approver app device last
     checked in, and each push device that stopped confirming. [] when there is nothing to say."""
+    e = html.escape
     out = []
     if broker.approver is not None:
         devs = broker.approver.feed.devices()
         for d in devs[:5]:
-            out.append(f"Approver app last seen {d['device']} "
-                       f"{'now (connected)' if d['polling'] else _ago(d['last_seen'], now)}.")
+            out.append(f"Approver app last seen {e(str(d['device']))} "
+                       f"{'now (connected)' if d['polling'] else _ago_html(d['last_seen'], now)}.")
         if not devs:
             out.append("No approver app has checked in since the broker started.")
     if broker.push is not None:
         for d in broker.push.devices():
             if d.get("unconfirmed_since"):
-                out.append(f"{_agent_label(d['agent'])} ({d['user']}) has not confirmed pushes since "
-                           f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(d['unconfirmed_since']))}.")
+                out.append(f"{e(_agent_label(d['agent']))} ({e(str(d['user']))}) has not confirmed pushes since "
+                           f"{localtime_mod.tag(d['unconfirmed_since'])}.")
     return out
 
 
@@ -8029,6 +8041,8 @@ def _chrome(tab, badge, user):
 def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, user=""):
     nonce = secrets.token_urlsafe(16)
     scr = f"<script nonce='{nonce}'>{script}</script>" if script else ""
+    # times in the viewer's zone, before the page's own scripts (a page with the header may get times from a poll)
+    lt = f"<script nonce='{nonce}'>{localtime_mod.JS}</script>" if nav or " data-lt=" in body else ""
     if nav:             # signed-out handling + the reload button live on every page with the header
         page = json.dumps({"get": getattr(h, "command", "GET") == "GET"})
         scr = f"<script nonce='{nonce}'>window.ASB_PAGE={page};{_SESSION_JS}</script>" + scr
@@ -8053,7 +8067,7 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
            f"<link rel=apple-touch-icon sizes=180x180 href=\"{_ICON_PNG_URI}\">"
            "<link rel=manifest href=/manifest.webmanifest crossorigin=use-credentials>"
            f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
-           f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{scr}</body></html>")
+           f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{lt}{scr}</body></html>")
     raw = emailsafe_mod.shield(raw).encode()        # user@host text must survive an address-rewriting edge proxy
     h.send_response(code)
     h.send_header("Content-Type", "text/html; charset=utf-8")
@@ -8332,7 +8346,7 @@ def _servers_section(entries, csrf):
     for fp, ent in entries:
         who = ("from known hosts" if ent["source"] == "known_hosts" else
                f"saved by {ent['confirmed_by'] or '?'}" + (f" on the {ent['channel']}" if ent.get("channel") else "")
-               + (" " + time.strftime("%Y-%m-%d", time.gmtime(ent["confirmed_at"])) if ent.get("confirmed_at") else ""))
+               + (" " + localtime_mod.tag(ent["confirmed_at"], "d") if ent.get("confirmed_at") else ""))
         addrs = ", ".join(a["address"] + (" (seen by the broker)" if a["from"] == "observed" else "")
                           for a in ent["addresses"])
         names = "".join(
@@ -8727,7 +8741,8 @@ def _in_min(s):
 
 
 def _utc(t):
-    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t)) if t else ""
+    """A request detail's time: `<time>` markup (shown in the viewer's zone; UTC without JavaScript)."""
+    return localtime_mod.tag(t, "dts") if t else ""
 
 
 def _secs(a, b):
@@ -8993,10 +9008,10 @@ def _detail_html(r, evs, retained=""):
         add("Decided by", r["approver"])
     if esc:
         add("Auto-approve", esc.get("reason"))
-    add("Requested", _utc(t0))
-    add("Decided", _utc((decided or final or {}).get("ts")))
-    add("Released", _utc((ran or {}).get("ts")))
-    add("Delivered to client", _utc((deliv or {}).get("ts")))
+    add("Requested", _utc(t0), True)
+    add("Decided", _utc((decided or final or {}).get("ts")), True)
+    add("Released", _utc((ran or {}).get("ts")), True)
+    add("Delivered to client", _utc((deliv or {}).get("ts")), True)
     add("Time to decision", _secs(t0, (decided or final or {}).get("ts")))
     if r["latency_ms"] is not None:
         add("Total until final", f"{r['latency_ms'] / 1000:.1f}s")
@@ -9007,9 +9022,9 @@ def _detail_html(r, evs, retained=""):
     tl = []
     for x in evs:
         extra = " ".join(f"{k}={_ev_val(v)}" for k, v in x.items() if k not in ("event", "ts", "time"))
-        t = (x.get("time") or "")[11:19]
+        t = localtime_mod.tag(x.get("ts") or x.get("time"), "ts") or f"<time>{e((x.get('time') or '')[11:19])}</time>"
         dt = _secs(t0, x.get("ts"))
-        tl.append(f"<li><time>{e(t)}</time><b>{e(x['event'])}</b>"
+        tl.append(f"<li>{t}<b>{e(x['event'])}</b>"
                   + (f" <small class=muted>+{e(dt)}</small>" if dt and x.get("ts") != t0 else "")
                   + (f"<span class=ev>{e(extra)}</span>" if extra else "") + "</li>")
     return (f"<div class=dtitle><b>{credlinks_mod.links(r['names'])}</b>"
@@ -9600,7 +9615,7 @@ def approval_handler(broker):
             if not lines:
                 return ""
             return ("<p id=delivery class=cnote><small class=muted>"
-                    + "<br>".join(html.escape(x) for x in lines) + "</small></p>")
+                    + "<br>".join(lines) + "</small></p>")
 
         def _hist_args(self, q):
             """History list state from a query string: view=all turns on the search
@@ -9632,7 +9647,6 @@ def approval_handler(broker):
                 a["q"] or None, unasked=a.get("unasked") == "1") if r["outcome"] != "pending"]
             total, rows = len(rows), rows[:a["limit"]]
             good, bad = ("approved", "auto-approved"), ("denied", "failed")
-            today = time.strftime("%Y-%m-%d", time.gmtime())
             items = []
             for r in rows:
                 if r["mode"] == "http":
@@ -9665,13 +9679,13 @@ def approval_handler(broker):
                 else:
                     what = "env"
                 kind = "ok" if r["outcome"] in good else "bad" if r["outcome"] in bad else "plain"
-                when = r["time"][11:16] if r["time"][:10] == today else r["time"][5:10] + " " + r["time"][11:16]
+                when = localtime_mod.tag(r["time"], "auto") or html.escape(r["time"])
                 items.append(
                     f"<li><button type=button class=hrow data-id='{html.escape(r['id'])}' "
                     f"aria-haspopup=dialog><span class=what><b>{html.escape(', '.join(r['names']))}</b>"
                     f"<small>{html.escape(what[:120])}</small></span>"
                     f"<span class='pill {kind}'>{html.escape(r['outcome'])}</span>"
-                    f"<span class=when title='{html.escape(r['time'])}'>{html.escape(when)}</span>"
+                    f"<span class=when>{when}</span>"
                     "</button></li>")
             if items:
                 body = "".join(items)
@@ -9955,7 +9969,7 @@ def approval_handler(broker):
                   "<div class=srow><div class=t><b>Notifications</b><small class=muted>"
                   f"{html.escape(presence_mod.describe(broker.presence_cfg))}</small></div></div>"
                   + ("<div class=srow><div class=t><b>Approval prompt delivery</b><small class=muted id=delivery-settings>"
-                     + "<br>".join(html.escape(x) for x in _delivery_lines(broker)) + "</small></div></div>"
+                     + "<br>".join(_delivery_lines(broker)) + "</small></div></div>"
                      if _delivery_lines(broker) else "") +
                   "<div class=srow><div class=t><b>Plans</b><small class=muted>"
                   f"{html.escape(plans_mod.describe_config(broker.plans_cfg))}. Set in the broker config "
@@ -10043,10 +10057,10 @@ def approval_handler(broker):
         def _push_devices(self, token):
             rows = []
             for d in broker.push.devices():
-                when = time.strftime("%Y-%m-%d", time.gmtime(d["created"] or 0))
+                when = localtime_mod.tag(d["created"], "d") or "an unknown date"
                 ok = d["last_ok"]
                 status = (f"<span class='pill bad'>has not confirmed pushes since "
-                          f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(d['unconfirmed_since']))}</span>"
+                          f"{localtime_mod.tag(d['unconfirmed_since'])}</span>"
                           if d.get("unconfirmed_since") else
                           "<span class='pill ok'>last delivery OK</span>" if ok else
                           f"<span class='pill bad'>{html.escape(str(d['last_error']))[:60]}</span>"

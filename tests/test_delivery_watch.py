@@ -545,7 +545,8 @@ class Receipts(t.Dashboard):
             data = self.store._load()
             data["subs"][0]["unconfirmed_since"] = 1_700_000_000
             self.store._save(data)
-        line = "has not confirmed pushes since 2023-11-14 22:13 UTC"
+        line = ("has not confirmed pushes since <time datetime='2023-11-14T22:13:20Z' data-lt=dt "
+                "title='2023-11-14 22:13:20 UTC'>2023-11-14 22:13 UTC</time>")
         _, body = self.get("/")
         self.assertIn(line, body)
         _, body = self.get("/settings")

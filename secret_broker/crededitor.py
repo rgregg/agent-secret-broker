@@ -12,7 +12,7 @@ import html
 import json
 import re
 
-from . import credlinks, masking, peek
+from . import credlinks, localtime, masking, peek
 from .wssessions import PRESET_DENY
 
 MAX_JSON = 100_000          # the advanced box, in characters
@@ -191,7 +191,7 @@ def fetched_html(entry, d):
     else:
         rows += [("Subject", e(d["subject"])), ("Issuer", e(d["issuer"]) + (" (self-signed)" if d["self_signed"] else "")),
                  ("Names", e(", ".join(d["names"])) or "<small class=muted>none</small>"),
-                 ("Expires", e(d["not_after"]))]
+                 ("Expires", localtime.tag(d["not_after"]))]
     body = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
     return (f"<div class=flash><p><b>Certificate from {e(entry)}</b></p><dl class=kv>{body}</dl>"
             f"<p><small class=muted>Added to the pinned fingerprints below. Check that this is the device you "

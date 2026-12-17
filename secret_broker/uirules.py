@@ -20,6 +20,7 @@ import time
 from . import autorules
 from . import clients as clients_mod
 from . import destguard
+from . import localtime
 from . import sessionrules
 from . import sessions as S
 from . import sshrules
@@ -392,15 +393,15 @@ def card(name, sc, config_rules, csrf, usage, now=None, state=None, client_names
     for r in stored:
         u = usage.get(name, r["id"])
         expired = autorules.is_expired(r, now)
-        exp = (e(r["expires_at"]) + (" <b>(expired)</b>" if expired else "")) if r["expires_at"] else "never"
+        exp = (localtime.tag(r["expires_at"]) + (" <b>(expired)</b>" if expired else "")) if r["expires_at"] else "never"
         rows.append(
             f"<tr><td data-label=Name>{e(r['name'])}</td><td data-label=Mode>{e(r['mode'])}</td>"
             f"<td data-label=Matches><span class=mono>{e(_matches(r))}</span></td>"
             f"<td data-label=Client>{e(_client_label(r['clients'], names, active))}</td>"
             "<td data-label=Source>UI</td>"
-            f"<td data-label=Created>{e(r['by'])}<br><small class=muted>{e(r['at'])}</small></td>"
+            f"<td data-label=Created>{e(r['by'])}<br><small class=muted>{localtime.tag(r['at'])}</small></td>"
             f"<td data-label=Expires>{exp}</td>"
-            f"<td data-label='Last used'>{e(_when(u['last_used']) or 'never')}"
+            f"<td data-label='Last used'>{localtime.tag(_when(u['last_used'])) or 'never'}"
             f"<br><small class=muted>{int(u['uses'])} uses</small></td>"
             "<td><form method=post action='/policies/auto_rules/revoke' class=inline>"
             f"<input type=hidden name=csrf value='{e(csrf, quote=True)}'>"
