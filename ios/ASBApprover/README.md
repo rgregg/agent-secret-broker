@@ -14,9 +14,15 @@ what it covers). It signs in with the same OpenID Connect client as the Mac app 
   time-sensitive (it gets through Focus). The buttons are the Mac banner's: Approve and Deny where the prompt allows
   them, Review… or Open to enter value otherwise.
 - Approve from a notification needs the iPhone unlocked (iOS asks for Face ID or the passcode only if it is
-  locked). Deny works from the Lock Screen.
+  locked), at every risk level: on an unlocked iPhone a high-risk Approve is one tap. Deny needs no unlock, so anyone
+  holding the locked iPhone can deny a pending request (a plain deny, never Always or a rule); that is accepted.
+- On the Lock Screen, iOS's default **Show Previews: When Unlocked** hides the credential names ("Approval needed").
+  With **Always**, the names show there.
+- YOLO mode and client enrollments arrive as plain notices: no buttons, no receipt, never resent.
 - The app's Notification Service Extension posts a delivery receipt for each prompt, so the broker's audit shows
-  `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more).
+  `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more). The banner waits at
+  most 2 seconds for that post. The broker follows up only an iPhone whose receipts reach it, and stops after 3
+  missed prompts in a row until the next receipt, so with Tailscale off prompts are not sent twice.
 - Decisions, the list and its details go to the broker's client API with your OIDC token, like the Mac app.
 
 ### Away from home

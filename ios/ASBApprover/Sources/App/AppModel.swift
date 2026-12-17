@@ -61,7 +61,7 @@ final class AppModel {
     let device: String
 
     private init() {
-        device = "iphone:" + Self.deviceLabel(UIDevice.current.name)
+        device = "iphone:" + Self.deviceLabel(Self.deviceName())
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         deviceID = shared?.deviceID
         notifications.onResponse = { [weak self] id, action in
@@ -166,6 +166,13 @@ final class AppModel {
             let callback = try await webAuth.authenticate(url: probe.authorizeURL(state: stateParam, pkce: pkce),
                                                           callbackScheme: Self.callbackScheme)
             let code = try OIDCClient.authorizationCode(from: callback, expectedState: stateParam)
+            // Signing in to another broker: the old one stops pushing to this iPhone (registerForPush registers
+            // it with the new one).
+            if let api, let id = deviceID, shared?.brokerURL != url {
+                _ = try? await api.removeDevice(id: id)
+                deviceID = nil
+                shared?.deviceID = nil
+            }
             await endSession(unregister: false)
             let client = install(saved)
             try await client.exchange(code: code, pkce: pkce)
@@ -257,7 +264,7 @@ final class AppModel {
     func didRegisterForPush(token: Data) {
         guard let api else { return }
         let env = Self.apsEnvironment()
-        let name = UIDevice.current.name
+        let name = Self.deviceName()
         Task { [weak self] in
             do {
                 let id = try await api.registerDevice(token: token, environment: env, name: name)
@@ -496,6 +503,15 @@ final class AppModel {
     }
 
     /// `notify.DEVICE_RE` (1-64 of `A-Za-z0-9_.:-`, with the `iphone:` prefix): other characters become `-`.
+    /// This iPhone's name for the broker's device list and the `device` label of its decisions. iOS 16 and later
+    /// give apps only the model ("iPhone") without a special entitlement, so a short id from this install's
+    /// vendor identifier tells several apart.
+    static func deviceName(name: String = UIDevice.current.name, model: String = UIDevice.current.model,
+                           vendorID: UUID? = UIDevice.current.identifierForVendor) -> String {
+        guard name == model || name.isEmpty, let vendorID else { return name.isEmpty ? model : name }
+        return "\(model) \(vendorID.uuidString.prefix(4))"
+    }
+
     static func deviceLabel(_ name: String?) -> String {
         let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
         var out = String((name ?? "").map { allowed.contains($0) ? $0 : "-" })

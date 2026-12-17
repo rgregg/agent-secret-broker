@@ -77,9 +77,6 @@ targets:
         # A silent push tells the app a prompt was decided elsewhere, so it removes the stale notification.
         UIBackgroundModes:
           - remote-notification
-        # The broker's client URL is often a LAN or tailnet name.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
         ASBAppGroup: $(ASB_APP_GROUP)
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)

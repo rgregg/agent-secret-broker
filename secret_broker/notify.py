@@ -69,6 +69,9 @@ class Notification:
     action_token: object = None     # opaque; None when no action is offered
     # per-transport action lists (id(transport) -> [Action]); see for_transport()
     transport_actions: dict = dataclasses.field(default_factory=dict, repr=False, compare=False)
+    # an approval prompt (someone is waiting on a decision); False for a notice such as YOLO mode's, which
+    # web push then sends without a receipt code, so the delivery watchdog never follows it up or resends it
+    prompt: bool = True
 
     def for_transport(self, transport):
         """The notification as `transport` should see it: only the actions it can carry."""

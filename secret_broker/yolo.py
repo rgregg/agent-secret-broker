@@ -231,7 +231,7 @@ class YoloMixin:
         n = notify_mod.Notification(
             rid=f"{tag}-{int(time.time())}", tag="yolo", title=title, text=text, names=[], risk=None,
             url=base + "/", source="broker", summary=None, expires_at=expires_at or time.time() + 3600,
-            actions=[], action_token=None,
+            actions=[], action_token=None, prompt=False,
             transport_actions={id(leaf): [] for leaf in notify_mod.leaves(self.notifier)})
 
         def send():

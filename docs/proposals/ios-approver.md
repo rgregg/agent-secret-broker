@@ -39,12 +39,16 @@ A native app fixes the parts we control:
    and request. The extension posts it back with what the device can do with the alert (the PR #122 vocabulary:
    `shown`, `breaks_focus`, `silenced`, `unknown`). No bearer token is needed: the nonce proves the push arrived,
    and a receipt can do nothing but mark it delivered.
-4. A watchdog: a push with no receipt after `receipt_s` (default 30 s) is audited `apns_unconfirmed` and sent once
-   more (the Dec 17 data showed a second push dislodging a stuck one).
+4. A watchdog, with PR #125's web-push semantics: the nonce is registered before the push goes out (a fast receipt
+   is never lost); a push to a device whose receipts reach the broker, with no receipt after `receipt_s` (default
+   30 s), is audited `apns_unconfirmed` and sent once more unless the request settled (the Dec 17 data showed a
+   second push dislodging a stuck one); 3 missed prompts in a row stop the follow-up for that device
+   (`apns_watch_stopped`) until its next receipt. Notices (YOLO mode, enrollments) carry no nonce.
 5. Audit events (hidden from the agent audit API): `apns_device_registered`, `apns_device_removed`,
    `apns_send_failed` (device, HTTP status, Apple's reason), `apns_device_unregistered` (Apple said the token is
-   gone: 410, `BadDeviceToken`, `Unregistered`; the device is dropped), `apns_delivered` (device, alert, latency)
-   and `apns_unconfirmed`.
+   gone: 410 `Unregistered`, and the device did not register again since; it is dropped), `apns_delivered` (device,
+   alert, latency), `apns_unconfirmed`, `apns_watch_stopped` and `apns_receipt_flood` (junk receipts from a peer;
+   only misses are counted, so a real receipt is never refused).
 
 **iOS app** (`ios/ASBApprover`, iPhone first, iOS 17+), sharing `ASBApproverKit` with the Mac app:
 
@@ -78,8 +82,9 @@ it. Nothing new is exposed. What it needs:
   action posts a local "Couldn't reach the broker; connect Tailscale and try again" notice, and the app shows the
   **Can't reach the broker** banner with the same advice. Nothing is decided.
 - The receipt also needs the tunnel. A prompt delivered while Tailscale is off is reported `apns_unconfirmed`, so
-  that audit event means "not confirmed", not "not delivered". Its resend is harmless (same collapse id, the
-  notification is replaced, not duplicated).
+  that audit event means "not confirmed", not "not delivered". The extension shows the banner after at most 2 s
+  whether or not the receipt got through, and after 3 missed prompts in a row the broker stops resending to that
+  iPhone until a receipt arrives again, so a phone off the tailnet does not get every prompt twice.
 
 **Later: a public route.** The app keeps the broker URL as a setting (with the `/approver/link` discovery), so a
 public URL can replace the LAN one without a new build. Two shapes work, both behind the OIDC bearer check the

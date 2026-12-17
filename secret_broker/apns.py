@@ -8,9 +8,15 @@ What crosses Apple is what Web Push sends today: the title and the credential na
 level and a receipt nonce. Never the summary, target, details, URL or the shared action token: the app decides
 through `/v1/approver/decide` with its own OIDC token, like the Mac app (`carries_token = False`).
 
-Each push carries a fresh 128-bit receipt nonce for that device and request. The app's Notification Service
-Extension posts it back (`POST /v1/approver/receipt`, no bearer token), so the broker knows the prompt reached that
-iPhone. A push with no receipt after `receipt_s` is audited `apns_unconfirmed` and, once, sent again.
+Each approval prompt carries a fresh 128-bit receipt nonce for that device and request. The app's Notification
+Service Extension posts it back (`POST /v1/approver/receipt`, no bearer token), so the broker knows the prompt reached
+that iPhone. The nonce is registered before the push goes out, so a receipt faster than Apple's answer still counts.
+
+The watchdog follows only a device whose receipts reach the broker (one receipt arms it): a prompt with no receipt
+after `receipt_s` is audited `apns_unconfirmed` and, once, sent again, unless the request settled meanwhile. A device
+that misses DISARM_AFTER prompts in a row is no longer followed (`apns_watch_stopped`) until its next receipt, so an
+iPhone that cannot reach the broker (Tailscale off) is not sent every prompt twice. A notice that is not an approval
+prompt (YOLO mode, a client enrollment: `Notification.prompt` False) carries no nonce and is never resent.
 
 Devices live in a small JSON file next to the audit log (`apns_devices.json`, mode 0600); a device token is not a
 secret, but it is all anyone needs to push to that phone with the team's key, so it is never shown or logged.
@@ -44,10 +50,18 @@ RECEIPT_S = 30
 RECEIPT_S_RANGE = (5, 300)
 MAX_OUTSTANDING = 2000          # pushes waiting for a receipt (oldest dropped)
 MAX_CONFIRMED = 2000            # receipts remembered, so a duplicate (after a resend) is not audited twice
+RECEIPT_KEEP_S = 900            # a late receipt still confirms (and arms) its device this long after the push
+DISARM_AFTER = 3                # prompts in a row without a receipt: stop following (and resending to) the device
+TOKEN_RENEW_MIN_S = 20 * 60     # Apple refuses provider tokens renewed more often (TooManyProviderTokenUpdates)
+RECEIPT_MISS_LIMIT_PER_MIN = 60  # unknown receipts per peer before 429 (a real receipt is never counted)
+MAX_MISS_PEERS = 256
 WATCH_TICK_S = 5
 SEND_TIMEOUT_S = 10
-# A device Apple no longer delivers to: drop it (410 is "the token is no longer active").
-GONE_REASONS = ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic")
+# Apple's "this token is no longer active" (with 410): the device is removed, unless it registered again since
+# Apple's timestamp. Other refusals (BadDeviceToken, DeviceTokenNotForTopic: a wrong environment or topic) are
+# audited and keep the device, so a config typo cannot wipe every registration.
+GONE_REASONS = ("Unregistered",)
+TOKEN_REASONS = ("ExpiredProviderToken", "InvalidProviderToken")
 # What the extension says the device can do with the alert (PR #122's display-ack vocabulary).
 ALERTS = ("shown", "breaks_focus", "silenced", "unknown")
 RESOLVED_TITLES = {"approved": "Approved", "denied": "Denied", "expired": "Expired", "failed": "Failed"}
@@ -90,6 +104,8 @@ def parse_config(sp, field, read_secret):
         pem = read_secret(sp["key_file"])
     except OSError:
         raise ValueError(f"{field}.key_file is missing or unreadable") from None
+    except ValueError:          # UnicodeDecodeError: a binary (DER) file, never the PEM Apple gives
+        raise ValueError(f"{field}.key_file is not a PEM private key (the .p8 file Apple gives)") from None
     key = load_key(pem, f"{field}.key_file")
     rs = sp.get("receipt_s", RECEIPT_S)
     if isinstance(rs, bool) or not isinstance(rs, int) or not RECEIPT_S_RANGE[0] <= rs <= RECEIPT_S_RANGE[1]:
@@ -139,6 +155,16 @@ class ProviderToken:
         with self._lock:
             self._token = None
 
+    def renew(self, min_age=TOKEN_RENEW_MIN_S):
+        """After Apple refused the token: drop it, so the next `get` makes a new one, unless it is younger than
+        `min_age` (a new one would be refused as too frequent, and a wrong key id fails every time). True when the
+        next `get` gives a new token."""
+        with self._lock:
+            if self._token is not None and self._clock() - self._at < min_age:
+                return False
+            self._token = None
+            return True
+
     def _make(self, iat):
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -173,9 +199,10 @@ class H2Sender:
             reused = host in self._conns
             try:
                 return self._post(host, path, headers, body)
-            except Exception:
+            except Exception as e:
                 self._close(host)
-                if not reused:
+                # A timeout may come after Apple took the push: retrying it could show the prompt twice.
+                if not reused or isinstance(e, TimeoutError):
                     raise
             try:
                 return self._post(host, path, headers, body)
@@ -274,7 +301,13 @@ class DeviceStore:
                 data = json.load(f)
         except FileNotFoundError:
             return {"devices": []}
-        except (OSError, ValueError):
+        except ValueError:          # corrupt: keep it aside rather than overwrite it on the next save
+            try:
+                os.replace(self._path, f"{self._path}.corrupt")
+            except OSError:
+                pass
+            return {"devices": []}
+        except OSError:
             return {"devices": []}
         devs = data.get("devices") if isinstance(data, dict) else None
         return {"devices": [d for d in devs if isinstance(d, dict) and TOKEN_RE.fullmatch(str(d.get("token", "")))]
@@ -334,18 +367,36 @@ class DeviceStore:
     def view(self, user=None):
         """What the app and the dashboard may show: never the token."""
         return [{k: d.get(k) for k in ("id", "name", "environment", "created", "last_ok", "last_error",
-                                       "last_receipt")}
+                                       "last_receipt", "unconfirmed_since")}
                 for d in self.all() if user is None or d.get("user") == user]
 
     def record(self, did, **fields):
         """Update `last_ok`, `last_error` or `last_receipt` of a device (no-op if it is gone)."""
+        self.update(did, lambda d: d.update(fields))
+
+    def update(self, did, fn):
+        """Apply `fn(device dict)` to a device and save -> fn's result, or None if the device is gone."""
         with self._lock:
             data = self._load()
             for d in data["devices"]:
                 if d["id"] == did:
-                    d.update(fields)
+                    out = fn(d)
                     self._save(data)
-                    return
+                    return out
+            return None
+
+    def remove_if_stale(self, did, gone_at):
+        """Remove a device Apple says is gone since `gone_at` (epoch seconds, or None), unless it registered again
+        after that. True if it was removed."""
+        with self._lock:
+            data = self._load()
+            keep = [d for d in data["devices"]
+                    if not (d["id"] == did and (gone_at is None or (d.get("updated") or 0) <= gone_at))]
+            if len(keep) == len(data["devices"]):
+                return False
+            data["devices"] = keep
+            self._save(data)
+            return True
 
 
 def store_from_config(cfg):
@@ -358,7 +409,8 @@ class ApnsNotifier:
     """The `apns` notify transport (see the module docstring).
 
     `send` raises NotifyError only when no registered device accepted the push. The broker attaches itself
-    (`attach`) so the transport can audit and pick each prompt's buttons with the Mac app's rules."""
+    (`attach`) so the transport can audit, pick each prompt's buttons with the Mac app's rules, and tell an approval
+    prompt from a notice."""
     type_name = "apns"
     supports_actions = ("approve", "deny")
     carries_token = False           # the app decides through the approver API, never with the shared token
@@ -376,10 +428,14 @@ class ApnsNotifier:
         self._log = None
         self.action_policy = None       # None: the global notify_actions (notify.build sets the app banner policy)
         self.category_for = None        # (rid, action ids) -> category id; set by attach
+        self.is_request = None          # rid -> whether it is a request the broker knows; set by attach
         self._lock = threading.Lock()
-        self._waiting = collections.OrderedDict()   # (rid, device id) -> {"nonce", "t", "sent", "attempt", "n"}
+        # (rid, device id) -> {"nonce", "t", "attempt", "n", "category", "watch", "checked", "open", "status"}:
+        # pushes sent with a receipt nonce and not confirmed yet (kept RECEIPT_KEEP_S for a late receipt)
+        self._waiting = collections.OrderedDict()
         self._confirmed = collections.OrderedDict()  # (rid, device id) -> nonce
         self._sent = collections.OrderedDict()       # rid -> [device ids], until resolved
+        self._misses = collections.OrderedDict()     # peer -> {"t", "n"}: unknown receipts this minute
         self._thread = None
 
     def attach(self, broker):
@@ -387,6 +443,7 @@ class ApnsNotifier:
         from . import approver_api
         self._log = broker.log
         self.category_for = lambda rid, ids: approver_api.apns_category(broker, rid, ids)
+        self.is_request = lambda rid: rid in broker._by_id
 
     def log(self, event, **fields):
         if self._log is not None:
@@ -396,6 +453,17 @@ class ApnsNotifier:
                 pass
 
     # -- sending ---------------------------------------------------------------------------------------------
+    def is_prompt(self, n):
+        """An approval prompt (someone waits on a decision), not a notice such as YOLO mode's or an enrollment's."""
+        if not getattr(n, "prompt", True):
+            return False
+        if self.is_request is not None:
+            try:
+                return bool(self.is_request(n.rid))
+            except Exception:   # noqa: BLE001
+                return True
+        return True
+
     def category(self, n):
         ids = [a.id for a in n.actions]
         if self.category_for is not None:
@@ -413,8 +481,23 @@ class ApnsNotifier:
                 "asb": {"v": 1, "id": n.rid, "dev": device_id, "rc": nonce,
                         "risk": n.risk if n.risk in notify.RISK_LEVELS else None}}
 
+    @staticmethod
+    def notice_payload(n):
+        """A notice: its own text, no buttons, no request id and no receipt nonce (the extension leaves it alone)."""
+        body = n.text or ", ".join(n.names) or n.title
+        return {"aps": {"alert": {"title": n.title[:120], "body": body[:200]}, "category": CATEGORIES["none"],
+                        "interruption-level": "time-sensitive", "thread-id": "asb", "sound": "default"},
+                "asb": {"v": 1, "notice": True}}
+
     def _post(self, device, payload, push_type, priority, expires_at, collapse_id=None):
-        """One push -> (HTTP status, Apple's reason or None). Network errors raise ApnsError/OSError."""
+        """One push -> (HTTP status, Apple's reason or None, Apple's timestamp in seconds or None). An expired or
+        refused provider token is renewed and the push tried once more. Network errors raise ApnsError/OSError."""
+        status, reason, ts = self._post_once(device, payload, push_type, priority, expires_at, collapse_id)
+        if status == 403 and reason in TOKEN_REASONS and self.provider.renew():
+            status, reason, ts = self._post_once(device, payload, push_type, priority, expires_at, collapse_id)
+        return status, reason, ts
+
+    def _post_once(self, device, payload, push_type, priority, expires_at, collapse_id):
         headers = {"authorization": f"bearer {self.provider.get()}", "apns-topic": self.topic,
                    "apns-push-type": push_type, "apns-priority": str(priority),
                    "apns-expiration": str(max(0, int(expires_at or 0)))}
@@ -422,49 +505,59 @@ class ApnsNotifier:
             headers["apns-collapse-id"] = collapse_id[:64]
         body = json.dumps(payload, separators=(",", ":")).encode()
         status, _hdrs, data = self._send(HOSTS[device["environment"]], f"/3/device/{device['token']}", headers, body)
-        reason = None
+        reason = ts = None
         if status != 200:
             try:
-                got = json.loads(data or b"{}").get("reason")
+                got = json.loads(data or b"{}")
             except (ValueError, AttributeError):
-                got = None
-            reason = got if isinstance(got, str) and REASON_RE.fullmatch(got) else None
-            if status == 403 and reason in ("ExpiredProviderToken", "InvalidProviderToken"):
-                self.provider.invalidate()
-        return status, reason
+                got = {}
+            got = got if isinstance(got, dict) else {}
+            r = got.get("reason")
+            reason = r if isinstance(r, str) and REASON_RE.fullmatch(r) else None
+            t = got.get("timestamp")
+            ts = t / 1000 if isinstance(t, int) and not isinstance(t, bool) and t > 0 else None
+        return status, reason, ts
 
-    def _push_one(self, device, n, nonce, category, attempt):
-        """Send the prompt to one device -> True when Apple accepted it. Failures are audited by status and reason."""
+    def _push_one(self, device, rid, payload, expires_at, collapse_id, attempt):
+        """Send one alert to one device -> True when Apple accepted it. Failures are audited by status and reason."""
         try:
-            status, reason = self._post(device, self.payload(n, device["id"], nonce, category), "alert", 10,
-                                        n.expires_at, collapse_id=n.tag)
+            status, reason, ts = self._post(device, payload, "alert", 10, expires_at, collapse_id=collapse_id)
         except Exception as e:  # noqa: BLE001 -- a network failure is a failed send, never a crash
             self.store.record(device["id"], last_error="network")
-            self.log("apns_send_failed", id=n.rid, device=device["id"], status=None, reason=type(e).__name__,
+            self.log("apns_send_failed", id=rid, device=device["id"], status=None, reason=type(e).__name__,
                      attempt=attempt)
             return False
         if status == 200:
             self.store.record(device["id"], last_ok=int(self._clock()), last_error=None)
             return True
         if status == 410 or reason in GONE_REASONS:
-            self.store.remove(device["id"])
-            self.log("apns_device_unregistered", id=n.rid, device=device["id"], status=status, reason=reason)
-            return False
+            if self.store.remove_if_stale(device["id"], ts):
+                self.log("apns_device_unregistered", id=rid, device=device["id"], status=status, reason=reason)
+                return False
         self.store.record(device["id"], last_error=f"HTTP {status}" + (f" {reason}" if reason else ""))
-        self.log("apns_send_failed", id=n.rid, device=device["id"], status=status, reason=reason, attempt=attempt)
+        self.log("apns_send_failed", id=rid, device=device["id"], status=status, reason=reason, attempt=attempt)
         return False
 
     def send(self, n):
         devices = self.store.all()
         if not devices:
             raise notify.NotifyError("no iPhone is registered for APNs")
+        if not self.is_prompt(n):
+            payload = self.notice_payload(n)
+            if not [d for d in devices if self._push_one(d, n.rid, payload, n.expires_at, n.tag, 1)]:
+                raise notify.NotifyError("no registered iPhone accepted the push")
+            return
         category = self.category(n)
         ok = []
         for d in devices:
             nonce = secrets.token_urlsafe(16)
-            if self._push_one(d, n, nonce, category, 1):
+            w = self._expect(n, d, nonce, category)         # before the send: a fast receipt may beat Apple's 200
+            if self._push_one(d, n.rid, self.payload(n, d["id"], nonce, category), n.expires_at, n.tag, 1):
                 ok.append(d["id"])
-                self._expect(n, d["id"], nonce, category)
+            else:
+                with self._lock:
+                    if self._waiting.get((n.rid, d["id"])) is w:
+                        del self._waiting[(n.rid, d["id"])]
         if not ok:
             raise notify.NotifyError("no registered iPhone accepted the push")
         with self._lock:
@@ -474,36 +567,45 @@ class ApnsNotifier:
                 self._sent.popitem(last=False)
         self._start()
 
-    def _expect(self, n, did, nonce, category):
+    def _expect(self, n, device, nonce, category, attempt=1):
+        # Only a device whose receipts reach the broker (one has armed it) is watched; any other keeps its nonce
+        # only so that a receipt is recognised (and arms it).
+        w = {"nonce": nonce, "t": self._clock(), "attempt": attempt, "n": n, "category": category,
+             "watch": attempt > 1 or bool(device.get("watched")), "checked": False, "open": True, "status": None}
+        key = (n.rid, device["id"])
         with self._lock:
-            self._waiting[(n.rid, did)] = {"nonce": nonce, "t": self._clock(), "attempt": 1, "n": n,
-                                           "category": category}
-            self._waiting.move_to_end((n.rid, did))
+            self._waiting[key] = w
+            self._waiting.move_to_end(key)
             while len(self._waiting) > MAX_OUTSTANDING:
                 self._waiting.popitem(last=False)
+        return w
 
     def resolved(self, n, status):
-        """The request settled: stop waiting for its receipts, and tell each device that got it (a background
-        push, so the app removes the stale prompt; it alerts nothing). Best effort, never raises."""
+        """The request settled: its prompts are never sent again (a receipt still counts), and each device that got
+        it is told (a background push, so the app removes the stale prompt; it alerts nothing). Never raises."""
         with self._lock:
-            for key in [k for k in self._waiting if k[0] == n.rid]:
-                del self._waiting[key]
+            for k, w in self._waiting.items():
+                if k[0] == n.rid:
+                    w.update(open=False, status=status)
             dids = self._sent.pop(n.rid, None)
         if not dids or status not in RESOLVED_TITLES:
             return
         for d in self.store.all():
-            if d["id"] not in dids:
-                continue
-            try:
-                self._post(d, {"aps": {"content-available": 1},
-                               "asb": {"v": 1, "id": n.rid, "tag": n.tag, "resolved": status}},
-                           "background", 5, self._clock() + 120)
-            except Exception:   # noqa: BLE001
-                pass
+            if d["id"] in dids:
+                self._cleanup(d, n, status)
+
+    def _cleanup(self, device, n, status):
+        try:
+            self._post(device, {"aps": {"content-available": 1},
+                                "asb": {"v": 1, "id": n.rid, "tag": n.tag, "resolved": status}},
+                       "background", 5, self._clock() + 120)
+        except Exception:   # noqa: BLE001
+            pass
 
     # -- receipts and the watchdog ---------------------------------------------------------------------------
     def receipt(self, rid, did, nonce, alert):
-        """The extension's receipt -> True when it matches a push (also a repeat of one already counted)."""
+        """The extension's receipt -> True when it matches a push (also a repeat of one already counted). A
+        matching receipt arms the device's watchdog and clears its missed prompts."""
         if alert not in ALERTS or not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
             return False
         key = (rid, did)
@@ -521,36 +623,95 @@ class ApnsNotifier:
             now = self._clock()
             after_ms = int(max(0.0, now - w["t"]) * 1000)
             attempt = w["attempt"]
-        self.store.record(did, last_receipt=int(now))
-        self.log("apns_delivered", id=rid, device=did, alert=alert, after_ms=after_ms, attempt=attempt)
+
+        def arm(d):
+            was = d.get("unconfirmed_since")
+            d.update(last_receipt=int(now), watched=True, missed_in_row=0, unconfirmed_since=None)
+            return was
+        was = self.store.update(did, arm)
+        self.log("apns_delivered", id=rid, device=did, alert=alert, after_ms=after_ms, attempt=attempt,
+                 **({"unconfirmed_since": was} if was else {}))
         return True
 
+    def receipt_miss(self, peer):
+        """A receipt that matched nothing, from `peer`. True when that peer is over RECEIPT_MISS_LIMIT_PER_MIN this
+        minute (answer 429); `apns_receipt_flood` is audited once when it goes over. Real receipts never count."""
+        now = self._clock()
+        with self._lock:
+            st = self._misses.get(peer)
+            if st is None or now - st["t"] >= 60:
+                st = self._misses[peer] = {"t": now, "n": 0}
+            self._misses.move_to_end(peer)
+            while len(self._misses) > MAX_MISS_PEERS:
+                self._misses.popitem(last=False)
+            st["n"] += 1
+            n = st["n"]
+        if n == RECEIPT_MISS_LIMIT_PER_MIN + 1:
+            self.log("apns_receipt_flood", peer=peer, limit_per_min=RECEIPT_MISS_LIMIT_PER_MIN)
+        return n > RECEIPT_MISS_LIMIT_PER_MIN
+
+    def _missed(self, did, since, attempt):
+        """A watched prompt got no receipt: mark the device unconfirmed since `since`; a first attempt counts a
+        prompt missed in a row. Returns whether the device is still watched."""
+        def mark(d):
+            if not d.get("unconfirmed_since"):
+                d["unconfirmed_since"] = int(since)
+            stopped = None
+            if attempt == 1:
+                d["missed_in_row"] = int(d.get("missed_in_row") or 0) + 1
+                if d.get("watched") and d["missed_in_row"] >= DISARM_AFTER:
+                    d["watched"] = False
+                    stopped = d["missed_in_row"]
+            return bool(d.get("watched")), stopped
+        got = self.store.update(did, mark)
+        if got is None:
+            return False
+        watched, stopped = got
+        if stopped:
+            self.log("apns_watch_stopped", device=did, missed_in_row=stopped)
+        return watched
+
     def check(self):
-        """Audit (and resend once) every push whose receipt is overdue. Never raises."""
-        try:
-            now = self._clock()
-            with self._lock:
-                due = [(k, w) for k, w in self._waiting.items() if now - w["t"] >= self.receipt_s]
-            for (rid, did), w in due:
-                attempt = w["attempt"]
-                again = self.resend and attempt == 1 and w["n"].expires_at > now
-                with self._lock:
-                    if self._waiting.get((rid, did)) is not w:
-                        continue                # a receipt (or the request settling) got there first
-                    if again:
-                        w.update(t=now, attempt=2)
-                    else:
-                        del self._waiting[(rid, did)]
-                self.log("apns_unconfirmed", id=rid, device=did, attempt=attempt, after_s=self.receipt_s,
-                         resent=bool(again))
-                if again:
-                    dev = self.store.get(did)
-                    if dev is None or not self._push_one(dev, w["n"], w["nonce"], w["category"], 2):
-                        with self._lock:
-                            if self._waiting.get((rid, did)) is w:
-                                del self._waiting[(rid, did)]
-        except Exception:       # noqa: BLE001
-            pass
+        """Audit every watched push whose receipt is overdue, and resend a first attempt once (same nonce, same
+        collapse id) unless the request settled or the device stopped being watched. Never raises."""
+        now = self._clock()
+        due = []
+        with self._lock:
+            for k, w in list(self._waiting.items()):
+                if now - w["t"] >= RECEIPT_KEEP_S:
+                    del self._waiting[k]
+                elif w["watch"] and not w["checked"] and now - w["t"] >= self.receipt_s:
+                    w["checked"] = True
+                    due.append((k, w))
+        for key, w in due:
+            try:
+                self._follow_up(key, w, now)
+            except Exception:   # noqa: BLE001 -- one push must not stop the others
+                pass
+
+    def _follow_up(self, key, w, now):
+        rid, did = key
+        still = self._missed(did, w["t"], w["attempt"])
+        w2 = None
+        with self._lock:                # settled or answered since: never resend
+            if (self.resend and w["attempt"] == 1 and still and w["open"] and self._waiting.get(key) is w
+                    and w["n"].expires_at > now):
+                w2 = dict(w, t=now, attempt=2, checked=False)
+                self._waiting[key] = w2
+        self.log("apns_unconfirmed", id=rid, device=did, attempt=w["attempt"], after_s=self.receipt_s,
+                 resent=w2 is not None)
+        if w2 is None:
+            return
+        dev = self.store.get(did)
+        n = w["n"]
+        ok = dev is not None and self._push_one(dev, rid, self.payload(n, did, w["nonce"], w["category"]),
+                                                n.expires_at, n.tag, 2)
+        with self._lock:
+            if not ok and self._waiting.get(key) is w2:
+                del self._waiting[key]
+            settled = w2["status"]
+        if ok and settled in RESOLVED_TITLES:
+            self._cleanup(dev, n, settled)     # it settled while the resend was on its way: take it back
 
     def _start(self):
         if not self._autostart or self._thread is not None:
@@ -567,9 +728,10 @@ class ApnsNotifier:
             self.check()
 
     def waiting(self):
-        """(rid, device id) pairs still waiting for a receipt (tests, status)."""
+        """(rid, device id) pairs still waiting for a receipt on an open request and not yet given up on (a late
+        receipt for one given up on still counts)."""
         with self._lock:
-            return list(self._waiting)
+            return [k for k, w in self._waiting.items() if w["open"] and not w["checked"]]
 
 
 def category_for_buttons(ids, review=False, entry=False, approvable=True):

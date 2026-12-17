@@ -23,6 +23,8 @@ final class ASBApproverTests: XCTestCase {
         let approve = try XCTUnwrap(actions(PromptCategory.approveDeny).first)
         XCTAssertTrue(approve.options.contains(.authenticationRequired))
         XCTAssertFalse(approve.options.contains(.foreground))
+        // A locked iPhone that hides previews shows this, never the credential names.
+        XCTAssertEqual(Set(cats.values.map(\.hiddenPreviewsBodyPlaceholder)), [PromptNotifications.hiddenPreviewsPlaceholder])
         let deny = try XCTUnwrap(actions(PromptCategory.deny).first)
         XCTAssertFalse(deny.options.contains(.authenticationRequired))
         XCTAssertTrue(deny.options.contains(.destructive))
@@ -44,6 +46,10 @@ final class ASBApproverTests: XCTestCase {
     func testDeviceLabel() {
         XCTAssertEqual(AppModel.deviceLabel("Ryan’s iPhone"), "Ryan-s-iPhone")
         XCTAssertEqual(AppModel.deviceLabel(""), "iphone")
+        let vendor = UUID(uuidString: "ABCD1234-0000-0000-0000-000000000000")
+        XCTAssertEqual(AppModel.deviceName(name: "iPhone", model: "iPhone", vendorID: vendor), "iPhone ABCD")
+        XCTAssertEqual(AppModel.deviceName(name: "Ryan’s iPhone", model: "iPhone", vendorID: vendor), "Ryan’s iPhone")
+        XCTAssertEqual(AppModel.deviceName(name: "iPhone", model: "iPhone", vendorID: nil), "iPhone")
         XCTAssertTrue(APIClient.isValidDevice("iphone:" + AppModel.deviceLabel(String(repeating: "x", count: 200))))
     }
 

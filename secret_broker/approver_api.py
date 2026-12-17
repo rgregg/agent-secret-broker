@@ -737,24 +737,26 @@ def _devices_remove(h, broker, body, user):
 def _receipt(h, broker):
     """`POST /v1/approver/receipt` `{"id", "device", "receipt", "alert"}`, from the iOS app's notification service
     extension when a prompt arrives. No bearer token: the receipt nonce came in that very push (128 bits, one per
-    device and request), and a receipt can do nothing but mark that push delivered. Every call shares the refused-token
-    bucket (no per-source state). 200 when it matched, 404 otherwise (whatever was wrong)."""
+    device and request), and a receipt can do nothing but mark that push delivered. The nonce is checked first, so a
+    real receipt is never rate limited; only misses count, per peer (`ApnsNotifier.receipt_miss`), so junk cannot
+    crowd out real receipts or spend the app's refused-token bucket. 200 when it matched, 404 otherwise (whatever
+    was wrong), 429 once a peer sends too many misses."""
     peer = h._ip
     if h.headers.get("X-Client-Key") is not None:
         h.close_connection = True
         return _reply(h, 401, {"error": "unauthorized"})
-    if not broker.app_unauth_ok(peer):
-        h.close_connection = True
-        return _reply(h, 429, {"error": "rate limited"}, {"Retry-After": "60"})
     body = _read_json(h)
     if body is _BAD:
         return
-    if (not isinstance(body, dict) or set(body) != _RECEIPT_KEYS
-            or not all(isinstance(body[k], str) for k in _RECEIPT_KEYS)
-            or not 0 < len(body["id"]) <= 64 or not apns_mod.DEVICE_ID_RE.fullmatch(body["device"])):
-        return _reply(h, 400, {"ok": False})
-    ok = broker.apns.receipt(body["id"], body["device"], body["receipt"], body["alert"])
-    _reply(h, 200 if ok else 404, {"ok": ok})
+    good = (isinstance(body, dict) and set(body) == _RECEIPT_KEYS
+            and all(isinstance(body[k], str) for k in _RECEIPT_KEYS)
+            and 0 < len(body["id"]) <= 64 and apns_mod.DEVICE_ID_RE.fullmatch(body["device"]))
+    if good and broker.apns.receipt(body["id"], body["device"], body["receipt"], body["alert"]):
+        return _reply(h, 200, {"ok": True})
+    if broker.apns.receipt_miss(peer):
+        h.close_connection = True
+        return _reply(h, 429, {"error": "rate limited"}, {"Retry-After": "60"})
+    _reply(h, 404 if good else 400, {"ok": False})
 
 
 def _displayed(h, broker, body):

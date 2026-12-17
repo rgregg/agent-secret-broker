@@ -1347,27 +1347,45 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
 - `team_id`, `key_id`: the Apple team and APNs key ids (10 characters each). `key_file`: the `.p8` key Apple gave,
   read once at startup (a key that is not EC P-256 is refused, naming the field). `topic`: the app's bundle id.
 - `receipt_s` (5..300, default 30): how long the broker waits for a prompt's delivery receipt. `resend_unconfirmed`
-  (default true): a prompt with no receipt by then is sent once more (same collapse id, so it replaces the first).
+  (default true): a prompt with no receipt by then is sent once more (same collapse id, so it replaces the first),
+  unless the request has settled. Only a device whose receipts reach the broker is followed up: its first receipt
+  arms it, and after 3 prompts in a row with no receipt it is no longer followed (`apns_watch_stopped`) until the
+  next one arrives, so an iPhone that cannot reach the client API (Tailscale off) is not sent every prompt twice.
+  A prompt's receipt nonce is registered before the push goes out, so a receipt faster than Apple's answer counts.
 - `actions`: this transport's action policy, as for any transport; without it, `approver_api.actions` (the app
   banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. The buttons follow the Mac app's banner rules
   (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
-  gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked.
+  gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
+  level (no extra Face ID step for a high-risk request); Deny works from the Lock Screen.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
   `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
-  tag. Each device's pushes go to the APNs service its token belongs to (sandbox for development builds).
+  tag. Each device's pushes go to the APNs service its token belongs to (sandbox for development builds). A push
+  Apple refuses with `ExpiredProviderToken` or `InvalidProviderToken` is retried once with a new token, unless the
+  current one is under 20 minutes old (Apple refuses renewals more often than that).
 - The payload carries the title, the credential names, the request id, its risk level, the device id and a receipt
   nonce. Never the summary, target, details, URL or the shared action token: the app decides through
   `/v1/approver/decide` with its OIDC token (it never carries the token, like the approver app's own target).
-- When a request settles, each iPhone that got it is sent a silent background push so the app removes the prompt.
-- A device Apple reports gone (410, `BadDeviceToken`, `Unregistered`, `DeviceTokenNotForTopic`) is dropped.
+- A notice that is not an approval prompt (YOLO mode on or off, a client enrollment) is sent with its own text, no
+  buttons, no request id and no receipt nonce, and is never resent.
+- When a request settles, each iPhone that got it is sent a silent background push so the app removes the prompt
+  (again after a resend that crossed the settling).
+- A device Apple reports gone (410 `Unregistered`) is dropped, unless it registered again after Apple's timestamp.
+  Other refusals (`BadDeviceToken`, `DeviceTokenNotForTopic`: a wrong environment or `topic`) are audited
+  (`apns_send_failed`) and keep the device, so a config typo does not wipe the registrations.
+- `POST /v1/approver/receipt` needs no token: the 128-bit nonce is checked first, so a real receipt is never rate
+  limited. Only receipts that match nothing are counted, per peer: past 60 a minute they get 429
+  (`apns_receipt_flood`, once).
 - Devices live in `apns_devices.json` next to the audit log (mode 0600); their tokens are never shown or logged.
+  A file that is not valid JSON is moved aside to `apns_devices.json.corrupt`, not overwritten.
 - `notify_presence` holds `apns` like `webpush` while an approval page or the Mac app shows the request.
 
 Audit (all hidden from the agent audit API): `apns_device_registered` (`device`, `environment`, `created`, `name`,
 `peer`), `apns_device_removed`, `apns_device_unregistered` (`status`, `reason`), `apns_send_failed` (`device`,
 `status`, Apple's `reason` or the exception class, `attempt`), `apns_delivered` (`device`, `alert`, `after_ms`,
-`attempt`) and `apns_unconfirmed` (`device`, `attempt`, `after_s`, `resent`). `apns_unconfirmed` means no receipt
-reached the broker: the iPhone may have had the prompt while it could not reach the client API (no Tailscale).
+`attempt`, and `unconfirmed_since` when it ends a run of missed prompts), `apns_unconfirmed` (`device`, `attempt`,
+`after_s`, `resent`), `apns_watch_stopped` (`device`, `missed_in_row`) and `apns_receipt_flood` (`peer`,
+`limit_per_min`). `apns_unconfirmed` means no receipt reached the broker: the iPhone may have had the prompt while it
+could not reach the client API (no Tailscale).
 
 ### Notifier contract
 
@@ -1375,8 +1393,10 @@ The broker builds one `Notification` per request (in `Broker._push`, via
 `notify.make_notification`) and hands it to every transport. Fields: `rid`,
 `tag`, `title`, `text` (the full message), `names`, `risk` (`low|medium|high` or
 None), `url`, `source`, `summary` (advisory, or None), `expires_at`, `actions`
-(list of `Action(id, label)`, Deny before Approve) and `action_token` (opaque,
-None when no action is offered).
+(list of `Action(id, label)`, Deny before Approve), `action_token` (opaque,
+None when no action is offered) and `prompt` (False for a notice such as YOLO
+mode's or a client enrollment's: no one waits on a decision, so a transport with
+delivery receipts sends it without one and never resends it).
 
 A transport implements:
 

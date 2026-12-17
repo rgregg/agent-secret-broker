@@ -3,6 +3,8 @@ the device store, the payload and its buttons, Apple's error answers, receipts, 
 HTTP/2 client against a local HTTP/2 server, and /v1/approver/devices and /receipt end to end."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
+import collections
+import dataclasses
 import datetime
 import json
 import os
@@ -63,14 +65,18 @@ class FakeApple:
 
     def __init__(self):
         self.calls, self.answers, self.raise_for = [], {}, set()
+        self.queue = collections.defaultdict(list)     # token -> answers given once each, before `answers`
+        self.during = None          # called with the call record while Apple "is answering"
 
     def __call__(self, host, path, headers, body):
         token = path.rsplit("/", 1)[-1]
-        self.calls.append({"host": host, "path": path, "headers": dict(headers), "body": json.loads(body),
-                           "token": token})
+        call = {"host": host, "path": path, "headers": dict(headers), "body": json.loads(body), "token": token}
+        self.calls.append(call)
         if token in self.raise_for:
             raise OSError("down")
-        status, data = self.answers.get(token, (200, b""))
+        if self.during is not None:
+            self.during(call)
+        status, data = self.queue[token].pop(0) if self.queue[token] else self.answers.get(token, (200, b""))
         return status, {}, data
 
     def alerts(self):
@@ -112,6 +118,12 @@ class Config(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             apns.parse_config(spec(), "notify[0]", missing)
         self.assertIn("missing or unreadable", str(e.exception))
+
+        def binary(p):                  # a DER key file read as text
+            return b"\x30\x81\x87\xff".decode("utf-8")
+        with self.assertRaises(ValueError) as e:
+            apns.parse_config(spec(), "notify[0]", binary)
+        self.assertIn("notify[0].key_file is not a PEM private key", str(e.exception))
 
     def test_build_needs_approver_api(self):
         store = apns.DeviceStore(os.path.join(tempfile.mkdtemp(), "d.json"))
@@ -209,6 +221,8 @@ class Store(unittest.TestCase):
         with open(self.path, "w") as f:
             f.write("{not json")
         self.assertEqual(self.store.all(), [])
+        with open(self.path + ".corrupt") as f:        # kept aside, never overwritten by the next save
+            self.assertEqual(f.read(), "{not json")
 
 
 class Categories(unittest.TestCase):
@@ -238,6 +252,13 @@ class Transport(unittest.TestCase):
 
     def ev(self, name):
         return [f for e, f in self.events if e == name]
+
+    def watch(self, did=None):
+        """Arm the watchdog for a device, as its first receipt does."""
+        self.store.update(did or self.did, lambda d: d.update(watched=True))
+
+    def last_rc(self):
+        return self.apple.alerts()[-1]["body"]["asb"]["rc"]
 
     def test_payload_and_headers(self):
         self.store.add("alice", TOKEN2, "sandbox", "Dev iPhone")
@@ -279,15 +300,31 @@ class Transport(unittest.TestCase):
 
     def test_gone_device_is_dropped_and_audited(self):
         self.store.add("alice", TOKEN2, "production", "Old iPhone")
-        self.apple.answers[TOKEN2] = (410, b'{"reason":"Unregistered","timestamp":1}')
+        gone_at = int((self.clock.t + 5) * 1000)
+        self.apple.answers[TOKEN2] = (410, b'{"reason":"Unregistered","timestamp":%d}' % gone_at)
         self.t.send(note())         # the other device took it
         self.assertEqual([d["token"] for d in self.store.all()], [TOKEN])
         got = self.ev("apns_device_unregistered")
         self.assertEqual((got[0]["status"], got[0]["reason"]), (410, "Unregistered"))
-        self.store.add("alice", TOKEN2, "production", "Old iPhone")
-        self.apple.answers[TOKEN2] = (400, b'{"reason":"BadDeviceToken"}')
-        self.t.send(note("Rid_000000002"))
-        self.assertEqual(len(self.store.all()), 1)
+
+    def test_only_a_stale_410_removes_a_device(self):
+        """A device that registered again after Apple's timestamp stays; a wrong topic or environment (a config
+        typo, BadDeviceToken) is audited and keeps every device."""
+        self.store.add("alice", TOKEN2, "production", "iPhone")
+        self.clock.t += 100
+        self.store.add("alice", TOKEN2, "production", "iPhone")         # registered again since
+        self.apple.answers[TOKEN2] = (410, b'{"reason":"Unregistered","timestamp":%d}'
+                                      % int((self.clock.t - 50) * 1000))
+        self.t.send(note())
+        self.assertEqual(len(self.store.all()), 2)
+        self.assertEqual(self.ev("apns_device_unregistered"), [])
+        self.assertEqual(self.ev("apns_send_failed")[-1]["status"], 410)
+        for reason in (b"BadDeviceToken", b"DeviceTokenNotForTopic"):
+            self.apple.answers[TOKEN] = self.apple.answers[TOKEN2] = (400, b'{"reason":"%s"}' % reason)
+            with self.assertRaises(NotifyError):
+                self.t.send(note("Rid_000000002"))
+            self.assertEqual(len(self.store.all()), 2)
+            self.assertEqual(self.ev("apns_send_failed")[-1]["reason"], reason.decode())
 
     def test_odd_reason_text_is_not_logged(self):
         self.apple.answers[TOKEN] = (400, b'{"reason":"<script>alert(1)</script>"}')
@@ -301,13 +338,27 @@ class Transport(unittest.TestCase):
             self.t.send(note())
         self.assertEqual(self.ev("apns_send_failed")[0]["reason"], "OSError")
 
-    def test_expired_provider_token_is_renewed(self):
-        first = self.t.provider.get()
-        self.apple.answers[TOKEN] = (403, b'{"reason":"ExpiredProviderToken"}')
-        with self.assertRaises(NotifyError):
-            self.t.send(note())
-        self.clock.t += 1
-        self.assertNotEqual(self.t.provider.get(), first)
+    def test_expired_provider_token_is_renewed_and_the_push_retried(self):
+        self.t.send(note())
+        first = self.apple.calls[-1]["headers"]["authorization"]
+        self.clock.t += 21 * 60                         # older than Apple's 20-minute renewal floor
+        self.apple.queue[TOKEN].append((403, b'{"reason":"ExpiredProviderToken"}'))
+        self.t.send(note("Rid_000000002"))              # no NotifyError: the retry went through
+        a, b = self.apple.calls[-2:]
+        self.assertEqual(a["headers"]["authorization"], first)
+        self.assertNotEqual(b["headers"]["authorization"], first)
+        self.assertEqual(b["body"]["asb"]["id"], "Rid_000000002")
+        self.assertEqual(self.ev("apns_send_failed"), [])
+
+    def test_a_fresh_token_refused_is_not_rebuilt_every_push(self):
+        """A wrong key id makes Apple refuse every token: renewing at each push would only add
+        TooManyProviderTokenUpdates. One try per push, and the token stays until it is old enough."""
+        self.apple.answers[TOKEN] = (403, b'{"reason":"InvalidProviderToken"}')
+        for i in range(3):
+            with self.assertRaises(NotifyError):
+                self.t.send(note(f"Rid_00000000{i}"))
+        self.assertEqual(len(self.apple.calls), 3)
+        self.assertEqual(len({c["headers"]["authorization"] for c in self.apple.calls}), 1)
 
     def test_receipt_matches_once(self):
         self.t.send(note())
@@ -325,6 +376,7 @@ class Transport(unittest.TestCase):
         self.assertEqual(self.t.waiting(), [])
 
     def test_unconfirmed_is_audited_and_resent_once(self):
+        self.watch()
         self.t.send(note())
         rc = self.apple.calls[0]["body"]["asb"]["rc"]
         self.clock.t += 29
@@ -345,6 +397,7 @@ class Transport(unittest.TestCase):
         self.assertEqual(self.t.waiting(), [])
 
     def test_receipt_after_resend_and_no_resend_option(self):
+        self.watch()
         self.t.send(note())
         rc = self.apple.calls[0]["body"]["asb"]["rc"]
         self.clock.t += 31
@@ -362,6 +415,7 @@ class Transport(unittest.TestCase):
         self.assertFalse(self.ev("apns_unconfirmed")[-1]["resent"])
 
     def test_no_resend_for_an_expired_request(self):
+        self.watch()
         self.t.send(note(expires=self.clock.t + 10))
         self.clock.t += 31
         self.t.check()
@@ -382,6 +436,115 @@ class Transport(unittest.TestCase):
         self.t.resolved(n, "approved")          # once only
         self.t.resolved(note("Rid_never"), "denied")    # never sent: nothing
         self.assertEqual(len(self.apple.calls), count)
+
+    # -- notices (S1) --
+    def test_a_notice_is_not_a_prompt(self):
+        """YOLO mode's and enrollment notices: their own text, no buttons, no receipt nonce, never resent."""
+        self.watch()
+        yolo = dataclasses.replace(note("yolo-on-1800000000", actions=(), names=()), title="YOLO mode is on",
+                                   text="Every request is approved for 15 minutes.", prompt=False)
+        self.t.send(yolo)
+        (push,) = self.apple.alerts()
+        self.assertEqual(push["body"], {"aps": {"alert": {"title": "YOLO mode is on",
+                                                          "body": "Every request is approved for 15 minutes."},
+                                                "category": "ASB_NONE", "interruption-level": "time-sensitive",
+                                                "thread-id": "asb", "sound": "default"},
+                                        "asb": {"v": 1, "notice": True}})
+        self.assertEqual(self.t.waiting(), [])
+        self.clock.t += 60
+        self.t.check()
+        self.assertEqual(len(self.apple.alerts()), 1)
+        self.assertEqual(self.ev("apns_unconfirmed"), [])
+        self.t.resolved(yolo, "approved")
+        self.assertEqual(len(self.apple.calls), 1)          # no cleanup for a notice
+
+    def test_an_unknown_request_id_is_a_notice_once_attached(self):
+        self.t.is_request = lambda rid: rid.startswith("Rid_")
+        self.t.send(note("enroll-abcdef12", actions=(), names=("new-client",)))
+        self.assertEqual(self.apple.alerts()[0]["body"]["asb"], {"v": 1, "notice": True})
+        self.t.send(note())
+        self.assertIn("rc", self.apple.alerts()[1]["body"]["asb"])
+
+    # -- the receipt race (S3) --
+    def test_a_receipt_faster_than_apple_counts(self):
+        self.watch()
+        got = []
+        self.apple.during = lambda call: got.append(
+            self.t.receipt(call["body"]["asb"]["id"], self.did, call["body"]["asb"]["rc"], "shown"))
+        self.t.send(note())
+        self.assertEqual(got, [True])
+        self.clock.t += 31
+        self.t.check()
+        self.assertEqual(len(self.apple.alerts()), 1)
+        self.assertEqual(self.ev("apns_unconfirmed"), [])
+
+    def test_a_failed_push_leaves_nothing_waiting(self):
+        self.watch()
+        self.apple.answers[TOKEN] = (500, b"")
+        with self.assertRaises(NotifyError):
+            self.t.send(note())
+        self.assertEqual(self.t.waiting(), [])
+
+    # -- off the tailnet (S2) --
+    def test_a_device_that_never_sent_a_receipt_is_not_resent_to(self):
+        self.t.send(note())
+        self.clock.t += 31
+        self.t.check()
+        self.assertEqual(len(self.apple.alerts()), 1)
+        self.assertEqual(self.ev("apns_unconfirmed"), [])
+        # a late receipt still counts, and arms the device
+        self.assertTrue(self.t.receipt("Rid_000000001", self.did, self.last_rc(), "shown"))
+        self.assertTrue(self.store.get(self.did)["watched"])
+
+    def test_three_missed_prompts_in_a_row_stop_the_resends_until_a_receipt(self):
+        self.watch()
+        for i in range(1, 4):
+            self.t.send(note(f"Rid_00000000{i}"))
+            self.clock.t += 31
+            self.t.check()
+        firsts = [e for e in self.ev("apns_unconfirmed") if e["attempt"] == 1]
+        self.assertEqual([e["resent"] for e in firsts], [True, True, False])
+        self.assertEqual(self.ev("apns_watch_stopped"), [{"device": self.did, "missed_in_row": 3}])
+        d = self.store.get(self.did)
+        self.assertEqual((d["watched"], d["missed_in_row"]), (False, 3))
+        self.assertIsNotNone(d["unconfirmed_since"])
+        n_alerts = len(self.apple.alerts())
+        self.t.send(note("Rid_000000004"))
+        self.clock.t += 31
+        self.t.check()
+        self.assertEqual(len(self.apple.alerts()), n_alerts + 1)      # sent once, not resent
+        self.assertEqual(len(self.ev("apns_unconfirmed")), 3 + 2)      # the attempt-2 misses of prompts 1-2
+        # the device is back (Tailscale on): its receipt arms it again
+        self.assertTrue(self.t.receipt("Rid_000000004", self.did, self.last_rc(), "shown"))
+        d = self.store.get(self.did)
+        self.assertEqual((d["watched"], d["missed_in_row"], d["unconfirmed_since"]), (True, 0, None))
+        self.assertIn("unconfirmed_since", self.ev("apns_delivered")[-1])
+
+    # -- resend vs settle (S5) --
+    def test_settled_before_the_check_is_not_resent(self):
+        self.watch()
+        n = note()
+        self.t.send(n)
+        self.t.resolved(n, "denied")
+        self.clock.t += 31
+        self.t.check()
+        self.assertEqual(len(self.apple.alerts()), 1)
+
+    def test_settling_during_the_resend_takes_it_back(self):
+        self.watch()
+        n = note()
+        self.t.send(n)
+        self.clock.t += 31
+
+        def settle(call):
+            if call["headers"]["apns-push-type"] == "alert":
+                self.apple.during = None
+                self.t.resolved(n, "approved")
+        self.apple.during = settle
+        self.t.check()
+        kinds = [c["headers"]["apns-push-type"] for c in self.apple.calls]
+        self.assertEqual(kinds, ["alert", "alert", "background", "background"])     # the last one after the resend
+        self.assertEqual(self.apple.calls[-1]["body"]["asb"]["resolved"], "approved")
 
 
 class H2Server:
@@ -500,6 +663,20 @@ class H2(unittest.TestCase):
         s._conns["localhost"][0].close()        # the service closed it while idle
         status, _, _ = s("localhost", "/3/device/x", {}, b"{}")
         self.assertEqual((status, srv.accepted), (200, 2))
+
+    def test_a_timeout_on_a_reused_connection_is_not_retried(self):
+        """Apple may have taken the push before the answer timed out: sending it again could show it twice."""
+        s = apns.H2Sender(timeout=5)
+        calls = []
+
+        def post(host, path, headers, body):
+            calls.append(1)
+            raise TimeoutError("read timed out")
+        s._post = post
+        s._conns["api.push.apple.com"] = (socket.socket(), None)       # a kept-open connection
+        with self.assertRaises(TimeoutError):
+            s("api.push.apple.com", "/3/device/x", {}, b"{}")
+        self.assertEqual(len(calls), 1)
 
     def test_untrusted_certificate_refused(self):
         srv = H2Server()
@@ -625,6 +802,33 @@ class Prompt(ApiBase):
         cleanup = [c for c in self.apple.calls if c["headers"]["apns-push-type"] == "background"]
         self.assertEqual([c["body"]["asb"]["resolved"] for c in cleanup], ["approved"])
         self.assertEqual(self.apns.waiting(), [])
+
+    def test_yolo_notice_is_not_an_approval_prompt(self):
+        self.register()
+        self.broker.yolo_enable(15, "alice", "dashboard")
+        self.broker.flush_notifications(10)
+        (push,) = self.apple.alerts()
+        self.assertEqual(push["body"]["asb"], {"v": 1, "notice": True})
+        self.assertEqual(push["body"]["aps"]["category"], "ASB_NONE")
+        self.assertNotIn("mutable-content", push["body"]["aps"])
+        self.assertNotIn("Waiting for your approval", json.dumps(push["body"]))
+        self.assertEqual(self.apns.waiting(), [])
+
+    def test_junk_receipts_never_block_a_real_one(self):
+        """Misses are counted per peer and only misses: past the limit junk gets 429, a real receipt still 200."""
+        did = self.register()[2]["id"]
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        rc = self.apple.alerts()[0]["body"]["asb"]["rc"]
+        junk = {"id": rid, "device": did, "receipt": "Z" * 22, "alert": "shown"}
+        codes = [self.app("POST", P + "/receipt", junk, token=None)[0]
+                 for _ in range(apns.RECEIPT_MISS_LIMIT_PER_MIN + 2)]
+        self.assertEqual(set(codes[:apns.RECEIPT_MISS_LIMIT_PER_MIN]), {404})
+        self.assertEqual(codes[-2:], [429, 429])
+        self.assertEqual(len(self.events("apns_receipt_flood")), 1)
+        real = dict(junk, receipt=rc)
+        self.assertEqual(self.app("POST", P + "/receipt", real, token=None)[:3:2], (200, {"ok": True}))
+        self.assertTrue(self.broker.app_unauth_ok("127.0.0.1"))      # the app's refused-token bucket is untouched
 
     def test_category_follows_the_mac_banner(self):
         self.register()

@@ -31,8 +31,11 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
         let review = UNNotificationAction(identifier: reviewAction, title: "Review…", options: [.foreground])
         let enter = UNNotificationAction(identifier: enterValueAction, title: "Open to enter value",
                                          options: [.foreground])
+        // With Show Previews set to Always, a locked iPhone would show the credential names; this is shown instead
+        // whenever iOS hides previews.
         func category(_ id: String, _ actions: [UNNotificationAction]) -> UNNotificationCategory {
-            UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [], options: [])
+            UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewsPlaceholder, options: [])
         }
         return [
             category(PromptCategory.approveDeny, [approve, deny]),
@@ -44,6 +47,8 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             category(PromptCategory.enterValueOnly, [enter]),
         ]
     }
+
+    static let hiddenPreviewsPlaceholder = "Approval needed"
 
     static func requestAuthorization() async -> Bool {
         (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
@@ -100,13 +105,17 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let action = response.actionIdentifier
-        var requestID = response.notification.request.identifier
+        var requestID: String?
         if case .prompt(let p) = PushPayload(userInfo: response.notification.request.content.userInfo) {
             requestID = p.requestID
         } else if let failed = response.notification.request.content.userInfo["asb-failed"] as? String {
             requestID = failed
         }
-        let id = requestID
+        // A notice (YOLO mode, an enrollment) names no request: tapping it just opens the app.
+        guard let id = requestID else {
+            completionHandler()
+            return
+        }
         // iOS keeps a background launch alive until the handler is called: decide first, then call it.
         Task { @MainActor [weak self] in
             await self?.onResponse?(id, action)

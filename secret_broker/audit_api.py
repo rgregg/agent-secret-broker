@@ -189,7 +189,7 @@ HIDDEN = frozenset({
     "notify_failed",
     # the iOS app's devices and each prompt's delivery to them (apns.py): approver activity
     "apns_device_registered", "apns_device_removed", "apns_device_unregistered", "apns_send_failed",
-    "apns_delivered", "apns_unconfirmed",
+    "apns_delivered", "apns_unconfirmed", "apns_watch_stopped", "apns_receipt_flood",
     # server-identity policy (a key's allowed_hosts) is approval context
     "ssh_sign_refused",
     # remote commands: the run and its outcome (counts and a fixed label) are approval context, not for the agent's audit view

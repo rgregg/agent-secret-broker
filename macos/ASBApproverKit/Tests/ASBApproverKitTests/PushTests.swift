@@ -50,6 +50,7 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(prompt(["v": 1, "id": "r1", "tag": "secret-r1", "resolved": "approved"]),
                        .resolved(PushResolved(requestID: "r1", status: "approved")))
         XCTAssertEqual(prompt(["v": 1, "id": "r1", "resolved": "pwned"]), .other)
+        XCTAssertEqual(prompt(["v": 1, "notice": true]), .other)        // YOLO mode, an enrollment: no request
     }
 
     // MARK: - Categories

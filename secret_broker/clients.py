@@ -841,7 +841,7 @@ class ClientsMixin:
             text=f"A new client asked to enroll as '{e['name']}'. Open the approval page to compare "
                  "the confirmation code and approve or deny. Refuse any you did not start.",
             names=[e["name"]], risk=None, url=base + "/", source="enrollment", summary=None,
-            expires_at=e["expires"], actions=[], action_token=None,
+            expires_at=e["expires"], actions=[], action_token=None, prompt=False,
             transport_actions={id(leaf): [] for leaf in notify_mod.leaves(self.notifier)})
         self._notify_submit(lambda: self._enroll_send(n))
 
