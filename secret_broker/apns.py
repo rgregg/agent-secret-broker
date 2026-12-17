@@ -52,11 +52,10 @@ GONE_REASONS = ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic")
 ALERTS = ("shown", "breaks_focus", "silenced", "unknown")
 RESOLVED_TITLES = {"approved": "Approved", "denied": "Denied", "expired": "Expired", "failed": "Failed"}
 
-# The banner categories: the Mac app's (PendingRequest.bannerButtons), plus a high-risk Approve/Deny whose Approve
-# opens the app for Face ID or the passcode first. The iOS app registers each of these.
+# The banner categories: the Mac app's (PendingRequest.bannerButtons). The iOS app registers each of these; its
+# Approve button needs the iPhone unlocked, whatever the risk.
 CATEGORIES = {
     "approve_deny": "ASB_APPROVE_DENY",
-    "approve_deny_confirm": "ASB_APPROVE_DENY_CONFIRM",
     "deny": "ASB_DENY",
     "none": "ASB_NONE",
     "review": "ASB_REVIEW",
@@ -376,7 +375,7 @@ class ApnsNotifier:
         self._autostart = autostart
         self._log = None
         self.action_policy = None       # None: the global notify_actions (notify.build sets the app banner policy)
-        self.category_for = None        # (rid, action ids, risk) -> category id; set by attach
+        self.category_for = None        # (rid, action ids) -> category id; set by attach
         self._lock = threading.Lock()
         self._waiting = collections.OrderedDict()   # (rid, device id) -> {"nonce", "t", "sent", "attempt", "n"}
         self._confirmed = collections.OrderedDict()  # (rid, device id) -> nonce
@@ -387,7 +386,7 @@ class ApnsNotifier:
         """Called by the broker when this transport becomes one of its notifier's leaves."""
         from . import approver_api
         self._log = broker.log
-        self.category_for = lambda rid, ids, risk: approver_api.apns_category(broker, rid, ids, risk)
+        self.category_for = lambda rid, ids: approver_api.apns_category(broker, rid, ids)
 
     def log(self, event, **fields):
         if self._log is not None:
@@ -401,10 +400,10 @@ class ApnsNotifier:
         ids = [a.id for a in n.actions]
         if self.category_for is not None:
             try:
-                return self.category_for(n.rid, ids, n.risk)
+                return self.category_for(n.rid, ids)
             except Exception:   # noqa: BLE001 -- a failure here falls back to the policy's buttons
                 pass
-        return category_for_buttons(ids, n.risk)
+        return category_for_buttons(ids)
 
     def payload(self, n, device_id, nonce, category):
         body = ", ".join(n.names) if n.names else "Waiting for your approval: open it to read and decide"
@@ -573,15 +572,14 @@ class ApnsNotifier:
             return list(self._waiting)
 
 
-def category_for_buttons(ids, risk, review=False, entry=False, approvable=True):
+def category_for_buttons(ids, review=False, entry=False, approvable=True):
     """The banner category, by the Mac app's rule (`PendingRequest.bannerButtons`): Deny only when the banner's
-    actions have it; Approve only with Deny, never with a review or a value to type. A high (or unrated) request's
-    Approve gets the category that asks for Face ID or the passcode first."""
+    actions have it; Approve only with Deny, never with a review or a value to type."""
     deny = "deny" in ids
     if entry:
         return CATEGORIES["enter_value" if deny else "enter_value_only"]
     if review:
         return CATEGORIES["review" if deny else "review_only"]
     if "approve" in ids and deny and approvable:
-        return CATEGORIES["approve_deny" if risk in ("low", "medium") else "approve_deny_confirm"]
+        return CATEGORIES["approve_deny"]
     return CATEGORIES["deny" if deny else "none"]

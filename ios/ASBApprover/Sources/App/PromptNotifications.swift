@@ -5,21 +5,18 @@ import ASBApproverKit
 /// The prompt notifications' buttons and what tapping them does. The broker picks each prompt's category
 /// (`secret_broker/apns.py`) with the Mac app's banner rules; this registers the buttons for every category.
 ///
-/// - Approve (`ASB_APPROVE_DENY`) runs without opening the app, but only on an unlocked iPhone: from the lock screen
-///   iOS asks for Face ID or the passcode first.
-/// - Approve… (`ASB_APPROVE_DENY_CONFIRM`, high risk or "every approval") opens the app, which asks for Face ID or
-///   the passcode itself before it sends the approval.
+/// - Approve runs without opening the app, but only on an unlocked iPhone: from the Lock Screen iOS asks for Face ID
+///   or the passcode first (`.authenticationRequired`). There is no extra check on an unlocked iPhone.
 /// - Deny never asks.
 @MainActor
 final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let approveAction = Decision.approve.actionID
     static let denyAction = Decision.deny.actionID
-    static let approveConfirmAction = "asb.approve_confirm"
     static let reviewAction = "asb.review"
     static let enterValueAction = "asb.enter_value"
 
-    /// A button or the notification itself was tapped: (request id, action identifier, risk level).
-    var onResponse: ((String, String, String?) async -> Void)?
+    /// A button or the notification itself was tapped: (request id, action identifier).
+    var onResponse: ((String, String) async -> Void)?
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
@@ -30,8 +27,6 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     static func categories() -> Set<UNNotificationCategory> {
         let approve = UNNotificationAction(identifier: approveAction, title: "Approve", options: [.authenticationRequired])
-        let approveConfirm = UNNotificationAction(identifier: approveConfirmAction, title: "Approve…",
-                                                  options: [.foreground, .authenticationRequired])
         let deny = UNNotificationAction(identifier: denyAction, title: "Deny", options: [.destructive])
         let review = UNNotificationAction(identifier: reviewAction, title: "Review…", options: [.foreground])
         let enter = UNNotificationAction(identifier: enterValueAction, title: "Open to enter value",
@@ -41,7 +36,6 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         return [
             category(PromptCategory.approveDeny, [approve, deny]),
-            category(PromptCategory.approveDenyConfirm, [approveConfirm, deny]),
             category(PromptCategory.deny, [deny]),
             category(PromptCategory.none, []),
             category(PromptCategory.review, [review, deny]),
@@ -107,18 +101,15 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let action = response.actionIdentifier
         var requestID = response.notification.request.identifier
-        var risk: String?
         if case .prompt(let p) = PushPayload(userInfo: response.notification.request.content.userInfo) {
             requestID = p.requestID
-            risk = p.risk
         } else if let failed = response.notification.request.content.userInfo["asb-failed"] as? String {
             requestID = failed
         }
         let id = requestID
-        let level = risk
         // iOS keeps a background launch alive until the handler is called: decide first, then call it.
         Task { @MainActor [weak self] in
-            await self?.onResponse?(id, action, level)
+            await self?.onResponse?(id, action)
             completionHandler()
         }
     }

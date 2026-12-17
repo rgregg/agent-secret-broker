@@ -212,18 +212,16 @@ class Store(unittest.TestCase):
 class Categories(unittest.TestCase):
     def test_mac_rules(self):
         c = apns.category_for_buttons
-        self.assertEqual(c(["deny", "approve"], "low"), "ASB_APPROVE_DENY")
-        self.assertEqual(c(["deny", "approve"], "medium"), "ASB_APPROVE_DENY")
-        self.assertEqual(c(["deny", "approve"], "high"), "ASB_APPROVE_DENY_CONFIRM")
-        self.assertEqual(c(["deny", "approve"], None), "ASB_APPROVE_DENY_CONFIRM")     # unrated counts as high
-        self.assertEqual(c(["approve"], "low"), "ASB_NONE")         # Approve only ever beside Deny
-        self.assertEqual(c(["deny"], "low"), "ASB_DENY")
-        self.assertEqual(c([], "low"), "ASB_NONE")
-        self.assertEqual(c(["deny"], "high", review=True), "ASB_REVIEW")
-        self.assertEqual(c([], "high", review=True), "ASB_REVIEW_ONLY")
-        self.assertEqual(c(["deny"], "high", entry=True), "ASB_ENTER_VALUE")
-        self.assertEqual(c([], "high", entry=True), "ASB_ENTER_VALUE_ONLY")
-        self.assertEqual(c(["deny", "approve"], "low", approvable=False), "ASB_DENY")
+        self.assertEqual(c(["deny", "approve"]), "ASB_APPROVE_DENY")      # whatever the risk: no Face ID category
+        self.assertEqual(c(["approve"]), "ASB_NONE")         # Approve only ever beside Deny
+        self.assertEqual(c(["deny"]), "ASB_DENY")
+        self.assertEqual(c([]), "ASB_NONE")
+        self.assertEqual(c(["deny"], review=True), "ASB_REVIEW")
+        self.assertEqual(c([], review=True), "ASB_REVIEW_ONLY")
+        self.assertEqual(c(["deny"], entry=True), "ASB_ENTER_VALUE")
+        self.assertEqual(c([], entry=True), "ASB_ENTER_VALUE_ONLY")
+        self.assertEqual(c(["deny", "approve"], approvable=False), "ASB_DENY")
+        self.assertNotIn("ASB_APPROVE_DENY_CONFIRM", apns.CATEGORIES.values())
 
 
 class Transport(unittest.TestCase):
@@ -253,7 +251,7 @@ class Transport(unittest.TestCase):
         self.assertTrue(h["authorization"].startswith("bearer ey"))
         b = prod["body"]
         self.assertEqual(b["aps"], {"alert": {"title": "Secret request [HIGH]", "body": "github-token"},
-                                    "category": "ASB_APPROVE_DENY_CONFIRM", "interruption-level": "time-sensitive",
+                                    "category": "ASB_APPROVE_DENY", "interruption-level": "time-sensitive",
                                     "mutable-content": 1, "thread-id": "asb", "sound": "default"})
         self.assertEqual(set(b["asb"]), {"v", "id", "dev", "rc", "risk"})
         self.assertEqual((b["asb"]["id"], b["asb"]["dev"], b["asb"]["risk"]), ("Rid_000000001", self.did, "high"))
@@ -631,9 +629,7 @@ class Prompt(ApiBase):
         self.ask()
         self.broker.flush_notifications(10)
         push = self.apple.alerts()[0]["body"]
-        level = push["asb"]["risk"]
-        want = "ASB_APPROVE_DENY" if level in ("low", "medium") else "ASB_APPROVE_DENY_CONFIRM"
-        self.assertEqual(push["aps"]["category"], want)
+        self.assertEqual(push["aps"]["category"], "ASB_APPROVE_DENY")       # the same at every risk level
 
     def test_unreachable_apple_still_leaves_the_request_pending_in_the_app(self):
         self.register()

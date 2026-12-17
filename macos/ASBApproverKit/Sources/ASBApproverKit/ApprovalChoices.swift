@@ -113,7 +113,7 @@ public struct ApprovalChoices: Equatable, Sendable {
 }
 
 /// Settings the iOS app shares with its Notification Service Extension through their app group: where the broker
-/// is, which registered device this is, and the Face ID policy. No secrets (the tokens stay in the app's Keychain).
+/// is, and which registered device this is. No secrets (the tokens stay in the app's Keychain).
 public struct SharedSettings {
     public let defaults: UserDefaults
 
@@ -138,10 +138,5 @@ public struct SharedSettings {
     public var deviceID: String? {
         get { defaults.string(forKey: "deviceID") }
         nonmutating set { defaults.set(newValue, forKey: "deviceID") }
-    }
-
-    public var faceIDPolicy: FaceIDPolicy {
-        get { defaults.string(forKey: "faceIDPolicy").flatMap(FaceIDPolicy.init(rawValue:)) ?? .highRisk }
-        nonmutating set { defaults.set(newValue.rawValue, forKey: "faceIDPolicy") }
     }
 }

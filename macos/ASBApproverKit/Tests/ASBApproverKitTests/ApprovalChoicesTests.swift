@@ -54,14 +54,11 @@ final class ApprovalChoicesTests: XCTestCase {
         defer { d.removePersistentDomain(forName: name) }
         let s = SharedSettings(defaults: d)
         XCTAssertNil(s.brokerURL)
-        XCTAssertEqual(s.faceIDPolicy, .highRisk)
         s.brokerURL = URL(string: "https://secrets-api.example.test")
         s.deviceID = "dev12345"
-        s.faceIDPolicy = .everyApproval
         let again = SharedSettings(defaults: d)
         XCTAssertEqual(again.brokerURL?.absoluteString, "https://secrets-api.example.test")
         XCTAssertEqual(again.deviceID, "dev12345")
-        XCTAssertEqual(again.faceIDPolicy, .everyApproval)
         XCTAssertNil(SharedSettings(bundle: Bundle(for: Self.self)))      // no ASBAppGroup key
     }
 }

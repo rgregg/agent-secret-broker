@@ -13,8 +13,8 @@ what it covers). It signs in with the same OpenID Connect client as the Mac app 
 - The broker's `apns` notify transport pushes each prompt straight to Apple: title and credential names only, as
   time-sensitive (it gets through Focus). The buttons are the Mac banner's: Approve and Deny where the prompt allows
   them, Review… or Open to enter value otherwise.
-- Approve from a notification needs the iPhone unlocked. A high-risk prompt's Approve (or every Approve, under the
-  **Every approval** setting) opens the app and asks for Face ID or the passcode first. Deny never asks.
+- Approve from a notification needs the iPhone unlocked (iOS asks for Face ID or the passcode only if it is
+  locked). Deny works from the Lock Screen.
 - The app's Notification Service Extension posts a delivery receipt for each prompt, so the broker's audit shows
   `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more).
 - Decisions, the list and its details go to the broker's client API with your OIDC token, like the Mac app.
@@ -39,35 +39,36 @@ are generated, never checked in.
 CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's unit tests on an iOS simulator and
 builds the app for a device without signing.
 
-Bundle ids are build settings: `ASB_IOS_BUNDLE_ID` (default `io.github.rgregg.asb-approver.ios`; the extension is
-`$(ASB_IOS_BUNDLE_ID).receipt`) and `ASB_APP_GROUP` (default `group.io.github.rgregg.asb-approver`).
+The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
+`ASB_BUNDLE_ID` (`io.github.rgregg.asb-approver`, the Mac app's); the iPhone app is `$(ASB_BUNDLE_ID).ios`, its
+extension `$(ASB_BUNDLE_ID).ios.receipt` and the app group `group.$(ASB_BUNDLE_ID)`. To build under another team,
+put `ASB_TEAM_ID` and `ASB_BUNDLE_ID` in `macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
 
 ## Apple developer portal (once)
 
-At <https://developer.apple.com/account>, **Certificates, Identifiers & Profiles**. About 20 minutes.
+Everything goes under the team that signs the Mac app, **TaskTask LLC (`2J65944APQ`)**. The ids come from
+`macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **Certificates, Identifiers & Profiles**; about
+15 minutes. Where an identifier already exists, reuse it and just check its capabilities.
 
-1. **Team ID.** Membership details shows it (10 characters). It goes in the broker config as `team_id`.
-2. **App group.** Identifiers, **+**, **App Groups**, Continue. Description `ASB Approver`, identifier
-   `group.io.github.rgregg.asb-approver`. Register.
-3. **App ID for the app.** Identifiers, **+**, **App IDs**, type **App**. Description `ASB Approver iOS`, Bundle ID
-   **Explicit** `io.github.rgregg.asb-approver.ios`. Under Capabilities tick:
-   - **Push Notifications**,
-   - **Time Sensitive Notifications**,
-   - **App Groups**.
+| Create | Identifier | Capabilities |
+|---|---|---|
+| App Group | `group.io.github.rgregg.asb-approver` | n/a |
+| App ID (App) | `io.github.rgregg.asb-approver.ios` | Push Notifications, Time Sensitive Notifications, App Groups (the group above) |
+| App ID (App) | `io.github.rgregg.asb-approver.ios.receipt` | App Groups (the group above) |
+| Key | `ASB APNs` | Apple Push Notification service: Sandbox & Production, Team Scoped |
+| Device | your iPhone's UDID | n/a |
 
-   Continue, Register. Then open it again, **App Groups**, **Configure**, tick `group.io.github.rgregg.asb-approver`,
-   Continue, Save.
-4. **App ID for the extension.** Identifiers, **+**, **App IDs**, **App**. Description `ASB Approver receipt`,
-   Bundle ID **Explicit** `io.github.rgregg.asb-approver.ios.receipt`, capability **App Groups** only (configure it
-   with the same group). Register.
-5. **APNs key.** Keys, **+**. Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**:
-   environment **Sandbox & Production**, key restriction **Team Scoped (All Topics)**. Save, Continue, Register.
-   **Download** the `.p8` file: Apple lets you download it only once. Note the **Key ID** (10 characters).
-6. **The iPhone** (only for an install from Xcode): Devices, **+**, its UDID (Finder shows it when the iPhone is
-   connected: click the line under its name until it shows the UDID).
+1. **Identifiers, +, App Groups.** Description `ASB Approver`, identifier from the table. Register.
+2. **Identifiers, +, App IDs, App.** Explicit bundle id `io.github.rgregg.asb-approver.ios`, tick the three
+   capabilities. Register, open it again, **App Groups, Configure**, tick the group, Save.
+3. The same for `io.github.rgregg.asb-approver.ios.receipt` with **App Groups** only (configure the same group).
+4. **Keys, +.** Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**: Sandbox &
+   Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**.
+5. **Devices, +.** The iPhone's UDID (Finder shows it when the iPhone is connected: click the line under its name).
 
-Xcode's automatic signing makes the provisioning profiles: in Xcode, Settings, Accounts, add your Apple ID; then in
-the project, each target's **Signing & Capabilities**, pick your team.
+The Mac app's bundle id (`io.github.rgregg.asb-approver`) needs no App ID: Developer ID signing does not use one. No
+provisioning profiles by hand: in Xcode, Settings, Accounts, add the Apple ID that is in the team; Xcode's automatic
+signing makes them on the first Run.
 
 ### Put the key on the broker
 
@@ -77,7 +78,7 @@ sees, inside its container:
 
     "notify": [
       {"type": "webpush"},
-      {"type": "apns", "team_id": "ABCDE12345", "key_id": "KEY1234567",
+      {"type": "apns", "team_id": "2J65944APQ", "key_id": "<Key ID>",
        "key_file": "/run/secrets/apns-key.p8", "topic": "io.github.rgregg.asb-approver.ios"}
     ]
 
@@ -86,7 +87,7 @@ sees, inside its container:
 
 ## Install
 
-**From Xcode (first):** connect the iPhone, pick it as the run destination, select your team on both targets, Run.
+**From Xcode (first):** connect the iPhone, pick it as the run destination, Run (the team is already set).
 A development build uses the APNs sandbox and lasts a year; the app tells the broker which service its token
 belongs to.
 
@@ -107,8 +108,8 @@ Store Connect API key with the **App Manager** role (not built yet).
 
 ## Manual checks
 
-- Lock the iPhone, send a low-risk request: Approve asks for Face ID before it is sent.
-- A high-risk request: Approve… opens the app and asks for Face ID; cancelling sends nothing.
+- Lock the iPhone, send a request: Approve asks to unlock before it is sent; Deny does not.
+- Unlocked, a high-risk request: Approve sends at once, with no extra Face ID step.
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
 - Decide on the dashboard: the iPhone's notification disappears.

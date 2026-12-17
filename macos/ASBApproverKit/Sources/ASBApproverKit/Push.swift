@@ -1,8 +1,8 @@
 import Foundation
 
 // APNs, for the iOS app: registering the iPhone with the broker (`/v1/approver/devices`), reading the prompt a push
-// carries, the delivery receipt its Notification Service Extension posts (`/v1/approver/receipt`), and when an
-// approval asks for Face ID or the passcode first. Foundation only, so the macOS tests cover it too.
+// carries, and the delivery receipt its Notification Service Extension posts (`/v1/approver/receipt`). Foundation
+// only, so the macOS tests cover it too.
 
 /// Which APNs service a device token belongs to: a development-signed build gets sandbox tokens, a TestFlight or
 /// App Store build production ones. The broker sends each device's pushes to its own service.
@@ -117,55 +117,16 @@ public enum PushPayload: Equatable, Sendable {
     }
 }
 
-/// The notification categories the broker picks (`secret_broker/apns.py`, CATEGORIES): the Mac app's banner
-/// categories, plus Approve/Deny whose Approve asks for Face ID or the passcode first.
+/// The notification categories the broker picks (`secret_broker/apns.py`, CATEGORIES): the Mac app's banner categories.
 public enum PromptCategory {
     public static let approveDeny = "ASB_APPROVE_DENY"
-    public static let approveDenyConfirm = "ASB_APPROVE_DENY_CONFIRM"
     public static let deny = "ASB_DENY"
     public static let none = "ASB_NONE"
     public static let review = "ASB_REVIEW"
     public static let reviewOnly = "ASB_REVIEW_ONLY"
     public static let enterValue = "ASB_ENTER_VALUE"
     public static let enterValueOnly = "ASB_ENTER_VALUE_ONLY"
-    public static let all = [approveDeny, approveDenyConfirm, deny, none, review, reviewOnly, enterValue, enterValueOnly]
-
-    /// The category the extension shows: the broker's, except that under "every approval" an Approve/Deny prompt
-    /// also asks for Face ID first.
-    public static func shown(broker category: String, policy: FaceIDPolicy) -> String {
-        if category == approveDeny && policy == .everyApproval {
-            return approveDenyConfirm
-        }
-        return category
-    }
-}
-
-/// When the app asks for Face ID or the passcode before it approves.
-public enum FaceIDPolicy: String, Codable, Sendable, CaseIterable, Identifiable {
-    /// Before approving a request rated high (or not rated). The default.
-    case highRisk = "high"
-    /// Before every approval, grant and Always.
-    case everyApproval = "every"
-
-    public var id: String { rawValue }
-
-    public var label: String {
-        switch self {
-        case .highRisk: return "High risk only"
-        case .everyApproval: return "Every approval"
-        }
-    }
-
-    /// Whether `decision` on a request rated `risk` needs Face ID or the passcode first. A deny never does.
-    public func requiresOwner(for decision: Decision, risk: String?) -> Bool {
-        if decision == .deny {
-            return false
-        }
-        switch self {
-        case .everyApproval: return true
-        case .highRisk: return !(risk == "low" || risk == "medium")
-        }
-    }
+    public static let all = [approveDeny, deny, none, review, reviewOnly, enterValue, enterValueOnly]
 }
 
 extension APIClient {

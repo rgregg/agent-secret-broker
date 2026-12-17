@@ -319,20 +319,20 @@ def _script_binding(req):
     return standing.script_binding(req.spec)
 
 
-def apns_category(broker, rid, ids, risk):
+def apns_category(broker, rid, ids):
     """The iOS notification category for request `rid`, whose APNs push may offer the action ids `ids` (its action
     policy's): the buttons the Mac app's banner would have (`banner_actions` and `PendingRequest.bannerButtons`).
     A kind with a review, or one only a page decides, keeps Deny only and gets Review (or Open to enter value)."""
     with broker._lock:
         req = broker._by_id.get(rid)
     if req is None:
-        return apns_mod.category_for_buttons(ids, risk)
+        return apns_mod.category_for_buttons(ids)
     rv = review_mod.review(broker, req)
     actions = offered_actions(broker, req, API_LEVELS[-1], rv)
     banner = list(ids)
     if rv is not None or browser_only(req):
         banner = [a for a in banner if a == "deny"]
-    return apns_mod.category_for_buttons(banner, risk, review=rv is not None and "approve" in actions,
+    return apns_mod.category_for_buttons(banner, review=rv is not None and "approve" in actions,
                                          entry=review_mod.needs_value(req), approvable="approve" in actions)
 
 

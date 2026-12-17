@@ -1,6 +1,5 @@
 import AuthenticationServices
 import Foundation
-import LocalAuthentication
 import Observation
 import SwiftUI
 import UIKit
@@ -47,8 +46,6 @@ final class AppModel {
     var pushProblem: String?
     var notificationsAllowed = true
     var timeSensitiveAllowed = true
-    /// When an approval asks for Face ID or the passcode first (`setFaceIDPolicy`; the extension reads it too).
-    private(set) var faceIDPolicy: FaceIDPolicy = .highRisk
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private var oidc: OIDCClient?
@@ -66,16 +63,10 @@ final class AppModel {
     private init() {
         device = "iphone:" + Self.deviceLabel(UIDevice.current.name)
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
-        faceIDPolicy = shared?.faceIDPolicy ?? .highRisk
         deviceID = shared?.deviceID
-        notifications.onResponse = { [weak self] id, action, risk in
-            await self?.handleNotification(requestID: id, action: action, risk: risk)
+        notifications.onResponse = { [weak self] id, action in
+            await self?.handleNotification(requestID: id, action: action)
         }
-    }
-
-    func setFaceIDPolicy(_ policy: FaceIDPolicy) {
-        faceIDPolicy = policy
-        shared?.faceIDPolicy = policy
     }
 
     // MARK: - Launch and lifecycle
@@ -341,7 +332,7 @@ final class AppModel {
 
     // MARK: - Decisions
 
-    /// A decision from the request's page. Asks for Face ID or the passcode first when the policy wants it. An
+    /// A decision from the request's page (the app is open, so the iPhone is unlocked: nothing more is asked). An
     /// approval of a request with a review carries its digest; `confirmedDigest` is the review a confirmation
     /// dialog showed.
     func decide(_ request: PendingRequest, _ decision: Decision, confirmedDigest: String? = nil) {
@@ -356,11 +347,7 @@ final class AppModel {
             reviewed = request.reviewed(for: decision, confirmed: false)
         }
         Task { [weak self] in
-            guard let self else { return }
-            if self.faceIDPolicy.requiresOwner(for: decision, risk: request.risk?.level) {
-                guard await self.confirmOwner(reason: Self.ownerReason(request)) else { return }
-            }
-            await self.send(id: request.id, decision, reviewed: reviewed)
+            await self?.send(id: request.id, decision, reviewed: reviewed)
         }
     }
 
@@ -391,47 +378,17 @@ final class AppModel {
         }
     }
 
-    /// Face ID, Touch ID or the passcode. False when the user cancels or the iPhone has no passcode.
-    func confirmOwner(reason: String) async -> Bool {
-        let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            decideError = "Set a passcode on this iPhone to approve from it."
-            return false
-        }
-        do {
-            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-        } catch {
-            return false
-        }
-    }
-
-    static func ownerReason(_ r: PendingRequest) -> String {
-        let what = r.credentials.isEmpty ? r.mode : r.credentials.joined(separator: ", ")
-        return "Approve \(what) for \(r.client.name ?? r.client.id ?? "an unknown client")"
-    }
-
     // MARK: - Notification buttons
 
     /// A prompt's notification was tapped or one of its buttons. Called with the app possibly launched in the
     /// background just for this: it checks the request against the broker's current list before deciding.
-    func handleNotification(requestID id: String, action: String, risk: String?) async {
+    func handleNotification(requestID id: String, action: String) async {
         switch action {
         case PromptNotifications.denyAction:
             await decideFromNotification(id: id, .deny)
         case PromptNotifications.approveAction:
-            // Only on an unlocked iPhone (the button asks iOS for that). Should the policy want Face ID here too
-            // (a broker that sent the plain category for a high-risk request), open the request instead.
-            if faceIDPolicy.requiresOwner(for: .approve, risk: risk) {
-                PromptNotifications.postFailure(requestID: id, "Open ASB Approver to approve this request with Face ID.")
-                return
-            }
+            // Only on an unlocked iPhone: the button asks iOS for that.
             await decideFromNotification(id: id, .approve)
-        case PromptNotifications.approveConfirmAction:
-            open(id)
-            await refresh()
-            guard let request = requests.first(where: { $0.id == id }) else { return }
-            decide(request, .approve)
         default:
             // The notification itself, Review…, Open to enter value, or a "Not sent" notice: open the request.
             open(id)

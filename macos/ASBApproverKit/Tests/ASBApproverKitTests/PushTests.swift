@@ -52,28 +52,11 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(prompt(["v": 1, "id": "r1", "resolved": "pwned"]), .other)
     }
 
-    // MARK: - Policy
+    // MARK: - Categories
 
-    func testFaceIDPolicy() {
-        let high = FaceIDPolicy.highRisk
-        XCTAssertFalse(high.requiresOwner(for: .deny, risk: nil))
-        XCTAssertFalse(high.requiresOwner(for: .approve, risk: "low"))
-        XCTAssertFalse(high.requiresOwner(for: .grant(kind: .exact, minutes: 15), risk: "medium"))
-        XCTAssertTrue(high.requiresOwner(for: .approve, risk: "high"))
-        XCTAssertTrue(high.requiresOwner(for: .approve, risk: nil))          // unrated counts as high
-        XCTAssertTrue(high.requiresOwner(for: .always, risk: "high"))
-        let every = FaceIDPolicy.everyApproval
-        XCTAssertTrue(every.requiresOwner(for: .approve, risk: "low"))
-        XCTAssertFalse(every.requiresOwner(for: .deny, risk: "high"))
-    }
-
-    func testShownCategory() {
-        XCTAssertEqual(PromptCategory.shown(broker: PromptCategory.approveDeny, policy: .highRisk),
-                       PromptCategory.approveDeny)
-        XCTAssertEqual(PromptCategory.shown(broker: PromptCategory.approveDeny, policy: .everyApproval),
-                       PromptCategory.approveDenyConfirm)
-        XCTAssertEqual(PromptCategory.shown(broker: PromptCategory.deny, policy: .everyApproval), PromptCategory.deny)
-        XCTAssertEqual(Set(PromptCategory.all).count, 8)
+    func testCategories() {
+        XCTAssertEqual(Set(PromptCategory.all).count, 7)
+        XCTAssertFalse(PromptCategory.all.contains("ASB_APPROVE_DENY_CONFIRM"))
     }
 
     func testReceiptAlert() {

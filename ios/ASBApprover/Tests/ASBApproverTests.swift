@@ -15,18 +15,14 @@ final class ASBApproverTests: XCTestCase {
         let cats = Dictionary(uniqueKeysWithValues: PromptNotifications.categories().map { ($0.identifier, $0) })
         func actions(_ id: String) -> [UNNotificationAction] { cats[id]?.actions ?? [] }
         XCTAssertEqual(actions(PromptCategory.approveDeny).map(\.identifier), ["approve", "deny"])
-        XCTAssertEqual(actions(PromptCategory.approveDenyConfirm).map(\.identifier), ["asb.approve_confirm", "deny"])
         XCTAssertEqual(actions(PromptCategory.deny).map(\.identifier), ["deny"])
         XCTAssertEqual(actions(PromptCategory.none).map(\.identifier), [])
         XCTAssertEqual(actions(PromptCategory.review).map(\.identifier), ["asb.review", "deny"])
         XCTAssertEqual(actions(PromptCategory.enterValueOnly).map(\.identifier), ["asb.enter_value"])
-        // Approve needs an unlocked iPhone; the high-risk Approve also opens the app for Face ID.
+        // Approve needs an unlocked iPhone and nothing more, whatever the risk.
         let approve = try XCTUnwrap(actions(PromptCategory.approveDeny).first)
         XCTAssertTrue(approve.options.contains(.authenticationRequired))
         XCTAssertFalse(approve.options.contains(.foreground))
-        let confirm = try XCTUnwrap(actions(PromptCategory.approveDenyConfirm).first)
-        XCTAssertTrue(confirm.options.contains(.authenticationRequired))
-        XCTAssertTrue(confirm.options.contains(.foreground))
         let deny = try XCTUnwrap(actions(PromptCategory.deny).first)
         XCTAssertFalse(deny.options.contains(.authenticationRequired))
         XCTAssertTrue(deny.options.contains(.destructive))

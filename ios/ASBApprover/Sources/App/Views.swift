@@ -318,10 +318,6 @@ struct RequestDetailView: View {
             .disabled(decision == nil || model.busyIDs.contains(request.id))
         } header: {
             Text("Approve")
-        } footer: {
-            if model.faceIDPolicy.requiresOwner(for: .approve, risk: request.risk?.level) {
-                Text("Face ID or your passcode is asked first.")
-            }
         }
         .onAppear {
             if !choices.durations.contains(duration), let first = choices.durations.first {
@@ -483,18 +479,6 @@ struct SettingsView: View {
                     Text("Prompts arrive through Apple's push service, at home or away. Viewing and deciding "
                          + "need the broker: away from home, keep Tailscale connected (turn on VPN On Demand in the "
                          + "Tailscale app).")
-                }
-                Section {
-                    Picker("Ask for Face ID", selection: Binding(get: { model.faceIDPolicy },
-                                                                 set: { model.setFaceIDPolicy($0) })) {
-                        ForEach(FaceIDPolicy.allCases) { policy in
-                            Text(policy.label).tag(policy)
-                        }
-                    }
-                } header: {
-                    Text("Approvals")
-                } footer: {
-                    Text("Deny never asks. Every Approve from a notification needs this iPhone unlocked.")
                 }
                 Section {
                     NotificationWarnings(model: model)

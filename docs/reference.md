@@ -1351,7 +1351,7 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
 - `actions`: this transport's action policy, as for any transport; without it, `approver_api.actions` (the app
   banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. The buttons follow the Mac app's banner rules
   (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
-  gets Review… (or Open to enter value) and Deny. A high (or unrated) request's Approve opens the app for Face ID.
+  gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
   `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
   tag. Each device's pushes go to the APNs service its token belongs to (sandbox for development builds).

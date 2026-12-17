@@ -5,16 +5,20 @@
 #   xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
 #     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 #
-# For a signed build on your own iPhone pass your team (and, for your own App IDs, the ids):
-#   xcodebuild ... DEVELOPMENT_TEAM=ABCDE12345 ASB_IOS_BUNDLE_ID=com.example.asb-approver.ios \
-#     ASB_APP_GROUP=group.com.example.asb-approver
-# The extension's bundle id is always $(ASB_IOS_BUNDLE_ID).receipt. See README.md for the portal setup.
+# The team, bundle ids and app group come from macos/Signing.xcconfig, shared with the Mac app: the app is
+# $(ASB_BUNDLE_ID).ios, the extension $(ASB_BUNDLE_ID).ios.receipt, the group group.$(ASB_BUNDLE_ID). Override them
+# there (Signing.local.xcconfig) or per build, e.g. `xcodebuild ... ASB_TEAM_ID=ABCDE12345
+# ASB_BUNDLE_ID=com.example.asb-approver`. See README.md for the portal setup.
 name: ASBApprover
 options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
   generateEmptyDirectories: false
+
+configFiles:
+  Debug: ../../macos/Signing.xcconfig
+  Release: ../../macos/Signing.xcconfig
 
 settings:
   base:
@@ -23,8 +27,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "0.0.0-dev"
     CURRENT_PROJECT_VERSION: "1"
-    ASB_IOS_BUNDLE_ID: io.github.rgregg.asb-approver.ios
-    ASB_APP_GROUP: group.io.github.rgregg.asb-approver
+    DEVELOPMENT_TEAM: $(ASB_TEAM_ID)
     CODE_SIGN_STYLE: Automatic
 
 packages:
@@ -74,7 +77,6 @@ targets:
         # A silent push tells the app a prompt was decided elsewhere, so it removes the stale notification.
         UIBackgroundModes:
           - remote-notification
-        NSFaceIDUsageDescription: Face ID confirms it is you before an approval is sent to your broker.
         # The broker's client URL is often a LAN or tailnet name.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
@@ -86,8 +88,7 @@ targets:
             CFBundleURLSchemes:
               - asb-approver
 
-  # The Notification Service Extension: posts the delivery receipt for each prompt (and may switch an Approve/Deny
-  # prompt to the category that asks for Face ID). It holds no token.
+  # The Notification Service Extension: posts the delivery receipt for each prompt. It holds no token.
   ASBApproverReceipt:
     type: app-extension
     platform: iOS
@@ -99,7 +100,7 @@ targets:
         product: ASBApproverKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID).receipt
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_RECEIPT_BUNDLE_ID)
         PRODUCT_NAME: ASBApproverReceipt
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES

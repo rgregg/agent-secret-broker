@@ -24,7 +24,7 @@ A native app fixes the parts we control:
 | Delivery path | Safari's Web Push, on Apple's terms for web apps | APNs, priority 10, `apns-push-type: alert` |
 | Focus | Ryan must add the web app to every Focus | `interruption-level: time-sensitive` gets through Focus by default |
 | Confirmation | SSO-bound beacon from the service worker | a receipt from the Notification Service Extension, per device, per prompt, no SSO |
-| Buttons | Approve/Deny with the shared action token | Approve/Deny through the approver API with the OIDC token; Face ID for high risk |
+| Buttons | Approve/Deny with the shared action token | Approve/Deny through the approver API with the OIDC token; Approve needs the iPhone unlocked |
 | Pending list | the dashboard in Safari | native list with the same grant options as the card |
 
 ## 2. What gets built
@@ -51,8 +51,7 @@ A native app fixes the parts we control:
 - Sign-in: the same OIDC client, PKCE, `asb-approver://callback`, same broker URL discovery (`/approver/link`).
 - Push registration: on sign-in and launch, registers its APNs token with the broker; signing out removes it.
 - Notifications: the broker picks the category with the Mac app's rules (`PendingRequest.bannerButtons`), so a
-  prompt has Approve and Deny only where the Mac banner would. Approve on a high-risk prompt opens the app and asks
-  for Face ID or the passcode first (section 6).
+  prompt has Approve and Deny only where the Mac banner would. Approve needs the iPhone unlocked (section 6).
 - The pending list, with each request's details and the grant chips of the approval card: **How long** (Once and
   each offered duration) and **Covers** (each offered grant kind, in the broker's words). Always, Review and
   confirmation questions work as in the Mac app.
@@ -97,8 +96,8 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 
 | Item | What it is | Where |
 | --- | --- | --- |
-| Apple Developer Program team | The paid membership the Mac app's Developer ID already uses; its Team ID (10 characters) | Membership details |
-| App ID for the app | `io.github.rgregg.asb-approver.ios` (proposed) with Push Notifications, Time Sensitive Notifications and App Groups | Identifiers |
+| Apple Developer Program team | The team that signs the Mac app's Developer ID release: TaskTask LLC, `2J65944APQ` | Membership details |
+| App ID for the app | `io.github.rgregg.asb-approver.ios` with Push Notifications, Time Sensitive Notifications and App Groups | Identifiers |
 | App ID for the extension | `io.github.rgregg.asb-approver.ios.receipt` with App Groups | Identifiers |
 | App Group | `group.io.github.rgregg.asb-approver` (the app and extension share the broker URL there) | Identifiers > App Groups |
 | APNs auth key | a `.p8` file with its Key ID; downloadable **once** | Keys |
@@ -107,6 +106,12 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 
 No Keychain sharing is needed: the extension holds no token (receipts need none), and the OIDC tokens stay in the
 app's own Keychain item.
+
+The team and ids live in one place, `macos/Signing.xcconfig`, which both apps' projects include: `ASB_TEAM_ID`
+and `ASB_BUNDLE_ID` (the Mac app's, `io.github.rgregg.asb-approver`); the iPhone app is `$(ASB_BUNDLE_ID).ios`,
+its extension `$(ASB_BUNDLE_ID).ios.receipt`, the group `group.$(ASB_BUNDLE_ID)`. A gitignored
+`macos/Signing.local.xcconfig` or `xcodebuild` arguments override them without a code change. The Mac release job
+checks its Developer ID certificate belongs to `ASB_TEAM_ID`.
 
 The exact portal steps are in `ios/ASBApprover/README.md` ("Apple developer portal").
 
@@ -130,37 +135,22 @@ critical-alert request for an approval tool would most likely be refused, and a 
 the silent switch for every prompt, which is louder than this needs. If prompts are still missed with
 time-sensitive and receipts in place, the receipts will show whether delivery or attention is the problem; ask then.
 
-## 6. Face ID or passcode before approving
+## 6. Unlock before approving
 
-iOS offers two levels:
+Decided: an Approve button runs only on an unlocked iPhone (`authenticationRequired` on the notification action).
+From the Lock Screen, iOS asks for Face ID or the passcode first; on an unlocked iPhone it does not ask again, at any
+risk level, and the app asks nothing more. Deny works from the Lock Screen: denying is always safe.
 
-- `authenticationRequired` on a notification action: the action runs only on an unlocked device. From the lock
-  screen, iOS asks for Face ID or the passcode first; on an unlocked phone it does not ask again.
-- Opening the app and calling `LAContext.evaluatePolicy(.deviceOwnerAuthentication)`: always asks, with a reason
-  string ("Approve github-token for laptop").
-
-**Proposal, and why it is worth it:**
-
-- Every Approve button (and every grant) requires an unlocked device. This is free: an approval that can be made
-  from the lock screen of a phone left on a table is an approval anyone near it can make.
-- A high-risk prompt's Approve opens the app and asks Face ID or the passcode, then sends the decision. A high
-  rating is exactly the case where a reflex tap on a banner is costly; one extra glance there is cheap, and low and
-  medium prompts stay one tap.
-- Deny never asks: denying is always safe.
-- In the app, a setting **Ask for Face ID**: *High risk only* (default) / *Every approval*.
-
-The broker chooses a separate category for high-risk prompts (`ASB_APPROVE_DENY_CONFIRM`), so this holds even if
-the extension does not run. This is a guard against mistakes and casual misuse, not a security boundary: the
-boundary is the OIDC session in the Keychain. Making Face ID a boundary would mean storing the refresh token behind
-`userPresence` access control, so every background token refresh needs Face ID; the extension and background
-decisions could no longer refresh it. Not proposed.
+An earlier draft also asked for Face ID in the app before a high-risk approval, with an "every approval" setting.
+Ryan chose not to: an unlocked iPhone is enough. The security boundary is the OIDC session in the app's Keychain
+either way.
 
 ## 7. Notification content
 
 APNs payloads pass through Apple. The payload carries what Web Push carries today, and no more:
 
     {"aps": {"alert": {"title": "Secret request [HIGH]", "body": "github-token from laptop"},
-             "category": "ASB_APPROVE_DENY_CONFIRM", "interruption-level": "time-sensitive",
+             "category": "ASB_APPROVE_DENY", "interruption-level": "time-sensitive",
              "mutable-content": 1, "thread-id": "asb", "sound": "default"},
      "asb": {"v": 1, "id": "<request id>", "dev": "<device id>", "rc": "<receipt nonce>", "risk": "high"}}
 
@@ -193,8 +183,8 @@ approval page or the Mac app shows the prompt.
 
 ## 10. Decisions for Ryan
 
-1. **Bundle ids and app group** as in section 4, or others.
-2. **Face ID policy**: high risk only by default, with an "every approval" setting (section 6).
+1. **Team, bundle ids and app group**: decided, the Mac app's team and scheme (section 4).
+2. **Face ID**: decided, none beyond an unlocked iPhone (section 6).
 3. **Critical alerts**: not requested now (section 5).
 4. **Distribution**: Xcode direct install first, then TestFlight (needs an App Store Connect app record and an API
    key with the App Manager role for CI uploads).

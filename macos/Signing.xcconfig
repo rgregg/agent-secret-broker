@@ -1,0 +1,20 @@
+// Apple team and identifiers for both approver apps: the Mac app (macos/ASBApprover) and the iPhone app
+// (ios/ASBApprover). Each project.yml includes this file, so the ids live here only.
+//
+// Override without editing this file, either per build:
+//   xcodebuild ... ASB_TEAM_ID=ABCDE12345 ASB_BUNDLE_ID=com.example.asb-approver
+// or for every build on your Mac, in macos/Signing.local.xcconfig (gitignored), for example:
+//   ASB_TEAM_ID = ABCDE12345
+//   ASB_BUNDLE_ID = com.example.asb-approver
+
+// The team that signs the Mac release (Developer ID Application: TaskTask LLC). The Mac app's CI checks its
+// MACOS_SIGNING_CERT identity belongs to this team.
+ASB_TEAM_ID = 2J65944APQ
+
+// The Mac app's bundle id. The iPhone app and its extension derive theirs from it.
+ASB_BUNDLE_ID = io.github.rgregg.asb-approver
+ASB_IOS_BUNDLE_ID = $(ASB_BUNDLE_ID).ios
+ASB_IOS_RECEIPT_BUNDLE_ID = $(ASB_IOS_BUNDLE_ID).receipt
+ASB_APP_GROUP = group.$(ASB_BUNDLE_ID)
+
+#include? "Signing.local.xcconfig"

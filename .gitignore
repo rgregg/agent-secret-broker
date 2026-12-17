@@ -27,3 +27,6 @@ tla/tla2tools.jar
 ios/ASBApprover/*.xcodeproj/
 ios/ASBApprover/Generated/
 ios/ASBApprover/build/
+
+# Local signing overrides (macos/Signing.xcconfig)
+macos/Signing.local.xcconfig

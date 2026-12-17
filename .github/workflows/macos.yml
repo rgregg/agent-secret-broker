@@ -85,7 +85,18 @@ jobs:
           test -f "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
             "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" | grep -qx com.apple.usernotifications.service
-          /usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
+      # The ids come from macos/Signing.xcconfig (shared with the Mac app), not from the iOS project.
+      - name: check the ids
+        run: |
+          APP=ios/ASBApprover/build/Build/Products/Release-iphoneos/ASBApprover.app
+          get() { /usr/libexec/PlistBuddy -c "Print :$1" "$2"; }
+          test "$(get CFBundleIdentifier "$APP/Info.plist")" = io.github.rgregg.asb-approver.ios
+          test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = io.github.rgregg.asb-approver.ios.receipt
+          test "$(get ASBAppGroup "$APP/Info.plist")" = group.io.github.rgregg.asb-approver
+          test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.io.github.rgregg.asb-approver
+          xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
+            -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 
   # The ASBApprover menu bar app (macos/ASBApprover, generated with XcodeGen). Without signing secrets
   # the build is ad-hoc signed and uploaded as an artifact. With MACOS_SIGNING_CERT (a base64 .p12
@@ -121,6 +132,8 @@ jobs:
             -configuration Release -derivedDataPath macos/ASBApprover/build \
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO build
+          # The bundle id comes from macos/Signing.xcconfig.
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = io.github.rgregg.asb-approver
       - name: ad-hoc sign (no signing secret)
         if: env.HAS_SIGNING != 'true'
         run: macos/ASBApprover/sign-app.sh "$APP" -
@@ -147,6 +160,11 @@ jobs:
         run: |
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
           test -n "$IDENTITY" || { echo "no Developer ID Application identity in MACOS_SIGNING_CERT"; exit 1; }
+          # The certificate must belong to the team in macos/Signing.xcconfig, which the iPhone app signs with too.
+          TEAM="$(xcodebuild -project macos/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
+            -showBuildSettings 2>/dev/null | awk '$1 == "ASB_TEAM_ID" {print $3; exit}')"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -F "$IDENTITY" | grep -qF "($TEAM)" \
+            || { echo "MACOS_SIGNING_CERT is not team $TEAM (ASB_TEAM_ID in macos/Signing.xcconfig)"; exit 1; }
           macos/ASBApprover/sign-app.sh "$APP" "$IDENTITY" "$KEYCHAIN"
       - name: notarize and staple
         if: env.HAS_NOTARY == 'true'
