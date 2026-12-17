@@ -27,16 +27,77 @@ public enum APIError: Error, Equatable, Sendable {
     }
 }
 
+/// What a display ack says about the banner just posted (the broker's `presence.ALERTS`). Only `.shown`
+/// and `.breaksFocus` let the broker keep the other notifications (the phone's) back.
+public enum DisplayAlert: String, Sendable, Equatable {
+    /// Posted, and nothing (a Focus, Do Not Disturb) is known to hide it.
+    case shown
+    /// Posted at a level that gets through Focus (time-sensitive, allowed in System Settings).
+    case breaksFocus = "breaks_focus"
+    /// Posted, but a Focus or the notification settings hide it.
+    case silenced
+    /// Posted, and whether a Focus hides it is not known.
+    case unknown
+
+    /// The ack for a banner the Mac app just posted as time-sensitive. `authorized`: notifications are allowed
+    /// (not provisional, which delivers quietly); `alertsOn`: their style is not "None"; `entitled`: this build
+    /// carries the time-sensitive entitlement (read from its own signature, so an unentitled build never claims
+    /// it, whatever its settings say); `timeSensitive`: the app's Time Sensitive Notifications switch is on.
+    /// `.breaksFocus` is still a best case: macOS does not tell an app whether a Focus is on, nor whether that
+    /// Focus allows time-sensitive banners, so the broker holds the push on it only briefly (`app_hold_s`).
+    /// Anything less is `.unknown` or `.silenced`, and the push is sent.
+    public static func forMacBanner(authorized: Bool, alertsOn: Bool, entitled: Bool,
+                                    timeSensitive: Bool) -> DisplayAlert {
+        guard authorized, alertsOn else { return .silenced }
+        return entitled && timeSensitive ? .breaksFocus : .unknown
+    }
+}
+
+/// After a banner is posted (or found still on screen after a relaunch), tells the broker: works out the
+/// alert at that moment and sends the display ack. Best effort: a failure means no ack, so the broker sends
+/// the push after a few seconds.
+public struct DisplayAckReporter: Sendable {
+    private let alert: @Sendable () async -> DisplayAlert
+    private let send: @Sendable (String, DisplayAlert) async throws -> Bool
+
+    public init(alert: @escaping @Sendable () async -> DisplayAlert,
+                send: @escaping @Sendable (String, DisplayAlert) async throws -> Bool) {
+        self.alert = alert
+        self.send = send
+    }
+
+    /// Whether a banner post should be acked: it was added, or it was already showing.
+    public static func shouldAck(alreadyShown: Bool, addFailed: Bool) -> Bool {
+        alreadyShown || !addFailed
+    }
+
+    /// Sends the ack for `id`. Returns the alert sent, or nil when sending failed.
+    @discardableResult
+    public func posted(_ id: String) async -> DisplayAlert? {
+        let a = await alert()
+        do {
+            _ = try await send(id, a)
+            return a
+        } catch {
+            return nil
+        }
+    }
+}
+
 /// The broker's `/v1/approver/*` API on its client listener.
 public actor APIClient {
     public nonisolated let baseURL: URL
     private let tokens: any TokenProvider
     private let session: URLSession
+    /// Sent as `device=` on every long poll when it is a valid label, so the broker knows this device is
+    /// polling: only then can its presence keep the phone's notification back.
+    private let device: String?
 
-    public init(baseURL: URL, tokens: any TokenProvider, session: URLSession = .shared) {
+    public init(baseURL: URL, tokens: any TokenProvider, session: URLSession = .shared, device: String? = nil) {
         self.baseURL = baseURL
         self.tokens = tokens
         self.session = session
+        self.device = device.flatMap { Self.isValidDevice($0) ? $0 : nil }
     }
 
     /// `GET /v1/approver/config` (no auth), before any token exists.
@@ -62,6 +123,9 @@ public actor APIClient {
         }
         query.append(URLQueryItem(name: "wait", value: String(w)))
         query.append(URLQueryItem(name: "api", value: String(Self.apiLevel)))
+        if let device {
+            query.append(URLQueryItem(name: "device", value: device))
+        }
         let items = query
         let base = baseURL
         let (data, resp) = try await authorized { token in
@@ -111,6 +175,22 @@ public actor APIClient {
             Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/presence", token: token, body: body)
         }
         guard (200..<300).contains(resp.statusCode) else { throw Self.failure(resp) }
+    }
+
+    /// `POST /v1/approver/displayed` with `{"id", "device", "alert"}`: the banner for `id` was posted.
+    /// Returns whether the broker now holds the other notifications for this device. Sends nothing (and
+    /// returns false) without a valid device label.
+    @discardableResult
+    public func displayed(id: String, device: String, alert: DisplayAlert) async throws -> Bool {
+        guard Self.isValidDevice(device) else { return false }
+        let body = try JSONSerialization.data(withJSONObject: ["id": id, "device": device, "alert": alert.rawValue])
+        let base = baseURL
+        let (data, resp) = try await authorized { token in
+            Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/displayed", token: token, body: body)
+        }
+        guard (200..<300).contains(resp.statusCode) else { throw Self.failure(resp) }
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return obj?["held"] as? Bool ?? false
     }
 
     // MARK: - Internals

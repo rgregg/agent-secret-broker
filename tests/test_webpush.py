@@ -33,8 +33,8 @@ class Sender:
     def __init__(self, fail=None):
         self.calls, self.fail = [], fail or {}
 
-    def __call__(self, sub, data, key_path, subject, ttl):
-        self.calls.append({"endpoint": sub["endpoint"], "data": data, "ttl": ttl})
+    def __call__(self, sub, data, key_path, subject, ttl, urgency="high"):
+        self.calls.append({"endpoint": sub["endpoint"], "data": data, "ttl": ttl, "urgency": urgency})
         err = self.fail.get(sub["endpoint"])
         if err is not None:
             raise webpush.PushError(err, "boom")
@@ -241,6 +241,24 @@ class RealSend(unittest.TestCase):
         self.assertEqual(str(h["ttl"]), "120")
         self.assertEqual(h["content-encoding"], "aes128gcm")
         self.assertNotIn(b"title", seen["data"])               # ciphertext, not the plaintext
+        self.assertEqual(h["urgency"], "high")                  # the default: an approval prompt
+
+    def test_urgency_header_follows_the_argument(self):
+        from unittest import mock
+        seen = {}
+
+        def fake_post(url, data=None, headers=None, **kw):
+            seen.update(headers={k.lower(): v for k, v in dict(headers or {}).items()})
+
+            class R:
+                status_code, ok, text, reason, content, headers = 201, True, "", "x", b"", {}
+            return R()
+        with mock.patch("requests.post", fake_post), mock.patch("requests.Session.post",
+                                                               lambda self, *a, **k: fake_post(*a, **k)):
+            webpush._send_with_pywebpush({"endpoint": EP, "keys": self.sub["keys"]}, '{"title":"x"}',
+                                         self.store._vapid_path, "https://secrets.example", 120,
+                                         urgency=webpush.URGENCY_INFO)
+        self.assertEqual(seen["headers"]["urgency"], "normal")
 
     def test_gone_status_is_reported(self):
         _, err = self.run_send(410)
@@ -1074,6 +1092,15 @@ class ResolvedPush(t.Dashboard):
         self.broker._finish(self.broker._by_id[rid], "failed", error="release failed: SEKRIT")
         self.check_one_per_sub("failed", rid)
         self.assertNotIn("SEKRIT", json.dumps(self.payloads()))
+
+    def test_prompts_are_high_urgency_and_settled_notices_normal(self):
+        rid = self.ask()
+        self.wait_notified()
+        self.assertEqual({c["urgency"] for c in self.sender.calls}, {"high"})
+        n = len(self.sender.calls)
+        self.decide(rid, "deny")
+        self.resolved_calls(2)
+        self.assertEqual({c["urgency"] for c in self.sender.calls[n:]}, {"normal"})
 
     def test_a_resolved_push_is_sent_only_once(self):
         rid = self.ask()
