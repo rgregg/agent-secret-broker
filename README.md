@@ -85,7 +85,7 @@ dark setting and works on small screens.
 **YOLO mode** (Settings, after a red confirmation) approves almost every request without asking for up to 60
 minutes, whatever its risk: a red banner counts down on every page, it ends by itself, on a restart or when you turn
 it off (also from the Approver apps), sessions it opened end with it, and every request is still rated and audited,
-tagged `yolo`. Credential writes (`asb store`, `--store-as`), credential requests, proposals and plans still ask.
+tagged `yolo`. Turning it on also approves the requests already waiting, by the same rules. Credential writes (`asb store`, `--store-as`), credential requests, proposals and plans still ask.
 Agents can't turn it on or tell that it is on. See [YOLO mode](docs/reference.md#yolo-mode-approve-everything-for-a-while).
 
 ## Documentation

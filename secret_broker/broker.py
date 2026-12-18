@@ -4071,6 +4071,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return "run: " + " ".join(req.spec.get("argv") or [])[:200]
 
     def _push(self, req):
+        # Under YOLO mode's gate: turning it on (which then approves what is already waiting) cannot fall between
+        # the check below and this request becoming visible as waiting, so it is approved exactly once, or asked.
+        with self.yolo.gate:
+            self._push_gated(req)
+
+    def _push_gated(self, req):
         if self._yolo_take(req):        # YOLO mode is on: approved without asking (still rated and audited)
             return
         req.routing = False             # it goes to the human now: its card may show
@@ -9973,6 +9979,8 @@ def approval_handler(broker):
                      "push_test_ok": "Test push sent. It should arrive even with the browser closed.",
                      "push_failed": "The test push was not delivered to any device.",
                      "yoloon": "YOLO mode is on: every request is approved without asking until it ends.",
+                     "yolowaiting": "YOLO mode is on: every request is approved without asking until it ends. "
+                                    "The waiting requests it covers were approved too.",
                      "yolooff": "YOLO mode is off. Requests ask for approval again.",
                      "yolowasoff": "YOLO mode was already off.",
                      "yolobad": f"YOLO mode was not turned on: choose 1 to {yolo_mod.MAX_MINUTES} minutes "
@@ -10019,7 +10027,8 @@ def approval_handler(broker):
             minutes = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 3 else None
             if minutes is None or not yolo_mod.minutes_ok(minutes):
                 return self._redirect("/settings?note=yolobad#yolo")
-            _page(self, 200, yolo_mod.confirm_html(minutes, self._tok(user), broker.yolo_state(), time.time()),
+            _page(self, 200, yolo_mod.confirm_html(minutes, self._tok(user), broker.yolo_state(), time.time(),
+                                                   broker.yolo_waiting()),
                   tab="settings", user=user)
 
         def _yolo_post(self, path, form, user):
@@ -10032,10 +10041,11 @@ def approval_handler(broker):
             if form.get("confirm", [""])[0] != "yes" or minutes is None:
                 return self._redirect("/settings?note=yolobad#yolo")
             try:
-                broker.yolo_enable(minutes, user, "dashboard", self._ip, self._fwd())
+                st = broker.yolo_enable(minutes, user, "dashboard", self._ip, self._fwd())
             except ValueError:
                 return self._redirect("/settings?note=yolobad#yolo")
-            return self._redirect("/settings?note=yoloon#yolo")
+            return self._redirect("/settings?note=" + ("yolowaiting" if st.get("waiting_approved") else "yoloon")
+                                  + "#yolo")
 
         def _description_row(self):
             """Approver-only: how request descriptions were produced since start, by reason class and

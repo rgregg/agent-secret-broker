@@ -61,7 +61,8 @@ class YoloBase(ts.SudoBase):
 
     def turn_on(self, minutes=15):
         code, loc, _ = self.site("/yolo/on", {"minutes": str(minutes), "confirm": "yes"})
-        self.assertEqual((code, loc), (303, "/settings?note=yoloon#yolo"))
+        self.assertEqual(code, 303)
+        self.assertIn(loc, ("/settings?note=yoloon#yolo", "/settings?note=yolowaiting#yolo"))
         self.broker.flush_notifications(10)
 
     def http_req(self, method="DELETE"):
@@ -220,7 +221,7 @@ class ClientsCannotEnable(YoloBase):
 
     def test_the_agent_audit_view_never_shows_it(self):
         for ev in ("yolo_on", "yolo_off", "yolo_expired", "yolo_refused", "yolo_approved", "yolo_skipped",
-                   "yolo_notify_failed", "yolo_sessions_ended"):
+                   "yolo_notify_failed", "yolo_sessions_ended", "yolo_waiting_approved"):
             self.assertIn(ev, audit_api.HIDDEN)
             self.assertNotIn(ev, audit_api.WHITELIST)
         self.assertNotIn("yolo", audit_api.CHANNELS)
@@ -532,6 +533,157 @@ class MonotonicWindow(YoloBase):
         self.assertGreater(self.broker.yolo.remaining(), 290)
 
 
+class WaitingWhenTurnedOn(YoloBase):
+    """Turning it on approves the requests already waiting for the human, by the same rules as a new request:
+    audited the same way (plus `yolo_waiting`), their prompts resolved, their agents answered; what YOLO mode
+    does not cover keeps waiting; what was already decided is untouched; nothing is approved twice."""
+
+    def setUp(self):
+        super().setUp()
+        from secret_broker import broker as bmod
+        old = bmod.MAX_PENDING
+        bmod.MAX_PENDING = 50                                   # room for the concurrency tests' requests
+        self.addCleanup(setattr, bmod, "MAX_PENDING", old)
+
+    def waiting(self, method="DELETE"):
+        rid = self.http_req(method)
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        return rid
+
+    def credential_req(self):
+        code, b = self.api("POST", "/v1/requests", {"mode": "credential", "names": ["newcred"], "kind": "token",
+                                                    "purpose": "testing", "hosts": ["api.example.com"]},
+                           key=self.helper.secret)
+        self.assertEqual(code, 202, b)
+        return json.loads(b)["id"]
+
+    def test_waiting_requests_are_approved_when_it_is_turned_on(self):
+        self.broker.summarizer = ts.t._Stub("Deletes things", "high")
+        rids = [self.waiting("DELETE"), self.waiting("GET")]
+        self.assertEqual(len(self.request_titles()), 2)            # the human was asked about both
+        self.turn_on(15)
+        for rid in rids:
+            self.assertEqual(self.http_result(rid)["status"], "approved")
+            (ya,) = [e for e in self.events("yolo_approved") if e["id"] == rid]
+            self.assertEqual((ya["yolo_by"], ya["yolo_waiting"], ya["yolo_risk"]), ("alice", True, "high"))
+            (dec,) = [e for e in self.events("decided") if e["id"] == rid]
+            self.assertEqual((dec["channel"], dec["approver"], dec["yolo"], dec["yolo_by"], dec["yolo_waiting"]),
+                             ("yolo", "yolo", True, "alice", True))
+        self.broker.flush_notifications(10)
+        # their prompts are resolved on the transports, like any other decision
+        self.assertEqual(sorted(self.notifier.resolutions), sorted((f"secret-{r[:8]}", "approved") for r in rids))
+        self.assertEqual(self.broker.pending(), [])
+        self.assertEqual(self.events("yolo_waiting_approved")[0]["approved"], 2)
+        on = [x for x in self.notifier.sent if x["title"] == "YOLO mode is ON"]
+        self.assertIn("It also approved 2 waiting requests.", on[0]["message"])
+        self.assertEqual(self.events("yolo_on")[0]["seq"] < min(e["seq"] for e in self.events("yolo_approved")),
+                         True)
+        self.site("/yolo/off", {})
+        self.assertEqual(self.events("yolo_off")[0]["approved"], 2)
+
+    def test_the_site_says_so(self):
+        self.waiting()
+        code, loc, _ = self.site("/yolo/on", {"minutes": "5", "confirm": "yes"})
+        self.assertEqual((code, loc), (303, "/settings?note=yolowaiting#yolo"))
+        _, body = ts.t.req(self.abase + "/settings?note=yolowaiting", headers={"X-authentik-username": "alice"})
+        self.assertIn("The waiting requests it covers were approved too.", body)
+
+    def test_excluded_waiting_requests_stay_with_the_human(self):
+        cred = self.credential_req()
+        rid = self.waiting()
+        self.broker.flush_notifications(10)
+        self.turn_on(5)
+        self.assertEqual(self.http_result(rid)["status"], "approved")
+        self.assertEqual(self.result_now(cred)["status"], "pending")
+        self.assertEqual([e["id"] for e in self.events("yolo_skipped")], [cred])
+        self.assertEqual([e["id"] for e in self.events("yolo_approved")], [rid])
+        self.assertEqual([r.id for r in self.broker.pending()], [cred])
+        self.assertNotIn((f"secret-{cred[:8]}", "approved"), self.notifier.resolutions)
+
+    def test_decided_requests_are_untouched(self):
+        denied, approved, left = self.waiting(), self.waiting(), self.waiting()
+        self.assertEqual(self.broker.decide_via("dashboard", denied, "deny", "alice")[0], 200)
+        self.assertEqual(self.broker.decide_via("dashboard", approved, "approve", "alice")[0], 200)
+        self.assertEqual(self.http_result(approved)["status"], "approved")
+        self.turn_on(5)
+        self.assertEqual(self.http_result(left)["status"], "approved")
+        self.assertEqual(self.result_now(denied)["status"], "denied")
+        self.assertEqual([e["id"] for e in self.events("yolo_approved")], [left])
+        for rid in (denied, approved):
+            self.assertEqual([e["channel"] for e in self.events("decided") if e["id"] == rid], ["dashboard"])
+
+    def test_nothing_waiting_changes_nothing(self):
+        st = self.broker.yolo_enable(5, "alice", "dashboard")
+        self.assertEqual(st["waiting_approved"], 0)
+        self.assertEqual(self.events("yolo_waiting_approved"), [])
+        code, loc, _ = self.site("/yolo/on", {"minutes": "5", "confirm": "yes"})
+        self.assertEqual(loc, "/settings?note=yoloon#yolo")
+
+    def test_the_confirmation_counts_them(self):
+        _, body = ts.t.req(self.abase + "/yolo?minutes=15", headers={"X-authentik-username": "alice"})
+        self.assertNotIn("waiting request", body)
+        self.waiting(), self.waiting(), self.credential_req()
+        _, body = ts.t.req(self.abase + "/yolo?minutes=15", headers={"X-authentik-username": "alice"})
+        self.assertIn("Also approves 2 waiting requests", body)
+        self.assertIn("1 waiting request is of a kind it does not cover and stays with you.", body)
+        self.assertEqual(self.broker.yolo_waiting(), (2, 1))
+        self.assertIsNone(self.broker.yolo_state())               # a GET changes nothing
+        self.assertEqual(self.events("decided"), [])
+
+    def test_a_human_deciding_at_the_same_time_wins_or_loses_once(self):
+        import threading
+        rids = [self.waiting() for _ in range(6)]
+        go = threading.Barrier(2)
+
+        def human():
+            go.wait()
+            for rid in rids:
+                self.broker.decide_via("dashboard", rid, "deny", "alice")
+
+        th = threading.Thread(target=human)
+        th.start()
+        go.wait()
+        self.broker.yolo_enable(5, "alice", "dashboard")
+        th.join(10)
+        for rid in rids:
+            dec = [e for e in self.events("decided") if e["id"] == rid]
+            self.assertEqual(len(dec), 1, (rid, dec))               # decided once, by one of them
+            ya = [e for e in self.events("yolo_approved") if e["id"] == rid]
+            self.assertEqual(len(ya), 1 if dec[0]["channel"] == "yolo" else 0)
+            want = "approved" if dec[0]["channel"] == "yolo" else "denied"
+            self.assertEqual(self.http_result(rid)["status"], want)
+
+    def test_requests_arriving_while_it_is_turned_on_are_approved_once(self):
+        import threading
+        rids, errs = [], []
+        go = threading.Barrier(5)
+
+        def agent():
+            go.wait()
+            try:
+                for _ in range(3):
+                    rids.append(self.http_req("GET"))
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+
+        ths = [threading.Thread(target=agent) for _ in range(4)]
+        for th in ths:
+            th.start()
+        go.wait()
+        self.broker.yolo_enable(15, "alice", "dashboard")
+        self.broker.yolo_enable(15, "alice", "dashboard")          # twice: still once each
+        for th in ths:
+            th.join(20)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(rids), 12)
+        for rid in rids:
+            self.assertEqual(self.http_result(rid)["status"], "approved", rid)
+            self.assertEqual(len([e for e in self.events("decided") if e["id"] == rid]), 1, rid)
+            self.assertEqual(len([e for e in self.events("yolo_approved") if e["id"] == rid]), 1, rid)
+        self.assertEqual(self.broker.pending(), [])
+
+
 class NoRaceWithOff(YoloBase):
     """N1: Off pressed while a YOLO decision is in flight waits for it: never a yolo approval after yolo_off."""
 
@@ -598,6 +750,20 @@ class LateRating(tprog.Late):
         (ya,) = self.events("yolo_approved")
         self.assertEqual((ya["yolo_risk"], ya["late_rating"]), ("low", "low"))
         self.assertEqual([x for x in self.notifier.sent if not x["title"].startswith("YOLO")], [])   # nobody was asked
+
+    def test_a_waiting_request_waits_for_its_rating_too(self):
+        self.broker.yolo.stop()
+        self.broker._init_yolo(timers=False)
+        self.addCleanup(self.broker.yolo.stop)
+        rid = self.make()                                                # off: it goes to the human
+        self.until(lambda: self.status(rid) == "pending" and self.broker.pending(), "not waiting")
+        st = self.broker.yolo_enable(5, "alice", "dashboard")
+        self.assertEqual(st["waiting_approved"], 1)
+        self.assertEqual(self.status(rid), "pending")                    # not decided on the early rating
+        self.release_rating.set()
+        self.until(lambda: self.status(rid) == "approved", "not approved after the rating arrived")
+        (ya,) = self.events("yolo_approved")
+        self.assertEqual((ya["yolo_risk"], ya["late_rating"], ya["yolo_waiting"]), ("low", "low", True))
 
     def test_off_while_waiting_asks_the_human(self):
         self.broker.yolo.stop()
