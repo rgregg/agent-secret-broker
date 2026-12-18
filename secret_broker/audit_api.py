@@ -176,7 +176,7 @@ HIDDEN = frozenset({
     "request_details_store_error",
     # YOLO mode: approval policy context. An agent must never learn that everything is being approved right now
     "yolo_on", "yolo_off", "yolo_expired", "yolo_refused", "yolo_approved", "yolo_skipped", "yolo_notify_failed",
-    "yolo_sessions_ended",
+    "yolo_sessions_ended", "yolo_waiting_approved",
     # exist only when a human was asked to decide (policy / presence by absence)
     "decision_refused", "dashboard_decide_refused", "push_decide_refused", "ha_decide_refused",
     "link_decide_refused",

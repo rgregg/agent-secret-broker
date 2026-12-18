@@ -3288,7 +3288,17 @@ restart turns it off: it is kept in memory only, never written anywhere.
 | `guidance` (an agent's guidance proposal) | A change to the notes the risk model reads would outlive YOLO mode |
 | `plan` (`asb plan`) | A plan pre-approves calls for up to hours, longer than YOLO mode lasts |
 
-Requests already waiting when you turn it on stay waiting: only new ones are approved.
+**Requests already waiting** when you turn it on are approved at that moment, by the same rules as a new request:
+the kinds above keep waiting for you (each audited as `yolo_skipped`), the rest are approved on the `yolo` channel
+with the same audit events as a new request plus `yolo_waiting: true` (`yolo_by` is who turned it on; one
+`yolo_waiting_approved` event counts them), their prompts are cleared on every transport and in the Approver apps
+like any other decision, and the agents waiting on them get their results. One whose rating is still on its way is
+approved when the rating arrives (it stays with you if YOLO mode ends first, or if you decide it first); turning YOLO
+mode on again meanwhile does not wait for it twice. The confirmation page previews the count ("about 3 right now")
+and how many stay with you; what is approved is what is waiting when you press the button, so the Settings note
+after it and the "YOLO mode is ON" notification give the real count (approved now, and how many more once their
+rating arrives). A request that arrives, or that you decide, while it is being turned on is decided once:
+by you, or by YOLO mode, never both.
 
 **Notifications.** One when it turns on ("YOLO mode is ON") and one when it ends ("YOLO mode is off", turned off or
 expired), on every configured transport, with no buttons and no decision link.
@@ -3297,12 +3307,16 @@ expired), on every configured transport, with no buttons and no decision link.
 agent's audit view (`asb audit`), like other approval policy context. In that view a YOLO-approved request has the
 shape of a policy approval (`channel` and `approver` both null), never a human one.
 
-**The confirmation page** says plainly what is approved, what still asks (the table above), and what outlives
-the window (released values and done actions; sessions end with it).
+**The confirmation page** says plainly what is approved, what still asks (the table above), how many requests
+already waiting it will approve, and what outlives the window (released values and done actions; sessions end with
+it).
 
-**Audit events:** `yolo_on` (`minutes`, `until`, `user`, `channel`, `replaced_until` when it was already on),
+**Audit events:** `yolo_on` (`minutes`, `until`, `user`, `channel`, `gen`, `replaced_until` when it was already on),
 `yolo_off` (`user`, `channel`: `dashboard` or `app`, `approved`: how many requests it approved), `yolo_expired`,
-`yolo_refused`, `yolo_approved`, `yolo_skipped` (`reason`), `yolo_sessions_ended` (`sessions`), `yolo_notify_failed`.
+`yolo_refused`, `yolo_approved` (`yolo_waiting: true` for a request that was already waiting), `yolo_skipped`
+(`reason`), `yolo_waiting_approved` (`approved`: how many waiting requests turning it on approved, `awaiting_rating`: how many
+more it approves once their rating arrives, `user`, `gen`),
+`yolo_sessions_ended` (`sessions`), `yolo_notify_failed`.
 
 ## Guidance proposals (agent-written, human-approved)
 

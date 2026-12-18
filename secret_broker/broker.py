@@ -4072,6 +4072,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return "run: " + " ".join(req.spec.get("argv") or [])[:200]
 
     def _push(self, req):
+        # Under YOLO mode's gate: turning it on (which then approves what is already waiting) cannot fall between
+        # the check below and this request becoming visible as waiting, so it is approved exactly once, or asked.
+        with self.yolo.gate:
+            self._push_gated(req)
+
+    def _push_gated(self, req):
         if self._yolo_take(req):        # YOLO mode is on: approved without asking (still rated and audited)
             return
         req.routing = False             # it goes to the human now: its card may show
@@ -8063,6 +8069,11 @@ def _chrome(tab, badge, user):
     return head + f"<nav class=tabs>{links}</nav>"
 
 
+def _small_count(raw):
+    """A count from a query parameter for a note (0..MAX_PENDING-ish digits only; anything else 0)."""
+    return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 3 else 0
+
+
 def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, user=""):
     nonce = secrets.token_urlsafe(16)
     scr = f"<script nonce='{nonce}'>{script}</script>" if script else ""
@@ -9940,12 +9951,17 @@ def approval_handler(broker):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _settings_page(self, user, note=""):
+        def _settings_page(self, user, note="", counts=(0, 0)):
             token = self._tok(user)
+            took, later = counts
             notes = {"push_removed": "Device removed.",
                      "push_test_ok": "Test push sent. It should arrive even with the browser closed.",
                      "push_failed": "The test push was not delivered to any device.",
                      "yoloon": "YOLO mode is on: every request is approved without asking until it ends.",
+                     "yolowaiting": "YOLO mode is on: every request is approved without asking until it ends. "
+                                    f"It also approved {took} waiting request{'' if took == 1 else 's'}"
+                                    + (f", and approves {later} more once {'its' if later == 1 else 'their'} "
+                                       "risk rating arrives." if later else "."),
                      "yolooff": "YOLO mode is off. Requests ask for approval again.",
                      "yolowasoff": "YOLO mode was already off.",
                      "yolobad": f"YOLO mode was not turned on: choose 1 to {yolo_mod.MAX_MINUTES} minutes "
@@ -9992,7 +10008,8 @@ def approval_handler(broker):
             minutes = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 3 else None
             if minutes is None or not yolo_mod.minutes_ok(minutes):
                 return self._redirect("/settings?note=yolobad#yolo")
-            _page(self, 200, yolo_mod.confirm_html(minutes, self._tok(user), broker.yolo_state(), time.time()),
+            _page(self, 200, yolo_mod.confirm_html(minutes, self._tok(user), broker.yolo_state(), time.time(),
+                                                   broker.yolo_waiting()),
                   tab="settings", user=user)
 
         def _yolo_post(self, path, form, user):
@@ -10005,10 +10022,12 @@ def approval_handler(broker):
             if form.get("confirm", [""])[0] != "yes" or minutes is None:
                 return self._redirect("/settings?note=yolobad#yolo")
             try:
-                broker.yolo_enable(minutes, user, "dashboard", self._ip, self._fwd())
+                st = broker.yolo_enable(minutes, user, "dashboard", self._ip, self._fwd())
             except ValueError:
                 return self._redirect("/settings?note=yolobad#yolo")
-            return self._redirect("/settings?note=yoloon#yolo")
+            took, later = st.get("waiting_approved", 0), st.get("waiting_rating", 0)
+            return self._redirect(f"/settings?note=yolowaiting&n={took}&r={later}#yolo" if took or later
+                                  else "/settings?note=yoloon#yolo")
 
         def _description_row(self):
             """Approver-only: how request descriptions were produced since start, by reason class and
@@ -10409,7 +10428,8 @@ def approval_handler(broker):
                                             q.get("fragment", [""])[0] == "1")
             if self.path.split("?")[0].rstrip("/") == "/settings":
                 q = urllib.parse.parse_qs(u.query)
-                return self._settings_page(user, (q.get("note") or [""])[0][:12])
+                return self._settings_page(user, (q.get("note") or [""])[0][:12],
+                                           tuple(_small_count((q.get(k) or [""])[0]) for k in ("n", "r")))
             if u.path.rstrip("/") == "/yolo":
                 return self._yolo_confirm(user, (urllib.parse.parse_qs(u.query).get("minutes") or [""])[0])
             if self.path.split("?")[0].rstrip("/") == "/policies":
