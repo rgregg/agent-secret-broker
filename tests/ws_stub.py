@@ -223,7 +223,13 @@ class WsStub:
                     c.send_frame(10, data)
                 continue
             self.note(op, data)
-            self.command(c, data.decode("utf-8", "replace"))
+            try:
+                self.command(c, data.decode("utf-8", "replace"))
+            except OSError:
+                # The broker hung up while we were still sending (e.g. FLOOD past its inbound cap: it writes a close
+                # frame and closes at once, so our next send meets EPIPE/RST). What it sent before that, its close
+                # frame included, is still in our receive buffer: keep reading it rather than giving up here.
+                pass
 
     def command(self, c, t):
         if t == "BIN":
