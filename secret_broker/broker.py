@@ -4580,20 +4580,35 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             sent_to = getattr(req, "_sent_to", None)    # None: every transport got it
 
         def run():
-            if sent_to is None:
-                try:
-                    fn(n, status)
-                except Exception:
-                    pass
-                return
-            for t in sent_to:                       # never tell a transport that did not send
-                one = getattr(t, "resolved", None)
-                if one:
+            try:
+                if sent_to is None:
                     try:
-                        one(n, status)
+                        fn(n, status)
                     except Exception:
                         pass
-        threading.Thread(target=run, daemon=True).start()
+                    return
+                for t in sent_to:                       # never tell a transport that did not send
+                    one = getattr(t, "resolved", None)
+                    if one:
+                        try:
+                            one(n, status)
+                        except Exception:
+                            pass
+            finally:
+                with self._nq_cv:
+                    self._nq_pending -= 1
+                    self._nq_cv.notify_all()
+        # Its own thread (a slow send on the workers never delays it), but counted as pending notify work, so
+        # flush_notifications also waits for the resolved calls (e.g. APNs' background cleanup push).
+        with self._nq_cv:
+            self._nq_pending += 1
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except BaseException:
+            with self._nq_cv:
+                self._nq_pending -= 1
+                self._nq_cv.notify_all()
+            raise
 
     def _expire_locked(self):
         now = time.time()
