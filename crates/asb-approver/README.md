@@ -106,8 +106,12 @@ with each click, and the app passes it to GTK.
 ### Notifications
 
 Banners come from the app itself (GNotification), so GNOME lists **ASB Approver** under Settings > Notifications.
-The title is "Secret request [RISK]" and the body is "<credentials> from <client>". A banner has at most Approve
-and Deny, from the request's `banner_actions`. The window shows exactly the request's `actions`.
+The title is the credential and the body is "<Risk> risk · <machine>" then what the agent is trying to do ("AI: "
+first when a model wrote it); from a broker without the approval prompt fields, "Secret request [RISK]" /
+"<credentials> from <client>". A banner has at most two buttons, from the request's `banner_actions`: Deny and
+Approve, or **Allow N min** in place of Approve where the broker offers a default timed approval (`default_grant`:
+your last duration, this kind of request up to its rating, else this request again). The window shows exactly the
+request's `actions`, with **Allow N min** as the main button and **Once** beside it.
 
 A request the page used to decide alone (a root or remote command, a held WebSocket message, a guidance or policy
 proposal, a plan, a WebSocket setup change) has a banner with **Review…** and Deny. Review… opens the window on it;
@@ -228,9 +232,10 @@ the app builds and its logic passes its tests.
    to the app. The window then lists pending requests, and the tray icon appears. Sign out and sign in again with
    the approval site's address: the browser opens the approval site, then the provider, and the URL field ends up
    showing the client URL.
-2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A notification "Secret request
-   [LOW]" / "<credential> from <client>" appears with Approve and Deny. Approve it: the agent gets its response
-   and the row leaves the window.
+2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A notification titled with the
+   credential, "Low risk · <machine>" and the description appears with **Allow 30 min** (your last duration) and
+   Deny (Approve and Deny against a broker without timed approvals). Allow it: the agent gets its response, the row
+   leaves the window, and the next request like it goes through without asking for 30 minutes.
 3. **Banner after quit.** With a request's notification still on screen (or in the notification list), quit the
    app from the tray and press Deny on the notification. GNOME starts the app, and the request is denied once the
    first page arrives.

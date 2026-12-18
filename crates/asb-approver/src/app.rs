@@ -340,8 +340,9 @@ impl App {
             let Some((id, action)) = param.and_then(|p| p.get::<(String, String)>()) else {
                 return;
             };
-            // Only the two buttons a banner can carry; anything else is ignored.
-            if let Some(d @ (Decision::Approve | Decision::Deny)) =
+            // Only the buttons a banner can carry (Approve or "Allow N min", and Deny); anything else is ignored.
+            // The session checks a grant is exactly the request's default grant.
+            if let Some(d @ (Decision::Approve | Decision::Deny | Decision::Grant(..))) =
                 Decision::from_action_id(&action)
             {
                 let fx = a.session.borrow_mut().decide_from_banner(&id, d);
@@ -922,9 +923,10 @@ impl App {
 
     // ---- Notifications ----
 
-    /// A banner: title "Secret request [RISK]", body "<credentials> from <client>", an opening button when the
-    /// request needs one (Review…, or Open to enter value) and the request's banner buttons (at most Approve and
-    /// Deny). Clicking it opens the window on the request.
+    /// A banner (design v2): title the credential, body "<Risk> risk · <machine>" and what the agent is trying to do
+    /// (`text::banner_title` / `banner_body`), an opening button when the request needs one (Review…, or Open to
+    /// enter value) and the request's banner buttons (Approve, or "Allow N min" where the broker offers a default
+    /// grant, and Deny). Clicking it opens the window on the request.
     ///
     /// An approval prompt is someone waiting on you, so it is posted at critical urgency (`Urgent`): GNOME shows it
     /// even with Do Not Disturb on. Then the broker is told it was posted (a display ack, `linux_alert`), which is
@@ -942,13 +944,8 @@ impl App {
             n.add_button_with_target_value(link.label(), action, Some(&r.id.to_variant()));
         }
         for d in text::banner_buttons(r) {
-            let label = if d == Decision::Approve {
-                "Approve"
-            } else {
-                "Deny"
-            };
             n.add_button_with_target_value(
-                label,
+                &text::banner_label(d),
                 "app.banner-decide",
                 Some(&(r.id.clone(), d.action_id()).to_variant()),
             );
