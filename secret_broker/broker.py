@@ -7000,12 +7000,13 @@ def _json(h, code, obj, headers=None):
 
 
 _CSS = """
-:root{color-scheme:light dark;--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--muted:#656d76;--line:#d0d7de;
---accent:#2563eb;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--danger:#cf222e;--dangerh:#a40e26;--okbg:#dcfce7;--okfg:#166534;
---wbg:#fef3c7;--wfg:#92400e;--badbg:#ffebe9;--hov:#f3f4f6;--seltint:#eff6ff}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#8b949e;
---line:#30363d;--accent:#4c8dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--danger:#da3633;--dangerh:#b62324;--okbg:#12301c;--okfg:#3fb950;
---wbg:#3a2a0a;--wfg:#e3b341;--badbg:#3d1418;--hov:#1c2230;--seltint:#14223d}}
+:root{color-scheme:light dark;--bg:#f5f7fa;--card:#fff;--fg:#1b2330;--muted:#5d6775;--line:#d5dbe3;
+--accent:#3b6fe0;--link:#2f62d6;--ok:#1a7f37;--warn:#8a5a00;--bad:#b42318;--danger:#b42318;--dangerh:#912018;--okbg:#dcf5e3;--okfg:#166534;
+--wbg:#fff3d1;--wfg:#8a5a00;--badbg:#fde8e7;--hov:#eef1f5;--seltint:#eaf0fc}
+@media (prefers-color-scheme:dark){:root{--bg:#0e131a;--card:#171d26;--fg:#e7ecf2;--muted:#8d97a5;
+--line:#2b3340;--accent:#3b6fe0;--link:#7aa2f7;--ok:#4ac26b;--warn:#e3b341;--bad:#f47067;--danger:#d93a2f;--dangerh:#b62324;--okbg:#12301c;--okfg:#4ac26b;
+--wbg:#3a2a0a;--wfg:#e3b341;--badbg:#3d1418;--hov:#1f2631;--seltint:#1a2640}}
+/* brand tokens: design v2 (one blue everywhere; buttons use --accent, text links --link for contrast) */
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -7018,8 +7019,7 @@ padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) 0 env(safe-a
 .bar{display:flex;align-items:center;gap:.65rem;max-width:72rem;margin:0 auto;padding:.7rem 1rem}
 .tabs{--edge:max(1rem,calc((100% - 72rem)/2 + 1rem));--edgel:max(var(--edge),env(safe-area-inset-left,0px));
 --edger:max(var(--edge),env(safe-area-inset-right,0px))}
-.logo{width:1.7rem;height:1.7rem;border-radius:.45rem;background:var(--accent);color:#fff;display:grid;
-place-items:center;font-weight:700}
+.logo{width:1.75rem;height:1.75rem;display:block;flex:none}
 .brand{font-size:1.05rem}.who{margin-left:auto;color:var(--muted);font-size:.85rem}
 .rl{margin-left:auto;display:inline-grid;place-items:center;min-height:2.25rem;width:2.25rem;padding:0;border-radius:.5rem;
 color:var(--muted)}
@@ -7037,7 +7037,7 @@ line-height:1.25rem}
 h1{font-size:1.25rem;margin:.1rem 0 .9rem}
 h2{font-size:1.05rem;margin:0}
 h3{font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:1.4rem 0 .5rem}
-a{color:var(--accent)}
+a{color:var(--link)}
 small,.muted{color:var(--muted)}
 .info{display:inline-grid;place-items:center;box-sizing:border-box;width:1.05rem;height:1.05rem;min-width:0;min-height:0;flex:none;padding:0;margin:0 .15rem;border:1px solid var(--muted);border-radius:50%;background:none;color:var(--muted);font:italic 700 .7rem/1 Georgia,serif;cursor:help;position:relative;vertical-align:baseline}
 .info:hover::after,.info:focus::after{content:attr(data-tip);position:absolute;left:0;top:1.5rem;z-index:30;width:max-content;max-width:min(16rem,70vw);padding:.4rem .6rem;border:1px solid var(--line);border-radius:.4rem;background:var(--card);color:var(--fg);font:normal .8rem/1.3 system-ui,sans-serif;text-align:left;box-shadow:0 4px 14px #0003}
@@ -7080,6 +7080,7 @@ border-radius:.5rem;border:1px solid var(--line);background:var(--card);color:va
 .btn.approve:hover{filter:brightness(1.08)}
 .btn.deny{background:var(--danger);border-color:var(--danger);color:#fff}
 .btn.deny:hover{background:var(--dangerh);border-color:var(--dangerh)}
+.ggo .deny2{order:-1}
 .btn.sm,td button{min-height:1.8rem;padding:.15rem .65rem;font-size:.8rem}
 [hidden]{display:none!important}
 body:has(dialog[open]){overflow:hidden}
@@ -7097,6 +7098,16 @@ td button{white-space:nowrap}
 .card h2{margin-bottom:.4rem}
 .reqhead{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
 .reqhead h2{font-size:1.15rem}.reqhead time{margin-left:auto;color:var(--muted);font-size:.8rem}
+.facts{margin:.5rem 0 .3rem}
+.rbadge{display:inline-block;font-size:.78rem;font-weight:700;padding:.1rem .6rem;border-radius:99px;color:#fff;
+background:var(--muted)}
+.rbadge.low{background:var(--ok);color:var(--card)}.rbadge.medium{background:var(--warn);color:var(--card)}.rbadge.high{background:var(--danger)}
+.rbadge.assessing{background:var(--hov);color:var(--muted);font-weight:400}
+.fdesc{font-size:1.05rem;line-height:1.4;margin:.45rem 0 .3rem;overflow-wrap:anywhere}
+.aitag{display:inline-block;font-size:.68rem;font-weight:700;letter-spacing:.04em;padding:0 .35rem;border-radius:.25rem;
+border:1px solid var(--accent);color:var(--accent);vertical-align:.12em}
+.fmach{margin:.2rem 0;overflow-wrap:anywhere}.flab{color:var(--muted);font-size:.8rem;margin-right:.3rem}
+details.adv{margin:.4rem 0}details.adv>summary{cursor:pointer;color:var(--muted);font-size:.85rem}
 .risk{display:inline-flex;align-items:center;gap:.5rem;margin:.1rem 0}
 .risk b{font-size:.75rem;padding:0 .55rem;border-radius:99px;line-height:1.1rem;background:var(--hov);color:var(--muted)}
 .risk.low b{background:var(--okbg);color:var(--okfg)}.risk.medium b{background:var(--wbg);color:var(--wfg)}
@@ -8130,16 +8141,10 @@ def _agent_label(ua):
     return browser
 
 
-# The favicon: assets/logo/logo-square.svg (the padlock with a check) with rounded corners, inlined.
-# Keep it in step with assets/logo/ by hand; tools/make_icon.py renders the PNG copies.
-_ICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='100 100 824 824'%3E"
-         "%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%233B6FE0'/%3E"
-         "%3Cstop offset='1' stop-color='%231E9E9A'/%3E%3C/linearGradient%3E"
-         "%3Crect x='100' y='100' width='824' height='824' rx='185' fill='url(%23g)'/%3E"
-         "%3Cpath d='M372 470V385a140 140 0 0 1 280 0V470' fill='none' stroke='white' stroke-width='64' "
-         "stroke-linecap='round'/%3E%3Crect x='300' y='452' width='424' height='330' rx='64' fill='white'/%3E"
-         "%3Cpath d='M410 617L483 690L620 553' fill='none' stroke='%232A86BE' stroke-width='58' "
-         "stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+# The favicon and the header logo: assets/logo/logo-square.svg with rounded corners (generated by tools/make_icon.py).
+_ICON = ("data:image/svg+xml," +            # tools/make_icon.py; '#' and '"' never appear raw in the URI
+         urllib.parse.quote(icon_mod.SVG.replace('"', "'"), safe=" =:/',.-"))
+_LOGO_CSS = f'.logo{{background:url("{_ICON}") center/contain no-repeat}}'    # the header logo
 
 # Manual reload for the home-screen app (it has no browser chrome); shown by the page script in
 # standalone mode only, so a normal tab's header is unchanged.
@@ -8151,14 +8156,17 @@ _SIGNED_OUT = ("<div id=signedout class='flash offline signedout' role=alert hid
                "<button type=button id=so-btn class='btn approve'>Sign in again</button></div>")
 
 # Page colours for the status bar / address bar: the header surface (--card) in each scheme.
-_THEME_LIGHT, _THEME_DARK = "#ffffff", "#161b22"
+_THEME_LIGHT, _THEME_DARK = "#ffffff", "#171d26"
 _MANIFEST = {
     "name": "Agent Secret Broker", "short_name": "Secret Broker", "description": "Approve secret requests",
     "start_url": "/", "scope": "/", "display": "standalone",
     "background_color": _THEME_LIGHT, "theme_color": _THEME_LIGHT,
-    "icons": [{"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"}],
+    "icons": [{"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
+              {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+              {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}],
 }
 _ICON_PNG_URI = "data:image/png;base64," + base64.b64encode(icon_mod.PNG).decode()
+_PNG_ICONS = {"/apple-touch-icon.png": icon_mod.PNG, "/icon-192.png": icon_mod.PNG_192, "/icon-512.png": icon_mod.PNG_512}
 
 _TABS = (("requests", "/", "Requests"), ("policies", "/policies", "Policies"),
          ("credentials", "/credentials", "Credentials"), ("clients", "/clients", "Clients"), ("settings", "/settings", "Settings"))
@@ -8166,7 +8174,7 @@ _TABS = (("requests", "/", "Requests"), ("policies", "/policies", "Policies"),
 
 def _chrome(tab, badge, user):
     who = f"<span class=who>{emailsafe_mod.text(user)}</span>" if user else ""
-    head = ("<header class=top><div class=bar><span class=logo>A</span>"
+    head = ("<header class=top><div class=bar><span class=logo aria-hidden=true></span>"
             "<b class=brand>Agent Secret Broker</b><span class='pill ok'>&#9679; online</span>"
             f"{who}{_RELOAD_BTN}</div></header>")
     if tab is None:
@@ -8211,7 +8219,7 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
            f"<link rel=icon href=\"{_ICON}\">"
            f"<link rel=apple-touch-icon sizes=180x180 href=\"{_ICON_PNG_URI}\">"
            "<link rel=manifest href=/manifest.webmanifest crossorigin=use-credentials>"
-           f"<style>{_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
+           f"<style>{_CSS}{_LOGO_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
            f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{lt}{scr}</body></html>")
     raw = emailsafe_mod.shield(raw).encode()        # user@host text must survive an address-rewriting edge proxy
     h.send_response(code)
@@ -8362,6 +8370,42 @@ def _info_icon(model, source=None, reason=None, rule=None):
     # data-tip drives the CSS tooltip (hover, focus, tap); no title attribute, or the
     # browser would draw its own second tooltip on top
     return (f'<button type=button class=info aria-label="{tip}" data-tip="{tip}">i</button>')
+
+
+def _facts_html(req):
+    """Design v2: what an approver needs to decide, above everything else on a card. The credential is the card's
+    heading; this adds the risk (a solid badge), the description (marked AI when a model wrote it from
+    agent-influenced text) and the machine asking. Everything else is under Advanced (_advanced_html)."""
+    e = html.escape
+    f = prompt_mod.facts(req)
+    if req.mode == "plan":
+        badge = ""
+    elif not req.risk:
+        badge = "<span class='rbadge assessing'>Assessing risk...</span>"
+    else:
+        lvl = req.risk["level"] if req.risk.get("level") in risk_mod.LEVELS else "high"
+        badge = f"<span class='rbadge {lvl}'>{e(prompt_mod.risk_word(lvl))}</span>"
+    desc = e(f["description"])
+    if f["ai"]:
+        desc = ("<span class=aitag title='Written by an AI model from the request; the agent can influence it'>"
+                "AI</span> " + desc)
+        if req.summary_pending:
+            desc += " <small class=muted>(model description pending)</small>"
+    c = getattr(req, "client", None) or {}
+    who = c.get("name") if c.get("id") != "legacy" else None
+    peer = getattr(req, "peer", None)
+    where = machines_mod.peer_html(peer, getattr(req, "peer_name", None)) if peer else ""
+    if where.startswith("Connected from "):
+        where = where[len("Connected from "):]
+    mach = (f"<b>{e(who)}</b>" + (f" <span class=muted>at</span> {where}" if where else "")) if who else (
+        where or e(f["machine"]))
+    return (f"<div class=facts>{badge}<p class=fdesc>{desc}</p>"
+            f"<p class=fmach><span class=flab>Machine</span> {mach}</p></div>")
+
+
+def _advanced_html(inner):
+    """The investigation details (risk reasons, the full summary, client and source, request details), collapsed."""
+    return f"<details class=adv><summary>Advanced</summary>{inner}</details>"
 
 
 def _risk_html(req):
@@ -8789,7 +8833,9 @@ def _action_card(broker, req, once, alwayses, always_off=None, before="", after=
     submit button whose value carries all of it (approve_grant_<kind>_<who>_<minutes>, approve_always_<who>,
     approve_always_script_<who>, approve_ssh_rule_<expiry>_<who>, or the plain once value), and per-card CSS shows
     only the button for the checked chips, with no script. So the button pressed always names exactly what it makes.
-    Option 4 is never a default pick, and its short warning shows while it is picked; Once is the default."""
+    Option 4 is never a default pick, and its short warning shows while it is picked. The default is the approver's
+    last timed duration with option 3 (else 2) where a timed approval is offered (design v2), else Once. Deny sits
+    on the left (CSS order), Approve on the right."""
     e = html.escape
     kinds, labels, confirm = broker.grant_texts(req)
     mins = broker.grant_durations() if kinds else []
@@ -8809,7 +8855,10 @@ def _action_card(broker, req, once, alwayses, always_off=None, before="", after=
     who_exact = "exact" in kinds and _offers_rule_scope(req)
     who_row = who_exact or any(a.get("who") for a in alwayses)
     expiry = any(a.get("expiry") for a in alwayses)
-    default_kind = next((k for k in ("exact", "ceiling") if k in kinds), None)   # never option 4
+    default_kind = next((k for k in ("ceiling", "exact") if k in kinds), None)   # never option 4
+    # design v2: the main action is "Allow for N min" (the approver's last duration, any channel) where a timed
+    # approval is offered; Once stays the default where it is not (or only option 4 is)
+    pref = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), mins) if default_kind else None
     radios, dur, cov, whos, exps, notes, go, css = [], [], [], [], [], [], [], []
     P = f"#{uid}"
 
@@ -8825,10 +8874,10 @@ def _action_card(broker, req, once, alwayses, always_off=None, before="", after=
         return f"<label class='chip set {cls}' for={rid}>{text}</label>"
 
     # How long
-    r = radio("gd gd-once", "g_dur", "d-once", "once", True, "Once")
+    r = radio("gd gd-once", "g_dur", "d-once", "once", pref not in mins, "Once")
     dur.append(chip(r, "", "Once"))
     for i, m in enumerate(mins):
-        r = radio(f"gd gd-t gd-{i}", "g_dur", f"d-{i}", m, False, _fmt_minutes(m))
+        r = radio(f"gd gd-t gd-{i}", "g_dur", f"d-{i}", m, m == pref, _fmt_minutes(m))
         dur.append(chip(r, "", _fmt_minutes(m)))
     for j, a in enumerate(alwayses):
         r = radio(f"gd gd-a gd-a{j}", "g_dur", f"d-a{j}", f"a{j}", False, a["chip"])
@@ -8862,13 +8911,14 @@ def _action_card(broker, req, once, alwayses, always_off=None, before="", after=
     button(f"#{uid}-d-once:checked", once[0], once[1])
     for i, m in enumerate(mins):
         for k in kinds:
-            what = "anything" if k == "any" else "this request"
+            # option 3 covers more than this request: its title says so (its subtitle says what it covers)
+            what = {"any": "Approve anything", "ceiling": "Allow"}.get(k, "Approve this request")
             for w in (("client", "any") if who_exact and k == "exact" else ("client",)):
                 gate = f"#{uid}-d-{i}:checked~#{uid}-k-{k}:checked"
                 if who_exact and k == "exact":
                     gate += f"~#{uid}-w-{w}:checked"
                 button(gate, f"approve_grant_{k}_{w}_{m}",
-                       f"Approve {what} for {_fmt_minutes(m)}, {WHO_TEXT[w]}", labels[k], loud=k == "any")
+                       f"{what} for {_fmt_minutes(m)}, {WHO_TEXT[w]}", labels[k], loud=k == "any")
     for j, a in enumerate(alwayses):
         for w in (("client", "any") if a.get("who") else (None,)):
             for x, xt in (SSH_EXPIRY if a.get("expiry") else ((None, None),)):
@@ -9023,6 +9073,12 @@ def _ev_val(v):
     return str(v)
 
 
+def _outcome_kind(outcome):
+    """The history pill's colour: green approved, red denied (a human said no), grey for everything else, failed
+    included (nobody decided it: the broker could not finish)."""
+    return "ok" if outcome in ("approved", "auto-approved") else "bad" if outcome == "denied" else "plain"
+
+
 def _detail_html(r, evs, retained=""):
     """Server-escaped detail of one finished request: the history row plus its
     audit events (whitelisted fields only; see history._EV_KEYS)."""
@@ -9039,8 +9095,7 @@ def _detail_html(r, evs, retained=""):
     deliv, esc = first("delivered"), first("escalated")
     run = first("http_executed")
     outcome = r["outcome"]
-    kind = ("ok" if outcome in ("approved", "auto-approved") else
-            "bad" if outcome in ("denied", "failed") else "plain")
+    kind = _outcome_kind(outcome)
     label = outcome + (" (not collected)" if outcome in ("approved", "auto-approved")
                        and not r["delivered"] and r["mode"] != "store" else "")
     rows = []
@@ -9863,10 +9918,11 @@ def approval_handler(broker):
                     f"{'Guidance proposal' if r.mode == 'guidance' else 'Plan: ' + credlinks_mod.links(r.names, tab='policies') if r.mode == 'plan' else credlinks_mod.links(r.names)}</h2>"
                     f"<time data-exp='{int(r.expires)}'>expires in "
                     f"{max(0, int(r.expires - time.time()))}s</time></div>{aliases_mod.note_html(r.aliases_used)}"
-                    f"{_risk_html(r)}"
-                    f"<div class=box>{clients_mod.from_html(r)}<br>{what}</div>"
-                    f"{details_mod.html(broker.details_view(r))}"
-                    f"<p><small>{rnote}</small></p>"
+                    f"{_facts_html(r)}"
+                    + _advanced_html(f"{_risk_html(r)}"
+                                     f"<div class=box>{clients_mod.from_html(r)}<br>{what}</div>"
+                                     f"{details_mod.html(broker.details_view(r))}"
+                                     f"<p><small>{rnote}</small></p>") +
                     f"<form method=post action='{'/plans/decide' if r.mode == 'plan' else '/decide'}' class=decide>"
                     f"<input type=hidden name=id value='{html.escape(r.id)}'>"
                     f"<input type=hidden name=csrf value='{token}'>"
@@ -9936,11 +9992,10 @@ def approval_handler(broker):
                 pend_ids, a["outcome"] or None, a["secret"] or None, a["mode"] or None,
                 a["q"] or None, unasked=a.get("unasked") == "1") if r["outcome"] != "pending"]
             total, rows = len(rows), rows[:a["limit"]]
-            good, bad = ("approved", "auto-approved"), ("denied", "failed")
             items = []
             for r in rows:
                 what = approver_history_mod.what(r)
-                kind = "ok" if r["outcome"] in good else "bad" if r["outcome"] in bad else "plain"
+                kind = _outcome_kind(r["outcome"])
                 when = localtime_mod.tag(r["time"], "auto") or html.escape(r["time"])
                 items.append(
                     f"<li><button type=button class=hrow data-id='{html.escape(r['id'])}' "
@@ -10378,8 +10433,8 @@ def approval_handler(broker):
         def _static(self, path):
             """Manifest and home-screen icon: static, behind the same peer/identity check as every page
             (the manifest link sends credentials; the icon is also inlined in each page as a data: URI)."""
-            if path == "/apple-touch-icon.png":
-                raw, ctype = icon_mod.PNG, "image/png"
+            if path in _PNG_ICONS:
+                raw, ctype = _PNG_ICONS[path], "image/png"
             else:
                 raw, ctype = json.dumps(_MANIFEST).encode(), "application/manifest+json; charset=utf-8"
             self.send_response(200)
@@ -10707,7 +10762,7 @@ def approval_handler(broker):
             u = urllib.parse.urlsplit(self.path)
             if u.path == "/sw.js" and broker.push is not None:
                 return self._service_worker()
-            if u.path in ("/manifest.webmanifest", "/apple-touch-icon.png"):
+            if u.path == "/manifest.webmanifest" or u.path in _PNG_ICONS:
                 return self._static(u.path)
             if u.path == "/":
                 q = urllib.parse.parse_qs(u.query)
@@ -10773,15 +10828,14 @@ def approval_handler(broker):
             if req.mode == "plan":
                 return self._plan_page(req, user)
             what, note = _describe(req)
-            summary_html = _risk_html(req)
+            adv = _advanced_html(f"{_risk_html(req)}<div class=box>{clients_mod.from_html(req)}<br>{what}</div>"
+                                 f"{details_mod.html(broker.details_view(req))}<p><small>{note}</small></p>")
             _page(self, 200, f"""
 <h1>{'Guidance proposal' if req.mode == 'guidance' else 'Secret request'}</h1>
 <p><b>{credlinks_mod.links(req.names)}</b></p>
 {aliases_mod.note_html(req.aliases_used)}
-{summary_html}
-<div class=box>{clients_mod.from_html(req)}<br>{what}</div>
-{details_mod.html(broker.details_view(req))}
-<p><small>{note}</small></p>
+{_facts_html(req)}
+{adv}
 <p><small>Expires in {int(req.expires - time.time())}s</small></p>
 <form method=post id=f>
 <input type=hidden name=csrf value='{self._tok(user)}'>

@@ -218,8 +218,8 @@ class Creation(Base):
         self.assertIn(">1 hr</label>", page)
         self.assertNotIn("approve_grant_120", page)
         self.assertNotIn("approve_grant_any_120", page)
-        self.assertIn("value=exact checked", page)           # option 2 is the default pick
-        self.assertIn("-k-ceiling value=ceiling aria-label", page)
+        self.assertIn("value=ceiling checked", page)         # design v2: option 3 is the default pick below high
+        self.assertIn("-k-exact value=exact aria-label", page)
         link_nonce = next(iter(self.broker._by_nonce))
         _, lp = self.get(f"/a/{link_nonce}")
         self.assertIn(">5 min</label>", lp)
@@ -766,8 +766,10 @@ class CardLayout(Base):
         self.assertNotIn("<select", card[start:])
         self.assertIn("<button class='btn deny2' name=decision value=deny>Deny</button>", card)
         self.assertEqual(card.count("value=deny>"), 1)
-        # Once is the default, and its button is the plain approve
-        self.assertRegex(card, r"name=g_dur id=[\w-]+-d-once value=once checked")
+        # design v2: the default is a timed approval for the approver's usual duration (30 min with no history);
+        # Once is still there, and its button is the plain approve
+        self.assertRegex(card, r"name=g_dur id=[\w-]+-d-2 value=30 checked")
+        self.assertNotRegex(card, r"value=once checked")
         self.assertIn("name=decision value=approve><b>Approve once</b></button>", card)
         self.assertRegex(page_css := self.get("/")[1], r"\.btn\.deny2\{[^}]*background:transparent")
         self.assertRegex(page_css, r"\.gcard \.gcov,\.gcard \.gwho,\.gcard \.gexp\{display:none\}")
@@ -811,7 +813,8 @@ class CardLayout(Base):
                 continue
             _, _, k, w, m = value.split("_")
             when = "1 hr" if m == "60" else f"{m} min"
-            self.assertEqual(title, f"Approve {'anything' if k == 'any' else 'this request'} for {when}, {words[w]}")
+            verb = {"any": "Approve anything", "ceiling": "Allow"}.get(k, "Approve this request")   # 3 is not "this request"
+            self.assertEqual(title, f"{verb} for {when}, {words[w]}")
             self.assertEqual(sub, html.escape(labels[k]))
             seen += 1
         self.assertEqual(seen, 4 * 4)                     # exact x2 (who), ceiling, any; 4 durations
@@ -835,12 +838,49 @@ class CardLayout(Base):
             elif value.startswith("approve_always_"):
                 self.assertRegex(gate, rf"^#[\w-]+-d-a0:checked~#[\w-]+-w-{value.rsplit('_', 1)[1]}:checked$")
 
+    def test_the_default_duration_is_the_approvers_last_one(self):
+        self.broker.grant_prefs.remember(self.broker.cfg.get("allowed_user"), 60)
+        self.http()
+        card = self.card(self.get("/")[1])
+        self.assertRegex(card, r"name=g_dur id=[\w-]+-d-3 value=60 checked")
+        self.assertEqual(len(re.findall(r"name=g_dur id=\S+ value=\S+ checked", card)), 1)   # one pick only
+        self.assertRegex(card, r"-k-ceiling value=ceiling checked")
+        _, lp = self.get(f"/a/{next(iter(self.broker._by_nonce))}")
+        self.assertRegex(lp, r"name=g_dur id=[\w-]+-d-3 value=60 checked")
+
+    def test_failed_is_grey_and_denied_red_in_history(self):
+        from secret_broker import broker as b
+        self.assertEqual([b._outcome_kind(o) for o in ("approved", "auto-approved", "denied", "failed", "expired")],
+                         ["ok", "ok", "bad", "plain", "plain"])
+
+    def test_deny_sits_left_of_approve(self):
+        self.http()
+        page = self.get("/")[1]
+        self.assertIn(".ggo .deny2{order:-1}", page)       # the DOM keeps Approve first (Enter still approves)
+
+    def test_the_four_facts_lead_and_the_rest_is_under_advanced(self):
+        self.http()
+        card = self.card(self.get("/")[1])
+        facts = card.index("<div class=facts>")
+        adv = card.index("<details class=adv><summary>Advanced</summary>")
+        self.assertLess(card.index("<h2>"), facts)                       # the credential is the heading
+        self.assertLess(facts, adv)
+        head = card[facts:adv]
+        self.assertIn("<span class='rbadge low'>Low risk</span>", head)
+        self.assertIn("<span class=aitag", head)                         # the model's text is marked AI
+        self.assertIn("Reads things", head)
+        self.assertIn("<span class=flab>Machine</span> <b>test-agent</b>", head)
+        rest = card[adv:card.index("</details>", adv)]
+        for part in ("class='risk low'", "Client: <b>test-agent</b>", "Claimed source (unverified)"):
+            self.assertIn(part, rest)
+        self.assertLess(card.index("</details>", adv), card.index("<div class=gcard"))  # the action is outside
+
     def test_option_4_is_never_the_default_and_warns_while_picked(self):
         self.http(method="POST")
         card = self.card(self.get("/")[1])
         self.assertRegex(card, r"-k-any value=any aria-label='anything with this credential: [^']*'>")
         self.assertNotRegex(card, r"value=any checked")
-        self.assertRegex(card, r"name=g_cov id=[\w-]+-k-exact value=exact checked")
+        self.assertRegex(card, r"name=g_cov id=[\w-]+-k-ceiling value=ceiling checked")
         self.assertIn(">Anything on this credential</label>", card)
         warn = re.search(r"<p class=gwarn>(.*?)</p>", card, re.S).group(1)
         self.assertIn("whatever its risk rating", warn)
