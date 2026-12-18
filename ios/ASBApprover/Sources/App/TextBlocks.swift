@@ -4,14 +4,54 @@ import ASBApproverKit
 
 // Every string here may come from a request and is shown with `Text(verbatim:)` only.
 
-/// The type for commands, scripts, URLs and bodies: the system font's monospaced design, at a size that follows
-/// Dynamic Type. Everything else uses the system font.
-extension Font {
-    static let code = Font.system(.subheadline, design: .monospaced)
+/// The type for commands, scripts, URLs and bodies: the system font's monospaced design at the subheadline size,
+/// following Dynamic Type. Everything else uses the system font.
+enum CodeFont {
+    /// 15 points at the default text size (the subheadline style's), scaled with Dynamic Type.
+    static var uiFont: UIFont {
+        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .regular))
+    }
+
+    /// `text` as UIKit should draw it: never hyphenated (SwiftUI's Text adds hyphens that are not in a URL or a
+    /// command), wrapped at word boundaries and, inside a word too long for the line, between characters.
+    static func attributed(_ text: String, truncating: Bool) -> NSAttributedString {
+        let p = NSMutableParagraphStyle()
+        p.hyphenationFactor = 0
+        p.usesDefaultHyphenation = false
+        p.lineBreakMode = truncating ? .byTruncatingTail : .byWordWrapping
+        return NSAttributedString(string: text, attributes: [.font: uiFont, .foregroundColor: UIColor.label,
+                                                             .paragraphStyle: p])
+    }
 }
 
-/// A command, URL, script or body: monospaced, wrapped (never wider than the screen), cut after `lines` lines with
-/// "Show all" opening the whole text on a screen of its own (selectable, with Copy).
+/// Monospaced, wrapped, unhyphenated text (a UILabel), cut after `lines` lines when given.
+struct CodeLabel: UIViewRepresentable {
+    let text: String
+    var lines: Int?
+
+    func makeUIView(context: Context) -> UILabel {
+        let l = UILabel()
+        l.adjustsFontForContentSizeCategory = true
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        l.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return l
+    }
+
+    func updateUIView(_ l: UILabel, context: Context) {
+        l.numberOfLines = lines ?? 0
+        l.attributedText = CodeFont.attributed(text, truncating: lines != nil)
+        l.accessibilityLabel = text
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel, context: Context) -> CGSize? {
+        let width = proposal.width.map { $0.isFinite ? $0 : CGFloat.greatestFiniteMagnitude } ?? .greatestFiniteMagnitude
+        let s = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? s.width, height: ceil(s.height))
+    }
+}
+
+/// A command, URL, script or body: monospaced, wrapped (never wider than the screen, never hyphenated), cut after
+/// `lines` lines with "Show all" opening the whole text on a screen of its own (selectable, with Copy).
 struct CodeText: View {
     let text: String
     var title: String = "Full text"
@@ -19,13 +59,8 @@ struct CodeText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: text)
-                .font(.code)
-                .lineLimit(Self.isLong(text, lines: lines) ? lines : nil)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
+            CodeLabel(text: text, lines: Self.isLong(text, lines: lines) ? lines : nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
             if Self.isLong(text, lines: lines) {
                 NavigationLink {
                     FullTextView(title: title, text: text)
@@ -45,26 +80,39 @@ struct CodeText: View {
     }
 }
 
+/// Selectable, scrollable, unhyphenated monospaced text (a read-only UITextView).
+struct SelectableCode: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = true
+        v.adjustsFontForContentSizeCategory = true
+        v.backgroundColor = .clear
+        v.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
+        return v
+    }
+
+    func updateUIView(_ v: UITextView, context: Context) {
+        v.attributedText = CodeFont.attributed(text, truncating: false)
+    }
+}
+
 /// A long value on a screen of its own: every character, wrapped, selectable, with a Copy button.
 struct FullTextView: View {
     let title: String
     let text: String
 
     var body: some View {
-        ScrollView {
-            Text(verbatim: text)
-                .font(.code)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-        }
-        .navigationTitle(Text(verbatim: title))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Copy") { UIPasteboard.general.string = text }
+        SelectableCode(text: text)
+            .navigationTitle(Text(verbatim: title))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Copy") { UIPasteboard.general.string = text }
+                }
             }
-        }
     }
 }
 
