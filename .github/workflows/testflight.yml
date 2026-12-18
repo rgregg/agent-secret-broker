@@ -1,17 +1,20 @@
 name: testflight
 
-# The iPhone approver app (ios/ASBApprover) to TestFlight, on every v* tag and on demand
+# The iPhone approver app (ios/ASBApprover) to TestFlight, on every v[0-9]* tag and on demand
 # (`gh workflow run testflight.yml`). It archives for App Store distribution with Xcode's automatic, cloud-managed
 # signing, authenticated by an App Store Connect API key, and uploads the build. The build number is
-# run_number * 10 + run_attempt, so it always increases, a re-run included.
+# run_number * 100 + run_attempt, so it always increases, a re-run included.
 #
-# Secrets (repo Settings, Secrets and variables, Actions): ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (the .p8 file's
-# contents, as text). The key is a Team key with the Admin role: cloud-managed distribution certificates refuse a
-# key with any lower role. Without the three secrets the workflow is skipped, without failing.
+# Secrets: ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (the .p8 file's contents, as text), in the "testflight"
+# environment (Settings, Environments), not the repo. The key is a Team key with the Admin role (cloud-managed
+# distribution certificates refuse a key with any lower role), so only main and v[0-9]* tags may use that
+# environment: a workflow on any other branch cannot read the key, whatever it says. Both jobs name the environment,
+# because its secrets are visible only to jobs that do. Without the three secrets the workflow is skipped, without
+# failing.
 # Setup steps: ios/ASBApprover/README.md, Install.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +30,7 @@ jobs:
   secrets:
     name: check the App Store Connect secrets
     runs-on: ubuntu-latest
+    environment: testflight
     outputs:
       ready: ${{ steps.check.outputs.ready }}
     env:
@@ -47,6 +51,7 @@ jobs:
     needs: secrets
     if: needs.secrets.outputs.ready == 'true'
     runs-on: [self-hosted, macOS, ARM64, rgregg-mac]
+    environment: testflight
     timeout-minutes: 60
     env:
       PROJECT: ios/ASBApprover/ASBApprover.xcodeproj
@@ -76,7 +81,9 @@ jobs:
           esac
           VERSION="${TAG#v}"; VERSION="${VERSION%%[-+]*}"
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || { echo "not a version: $TAG"; exit 1; }
-          BUILD=$((RUN_NUMBER * 10 + RUN_ATTEMPT))
+          # Two digits for the attempt, so run N's re-runs stay below run N+1.
+          [ "$RUN_ATTEMPT" -le 99 ] || { echo "more than 99 attempts: start a new run"; exit 1; }
+          BUILD=$((RUN_NUMBER * 100 + RUN_ATTEMPT))
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
           echo "version $VERSION, build $BUILD"
@@ -151,6 +158,11 @@ jobs:
           APPEX="$APP/PlugIns/ASBApproverReceipt.appex"
           test "$(get CFBundleIdentifier "$APPEX/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get CFBundleVersion "$APPEX/Info.plist")" = "$BUILD"
+          codesign -d --entitlements "$RUNNER_TEMP/appex.ent" --xml "$APPEX" 2>/dev/null
+          GTA="$(plutil -extract get-task-allow raw -o - "$RUNNER_TEMP/appex.ent" 2>/dev/null || echo false)"
+          test "$GTA" = false || { echo "the extension has get-task-allow: a development signature"; exit 1; }
+          test "$(get com.apple.security.application-groups:0 "$RUNNER_TEMP/appex.ent")" = group.com.ryangregg.asb-approver
+          test "$(get com.apple.security.application-groups:0 "$RUNNER_TEMP/app.ent")" = group.com.ryangregg.asb-approver
           codesign --verify --deep --strict "$APP"
           echo "ok: $VERSION ($BUILD), aps-environment production"
       - name: upload to TestFlight
@@ -169,3 +181,4 @@ jobs:
         run: |
           if [ -n "${ASC_KEY_DIR:-}" ]; then rm -rf "$ASC_KEY_DIR"; fi
           rm -rf "$RUNNER_TEMP/ipa-check" "$RUNNER_TEMP/upload"
+          rm -f "$RUNNER_TEMP/app.ent" "$RUNNER_TEMP/appex.ent" "$RUNNER_TEMP"/ExportOptions-*.plist

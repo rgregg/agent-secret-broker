@@ -101,7 +101,7 @@ sees, inside its container:
 ### TestFlight
 
 CI (`.github/workflows/testflight.yml`) archives the app on the Mac mini runner, signs it with Xcode's cloud-managed
-distribution certificate and uploads it to TestFlight on every `v*` tag, or when run by hand (Actions, testflight,
+distribution certificate and uploads it to TestFlight on every `v[0-9]*` tag, or when run by hand from `main` (Actions, testflight,
 **Run workflow**; or `gh workflow run testflight.yml`). The build number always increases; the version is the tag's.
 Without its three secrets the workflow is skipped. A TestFlight build takes production APNs tokens, and the broker
 sends them to `api.push.apple.com`. Once, about 15 minutes:
@@ -113,12 +113,15 @@ sends them to `api.push.apple.com`. Once, about 15 minutes:
    `ASB CI`, access **Admin**: cloud-managed distribution signing refuses any lower role (App Manager can upload but
    not sign). Generate, then **Download API Key** (only once), and note its **Key ID** and the **Issuer ID** shown
    above the list.
-3. **Repo secrets, yourself.** GitHub, the repo, **Settings**, **Secrets and variables**, **Actions**, **New
-   repository secret**, three times: `ASC_KEY_ID` (the Key ID), `ASC_ISSUER_ID` (the Issuer ID), `ASC_KEY_P8` (the
-   whole `.p8` file opened in a text editor, from `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----`).
-   Never paste them into a chat or give them to an agent. Then delete the downloaded `.p8` or keep it in your
-   password manager.
-4. **First build.** Actions, **testflight**, **Run workflow** (or push a `v*` tag). Once it is green, App Store
+3. **Environment secrets, yourself.** GitHub, the repo, **Settings**, **Environments**, **testflight** (it exists,
+   limited to `main` and `v[0-9]*` tags, so a workflow on any other branch cannot read the key), **Environment
+   secrets**, **Add environment secret**, three times: `ASC_KEY_ID` (the Key ID), `ASC_ISSUER_ID` (the Issuer ID),
+   `ASC_KEY_P8` (the whole `.p8` file opened in a text editor, from `-----BEGIN PRIVATE KEY-----` to
+   `-----END PRIVATE KEY-----`). Not as repository secrets. Never paste them into a chat or give them to an agent.
+   Then delete the downloaded `.p8` or keep it in your password manager. An Admin key can do almost anything in App
+   Store Connect: if it is ever exposed, revoke it at once under **Users and Access**, **Integrations**, **App Store
+   Connect API** (**Revoke**), then make a new one and replace the secrets.
+4. **First build.** Actions, **testflight**, **Run workflow** on `main` (or push a `v[0-9]*` tag). Once it is green, App Store
    Connect needs a few minutes to process the build.
 5. **Internal tester.** App Store Connect, the app, **TestFlight**, **Internal Testing**, **+** next to the heading:
    group `Me`, tick **Enable automatic distribution**, add yourself (your account must have a role in the team).
@@ -128,7 +131,9 @@ sends them to `api.push.apple.com`. Once, about 15 minutes:
    in TestFlight to get them without asking.
 
 If the run fails at the archive with `errSecInternalComponent`, the runner user's login keychain on the Mac mini is
-locked: unlock it there once (`security unlock-keychain ~/Library/Keychains/login.keychain-db`) and run it again.
+locked. Sitting at the Mac mini (or over Screen Sharing), logged in as the user the runner runs as, open Terminal and
+run `security unlock-keychain ~/Library/Keychains/login.keychain-db`; it asks for that user's login password. Never
+put that command or the password in CI or a chat. Then run the workflow again.
 
 ### From Xcode (development)
 
