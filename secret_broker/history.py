@@ -12,6 +12,7 @@ import threading
 import urllib.parse
 from collections import OrderedDict
 
+from . import audit as audit_mod
 from . import sessionrules
 
 OUTCOMES = ("pending", "approved", "auto-approved", "denied", "expired", "failed", "unreachable")
@@ -63,6 +64,9 @@ def _word(v):
 
 
 _MAX_EVENTS = 60            # per request
+# A first read covers at most the last WINDOW_BYTES of the log (as the agent audit API's index does): about 85,000
+# records, several times what `max_requests` rows need. A request whose `requested` event is older is not shown.
+WINDOW_BYTES = 64 * 1024 * 1024
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
@@ -118,9 +122,10 @@ def _short_url(url):
 
 
 class History:
-    def __init__(self, path, max_requests=5000):
+    def __init__(self, path, max_requests=5000, window=WINDOW_BYTES):
         self._path = path
         self._max = max_requests
+        self._window = window
         self._lock = threading.Lock()
         self._rows = OrderedDict()
         self._events = {}               # request id -> [whitelisted event dicts]
@@ -141,14 +146,14 @@ class History:
             if st.st_ino != self._ino or st.st_size < self._pos:   # rotated / truncated
                 self._reset()
                 self._ino = st.st_ino
+            if self._pos == 0 and st.st_size > self._window:
+                # first read of a large log: only its tail can hold the newest `max_requests` requests
+                self._pos = audit_mod.skip_partial_line(self._path, st.st_size - self._window)
             if st.st_size == self._pos:
                 return
-            with open(self._path, "rb") as f:
-                f.seek(self._pos)
-                chunk = f.read(st.st_size - self._pos)
-            end = chunk.rfind(b"\n") + 1            # never consume a half-written line
-            self._pos += end
-            for line in chunk[:end].splitlines():
+            # one line at a time, never whole: the log can be larger than the broker's memory limit
+            for line in audit_mod.read_lines(self._path, self._pos, st.st_size):
+                self._pos += len(line)              # a half-written last line is never yielded, so never consumed
                 try:
                     self._fold(json.loads(line))
                 except (ValueError, KeyError):
