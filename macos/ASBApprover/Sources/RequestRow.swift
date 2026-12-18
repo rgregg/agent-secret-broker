@@ -1,8 +1,9 @@
 import SwiftUI
 import ASBApproverKit
 
-/// One pending request. Collapsed: credential names, client, risk badge and summary. Expanded:
-/// also the target, the risk reasons and the masked details.
+/// One pending request. Collapsed: design v2's four facts (credential, risk badge, the machine asking, and what the
+/// agent is trying to do, tagged AI when a model wrote it). Expanded (the advanced view): also the target, the risk
+/// reasons and the masked details. The main action is "Allow N min" where the broker offers a default grant.
 ///
 /// Every string that comes from the request is attacker-influenced and is shown with
 /// `Text(verbatim:)` only: never Markdown, attributed or HTML text.
@@ -121,7 +122,7 @@ struct RequestRow: View {
                     RiskBadge(level: request.risk?.level)
                 }
                 HStack(spacing: 4) {
-                    Text(verbatim: "from " + Self.clientName(request))
+                    Text(verbatim: "from " + Self.machine(request))
                     Text(verbatim: "·")
                     Text(request.createdDate, style: .relative)
                 }
@@ -140,15 +141,22 @@ struct RequestRow: View {
                         .italic()
                         .foregroundStyle(.secondary)
                 }
-                if let summary = request.summary, !summary.isEmpty {
-                    Text(verbatim: summary)
-                        .font(.callout)
-                        .lineLimit(expanded ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if request.summarySource == "model" {
-                        Text("Summary written by a model; not verified.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                if let text = Self.description(request, short: !expanded), !text.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        if request.prompt?.ai ?? (request.summarySource == "model") {
+                            Text("AI")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 4)
+                                .foregroundStyle(Color.accentColor)
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.accentColor, lineWidth: 1))
+                                .fixedSize()
+                                .help("Written by a model from the request; not verified.")
+                                .accessibilityLabel("Written by AI")
+                        }
+                        Text(verbatim: text)
+                            .font(.callout)
+                            .lineLimit(expanded ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -207,6 +215,8 @@ struct RequestRow: View {
         // A request with a review offers nothing that approves until the review is on screen.
         let reviewHidden = request.review != nil && !expanded
         let grants: [GrantOption] = reviewHidden ? [] : request.grantOptions
+        // No review to read first: a request with a review is approved only from its own button.
+        let allow: Decision? = reviewHidden || request.review != nil ? nil : request.defaultGrant
         return HStack(spacing: 6) {
             if actions.contains(.deny) {
                 Button("Deny", role: .destructive) {
@@ -236,9 +246,20 @@ struct RequestRow: View {
                     Button {
                         model.decide(request, .approve)
                     } label: {
-                        Text(verbatim: request.approveLabel)
+                        Text(verbatim: allow == nil ? request.approveLabel : "Once")
                     }
+                    .help(Text(verbatim: allow == nil ? "" : "Approve this request only"))
                 }
+            }
+            if let allow, case .grant(_, let minutes) = allow {
+                // design v2's main action: the approver's usual duration, option 3 (else 2), never option 4
+                Button {
+                    model.decide(request, allow)
+                } label: {
+                    Text(verbatim: "Allow " + ApprovalChoices.Duration.minutes(minutes).label)
+                }
+                .buttonStyle(.borderedProminent)
+                .help(Text(verbatim: grants.first(where: { $0.kind == Self.kind(allow) })?.label ?? ""))
             }
             if !grants.isEmpty {
                 // "Keep approving for…": one section per option (the broker's words), its minutes as items;
@@ -296,6 +317,32 @@ struct RequestRow: View {
 
     static func clientName(_ r: PendingRequest) -> String {
         r.client.name ?? r.client.id ?? "an unknown client"
+    }
+
+    /// The machine asking (the broker's words), else the client.
+    static func machine(_ r: PendingRequest) -> String {
+        if let m = r.prompt?.machine, !m.isEmpty {
+            return m
+        }
+        return clientName(r)
+    }
+
+    /// What the agent is trying to do: the broker's description (short form collapsed), else the summary.
+    static func description(_ r: PendingRequest, short: Bool) -> String? {
+        if let p = r.prompt {
+            let text = short && !p.short.isEmpty ? p.short : p.description
+            if !text.isEmpty {
+                return text
+            }
+        }
+        return r.summary
+    }
+
+    static func kind(_ d: Decision) -> GrantKind? {
+        if case .grant(let k, _) = d {
+            return k
+        }
+        return nil
     }
 
     static func durationLabel(_ minutes: Int) -> String {
