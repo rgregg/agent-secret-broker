@@ -15,6 +15,7 @@ token (`approver_api.handle`).
 """
 from . import approver_api as api_mod
 from . import downloads as downloads_mod
+from . import request_details as details_mod
 from . import execmode as exec_mod
 from . import standing as standing_mod
 from . import sudomode as sudo_mod
@@ -251,6 +252,25 @@ def _fields(r, evs):
     return out[:FIELD_MAX]
 
 
+def displayable(v, ascii_only=False, depth=0):
+    """A retained or pending `details` structure as the approval site shows it: bidi controls and zero-width
+    characters in every string replaced by `?` (request_details.html), and with `ascii_only` (a remote command and its
+    output, execmode.retained_html) every non-ASCII character as <U+XXXX> so a look-alike cannot pass for ASCII.
+    Tab and newline are kept. Containers nested deeper than 8 are dropped."""
+    if isinstance(v, str):
+        v = details_mod._INVIS.sub("?", v)
+        if ascii_only:
+            v = "".join(ch if ord(ch) < 128 else f"<U+{ord(ch):04X}>" for ch in v)
+        return v
+    if depth > 8:
+        return None
+    if isinstance(v, dict):
+        return {k: displayable(x, ascii_only, depth + 1) for k, x in v.items() if isinstance(k, str)}
+    if isinstance(v, (list, tuple)):
+        return [displayable(x, ascii_only, depth + 1) for x in v]
+    return v if isinstance(v, (bool, int, float)) or v is None else None
+
+
 def _retained(broker, r):
     """The request details the broker still keeps for a finished request, in the pending list's `details` shape
     (http: the masked view; env: {"scripts": [...]}; exec: {"exec": {...}}), and a note when they are gone."""
@@ -259,11 +279,11 @@ def _retained(broker, r):
     rec, state = broker.details.get(r["id"])
     if state == "ok" and isinstance(rec, dict):
         if r["mode"] == "http":
-            return rec, None
+            return displayable(rec), None
         if r["mode"] == "exec" and isinstance(rec.get("exec"), dict):
-            return {"exec": rec["exec"]}, None
+            return {"exec": displayable(rec["exec"], ascii_only=True)}, None
         if r["mode"] == "env" and rec.get("scripts"):
-            return {"scripts": rec["scripts"]}, None
+            return {"scripts": displayable(rec["scripts"])}, None
     days = broker.details_cfg["retention_days"]
     return None, f"Request details are kept for {days} day{'' if days == 1 else 's'} and are no longer available."
 

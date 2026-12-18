@@ -462,11 +462,13 @@ def apns_category(broker, rid, ids):
 
 
 def _details(broker, req):
+    """The masked request details, with bidi and zero-width characters shown as `?` (as on the approval card)."""
+    from .approver_history import displayable      # it imports this module
     if req.mode == "http":
-        return broker.details_view(req)         # masked; None when request_details is off
+        return displayable(broker.details_view(req))         # masked; None when request_details is off
     if req.mode == "env" and req.spec.get("scripts") and broker.details_cfg["enabled"]:
-        return {"scripts": details_mod.scripts_view(req.spec["scripts"],
-                                                    broker.details_cfg["max_script_bytes"])}
+        return {"scripts": displayable(details_mod.scripts_view(req.spec["scripts"],
+                                                                broker.details_cfg["max_script_bytes"]))}
     return None
 
 

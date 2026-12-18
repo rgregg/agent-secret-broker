@@ -509,6 +509,13 @@ class Scope(unittest.TestCase):
                          "always, for this script")
         self.assertEqual(h.scope({"decision": "approve", "ssh_rule_requested": True}), "always, for this server")
 
+    def test_details_shown_as_the_page_shows_them(self):
+        from secret_broker import approver_history as h
+        rec = {"text": "ok\u202eevil\u200b\nnext", "n": 3, "nested": [{"k": "caf\u00e9"}], "b": None, "f": object()}
+        self.assertEqual(h.displayable(rec), {"text": "ok?evil?\nnext", "n": 3, "nested": [{"k": "caf\u00e9"}],
+                                              "b": None, "f": None})
+        self.assertEqual(h.displayable({"stdout": "\u0430dmin\tok"}, ascii_only=True), {"stdout": "<U+0430>dmin\tok"})
+
     def test_yolo_and_expired(self):
         from secret_broker import approver_history as h
         row = {"via": "user", "outcome": "approved", "mode": "http"}
