@@ -1464,7 +1464,8 @@ Which buttons a request gets is decided centrally:
   when the request risk is at or below it (no verdict counts as high).
 - `deny` (default `true`).
 - **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
-  button makes, whenever `approve_max_risk` is not `none`, at every risk level. Its kind is option 3 (`ceiling`:
+  button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
+  rating). Its kind is option 3 (`ceiling`:
   this kind of request up to this rating) where the card offers it, else option 2 (`exact`: this request again);
   never option 4 (`any`), which needs the card's second confirmation. Its minutes are the approver's last "Allow
   for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
@@ -1478,7 +1479,8 @@ Every prompt leads with four facts (`prompt.py`): the **credential**, what the a
 description where the kind may show agent-influenced text, else a line built from the request: "Read authentik:
 /api/v3/providers", "Run `uptime` on frigate (10.0.1.175) as ryan"; marked as AI-written in the apps), the
 **risk**, and the **machine** asking (the verified client name, plus its machine-list name when different). Web push
-title and body: `{credential} · {Risk} risk`, then `{short description} From {machine}.` (at most 32 and 90
+title and body: `{credential} · {Risk} risk`, then `{short description} From {machine}.`, the description prefixed
+`AI:` when the model wrote it (at most 32 and 90
 characters; never a URL, query string, fingerprint, token or script body). APNs: title `{credential}`, subtitle
 `{Risk} risk · {machine}`, body the long description (140 characters).
 

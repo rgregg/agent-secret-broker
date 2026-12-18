@@ -44,9 +44,8 @@ class NotifyError(Exception):
 RISK_LEVELS = ("low", "medium", "high")
 APPROVE_MAX_RISK = ("none",) + RISK_LEVELS
 ACTION_LABELS = {"deny": "Deny", "grant": "Allow", "approve": "Approve"}      # display order
-# "grant": the timed "Allow N min" button (its label carries the minutes: Notification.grant_label). Offered whenever
-# the policy lets a notification approve at all (approve_max_risk not "none"), whatever the risk: the approver chose
-# timed approvals from notifications for every rating.
+# "grant": the timed "Allow N min" button (its label carries the minutes: Notification.grant_label). Offered exactly
+# where Approve is (the policy's approve_max_risk bounds both; the default, high, allows every rating).
 DEFAULT_POLICY = {"approve_max_risk": "high", "deny": True}
 
 
@@ -146,7 +145,7 @@ def make_notification(*, rid, tag, title, text, names, risk, url, source, summar
         pol = getattr(leaf, "action_policy", None) or default_policy or DEFAULT_POLICY
         sup = tuple(getattr(leaf, "supports_actions", ()) or ())
         ids = action_ids_for(pol, risk, sup)
-        if grant_minutes and "grant" in sup and pol["approve_max_risk"] != "none":
+        if grant_minutes and "grant" in sup and "approve" in ids:    # never past the policy's approve_max_risk
             ids = [i for i in ACTION_LABELS if i in ids or i == "grant"]
         per[id(leaf)] = [Action(i, ACTION_LABELS[i]) for i in ids]
     # the shared token (and so what it may decide) covers only transports that carry it; a leaf

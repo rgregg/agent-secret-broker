@@ -178,7 +178,9 @@ def push_title(f):
 
 
 def push_body(f):
-    return f"{f['short']} From {f['machine']}."
+    """The banner text. A model-written description is marked "AI:" (it was written from agent-influenced text and
+    sits next to the approve buttons); a code-built line is not."""
+    return f"{'AI: ' if f.get('ai') else ''}{f['short']} From {f['machine']}."
 
 
 class GrantPrefs:

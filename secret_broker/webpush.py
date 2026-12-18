@@ -411,7 +411,7 @@ class WebPushNotifier:
         title = n.title
         if getattr(n, "short", "") and getattr(n, "prompt", True):     # design v2: credential · risk / what · machine
             from . import prompt as prompt_mod
-            f = {"credential": n.credential, "risk": n.risk, "short": n.short, "machine": n.machine}
+            f = {"credential": n.credential, "risk": n.risk, "short": n.short, "machine": n.machine, "ai": n.ai}
             title, body = prompt_mod.push_title(f), prompt_mod.push_body(f)
         payload = {"title": title, "body": body[:200], "tag": n.tag}
         if n.actions and n.action_token and n.rid:

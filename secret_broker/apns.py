@@ -481,7 +481,7 @@ class ApnsNotifier:
             from . import prompt as prompt_mod
             alert = {"title": prompt_mod.clip_middle(n.credential, prompt_mod.TITLE_MAX),
                      "subtitle": f"{prompt_mod.risk_word(n.risk)} · {n.machine}"[:80],
-                     "body": prompt_mod.cut_words(n.description, 140)}
+                     "body": ("AI: " if n.ai else "") + prompt_mod.cut_words(n.description, 136 if n.ai else 140)}
         return {"aps": {"alert": alert, "category": category,
                         "interruption-level": "time-sensitive", "mutable-content": 1, "thread-id": "asb",
                         "sound": "default"},

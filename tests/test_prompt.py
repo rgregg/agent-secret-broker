@@ -118,10 +118,20 @@ class Notified(t.Dashboard):
         self.assertEqual(d["actions"], ["deny", "grant", "approve"])
         self.assertEqual(d["grant_label"], "Allow 30 min")
         self.assertEqual(d["title"], "svc · Low risk")
+        self.assertTrue(d["body"].startswith("AI: "))         # the model's text is marked next to the buttons
         self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 200)
         g = self.events("grant_created")[0]
         self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("ceiling", 30, "push"))
         self.assertEqual(self.broker.grant_prefs.minutes("alice", self.broker.grant_durations()), 30)
+
+    def test_the_policy_ceiling_bounds_the_button_like_approve(self):
+        self.broker.notifier = webpush.WebPushNotifier(self.store, webpush.parse_actions(
+            {"actions": {"approve_max_risk": "none"}}))
+        rid = self.ask()
+        d = self.pushed()
+        self.assertEqual(d["actions"], ["deny"])
+        self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 403)
+        self.assertEqual(self.events("grant_created"), [])
 
     def test_the_last_duration_leads_the_next_button(self):
         self.broker.grant_prefs.remember("alice", 60)

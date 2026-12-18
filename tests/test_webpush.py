@@ -469,7 +469,7 @@ class Listener(t.Dashboard):
         data = json.loads(self.sender.calls[0]["data"])
         self.assertEqual(sorted(data), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
         # design v2: the prompt's facts (credential, risk / what, machine); never a query string or full URL
-        self.assertEqual((data["title"], data["body"]), ("svc · Low risk", "Reads things From 127.0.0.1."))
+        self.assertEqual((data["title"], data["body"]), ("svc · Low risk", "AI: Reads things From 127.0.0.1."))
         self.assertNotIn("SEKRIT", self.sender.calls[0]["data"])
         self.assertNotIn("http://", self.sender.calls[0]["data"])
 
@@ -570,7 +570,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(sorted(d), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
         self.assertEqual(d["actions"], ["deny", "approve"])     # the shared key: no timed grant to offer
         self.assertEqual(d["rid"], rid)
-        self.assertEqual(d["body"], "Reads things From 127.0.0.1.")
+        self.assertEqual(d["body"], "AI: Reads things From 127.0.0.1.")
         self.assertNotIn("SEKRIT", json.dumps(d))
         self.assertGreaterEqual(len(d["token"]), 22)       # 128 bits, base64url
 
