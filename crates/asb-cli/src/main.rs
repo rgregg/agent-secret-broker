@@ -16,6 +16,7 @@ mod cmd_env;
 mod cmd_exec;
 mod cmd_fingerprint;
 mod cmd_guidance;
+mod cmd_hosts;
 mod cmd_http;
 mod cmd_plan;
 mod cmd_rules;

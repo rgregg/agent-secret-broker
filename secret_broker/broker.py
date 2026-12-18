@@ -86,6 +86,7 @@ from . import sessions as sessions_mod
 from . import wssessions as ws_mod
 from . import sshhosts as sshhosts_mod
 from . import serverdir as serverdir_mod
+from . import machines as machines_mod
 from . import crededitor as crededitor_mod
 from . import valueremoval as valueremoval_mod
 from . import aliases as aliases_mod
@@ -234,7 +235,9 @@ class Request:
         self.watcher = None
         self.spec = spec
         self.source = source      # client-claimed
-        self.peer = peer          # actual socket peer
+        self.peer = peer          # the client's address: the socket peer, or the X-Forwarded-For hop when
+                                  # the socket peer is a configured trusted proxy (see `proxy_peer`)
+        self.proxy_peer = None    # that trusted proxy's socket address when `peer` came from X-Forwarded-For
         self.created = clock_mod.now()
         self.expires = self.created + ttl
         self.status = "pending"   # pending|approved|denied|expired|failed|released
@@ -491,6 +494,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.servers.load(seed=self._known_hosts_seed if self._backend_ok else None)
             except Exception as e:  # noqa: BLE001 -- labels only: never stop the broker
                 self.log("servers_file_corrupt", warning="server names were not loaded", error=str(e)[:120])
+            try:
+                self.machines.load()
+            except Exception as e:  # noqa: BLE001 -- labels only: never stop the broker
+                self.log("machines_file_corrupt", warning="machine names were not loaded", error=str(e)[:120])
             if self.grants_cfg["enabled"]:
                 # before the first request is served (they wait on _refreshing). If the catalog failed to load, an
                 # old-format exec grant cannot be converted and is dropped: it asks again, never widens.
@@ -1119,6 +1126,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             rec["for_client_id"] = req.watcher["id"]
         if event == "requested" and req.aliases_used:
             rec["aliases_used"] = dict(req.aliases_used)
+        if event == "requested":
+            # the requesting machine's name from the machine directory (a label: the client name is what is verified)
+            machines = getattr(self, "machines", None)
+            req.peer_name = machines.name_for(address=req.peer) if machines is not None and req.peer else None
+            if machines is not None and req.peer and not req.peer_name:
+                machines.rdns(req.peer)     # warm the reverse-DNS cache for the card (never waited on)
+        if getattr(req, "peer_name", None):
+            rec["peer_machine"] = req.peer_name
         if req.summary:
             rec["summary"] = req.summary
             if req.summary_model:
@@ -2282,7 +2297,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return None
         return v["client"]
 
-    def create(self, mode, names, spec, source, peer=None, client=None):
+    def create(self, mode, names, spec, source, peer=None, client=None, socket_peer=None):
+        """`peer` is the effective client address (`effective_addr`); `socket_peer` the real socket peer, given
+        when they differ only in that `peer` was read from X-Forwarded-For through a trusted proxy."""
+        proxy_peer = socket_peer if socket_peer and peer and socket_peer != peer else None
         names, aliased = self._resolve_request_names(mode, names, source, peer, client)
         watcher = (self._sudo_ticket_claim(spec.pop("ticket", None))
                    if mode == "sudo" and isinstance(spec, dict) else None)
@@ -2433,6 +2451,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        self.sudo_cfg["ttl_s"] if mode == "sudo" else self.cfg.get("ttl_seconds", 120))
             if err is None:
                 req = Request(mode, names, spec, source, ttl, peer, client)
+                req.proxy_peer = proxy_peer
                 req.aliases_used = aliased
                 req.watcher = watcher
                 # these go straight to a human; every other mode is rated (and may be released) first
@@ -3500,8 +3519,33 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         host, port = spec["host"], spec["port"]
         pinned = bool(execprobe_mod.host_allowed(allowed, host) and sshkey.known_host_lines(raw, host, port))
         spec.update(pinned_at_intake=pinned, probe="checking")
+        machines = getattr(self, "machines", None)
+        # a machine that lists host keys is named only once the probe shows one of them (_exec_name_host)
+        machine = (machines.name_for(address=host) if machines is not None and not machines.needs_key(host)
+                   else None)
+        if machine and machine.lower() != str(host).lower():
+            spec["machine"] = machine       # a label for the card, notification and history; nothing reads it
+        elif machine is None and machines is not None and not machines.needs_key(host):
+            self.machines.rdns(host)        # warm the reverse-DNS cache for the card (an IP literal only)
         if not pinned:
             spec["host_state"] = "checking"
+
+    def _exec_name_host(self, sp, host, fp):
+        """Once the host key is known: the machine list's name for it, or (S1) a mismatch when the address is listed
+        for a machine with other host keys. A mismatch drops the name; the card shows the warning first."""
+        machines = getattr(self, "machines", None)
+        if machines is None:
+            return
+        mm = machines.mismatch(host, fp)
+        if mm:
+            sp.pop("machine", None)
+            sp["machine_mismatch"] = mm
+            return
+        name = machines.name_for(address=host, fp=fp)
+        if name and name.lower() != str(host).lower():
+            sp["machine"] = name
+        else:
+            sp.pop("machine", None)
 
     def _exec_probe_start(self, req):
         threading.Thread(target=self._exec_probe_job, args=(req,), daemon=True).start()
@@ -3630,6 +3674,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                           same_as=cls["matches"], probe_address=res.get("address"))
                 if cls["state"] == "new":
                     sp.update(self._exec_same_server(raw, host, port, key["fingerprint"]))
+            self._exec_name_host(sp, host, key["fingerprint"])
         if cls["state"] == "pinned":
             if self.exec_cfg.get("auth_precheck", True):
                 try:
@@ -3974,6 +4019,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             host["saved"] = [n for n in servers.names(host["fp"]) if n not in (host.get("names") or [])]
             naming = serverdir_mod.resolve(host, servers, host["suggested"] or host.get("claimed"), self._pinned_fps)
             host["mismatch"] = naming["mismatch"]
+        machines = getattr(self, "machines", None)
+        if machines is not None:
+            # a verified server is named by its host key or the names tied to it; with no verified key, only the
+            # destination the client claimed is there to look up (the headline keeps saying it is unverified)
+            addrs = (list(host.get("names") or []) + list(host.get("saved") or []) if host.get("fp") else
+                     [serverdir_mod.dest_host(x) for x in (host.get("suggested"), host.get("claimed")) if x])
+            # S1: an unverified claimed destination gets no name from the machine list (it would lend an
+            # approver-chosen name to an agent's claim), and a verified key that differs from the listed ones is a
+            # mismatch, never a name
+            m = machines.first_name(addrs, fp=host.get("fp")) if host.get("fp") else None
+            if m:
+                host["machine"] = m
+            mm = machines.first_mismatch(addrs, fp=host.get("fp")) if host.get("fp") else None
+            if mm:
+                host["machine_mismatch"] = mm
 
     def _hosts_problem(self, hosts):
         """ValueError (fixed text, nothing echoed) when a host in a credential an agent asks to have
@@ -4059,7 +4119,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return (f"HTTP session requested: {req.names[0]} on {', '.join(sp['hosts'])} "
                         f"({', '.join(sp['methods'])}), {sessions_mod._fmt_ttl(sp['ttl_s'])}, up to {sp['max_calls']} calls")
         elif req.mode == "sudo":
-            return sudo_mod.push_text(req.spec)
+            return sudo_mod.push_text(req.spec, getattr(req, "peer_name", None))
         elif req.mode == "ws_message":
             return ws_mod.held_what(req.spec, req.names[0])
         elif req.mode == "exec":
@@ -5387,6 +5447,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         apath = self._audit._path
         spath = os.path.join(os.path.dirname(os.path.abspath(apath)), "servers.json") if apath else None
         self.servers = serverdir_mod.ServerDir(spath, self.log, clock_mod.now)
+        mpath = os.path.join(os.path.dirname(os.path.abspath(apath)), "machines.json") if apath else None
+        self.machines = machines_mod.MachineDir(mpath, self.log, clock_mod.now)
+        machines_mod._active = self.machines     # card helpers that have no broker handle read names here
 
     def _known_hosts_seed(self):
         """{fingerprint: [names]} from every SSH key's known_hosts (the directory's first-start seed)."""
@@ -6987,6 +7050,14 @@ border-radius:.5rem;border:1px solid var(--line);background:var(--card);color:va
 body:has(dialog[open]){overflow:hidden}
 button:disabled{opacity:.6;cursor:default}
 form.inline{display:inline}
+.mform label{display:block;font-weight:600;font-size:.88rem;margin:.6rem 0 .2rem}
+.mform input,.mform textarea{width:100%;box-sizing:border-box;font:inherit;padding:.4rem .55rem;border:1px solid var(--line);border-radius:.45rem;background:var(--bg);color:var(--fg)}
+.mform textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85rem}
+details.card>summary{cursor:pointer;font-weight:600}
+a.namelink{font-size:.82rem;white-space:nowrap}
+code.fp{font-size:.75rem;word-break:break-all}
+.kmismatch{margin:.3rem 0 .5rem;padding:.5rem .65rem;border-left:.3rem solid var(--danger);border-radius:.3rem;background:var(--badbg);color:var(--fg)}
+td button{white-space:nowrap}
 .card,.req{background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:1rem;margin:0 0 .8rem}
 .card h2{margin-bottom:.4rem}
 .reqhead{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
@@ -8200,7 +8271,11 @@ def _describe(req):
         return exec_mod.describe_html(req)
     if req.mode == "ssh_sign":
         host = "".join("<br>" + html.escape(x) for x in sshkey.host_lines(req.spec.get("host")))
-        return (f"<strong>{html.escape(req.spec['ssh'].get('headline') or req.spec['ssh']['text'])}</strong>"
+        h = req.spec.get("host") or {}
+        addr = next((n for n in list(h.get("names") or []) + list(h.get("saved") or [])
+                     if machines_mod.is_ip(n)), None) if h.get("fp") else None
+        name_it = (" " + machines_mod.name_link(addr, h.get("fp"))) if addr and not h.get("machine") else ""
+        return (f"<strong>{html.escape(req.spec['ssh'].get('headline') or req.spec['ssh']['text'])}</strong>{name_it}"
                 f"<br><small class=muted>Technical details: key <code>{html.escape(req.spec['fingerprint'])}</code>; "
                 f"{html.escape(req.spec['ssh']['text'])}{host}</small>",
                 "The private key stays in the broker; only the signature goes back. "
@@ -8368,6 +8443,114 @@ def _server_name_html(broker, req):
             "<label><input type=checkbox name=server_name_ok value=1> I compared the fingerprint: save the name "
             "with my decision</label> <small class=muted>A label for cards and history only; it allows nothing."
             "</small></div>")
+
+
+MACHINES_FORM_LIMIT = 512 * 1024      # a pasted JSON import (form-encoded)
+
+
+def _machines_section(store, csrf, prefill=None):
+    """Policies > Machines: friendly names for addresses and host keys (labels on cards, notifications and history;
+    nothing decides on them), an agent's waiting proposals, and a JSON import."""
+    e = lambda v: html.escape(str(v), quote=True)     # noqa: E731
+    tok = f"<input type=hidden name=csrf value='{e(csrf)}'>"
+    prefill = prefill or {}
+    addr = machines_mod.clean_address(prefill.get("address") or "") or ""
+    fp = machines_mod.clean_fp(prefill.get("fp") or "") or ""
+    out = ["<h2 id=machines>Machines</h2><p class=hint>Names for the machines behind IP addresses, host names and SSH "
+           "host keys, so a card says <i>frigate-server-v2 (10.0.1.175)</i> instead of an address. They are labels "
+           "only: no rule, grant, pin or allowed host reads them. An agent can only propose names "
+           "(<code>asb hosts import</code>); a proposal waits here until you apply it.</p>"]
+    for st in store.staged():
+        prev = machines_mod.MachineDir.preview(st["entries"], store.entries())
+        rows = []
+        for p in prev:          # every entry, in full: what is applied is exactly what is shown
+            change = {"new": "new", "changed": "changed", "same": "already listed"}[p["status"]]
+            parts = []
+            if p["adds"]:       # #135 review S2: what an agent adds to a machine you named, by name
+                addrs = [x for x in p["adds"] if not x.startswith("SHA256:")]
+                keys = [x for x in p["adds"] if x.startswith("SHA256:")]
+                what = ", ".join(e(x) for x in addrs)
+                if keys:
+                    what += (" and " if addrs else "") + (f"{len(keys)} host key{'' if len(keys) == 1 else 's'} ("
+                                                        + ", ".join(f"<code class=fp>{e(k)}</code>" for k in keys)
+                                                        + ")")
+                parts.append(f"<span class='pill warn'>adds {what} to {e(p['name'])}</span>")
+            if p["takes"]:
+                parts.append("<span class='pill warn'>takes "
+                             + ", ".join(f"{e(x)} from {e(n)}" for x, n in p["takes"]) + "</span>")
+            if parts:
+                change = " ".join(parts)
+            fps = "".join(f"<br><code class=fp>{e(f)}</code>" for f in p["fingerprints"])
+            note = f"<br><small class=muted>note: {e(p['note'])}</small>" if p.get("note") else ""
+            rows.append(f"<tr><td data-label=Machine>{e(p['name'])}{note}</td>"
+                        f"<td data-label=Addresses>{e(', '.join(p['addresses']) or '-')}{fps}</td>"
+                        f"<td data-label=Change>{change}</td></tr>")
+        moves = sum(1 for p in prev if p["takes"])
+        adds = sum(1 for p in prev if p["adds"])
+        warn = "".join(
+            [f"<b>{moves} entr{'y moves' if moves == 1 else 'ies move'} an address or host key away from a machine "
+             "you named.</b> " if moves else "",
+             f"<b>{adds} entr{'y adds' if adds == 1 else 'ies add'} an address or host key to a machine you named"
+             "</b> (it would then show that name). " if adds else ""])
+        warn = f"<p class=hint>{warn}Check those before applying.</p>" if warn else ""
+        # the label is the agent's free text: quoted and said to be its words, never read as yours
+        label = (f": <q>{e(st['label'])}</q> <small class=muted>(the agent's words)</small>" if st.get("label")
+                 else "")
+        digest = machines_mod.MachineDir.preview_digest(st["entries"], store.entries())
+        out.append(
+            f"<div class=card><b>Proposed by {e(st['client'])}</b>{label} <small class=muted>"
+            f"{len(st['entries'])} machine{'' if len(st['entries']) == 1 else 's'}"
+            f"{' ' + localtime_mod.tag(st['at'], 'd') if st.get('at') else ''}</small>{warn}"
+            f"<table class=rules><thead><tr><th>Machine</th><th>Addresses and host keys</th><th>Change</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+            f"<form method=post action='/policies/machines/apply' class=inline>{tok}"
+            f"<input type=hidden name=id value='{e(st['id'])}'><input type=hidden name=preview value='{digest}'>"
+            f"<button class='btn approve'>Apply</button></form> "
+            f"<form method=post action='/policies/machines/discard' class=inline>{tok}"
+            f"<input type=hidden name=id value='{e(st['id'])}'><button class=btn>Discard</button></form></div>")
+    ents = store.entries()
+    if ents:
+        rows = []
+        for m in ents:
+            fps = "".join(f"<br><code class=fp>{e(f)}</code>" for f in m["fingerprints"])
+            src = {"import": "imported", "proposal": "from a proposal"}.get(m.get("source"), "saved")
+            who = f"{src}{' by ' + e(m['updated_by']) if m.get('updated_by') else ''}"
+            rows.append(
+                f"<tr><td data-label=Machine><b>{e(m['name'])}</b>"
+                f"{'<br><small class=muted>' + e(m['note']) + '</small>' if m.get('note') else ''}</td>"
+                f"<td data-label=Addresses>{e(', '.join(m['addresses']) or '-')}{fps}</td>"
+                f"<td data-label=Saved><small class=muted>{who}</small></td>"
+                f"<td><form method=post action='/policies/machines/remove' class=inline>{tok}"
+                f"<input type=hidden name=name value='{e(m['name'])}'>"
+                f"<button class='btn sm' aria-label='Remove {e(m['name'])}'>Remove</button></form></td></tr>")
+        out.append("<table class=rules><thead><tr><th>Machine</th><th>Addresses and host keys</th><th>Saved</th>"
+                   "<th></th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+    else:
+        out.append("<div class='card empty'>No machine names are saved.</div>")
+    named = store.name_for(address=addr, fp=fp or None) if (addr or fp) else None
+    cur = store.entry(named) if named else None
+    out.append(
+        f"<details class=card {'open' if addr or fp else ''}><summary>{'Name this machine' if addr or fp else 'Add or change a machine'}</summary>"
+        f"<form method=post action='/policies/machines/save' class=mform>{tok}"
+        f"<input type=hidden name=replace_from value='{e(cur['name'] if cur else '')}'>"
+        f"<label for=mname>Name</label><input id=mname name=name maxlength=64 required value='{e(cur['name'] if cur else '')}' "
+        "placeholder='frigate-server-v2' autocomplete=off spellcheck=false>"
+        "<label for=maddr>Addresses <small class=muted>(IP addresses or host names, separated by commas or spaces)</small></label>"
+        f"<input id=maddr name=addresses maxlength=4000 value='{e(', '.join((cur['addresses'] if cur else []) + ([addr] if addr and not cur else [])))}' "
+        "placeholder='10.0.1.175, frigate.lan' autocomplete=off spellcheck=false>"
+        "<label for=mfp>SSH host key fingerprints <small class=muted>(optional)</small></label>"
+        f"<input id=mfp name=fingerprints maxlength=1000 value='{e(', '.join((cur['fingerprints'] if cur else []) + ([fp] if fp and not cur else [])))}' "
+        "placeholder='SHA256:...' autocomplete=off spellcheck=false>"
+        f"<label for=mnote>Note <small class=muted>(optional)</small></label><input id=mnote name=note maxlength=200 "
+        f"value='{e(cur['note'] if cur and cur.get('note') else '')}'>"
+        "<p><button class='btn approve'>Save</button></p></form></details>"
+        "<details class=card><summary>Import a list (JSON)</summary>"
+        f"<form method=post action='/policies/machines/import' class=mform>{tok}"
+        "<p class=hint>A JSON list such as <code>[{\"name\": \"frigate-server-v2\", \"addresses\": [\"10.0.1.175\"]}]</code>. "
+        "A new name is added; a listed one gets these addresses too. An address names one machine: it moves from "
+        "any other.</p><textarea name=json rows=8 required spellcheck=false></textarea>"
+        "<p><button class='btn approve'>Import</button></p></form></details>")
+    return "".join(out)
 
 
 def _servers_section(entries, csrf):
@@ -9212,6 +9395,33 @@ def client_handler(broker, client_key):
                 return _json(self, 200, {"ok": True, "decision": body["decision"]})
             return _json(self, code, {"ok": False})
 
+        def _machines_propose(self):
+            """An agent proposes machine names: they wait on the Policies page until the approver applies them. An
+            agent never names a machine itself: a name shown beside an approval must be the approver's."""
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                n = -1
+            if n < 0 or n > MACHINES_FORM_LIMIT:
+                self.close_connection = True
+                return _json(self, 400 if n < 0 else 413,
+                             {"error": "bad request" if n < 0 else "machine list too large"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                return _json(self, 400, {"error": "body is not JSON"})
+            raw = body.get("machines") if isinstance(body, dict) else body
+            entries, problems = machines_mod.parse_entries(raw)
+            if not entries:
+                return _json(self, 400, {"error": "no valid machines", "problems": problems[:20]})
+            sid = broker.machines.stage(entries, self.client["name"],
+                                        body.get("label") if isinstance(body, dict) else None)
+            if sid is None:
+                return _json(self, 429, {"error": "too many proposals are waiting; ask the approver to review them "
+                                                  "on the Policies page"})
+            return _json(self, 202, {"proposal": sid, "entries": len(entries), "problems": problems[:20],
+                                     "status": "staged: the approver applies or discards it on the Policies page"})
+
         def do_POST(self):
             if approver_mod.handle(self, broker, "POST", self.path):
                 return
@@ -9225,6 +9435,8 @@ def client_handler(broker, client_key):
                 return
             if self.path.split("?")[0] in ("/v1/ws/send", "/v1/ws/recv"):
                 return self._ws_api(self.path.split("?")[0])
+            if self.path.split("?")[0] == "/v1/machines/propose":
+                return self._machines_propose()
             if self.path.split("?")[0] == "/v1/sudo/ticket":
                 try:
                     return _json(self, 200, broker.sudo_ticket(self.client))
@@ -9325,7 +9537,7 @@ def client_handler(broker, client_key):
                 if mode != "env" and body.get("scripts") is not None:
                     raise ValueError("scripts are only allowed for env requests")
                 req = broker.create(mode, names, spec, str(body.get("source", self._ip))[:80],
-                                    peer=self._ip, client=self.client)
+                                    peer=self._ip, client=self.client, socket_peer=self.client_address[0])
             except sessions_mod.SessionError as e:
                 return _json(self, e.http, {"error": str(e), "code": e.code})
             except RecursionError:                      # a absurdly nested body: a fixed answer, no traceback
@@ -9416,6 +9628,10 @@ def client_handler(broker, client_key):
                     msg, code, http = broker._MISSING[state]
                     return _json(self, http, {"error": msg, "code": code})
                 return _json(self, 200, info)
+            if u.path == "/v1/machines":
+                # names only label addresses; an agent may read them (it can see them on the cards anyway)
+                return _json(self, 200, {"machines": broker.machines.entries(),
+                                         "proposals": len(broker.machines.staged())})
             if u.path == "/v1/secrets":
                 q = urllib.parse.parse_qs(u.query)
                 host = q.get("host", [None])[0]
@@ -10147,7 +10363,53 @@ def approval_handler(broker):
             parts = self.path.split("?")[0].strip("/").split("/")
             return parts[1] if len(parts) == 2 and parts[0] == "a" else None
 
-        def _policies_page(self, user, note="", status=200):
+        def _machines_post(self, path, form, user):
+            """Policies > Machines: the approver edits the machine directory (labels only), applies or discards an
+            agent's proposal, or imports a JSON list."""
+            one = lambda k, n=300: (form.get(k) or [""])[0][:n]      # noqa: E731
+            m = broker.machines
+            if path == "/policies/machines/save":
+                split = lambda v: [x for x in re.split(r"[\s,]+", v) if x]     # noqa: E731
+                ok, msg = m.set(one("name", 100), split(one("addresses", 4000)), split(one("fingerprints", 1000)),
+                                one("note", 300), user, "dashboard", replace_from=one("replace_from", 100) or None)
+                note = (f"<p>Machine saved: {html.escape(machines_mod.clean_name(one('name', 100)) or '')}.</p>" if ok
+                        else f"<p>The machine was not saved: {html.escape(msg)}.</p>")
+                return self._policies_page(user, note, status=200 if ok else 400)
+            if path == "/policies/machines/remove":
+                done = m.remove(one("name", 100), user, "dashboard")
+                return self._policies_page(user, "<p>Machine removed.</p>" if done else
+                                           "<p>That machine is no longer listed.</p>")
+            if path == "/policies/machines/import":
+                try:
+                    raw = json.loads(one("json", MACHINES_FORM_LIMIT))
+                except ValueError:
+                    return self._policies_page(user, "<p>The import was not read: it is not valid JSON.</p>",
+                                               status=400)
+                entries, problems = machines_mod.parse_entries(raw)
+                if not entries:
+                    return self._policies_page(user, "<p>Nothing was imported: "
+                                               + html.escape("; ".join(problems[:3]) or "no machines") + ".</p>",
+                                               status=400)
+                out = m.import_entries(entries, user, "dashboard")
+                skipped = f" {len(problems)} entr{'y was' if len(problems) == 1 else 'ies were'} skipped." if problems else ""
+                return self._policies_page(user, f"<p>Imported: {out['added']} added, {out['updated']} updated, "
+                                                 f"{out['unchanged']} unchanged.{skipped}</p>")
+            if path in ("/policies/machines/apply", "/policies/machines/discard"):
+                sid = one("id", 40)
+                if path.endswith("/apply"):
+                    out = m.apply_staged(sid, user, expect=one("preview", 64) or "-")
+                    note = ("<p>That proposal is no longer waiting.</p>" if out is None else
+                            "<p>Nothing was applied: the machine list changed since that page was shown. Check the "
+                            "proposal again below.</p>" if out == m.CHANGED else
+                            f"<p>Proposal applied: {out['added']} added, {out['updated']} updated, "
+                            f"{out['unchanged']} unchanged.</p>")
+                else:
+                    note = ("<p>Proposal discarded.</p>" if m.discard_staged(sid, user) else
+                            "<p>That proposal is no longer waiting.</p>")
+                return self._policies_page(user, note)
+            return _page(self, 404, "<h1>Not found</h1>")
+
+        def _policies_page(self, user, note="", status=200, prefill=None):
             """The Policies tab: only what spans credentials (or names one that is gone). Everything that belongs
             to one credential is on that credential's page."""
             _, shared = broker.standing_by_credential()
@@ -10162,6 +10424,7 @@ def approval_handler(broker):
                 body += credpolicy_mod.shared_rules_section(rules, cnames)
             if not shared and not rules:
                 body += "<div class='card empty'>No policy covers more than one credential.</div>"
+            body += _machines_section(broker.machines, self._tok(user), prefill)
             body += _servers_section(broker.servers.entries(), self._tok(user))
             if not broker.grants_cfg["enabled"]:
                 body += "<p><small class=muted>Time-boxed grants are turned off.</small></p>"
@@ -10434,7 +10697,9 @@ def approval_handler(broker):
                 return self._yolo_confirm(user, (urllib.parse.parse_qs(u.query).get("minutes") or [""])[0])
             if self.path.split("?")[0].rstrip("/") == "/policies":
                 broker.log("policies_viewed", peer=self._ip, client_ip=self._fwd())
-                return self._policies_page(user)
+                q = urllib.parse.parse_qs(u.query)
+                return self._policies_page(user, prefill={"address": (q.get("machine_addr") or [""])[0][:260],
+                                                          "fp": (q.get("machine_fp") or [""])[0][:60]})
             if self.path.split("?")[0].rstrip("/") == "/credentials":
                 broker.log("credentials_viewed", peer=self._ip, client_ip=self._fwd())
                 return self._credentials_page(user, q=(urllib.parse.parse_qs(u.query).get("q") or [""])[0])
@@ -10716,13 +10981,13 @@ def approval_handler(broker):
             path = self.path.split("?")[0].rstrip("/")
             # a guidance form can hold 2000 characters of percent-encoded text
             limit = {"/policies/guidance": 40000, "/policies/guidance/suggest": 40000, "/policies/ssh_hosts": sshhosts_mod.FORM_LIMIT,
-                     "/credential": credreq_mod.FORM_LIMIT}.get(path, 8192)
+                     "/credential": credreq_mod.FORM_LIMIT, "/policies/machines/import": MACHINES_FORM_LIMIT}.get(path, 8192)
             cred_edit = path.startswith("/credentials/")
             if cred_edit:
                 limit = crededitor_mod.FORM_LIMIT
             if (int(self.headers.get("Content-Length", 0)) > limit
                     and (cred_edit or path in ("/policies/guidance", "/policies/guidance/suggest",
-                                               "/policies/ssh_hosts", "/credential"))):
+                                               "/policies/ssh_hosts", "/credential", "/policies/machines/import"))):
                 return _page(self, 413, "<h1>Too large</h1>")
             form = urllib.parse.parse_qs(
                 self.rfile.read(min(int(self.headers.get("Content-Length", 0)), limit)).decode())
@@ -10732,7 +10997,9 @@ def approval_handler(broker):
                         "/clients/enable", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
                         "/policies/auto_rules/revoke", "/policies/exec_readonly/remove", "/policies/ws_allow",
-                        "/policies/servers/remove", "/push/subscribe",
+                        "/policies/servers/remove", "/policies/machines/save", "/policies/machines/remove",
+                        "/policies/machines/import", "/policies/machines/apply", "/policies/machines/discard",
+                        "/push/subscribe",
                         "/push/revoke", "/push/test", "/plans/decide", "/plans/revoke", "/yolo/on", "/yolo/off")) and not (
                     self._csrf_ok(user, form.get("csrf", [""])[0]) and (not link or bool(self.headers.get("Origin")))):
                 broker.log("csrf_refused", path=path, peer=self._ip,
@@ -10741,6 +11008,8 @@ def approval_handler(broker):
                 return _page(self, 403, "<h1>Forbidden</h1><p>Reload the page and try again.</p>")
             if path.startswith("/push/"):
                 return self._push_post(path, form, user)
+            if path.startswith("/policies/machines/"):
+                return self._machines_post(path, form, user)
             if path in ("/yolo/on", "/yolo/off"):
                 return self._yolo_post(path, form, user)
             if cred_edit:

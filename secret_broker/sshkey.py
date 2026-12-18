@@ -404,6 +404,9 @@ def headline(ssh, host):
         target = ", ".join(plain or ips)
         if plain and ips:
             target += f" ({', '.join(ips)})"
+        machine = host.get("machine")
+        if machine and machine.lower() not in {n.lower() for n in names}:
+            target = f"{machine} ({target})"        # the machine directory's name for it (a label)
         out = f"Log in to {target} as {user}"
         if claimed:     # worth a line only when the client says it is going somewhere else than the verified server
             from . import serverdir     # a bare IPv6 literal keeps its colons (review N4)
@@ -413,10 +416,15 @@ def headline(ssh, host):
     elif claimed:
         out = (f"Log in to {claimed} as {user} (name given by the client, not verified"
                + ("" if not host.get("fp") else "; this server's key is not in the key's known hosts") + ")")
+    elif host.get("fp") and host.get("machine"):
+        out = f"Log in to {host['machine']} as {user} (named by its host key in the machine list)"
     elif host.get("fp"):
         out = f"Log in as {user} to a server this key has no name for (host key {host['fp'][:22]}...)"
     else:
         out = f"Log in as {user}; the broker could not verify which server this is"
     if host.get("forwarding"):
         out += "; agent forwarding: the key can be used from that machine"
+    if host.get("machine_mismatch"):        # first, before any name (machines.mismatch_text)
+        from . import machines
+        out = machines.mismatch_text(host["machine_mismatch"]) + ". " + out
     return out

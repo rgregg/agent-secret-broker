@@ -1025,8 +1025,15 @@ def from_html(req):
     the user@host the client claimed (unverified). Both are escaped."""
     esc = html.escape
     c = getattr(req, "client", None) or ClientStore.LEGACY_VIEW
+    from . import machines as machines_mod
+    peer = getattr(req, "peer", None)
+    at = f"<br>{machines_mod.peer_html(peer, getattr(req, 'peer_name', None))}" if peer else ""
+    via = getattr(req, "proxy_peer", None)
+    if peer and via:        # the address came from X-Forwarded-For: kept, but marked as the proxy's report
+        at += (f" <small class=muted>(address reported by the proxy at {esc(str(via))} in X-Forwarded-For; "
+               "the broker did not see it directly)</small>")
     return (f"Client: <b>{esc(c['name'])}</b> <span class=muted>({esc(c['id'])})</span><br>"
-            f"Claimed source (unverified): {emailsafe.text(req.source)}")
+            f"Claimed source (unverified): {emailsafe.text(req.source)}{at}")
 
 
 def _ago(t, now):

@@ -289,6 +289,42 @@ entry or SSH host rule reads it, and losing the file loses names, never access.
   `server_name_refused`, `servers_seeded`, `servers_file_corrupt`,
   `servers_file_write_failed`. `requested` for `ssh_sign` gains `suggested_dest`.
 
+#### Machine names (the machine list)
+
+The machine list names the machines behind IP addresses, host names and SSH host keys, so a card, notification and
+history entry say **frigate-server-v2 (10.0.1.175)** instead of a bare address. It is used wherever a host or peer
+appears: the machine a request came from ("Connected from NAME (IP)"; `sudo` runs there, so its card and notification
+use it too), the target of `exec`, and the server of an `ssh_sign` login. A host key name in it wins over an address
+name. It is a broker-wide table (`machines.json` beside the audit log, mode 0600) of entries
+`{"name", "addresses": [...], "fingerprints": [...], "note"}`: a name is 1 to 64 ASCII letters, digits, spaces,
+`.`, `_` or `-` (case kept); an address is an IP literal or a host name (lower case, no port or user); a fingerprint
+is `SHA256:...`. An address or key names one machine: saving it on another moves it. It holds **labels only**: no
+rule, grant, pin, `allowed_hosts` entry or SSH host rule reads it, and losing the file loses names, never access.
+An SSH login still says which names are verified (pinned, saved by host key) and which are the client's suggestion.
+
+- **Who writes it.** Only the approver: the dashboard's Policies page (section Machines: add, change, rename,
+  remove, import a JSON list) and the approver app (`/v1/approver/machines`, below). An agent can read it
+  (`GET /v1/machines`, `asb hosts list`) and only **propose** names (`POST /v1/machines/propose`,
+  `asb hosts import|set`): a proposal waits on the Policies page, showing each entry as new, adding addresses or
+  already listed, until the approver applies or discards it. At most 5 proposals wait at once (429 after that).
+- **Unnamed addresses.** A card shows an unnamed IP address with its reverse DNS name when one resolves, set apart
+  in small muted text and marked unverified ("10.0.0.9 (reverse DNS: printer.lan, unverified)"). A PTR record says
+  whatever its zone's owner says, so the name is shown only when it is forward-confirmed (it resolves back to the
+  address) and never when it reads like one of your names (it equals or starts with a saved name or a listed host
+  name, or equals a listed address). Lookups run in the background with a 2 s limit, are cached for an hour and are never
+  waited on. Next to it is a **Name this machine** link that opens the Policies page's form with the address (and a
+  verified host key) filled in.
+- **Reviewing a proposal.** Every entry is shown in full (addresses, host keys, note) and Apply applies exactly
+  those. An entry that would move an address or host key away from a machine you named is flagged
+  ("takes 10.0.0.5 from nas"), with a count above the table.
+- **Import.** The dashboard, the app and `asb hosts import` take a JSON list, or `{"machines": [...]}`, of up to
+  2000 entries (`address`, `ip` or `host` are accepted for a single address). A new name is added; a listed one gets
+  these addresses and keys added to its own. Invalid entries are skipped and listed.
+- **Audit** (all hidden from the agent audit API): `machine_saved` (`created`, `renamed_from`, `moved_from`),
+  `machine_removed`, `machines_imported` (`added`, `updated`, `unchanged`, `source` `import` or `proposal`),
+  `machines_proposed`, `machines_proposal_discarded`, `machines_file_corrupt`, `machines_file_write_failed`; each
+  with the user and `channel` (`dashboard` or `app`). `requested` gains `peer_machine` and, for `exec`, `machine`.
+
 #### Standing per-host rules: `ssh_rules`
 
 A rule says "this key may log in to this server as this account without asking".
@@ -1729,6 +1765,10 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
 | `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?}` -> `{"ok": true, "id"}`; the same token again updates it; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
+| `GET /v1/approver/machines` | bearer token | `{"machines": [{"name", "addresses", "fingerprints", "note", "source", "updated_by", "updated_at"}], "proposals": [...]}`, the [machine list](#machine-names-the-machine-list) and the agents' waiting proposals |
+| `POST /v1/approver/machines` | bearer token | save one machine: `{"name", "addresses": [...], "fingerprints"?, "note"?, "replace_from"?}` (exactly these addresses; `replace_from` renames) or, with `"add": true` and one address, add it to the machine (made if missing): **Name this machine**. -> `{"ok": true, "machine": {...}}`; 400 with `error` for a bad name or address |
+| `POST /v1/approver/machines/remove` | bearer token | `{"name"}` -> `{"ok": true, "removed": bool}` |
+| `POST /v1/approver/machines/import` | bearer token | a JSON list or `{"machines": [...]}` (body up to 512 KB) -> `{"ok": true, "added", "updated", "unchanged", "problems"}`; 400 when no entry is valid |
 | `POST /v1/approver/receipt` | none (the nonce in the push) | `{"id", "device", "receipt", "alert"}` from the app's notification service extension -> 200 `{"ok": true}` when it matches a push (a repeat too), 404 otherwise; `alert` is `shown`, `breaks_focus`, `silenced` or `unknown`. Shares the refused-token rate bucket; the agent client key is refused (401) |
 
 #### Finding the client API

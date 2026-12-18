@@ -37,6 +37,9 @@
   asb rules propose --file FILE|-             propose auto-approve rules, exec.readonly entries and guidance;
                                               the human reviews every entry and applies what they tick
   asb rules status ID                         outcome of a rules proposal (no approval)
+  asb hosts list [--json]                     the human's names for machines (IP addresses, host names, SSH keys)
+  asb hosts import FILE|- [--label TEXT] | set NAME ADDR... [--note TEXT]
+                                              propose machine names; the human applies them on the Policies page
   asb enroll [--name NAME] [--url URL] [--force]  get this machine its own credential; a human approves
   asb agent-setup [--agent claude|codex|copilot|all] [--scope user|project] [--dry-run] [--remove]
                                               install/remove the broker instructions in the agents' instruction files (local only)
@@ -714,6 +717,20 @@ e.g. "(rate limited)": propose those again later. Exit 0 if at least one entry
 was applied, 4 denied, 5 expired, 3 broker problem, 2 usage. `status ID` prints the same for
 a proposal you already sent; "pending" while the human has not decided.
 example: asb rules propose --file ./rules.json""",
+    "hosts": """usage: asb hosts list [--json]
+       asb hosts import FILE|- [--label TEXT]
+       asb hosts set NAME ADDR [ADDR...] [--note TEXT]
+
+The machine list names machines for the human: an approval shows "nas (10.0.0.5)" instead of a bare
+IP address, for the requesting machine and for exec, sudo and SSH targets. `list` prints NAME <tab>
+ADDRESSES <tab> NOTE (no approval). `import` and `set` only PROPOSE names: they wait on the Policies
+page until the human applies or discards them, because a name shown next to an approval must be the
+human's. FILE (- reads stdin) is a JSON list, or {"machines": [...]}, of
+  {"name": "nas", "addresses": ["10.0.0.5", "nas.lan"], "fingerprints": ["SHA256:..."], "note": "why"}
+(name: letters, digits, space, '.', '_', '-', up to 64; an address is an IP address or a host name;
+fingerprints are SSH host keys). Up to 2000 entries; invalid ones are skipped and listed. Up to 5
+proposals wait at once. Exit 0 staged or listed, 1 the list is empty, 2 usage, 3 broker refused.
+example: asb hosts set frigate-server-v2 10.0.0.42 --note 'NVR VM on pve2'""",
     "enroll": """usage: asb enroll [--name NAME] [--url URL] [--force]
 
 Give THIS machine its own broker credential instead of a copied shared key. asb makes a random
@@ -1136,6 +1153,60 @@ def _rules_exit(r):
     if r.get("status") == "approved":
         return 0 if (r.get("rules") or {}).get("applied") else EXIT_BROKER
     return status_exit(r.get("status"))
+
+
+def run_hosts(argv):
+    if argv[:1] == ["list"]:
+        if argv[1:] not in ([], ["--json"]):
+            die(HELP["hosts"])
+        base, key = config()
+        code, r = call(base, key, "/v1/machines")
+        if code != 200:
+            die(_srv(r.get("error", f"broker returned {code}")), EXIT_BROKER)
+        if argv[1:] == ["--json"]:
+            print(json.dumps(r["machines"], indent=2))
+            return 0
+        if not r["machines"]:
+            print("asb: no machines are named yet", file=sys.stderr)
+            return EXIT_NOT_FOUND
+        print("NAME\tADDRESSES\tNOTE   (columns; use --json for scripts)", file=sys.stderr)
+        for m in r["machines"]:
+            print(f"{m['name']}\t{','.join(m['addresses'] + m['fingerprints'])}\t{m.get('note') or ''}")
+        return 0
+    payload, rest = None, []
+    if argv[:1] == ["import"] and len(argv) >= 2:
+        try:
+            raw = sys.stdin.read() if argv[1] == "-" else open(argv[1], encoding="utf-8").read()
+            data = json.loads(raw)
+        except (OSError, ValueError) as e:
+            die(f"cannot read the machine list: {e}")
+        payload, rest = {"machines": data.get("machines") if isinstance(data, dict) else data}, argv[2:]
+    elif argv[:1] == ["set"] and len(argv) >= 3 and not argv[1].startswith("-"):
+        addrs, i = [], 2
+        while i < len(argv) and not argv[i].startswith("--"):
+            addrs.append(argv[i])
+            i += 1
+        entry = {"name": argv[1], "addresses": [a for a in addrs if not a.startswith("SHA256:")],
+                 "fingerprints": [a for a in addrs if a.startswith("SHA256:")]}
+        rest = argv[i:]
+        if rest[:1] == ["--note"] and len(rest) >= 2:
+            entry["note"], rest = rest[1], rest[2:]
+        payload = {"machines": [entry]}
+    else:
+        die(HELP["hosts"])
+    if rest[:1] == ["--label"] and len(rest) == 2 and argv[0] == "import":
+        payload["label"], rest = rest[1], []
+    if rest:
+        die(HELP["hosts"])
+    base, key = config()
+    code, r = call(base, key, "/v1/machines/propose", payload)
+    for p in r.get("problems") or []:
+        print(f"asb: skipped: {p}", file=sys.stderr)
+    if code != 202:
+        die(_srv(r.get("error", f"broker returned {code}")), EXIT_BROKER)
+    print(f"asb: proposal {r['proposal']} staged ({r['entries']} machine{'' if r['entries'] == 1 else 's'}); "
+          "the human applies or discards it on the Policies page", file=sys.stderr)
+    return 0
 
 
 def run_rules(argv):
@@ -4152,6 +4223,9 @@ def main(argv):
     if argv[0] == "rules":
         return run_rules(argv[1:])
 
+    if argv[0] == "hosts":
+        return run_hosts(argv[1:])
+
     if argv[0] == "which":
         if len(argv) != 2:
             die(HELP["which"])
@@ -4270,7 +4344,7 @@ def main(argv):
 
     if "--" not in argv:
         die(f"unknown command {argv[0]!r}.\ncommands: list, which, status, version, audit, http, session, ws, plan, sudo, exec, store, update, "
-            "request-credential, guidance, rules, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\n"
+            "request-credential, guidance, rules, hosts, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\n"
             "start with `asb guide`")
     i = argv.index("--")
     names, cmd = argv[0].split(",") if i == 1 else None, argv[i + 1:]
