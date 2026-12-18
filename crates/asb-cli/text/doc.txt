@@ -36,6 +36,9 @@ asb: ask the broker for a secret, wait for approval, use it.
   asb rules propose --file FILE|-             propose auto-approve rules, exec.readonly entries and guidance;
                                               the human reviews every entry and applies what they tick
   asb rules status ID                         outcome of a rules proposal (no approval)
+  asb hosts list [--json]                     the human's names for machines (IP addresses, host names, SSH keys)
+  asb hosts import FILE|- [--label TEXT] | set NAME ADDR... [--note TEXT]
+                                              propose machine names; the human applies them on the Policies page
   asb enroll [--name NAME] [--url URL] [--force]  get this machine its own credential; a human approves
   asb agent-setup [--agent claude|codex|copilot|all] [--scope user|project] [--dry-run] [--remove]
                                               install/remove the broker instructions in the agents' instruction files (local only)

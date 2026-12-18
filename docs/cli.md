@@ -274,6 +274,18 @@ was busy: the broker already retried, so propose those entries again later), `a 
 Exit codes as for guidance: 0 if at least one entry was applied, 4 denied, 5 expired, 3 broker problem or nothing
 applied, 2 usage. Details: [reference.md](reference.md#policy-proposals-rules-read-only-commands-and-guidance).
 
+### Machine names
+
+    asb hosts list [--json]                          the human's names: NAME <tab> ADDRESSES <tab> NOTE
+    asb hosts import FILE|- [--label TEXT]           propose a JSON list: [{"name","addresses","fingerprints","note"}]
+    asb hosts set NAME ADDR [ADDR...] [--note TEXT]  propose one machine (an ADDR starting SHA256: is a host key)
+
+The machine list lets an approval say "frigate-server-v2 (10.0.1.175)" instead of a bare address. Reading it needs no
+approval. An agent cannot name a machine itself, because a name shown next to an approval must be the human's:
+`import` and `set` stage a proposal that waits on the Policies page until the human applies or discards it (exit 0
+once staged; invalid entries are skipped and listed on stderr; exit 3 when nothing was valid or 5 proposals are
+already waiting). Details: [reference.md](reference.md#machine-names-the-machine-list).
+
 ### Proposing risk guidance
 
     asb guidance propose FILE|-            JSON: a list of {"name","text"} or {"entries": [...]}

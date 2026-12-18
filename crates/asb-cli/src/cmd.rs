@@ -7,7 +7,8 @@ use crate::text_gen::{self, DOC, GUIDE, HELP_TOPICS};
 use crate::util::{check_name, die_help};
 use crate::{
     cmd_agent_setup, cmd_audit, cmd_enroll, cmd_env, cmd_exec, cmd_fingerprint, cmd_guidance,
-    cmd_http, cmd_plan, cmd_rules, cmd_session, cmd_ssh_agent, cmd_store, cmd_sudo, cmd_ws,
+    cmd_hosts, cmd_http, cmd_plan, cmd_rules, cmd_session, cmd_ssh_agent, cmd_store, cmd_sudo,
+    cmd_ws,
 };
 use serde_json::Value;
 
@@ -64,6 +65,7 @@ fn dispatch(argv: &[String]) -> R {
         "audit" => cmd_audit::run(&argv[1..]),
         "guidance" => cmd_guidance::run(&argv[1..]),
         "rules" => cmd_rules::run(&argv[1..]),
+        "hosts" => cmd_hosts::run(&argv[1..]),
         "sudo" => cmd_sudo::run(&argv[1..]),
         "exec" => cmd_exec::run(&argv[1..]),
         "enroll" => cmd_enroll::run(&argv[1..]),
@@ -72,7 +74,7 @@ fn dispatch(argv: &[String]) -> R {
         _ if argv.iter().any(|a| a == "--") => cmd_env::run(argv),
         _ => Err(die(
             format!(
-                "unknown command {}.\ncommands: list, which, status, version, audit, http, session, ws, plan, sudo, exec, store, update, request-credential, guidance, rules, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\nstart with `asb guide`",
+                "unknown command {}.\ncommands: list, which, status, version, audit, http, session, ws, plan, sudo, exec, store, update, request-credential, guidance, rules, hosts, enroll, ssh-agent, fingerprint, help, guide; or: asb NAME -- command\nstart with `asb guide`",
                 repr(cmd)
             ),
             USAGE,

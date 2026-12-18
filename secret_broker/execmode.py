@@ -512,6 +512,8 @@ def push_text(spec):
     """One line for a notification: where, as whom, and the command (clipped); never a script body."""
     what = "a script" if "script" in spec else scrub(display_text(spec))[:200]
     where = f"{spec['host']}:{spec['port']}" if spec.get("host_state") else spec["host"]
+    if spec.get("machine"):
+        where = f"{spec['machine']} ({where})"     # the machine directory's name for the host (a label)
     lead = {"new": "NEW HOST, ", "same_key_elsewhere": "NEW PORT, SAME KEY, ",
             "changed": "HOST KEY CHANGED, "}.get(spec.get("host_state"), "")
     return f"{lead}run on {where} as {spec['user']}: {what}"
@@ -521,6 +523,8 @@ def audit_fields(spec):
     """Fields for the audit log's `requested` event: the command's first words (each clipped), or for
     a script only its size and SHA-256; where and as whom."""
     out = {"host": spec["host"], "account": spec["user"], "port": spec["port"], "timeout_s": spec["timeout_s"]}
+    if spec.get("machine"):
+        out["machine"] = spec["machine"]
     if spec.get("host_state"):          # fingerprints are public values and shaped by code (see host_fields_ok)
         out.update(host_state=spec["host_state"], presented_fp=spec.get("presented_fp"),
                    pinned_fp=spec.get("pinned_fp"), same_as=spec.get("same_as"))
@@ -607,7 +611,9 @@ def describe_html(req):
     """(what_html, note_html) for the card header: host, account, and the exact text that runs (a
     script in full with its hash)."""
     sp = req.spec
-    where = (f"<b>Run on {html.escape(sp['host'])}</b> as <code>{html.escape(sp['user'])}</code> "
+    from . import machines as machines_mod
+    named = f"{sp['machine']} ({sp['host']})" if sp.get("machine") else machines_mod.shown(sp["host"])["label"]
+    where = (f"<b>Run on {html.escape(named)}</b> as <code>{html.escape(sp['user'])}</code> "
              f"(port {sp['port']}, timeout {sp['timeout_s']}s) for {html.escape(req.source)}:")
     if "script" in sp:
         sc = sp["script"]
@@ -621,6 +627,8 @@ def describe_html(req):
     na = guidance_mod.non_ascii_count(text)
     if na:
         flag += f" <span class='pill warn'>Non-ASCII characters: {na} (shown as U+XXXX)</span>"
+    if not sp.get("machine"):
+        where += " " + machines_mod.name_link(sp["host"])
     return f"{host_html(sp)}{where}{body}{flag}", WARNING
 
 

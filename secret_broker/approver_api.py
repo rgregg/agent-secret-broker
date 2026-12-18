@@ -20,6 +20,9 @@
   `grant_confirm` ({kind: the second-tap question}, for `any`), the same words as the card, so the app composes no
   policy text; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
+- The machine list (`/machines`, `/machines/remove`, `/machines/import`): the approver's names for IP addresses,
+  host names and SSH host keys, shown wherever a host or the requesting machine appears. Writes are the
+  approver's only; an agent can only propose names (`POST /v1/machines/propose` on the client API).
 
 `/history` and `/history/request` are the approval site's History list and detail pop-over as JSON
 (approver_history).
@@ -40,6 +43,7 @@ import urllib.parse
 from . import apns as apns_mod
 from . import approver_review as review_mod
 from . import execmode as exec_mod
+from . import machines as machines_mod
 from . import notify, oidc, standing
 from . import presence as presence_mod
 from . import request_details as details_mod
@@ -633,7 +637,10 @@ def _web_url(base):
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
            PREFIX + "/decide": "POST", PREFIX + "/presence": "POST", PREFIX + "/displayed": "POST",
            PREFIX + "/yolo/off": "POST", PREFIX + "/history": "GET", PREFIX + "/history/request": "GET",
-           PREFIX + "/devices": ("GET", "POST"), PREFIX + "/devices/remove": "POST", PREFIX + "/receipt": "POST"}
+           PREFIX + "/devices": ("GET", "POST"), PREFIX + "/devices/remove": "POST", PREFIX + "/receipt": "POST",
+           PREFIX + "/machines": ("GET", "POST"), PREFIX + "/machines/remove": "POST",
+           PREFIX + "/machines/import": "POST"}
+MACHINES_IMPORT_MAX = 512 * 1024     # a whole network's names in one import
 _APNS_ROUTES = (PREFIX + "/devices", PREFIX + "/devices/remove", PREFIX + "/receipt")     # 404 without `apns`
 _BAD = object()             # a body or query read that already answered / was invalid
 
@@ -713,13 +720,13 @@ def _authenticate(h, broker, app):
     return None
 
 
-def _read_json(h):
+def _read_json(h, limit=BODY_MAX):
     """The JSON body (any JSON value; None when unparseable), or _BAD once 413/400 was answered."""
     try:
         n = int(h.headers.get("Content-Length", ""))
     except ValueError:
         n = -1
-    if n > BODY_MAX:
+    if n > limit:
         h.close_connection = True
         _reply(h, 413, {"error": "request too large"})
         return _BAD
@@ -841,6 +848,44 @@ def _devices(h, broker, method, body, user):
     _reply(h, 200, {"ok": True, "id": did})
 
 
+_MACHINE_KEYS = {"name", "addresses", "fingerprints", "note", "replace_from", "add"}
+
+
+def _machines(h, broker, sub, body, user):
+    """The machine list, from the app. `POST /machines` `{"name", "addresses": [...], "fingerprints"?, "note"?,
+    "replace_from"?}` saves one machine with exactly those addresses; with `"add": true` the addresses are added to
+    the machine's own ("Name this machine"). `POST /machines/remove` `{"name"}`. `POST /machines/import` takes the
+    same JSON as the dashboard's import (a list, or `{"machines": [...]}`) and merges it. Each change is audited."""
+    store = broker.machines
+    if sub == "/import":
+        entries, problems = machines_mod.parse_entries(body)
+        if not entries:
+            return _reply(h, 400, {"ok": False, "error": "no valid machines", "problems": problems[:20]})
+        out = store.import_entries(entries, user, "app")
+        return _reply(h, 200, {"ok": True, **out, "problems": problems[:20]})
+    if sub == "/remove":
+        if not isinstance(body, dict) or set(body) != {"name"} or not isinstance(body["name"], str):
+            return _reply(h, 400, {"ok": False})
+        return _reply(h, 200, {"ok": True, "removed": store.remove(body["name"], user, "app")})
+    if (not isinstance(body, dict) or set(body) - _MACHINE_KEYS or not isinstance(body.get("name"), str)
+            or not isinstance(body.get("addresses", []), list)
+            or not isinstance(body.get("fingerprints", []), list)
+            or not isinstance(body.get("note") or "", str)
+            or not isinstance(body.get("replace_from") or "", str)):
+        return _reply(h, 400, {"ok": False})
+    if body.get("add"):
+        addrs = body.get("addresses") or []
+        if len(addrs) != 1 or body.get("fingerprints") or body.get("replace_from"):
+            return _reply(h, 400, {"ok": False, "error": "add takes exactly one address"})
+        ok, msg = store.add_address(body["name"], addrs[0], user, "app")
+    else:
+        ok, msg = store.set(body["name"], body.get("addresses") or [], body.get("fingerprints") or [],
+                            body.get("note"), user, "app", replace_from=body.get("replace_from"))
+    if not ok:
+        return _reply(h, 400, {"ok": False, "error": msg})
+    _reply(h, 200, {"ok": True, "machine": store.entry(body["name"])})
+
+
 def _devices_remove(h, broker, body, user):
     """`POST /v1/approver/devices/remove` `{"id"}`: stop pushing to that iPhone (the app calls it on sign-out)."""
     if (not isinstance(body, dict) or set(body) != {"id"} or not isinstance(body["id"], str)
@@ -937,8 +982,14 @@ def handle(h, broker, method, path):
     if p == PREFIX + "/devices" and method == "GET":
         _devices(h, broker, method, None, user)
         return True
-    body = _read_json(h)
+    if p == PREFIX + "/machines" and method == "GET":
+        _reply(h, 200, {"machines": broker.machines.entries(), "proposals": broker.machines.staged()})
+        return True
+    body = _read_json(h, MACHINES_IMPORT_MAX if p == PREFIX + "/machines/import" else BODY_MAX)
     if body is _BAD:
+        return True
+    if p.startswith(PREFIX + "/machines"):
+        _machines(h, broker, p[len(PREFIX + "/machines"):], body, user)
         return True
     if p == PREFIX + "/presence":
         _presence(h, broker, body)

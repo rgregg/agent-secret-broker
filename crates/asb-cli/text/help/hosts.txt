@@ -1,0 +1,14 @@
+usage: asb hosts list [--json]
+       asb hosts import FILE|- [--label TEXT]
+       asb hosts set NAME ADDR [ADDR...] [--note TEXT]
+
+The machine list names machines for the human: an approval shows "nas (10.0.0.5)" instead of a bare
+IP address, for the requesting machine and for exec, sudo and SSH targets. `list` prints NAME <tab>
+ADDRESSES <tab> NOTE (no approval). `import` and `set` only PROPOSE names: they wait on the Policies
+page until the human applies or discards them, because a name shown next to an approval must be the
+human's. FILE (- reads stdin) is a JSON list, or {"machines": [...]}, of
+  {"name": "nas", "addresses": ["10.0.0.5", "nas.lan"], "fingerprints": ["SHA256:..."], "note": "why"}
+(name: letters, digits, space, '.', '_', '-', up to 64; an address is an IP address or a host name;
+fingerprints are SSH host keys). Up to 2000 entries; invalid ones are skipped and listed. Up to 5
+proposals wait at once. Exit 0 staged or listed, 1 the list is empty, 2 usage, 3 broker refused.
+example: asb hosts set frigate-server-v2 10.0.0.42 --note 'NVR VM on pve2'

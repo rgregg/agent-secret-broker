@@ -404,6 +404,9 @@ def headline(ssh, host):
         target = ", ".join(plain or ips)
         if plain and ips:
             target += f" ({', '.join(ips)})"
+        machine = host.get("machine")
+        if machine and machine.lower() not in {n.lower() for n in names}:
+            target = f"{machine} ({target})"        # the machine directory's name for it (a label)
         out = f"Log in to {target} as {user}"
         if claimed:     # worth a line only when the client says it is going somewhere else than the verified server
             from . import serverdir     # a bare IPv6 literal keeps its colons (review N4)
@@ -411,8 +414,11 @@ def headline(ssh, host):
             if cname not in {n.lower() for n in names}:
                 out += f"; the client says it is connecting to {claimed}, which does not match"
     elif claimed:
-        out = (f"Log in to {claimed} as {user} (name given by the client, not verified"
+        shown_as = f"{host['machine']} ({claimed})" if host.get("machine") and not host.get("fp") else claimed
+        out = (f"Log in to {shown_as} as {user} (name given by the client, not verified"
                + ("" if not host.get("fp") else "; this server's key is not in the key's known hosts") + ")")
+    elif host.get("fp") and host.get("machine"):
+        out = f"Log in to {host['machine']} as {user} (named by its host key in the machine list)"
     elif host.get("fp"):
         out = f"Log in as {user} to a server this key has no name for (host key {host['fp'][:22]}...)"
     else:

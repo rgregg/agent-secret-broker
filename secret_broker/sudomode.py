@@ -137,9 +137,10 @@ def display_text(argv):
     return visible(shlex.join(argv))
 
 
-def push_text(spec):
-    """One line for a notification: the command, clipped."""
-    return "run as root: " + display_text(spec["argv"])[:200]
+def push_text(spec, machine=None):
+    """One line for a notification: the command, clipped; `machine` is the requesting machine's name in the machine
+    list (it runs there)."""
+    return f"run as root{' on ' + machine if machine else ''}: " + display_text(spec["argv"])[:200]
 
 
 def audit_fields(spec):
@@ -168,6 +169,9 @@ def describe_html(req):
         flag += " <span class='pill warn'>Contains a newline or tab (shown as U+000A / U+0009)</span>"
     where = f"<br>In directory: <code>{_esc(sp['cwd'])}</code>" if sp.get("cwd") else ""
     who = f"<br>Asked by local user: <code>{html.escape(sp['invoker'])}</code> (unverified)" if sp.get("invoker") else ""
-    what = (f"<b>Run as {html.escape(sp['user'])}</b> on {html.escape(req.source)}:"
+    pname, peer = getattr(req, "peer_name", None), getattr(req, "peer", None)
+    on = (f"{html.escape(pname)} ({html.escape(peer)}), which says it is {html.escape(req.source)}" if pname and peer
+          else html.escape(req.source))
+    what = (f"<b>Run as {html.escape(sp['user'])}</b> on {on}:"
             f"<div class=crpurpose><code>{_esc(text)}</code></div>{flag}{where}{who}")
     return what, WARNING

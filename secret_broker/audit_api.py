@@ -170,6 +170,9 @@ HIDDEN = frozenset({
     # the server directory (labels for SSH servers): approver actions and its file
     "server_name_saved", "server_name_added", "server_name_replaced", "server_name_removed", "server_name_refused",
     "servers_seeded", "servers_file_corrupt", "servers_file_write_failed",
+    # the machine list (names for addresses and host keys): approver edits, imports, agent proposals and its file
+    "machine_saved", "machine_removed", "machines_imported", "machines_proposed", "machines_proposal_discarded",
+    "machines_file_corrupt", "machines_file_write_failed",
     # remote commands answered `unreachable` (the client already got the reason class), the auth pre-check, bursts
     "exec_unreachable", "exec_auth_precheck", "exec_probe_burst",
     "client_event",
