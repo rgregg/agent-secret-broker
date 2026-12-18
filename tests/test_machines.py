@@ -213,18 +213,22 @@ class Store(unittest.TestCase):
         self.assertEqual(machines.describe(store, "10.0.0.9")["label"], "printer (10.0.0.9)")
 
     def test_a_reverse_dns_name_that_reads_like_a_saved_one_is_not_shown(self):
-        store = self.make(resolver=lambda ip: {"10.0.0.8": "nas.attacker.example", "10.0.0.7": "10.0.0.5.lan",
-                                               "10.0.0.6": "NAS"}.get(ip))
+        ptr = {"10.0.0.8": "nas.attacker.example", "10.0.0.6": "NAS", "10.0.0.4": "pve2.lan.attacker.example",
+               "10.0.0.3": "nas-backup.example", "10.0.0.2": "pve.example", "10.0.0.1": "printer.lan"}
+        store = self.make(resolver=ptr.get)
         store.load()
         store.set("nas", ["10.0.0.5"], [], None, "alice", "dashboard")
-        for ip in ("10.0.0.8", "10.0.0.6"):
+        store.set("pve2.lan", ["10.0.0.9"], [], None, "alice", "dashboard")
+        store.set("hv", ["10.0.0.10", "pve.example"], [], None, "alice", "dashboard")
+        for ip in ptr:
             store.rdns(ip)
         for _ in range(200):
-            if all(store.rdns(ip) for ip in ("10.0.0.8", "10.0.0.6")):
+            if all(store.rdns(ip) for ip in ptr):
                 break
             threading.Event().wait(0.01)
         self.assertEqual(store.rdns("10.0.0.8"), "nas.attacker.example")     # cached ...
-        for ip in ("10.0.0.8", "10.0.0.6"):
+        self.assertEqual(machines.describe(store, "10.0.0.1")["rdns"], "printer.lan")
+        for ip in ("10.0.0.8", "10.0.0.6", "10.0.0.4", "10.0.0.3", "10.0.0.2"):
             self.assertEqual(machines.describe(store, ip)["label"], ip)       # ... but never shown
             self.assertIsNone(machines.describe(store, ip)["rdns"])
 

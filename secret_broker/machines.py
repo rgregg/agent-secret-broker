@@ -235,12 +235,13 @@ class MachineDir:
             return json.loads(json.dumps(e)) if e else None
 
     def collides(self, host):
-        """Would a reverse-DNS `host` read like one of the approver's names? Equal to a name or a listed address, or
-        its first label equal to a name ("nas.attacker.example" next to a saved "nas")."""
+        """Would a reverse-DNS `host` read like one of the approver's names? It does when it equals or merely starts
+        with a saved name or a listed host name ("pve2.lan.attacker.example", "nas-backup.example" next to a saved
+        "pve2.lan" or "nas"). Hiding it loses only a hint, so the test is broad."""
         h = str(host or "").lower()
-        first = h.split(".", 1)[0]
         with self._lock:
-            return h in self._by_name or first in self._by_name or h in self._by_addr
+            keys = list(self._by_name) + [a for a in self._by_addr if not is_ip(a)]
+        return h in self._by_addr or any(h.startswith(k) for k in keys if k)
 
     def staged(self):
         with self._lock:

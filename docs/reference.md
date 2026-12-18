@@ -310,8 +310,8 @@ An SSH login still says which names are verified (pinned, saved by host key) and
 - **Unnamed addresses.** A card shows an unnamed IP address with its reverse DNS name when one resolves, set apart
   in small muted text and marked unverified ("10.0.0.9 (reverse DNS: printer.lan, unverified)"). A PTR record says
   whatever its zone's owner says, so the name is shown only when it is forward-confirmed (it resolves back to the
-  address) and never when it reads like one of your names (equal to a saved name or address, or its first label
-  equal to a saved name). Lookups run in the background with a 2 s limit, are cached for an hour and are never
+  address) and never when it reads like one of your names (it equals or starts with a saved name or a listed host
+  name, or equals a listed address). Lookups run in the background with a 2 s limit, are cached for an hour and are never
   waited on. Next to it is a **Name this machine** link that opens the Policies page's form with the address (and a
   verified host key) filled in.
 - **Reviewing a proposal.** Every entry is shown in full (addresses, host keys, note) and Apply applies exactly
