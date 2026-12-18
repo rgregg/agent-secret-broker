@@ -86,6 +86,15 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
             "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" | grep -qx com.apple.usernotifications.service
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
+      # What testflight.yml does before its cloud-signed export: an unsigned archive, signed ad hoc with the app's
+      # and the extension's entitlements (push, time-sensitive, the app group, the ids). No secrets needed.
+      - name: archive unsigned and sign it ad hoc (as testflight.yml)
+        run: |
+          xcodebuild archive -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/ASBApprover.xcarchive" \
+            -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
+          ios/ASBApprover/sign-archive.sh "$RUNNER_TEMP/ASBApprover.xcarchive" ios/ASBApprover/ASBApprover.xcodeproj
+          rm -rf "$RUNNER_TEMP/ASBApprover.xcarchive"
       # The ids come from macos/Signing.xcconfig (shared with the Mac app, whose bundle id differs), not the iOS project.
       - name: check the ids
         run: |
