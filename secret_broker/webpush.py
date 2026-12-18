@@ -378,13 +378,15 @@ def parse_actions(wp):
 
 
 class WebPushNotifier:
-    """Notify transport. Deliberately ignores the message text and the link.
+    """Notify transport. Deliberately ignores the message text and the link: the title and body are the approval
+    prompt's facts (design v2: "{credential} · {Risk} risk", then "{short description} From {machine}."), which never
+    carry a URL, fingerprint, token or script body; the payload is end-to-end encrypted to the browser (RFC 8291).
     It renders both action buttons; which ones a request gets is decided by the
     central policy (or this transport's `actions` override) and arrives in
     `n.actions` together with the request id and single-use token."""
     type_name = "webpush"
 
-    supports_actions = ("deny", "approve")
+    supports_actions = ("deny", "grant", "approve")
 
     def __init__(self, store, actions=None):
         self.store = store
@@ -403,11 +405,19 @@ class WebPushNotifier:
     def send(self, n):
         # a request that names no credential (a root command, a policy proposal) is not "a secret": say what it needs
         body = ", ".join(n.names) if n.names else "Waiting for your approval: open it to read and decide"
+        names = body        # the settled notice says only this ("Approved: komodo")
         if not self.store.devices():
             raise NotifyError("no browser is subscribed for push notifications")
-        payload = {"title": n.title, "body": body[:200], "tag": n.tag}
+        title = n.title
+        if getattr(n, "short", "") and getattr(n, "prompt", True):     # design v2: credential · risk / what · machine
+            from . import prompt as prompt_mod
+            f = {"credential": n.credential, "risk": n.risk, "short": n.short, "machine": n.machine}
+            title, body = prompt_mod.push_title(f), prompt_mod.push_body(f)
+        payload = {"title": title, "body": body[:200], "tag": n.tag}
         if n.actions and n.action_token and n.rid:
             payload.update(actions=[a.id for a in n.actions], rid=n.rid, token=n.action_token)
+            if any(a.id == "grant" for a in n.actions) and getattr(n, "grant_label", ""):
+                payload["grant_label"] = n.grant_label[:24]
         # only an approval prompt carries a receipt (and so may be followed up and resent); a notice never does
         prompt = getattr(n, "prompt", True)
         ok, errors = self.store.send_all(payload, receipts={"rid": n.rid, "tag": n.tag} if prompt else None)
@@ -415,7 +425,7 @@ class WebPushNotifier:
             raise NotifyError("; ".join(errors[:3]) or "push delivery failed")
         if n.tag:
             with self._open_lock:
-                self._open[n.tag] = body[:120]
+                self._open[n.tag] = names[:120]
                 self._open.move_to_end(n.tag)
                 while len(self._open) > MAX_TRACKED:
                     self._open.popitem(last=False)

@@ -87,6 +87,7 @@ from . import wssessions as ws_mod
 from . import sshhosts as sshhosts_mod
 from . import serverdir as serverdir_mod
 from . import machines as machines_mod
+from . import prompt as prompt_mod
 from . import crededitor as crededitor_mod
 from . import valueremoval as valueremoval_mod
 from . import aliases as aliases_mod
@@ -257,6 +258,7 @@ class Request:
         self.ssh_rule = None      # outcome of an "Always: this host" click: created|exists|refused|...
         self.approver = None
         self.action_hash = None   # sha256 of the push-button token; None once spent
+        self.notify_grant = None  # (kind, minutes) of the notification's "Allow N min" button, when it has one
         self.notification = None  # the Notification sent for this request
         self._notify_state = "none"   # none|queued|sending|done: the send job (see _notify_job)
         self._resolve_after = None    # status to announce when the in-flight send finishes
@@ -4181,14 +4183,19 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    "open the approval page to shorten them.")
             title = ("WebSocket session requested [HIGH]" if req.spec.get("kind") == "ws"
                      else "HTTP session requested [HIGH]")
+        no_buttons = req.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message") or (
+            req.mode == "exec" and req.spec.get("host_state"))
+        mins = self.grant_prefs.minutes(self.cfg.get("allowed_user"), self.grant_durations())
+        facts = prompt_mod.facts(req, mins)
+        req.notify_grant = None if no_buttons else self._notify_grant(req, mins)
         n = notify_mod.make_notification(
             rid=req.id, tag=f"secret-{req.id[:8]}", title=title, text=msg, names=req.names,
             risk=req.risk["level"] if req.risk and req.mode != "plan" else None, url=url,
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
-            default_policy=self.action_policy)
-        if req.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message") or (
-                req.mode == "exec" and req.spec.get("host_state")):
+            default_policy=self.action_policy, facts=facts,
+            grant_minutes=req.notify_grant[1] if req.notify_grant else None)
+        if no_buttons:
             # No Approve button on any transport: only the dashboard, the link page or an approver app that shows the
             # whole review can approve. No token either, so no push/ha/telegram button decides anything. The approver
             # app's banner keeps its Deny (when its policy allows one): it denies through `approver_api.decide`,
@@ -5184,7 +5191,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def decide_via(self, channel, rid, decision, actor, *, token=None, always=False,
                    nonce=None, peer=None, client_ip=None, grant_minutes=None, ssh_rule=None,
                    apply=None, credential=None, rule_scope="client", plan=None, session_limits=None,
-                   exec_host=None, confirm_replace=False, proposal=None, grant_kind=None, **audit_extra):
+                   exec_host=None, confirm_replace=False, proposal=None, grant_kind=None, notify_grant=False,
+                   **audit_extra):
         """The single entry for every decision. Returns (http_status, req):
         200 decided; 403 wrong/missing token; 404 unknown; 410 already decided,
         expired or token spent (no state change). `decision` is "approve" or
@@ -5203,7 +5211,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         The request is found by `rid`, or by `nonce` (the
         approval-link channel), or, for token channels with neither, by the
         token alone. Channel authentication (SSO header, CSRF, origin guards)
-        is the caller's job. Unknown channel or decision raises ValueError."""
+        is the caller's job. Unknown channel or decision raises ValueError. `notify_grant` (token channels only):
+        the notification's "Allow N min" button. The grant's kind and minutes are the ones the broker put on that
+        notification (`req.notify_grant`), never the caller's, and only while "grant" was offered."""
         ch = CHANNELS.get(channel)
         if ch is None:
             raise ValueError(f"unknown decision channel {channel!r}")
@@ -5214,6 +5224,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if always not in (False, True, "script"):
             always = True
         grant_minutes = grant_minutes if (approve and ch.may_create_grant) else None
+        notify_grant = bool(notify_grant and approve and ch.token_required)
         if grant_minutes is not None and not self.grant_minutes_ok(grant_minutes):
             return 400, None            # unknown duration: nothing is claimed or changed
         grant_kind = (grant_kind or "exact") if grant_minutes is not None else None
@@ -5254,7 +5265,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                             match = r
                     if match is None:
                         code, refused_log = (403 if cands else 410), True
-                    elif ch.token_required and (decision not in match.offered
+                    elif ch.token_required and (("grant" if notify_grant else decision) not in match.offered
+                                                or (notify_grant and not match.notify_grant)
                                                 or match.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message")
                                                 or (match.mode == "exec" and match.spec.get("host_state"))):
                         # Token is valid but this action was never offered (action
@@ -5263,6 +5275,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     else:
                         match.action_hash = None        # spent, whatever happens next
                         req = match
+                        if notify_grant:                # exactly the grant the notification offered
+                            grant_kind, grant_minutes = match.notify_grant
                 else:
                     req = cands[0]
                 if req is not None and approve and not self.clients.is_active(req.client["id"]):
@@ -5433,6 +5447,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.grants_cfg = grants_mod.parse_config(config.get("timed_grants"))
         apath = self._audit._path
         gpath = os.path.join(os.path.dirname(os.path.abspath(apath)), "grants.json") if apath else None
+        # the last "Allow for" duration each approver chose: the next prompt's timed button offers it
+        self.grant_prefs = prompt_mod.GrantPrefs(
+            os.path.join(os.path.dirname(os.path.abspath(apath)), "approver_prefs.json") if apath else None)
         self.grants = grants_mod.GrantStore(gpath, self.log, clock=clock_mod.now,
                                             max_minutes=self.grants_cfg["max_minutes"],
                                             resolve_exec=self._pinned_host_fp)
@@ -5525,6 +5542,16 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         c = self.grants_cfg
         return (c["enabled"] and isinstance(minutes, int) and not isinstance(minutes, bool)
                 and minutes in c["durations"] and 0 < minutes <= c["max_minutes"])
+
+    def _notify_grant(self, req, minutes):
+        """(kind, minutes) for a notification's "Allow N min" button, or None. The kind is option 3 (`ceiling`: this
+        kind of request up to this rating) where the card offers it, else option 2 (`exact`: this request again);
+        never option 4 (`any`), which needs the card's second confirmation."""
+        if minutes not in self.grant_durations():
+            return None
+        kinds = self.grant_kinds(req)[0]
+        kind = "ceiling" if "ceiling" in kinds else "exact" if "exact" in kinds else None
+        return (kind, minutes) if kind else None
 
     def grant_durations(self):
         """Minutes offered on the approval card; empty when grants are off."""
@@ -5901,6 +5928,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             extra["grant_match"] = g["match"][7:19]
         if kind == "any" and not any((self.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names):
             extra["grant_covers_hidden_scripts"] = True     # option 4 covers env scripts the broker cannot read
+        if channel in ("dashboard", "link", "app", "push", "telegram", "ha"):
+            self.grant_prefs.remember(self.cfg.get("allowed_user") if channel in ("telegram", "ha") else actor,
+                                      g["minutes"])
         self.audit("grant_created", req, kind="timed", grant_kind=kind, grant_id=g["id"], scope=kind,
                    rule_client=g["client"], grant_mode=g["mode"], **extra,
                    grant_minutes=g["minutes"], expires_at=g["expires_at"], created_by=actor, channel=channel,
@@ -6055,11 +6085,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 return True
         return False
 
-    def decide_push(self, rid, token, approve, user, peer=None, client_ip=None):
+    def decide_push(self, rid, token, approve, user, peer=None, client_ip=None, grant=False):
         """Decision from a browser notification button: decide_via on the
-        `push` channel. Returns (http_status, req)."""
-        return self.decide_via("push", rid, "approve" if approve else "deny", user,
-                               token=token or "", peer=peer, client_ip=client_ip)
+        `push` channel. `grant`: the "Allow N min" button. Returns (http_status, req)."""
+        return self.decide_via("push", rid, "approve" if approve or grant else "deny", user,
+                               token=token or "", peer=peer, client_ip=client_ip, notify_grant=grant)
 
     def _release_and_finish(self, req, who):
         if req.mode == "ws_message":
@@ -7684,7 +7714,7 @@ _DASH_JS = _KEEP_JS + _DASH_JS + proposals_mod.JS_INIT + rulesprop_mod.JS_INIT
 
 # Single source of truth for the worker version: rendered into the worker, the
 # X-SW-Version header on /sw.js, and the Settings page ("expected" version).
-SW_VERSION = "16"
+SW_VERSION = "17"
 
 _SERVICE_WORKER = r"""
 var SW_VERSION='__SW_VERSION__';
@@ -7847,8 +7877,10 @@ self.addEventListener('push',function(e){
   var acts=[];
   if(d.token&&d.rid&&Array.isArray(d.actions)){
     data.rid=String(d.rid);data.token=String(d.token);
+    // design v2: the timed "Allow N min" leads, then Deny; Approve (just once) only without it (2 buttons fit)
+    if(d.actions.indexOf('grant')>=0)acts.push({action:'grant',title:String(d.grant_label||'Allow').slice(0,24)});
     if(d.actions.indexOf('deny')>=0)acts.push({action:'deny',title:'Deny'});
-    if(d.actions.indexOf('approve')>=0)acts.push({action:'approve',title:'Approve'});
+    if(d.actions.indexOf('approve')>=0&&d.actions.indexOf('grant')<0)acts.push({action:'approve',title:'Approve'});
   }
   acts.push({action:'open',title:'Review'});
   var mx=(self.Notification&&typeof Notification.maxActions==='number')?Notification.maxActions:2;
@@ -7985,7 +8017,8 @@ function onClick(e){
     return self.registration.showNotification(text,o).catch(function(){});
   }
   function decideFlow(){
-    var verb=action==='approve'?'approve':'deny',done=action==='approve'?'Approved':'Denied';
+    var verb=action==='grant'?'grant':action==='approve'?'approve':'deny',
+        done=action==='grant'?'Allowed':action==='approve'?'Approved':'Denied';
     var names=String(nd.names||'').slice(0,120);
     rep('action_click',{tag:tag,action:action,ok:!!nd.token});
     if(!nd.token||!nd.rid){
@@ -8003,7 +8036,7 @@ function onClick(e){
           ms:Date.now()-t0}).then(function(){return followUp('Could not '+verb+' - tap to review',false);});
       }).catch(function(){});
   }
-  if(action==='approve'||action==='deny')e.waitUntil(decideFlow());
+  if(action==='approve'||action==='deny'||action==='grant')e.waitUntil(decideFlow());
   else e.waitUntil(openApp());}
 // Settings page probes: {type:'version'} is answered with the running version
 // (echoing the caller's id); {type:'skip'} lets a waiting worker take over now.
@@ -10892,13 +10925,13 @@ def approval_handler(broker):
                 body = json.loads(self.rfile.read(n).decode("utf-8"))
             except (ValueError, UnicodeDecodeError, RecursionError):
                 body = None
-            if (not isinstance(body, dict) or body.get("decision") not in ("approve", "deny")
+            if (not isinstance(body, dict) or body.get("decision") not in ("approve", "deny", "grant")
                     or not isinstance(body.get("token"), str) or not body["token"]
                     or not isinstance(body.get("rid", ""), str)):
                 return self._json(400, {"ok": False})
             code, _ = broker.decide_push(body.get("rid") or None, body["token"],
                                          body["decision"] == "approve", user,
-                                         self._ip, self._fwd())
+                                         self._ip, self._fwd(), grant=body["decision"] == "grant")
             if code == 200:
                 return self._json(200, {"ok": True, "decision": body["decision"]})
             return self._json(code, {"ok": False})

@@ -468,9 +468,10 @@ class Listener(t.Dashboard):
         _fast.wait_until(lambda: self.sender.calls, 5, "the push to be sent")
         data = json.loads(self.sender.calls[0]["data"])
         self.assertEqual(sorted(data), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(data["body"], "svc")
+        # design v2: the prompt's facts (credential, risk / what, machine); never a query string or full URL
+        self.assertEqual((data["title"], data["body"]), ("svc · Low risk", "Reads things From 127.0.0.1."))
         self.assertNotIn("SEKRIT", self.sender.calls[0]["data"])
-        self.assertNotIn("path-with-detail", self.sender.calls[0]["data"])
+        self.assertNotIn("http://", self.sender.calls[0]["data"])
 
 
 class ParseActions(unittest.TestCase):
@@ -567,9 +568,9 @@ class PushDecide(t.Dashboard):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
         self.assertEqual(sorted(d), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(d["actions"], ["deny", "approve"])
+        self.assertEqual(d["actions"], ["deny", "approve"])     # the shared key: no timed grant to offer
         self.assertEqual(d["rid"], rid)
-        self.assertEqual(d["body"], "svc")
+        self.assertEqual(d["body"], "Reads things From 127.0.0.1.")
         self.assertNotIn("SEKRIT", json.dumps(d))
         self.assertGreaterEqual(len(d["token"]), 22)       # 128 bits, base64url
 
@@ -722,8 +723,8 @@ class PushDecide(t.Dashboard):
         import urllib.request
         js = urllib.request.urlopen(urllib.request.Request(
             self.abase + "/sw.js", headers={"X-authentik-username": "alice"})).read().decode()
-        self.assertEqual(broker_mod.SW_VERSION, "16")
-        self.assertIn("SW_VERSION='16'", js)
+        self.assertEqual(broker_mod.SW_VERSION, "17")
+        self.assertIn("SW_VERSION='17'", js)
         for needle in ("/push/decide", "X-Requested-With", "credentials:'same-origin'",
                        "redirect:'manual'", "action_click", "action_decide",
                        "Could not '+verb+' - tap to review", "'Approved'", "'Denied'",
@@ -1346,8 +1347,8 @@ new Function(src).call(global);
         self.assertTrue(n["o"]["silent"])
 
     def test_version_bumped_and_old_version_gone(self):
-        self.assertEqual(broker_mod.SW_VERSION, "16")
-        self.assertIn("SW_VERSION='16'", broker_mod._SERVICE_WORKER)
+        self.assertEqual(broker_mod.SW_VERSION, "17")
+        self.assertIn("SW_VERSION='17'", broker_mod._SERVICE_WORKER)
         self.assertNotIn("SW_VERSION='9'", broker_mod._SERVICE_WORKER)
 
     def test_source_has_replace_then_close_logic(self):

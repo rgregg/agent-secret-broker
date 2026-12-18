@@ -20,6 +20,8 @@
   `grant_confirm` ({kind: the second-tap question}, for `any`), the same words as the card, so the app composes no
   policy text; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
+- The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
+  short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
 - The machine list (`/machines`, `/machines/remove`, `/machines/import`): the approver's names for IP addresses,
   host names and SSH host keys, shown wherever a host or the requesting machine appears. Writes are the
   approver's only; an agent can only propose names (`POST /v1/machines/propose` on the client API).
@@ -44,6 +46,7 @@ from . import apns as apns_mod
 from . import approver_review as review_mod
 from . import execmode as exec_mod
 from . import machines as machines_mod
+from . import prompt as prompt_mod
 from . import notify, oidc, standing
 from . import presence as presence_mod
 from . import request_details as details_mod
@@ -508,11 +511,26 @@ def request_view(broker, req, api=1):
         "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
                          else None),
         **(_grant_view(broker, req, actions) if api >= 3 else {}),
+        **(_prompt_view(broker, req, actions) if api >= 3 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
            if api >= 2 else {}),
     }
+
+
+def _prompt_view(broker, req, actions):
+    """The approval prompt's four facts (prompt.facts; design v2), level 3: `prompt` {"credential", "description",
+    "short", "ai" (the description is model-written, unverified), "risk", "machine"}; `default_minutes` (the
+    approver's last "Allow for" duration, or 30) and `default_grant` (the action id the main "Allow for" button sends,
+    `grant:<kind>:<minutes>`, when one is offered: ceiling, else exact; never `any`)."""
+    mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
+    f = prompt_mod.facts(req, mins)
+    default = next((a for k in ("ceiling", "exact") for a in actions if a == f"grant:{k}:{mins}"), None)
+    return {"prompt": {"credential": clean(f["credential"], 200), "description": clean(f["description"], SUMMARY_MAX),
+                       "short": clean(f["short"], SUMMARY_MAX), "ai": f["ai"], "risk": f["risk"],
+                       "machine": clean(f["machine"], 200)},
+            "default_minutes": mins, "default_grant": default}
 
 
 def _grant_view(broker, req, actions):
