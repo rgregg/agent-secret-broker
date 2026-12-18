@@ -193,9 +193,13 @@ class YoloMixin:
     def yolo_enable(self, minutes, user, channel, peer=None, client_ip=None):
         """Turn YOLO mode on for `minutes` (1..MAX_MINUTES) and approve the requests already waiting that it
         covers. Only the approval site calls this, after the human's SSO, CSRF and confirmation checks. Raises
-        ValueError for a bad duration (audited as yolo_refused). The state it returns carries `waiting_approved`:
-        how many waiting requests it took."""
-        with self.yolo.gate:            # no request can reach the human between On and the sweep (see _push)
+        ValueError for a bad duration (audited as yolo_refused). The state it returns carries `waiting_approved`
+        (how many waiting requests it approved) and `waiting_rating` (how many more it approves once their rating
+        arrives, if the window is still on then)."""
+        # No request can reach the human between On and the sweep (see _push). `gate` is held across at most
+        # MAX_PENDING decisions here: each only claims, audits and starts its release thread; never hold it
+        # across slower I/O (a send, an upstream call), since every new request and Off wait for it.
+        with self.yolo.gate:
             try:
                 st, prev = self.yolo.enable(minutes, user, channel)
             except ValueError:
@@ -203,39 +207,51 @@ class YoloMixin:
                          user=user, peer=peer, client_ip=client_ip)
                 raise
             self.log("yolo_on", minutes=minutes, until=_iso(st["until"]), channel=channel, user=user, peer=peer,
-                     client_ip=client_ip, **({"replaced_until": _iso(prev["until"])} if prev else {}))
-            took = self._yolo_take_waiting()
-        if took:
-            self.log("yolo_waiting_approved", approved=took, gen=st["gen"])
+                     client_ip=client_ip, gen=st["gen"],
+                     **({"replaced_until": _iso(prev["until"])} if prev else {}))
+            took, later = self._yolo_take_waiting()
+        if took or later:
+            self.log("yolo_waiting_approved", approved=took, awaiting_rating=later, gen=st["gen"], user=user)
         also = (f" It also approved {took} waiting request{'' if took == 1 else 's'}." if took else "")
+        if later:
+            also += (f" {later} more waiting request{' is' if later == 1 else 's are'} approved once {'its' if later == 1 else 'their'} "
+                     "risk rating arrives, if YOLO mode is still on.")
         self._yolo_notify("yolo-on", "YOLO mode is ON",
                           f"Almost every request is approved without asking until {_hm(st['until'], getattr(self, 'display_tz', None))} ({minutes} min), "
                           f"whatever its risk.{also} Turn it off on the approval site or in the Approver app.",
                           st["until"])
         self._yolo_bump()
-        st["waiting_approved"] = took
+        st["waiting_approved"], st["waiting_rating"] = took, later
         return st
 
     def yolo_waiting(self):
-        """What turning YOLO mode on now would do to the requests already waiting: (it would approve, still ask)."""
-        rows = self.pending()
+        """A preview for the confirmation step of what turning YOLO mode on now would do to the requests waiting
+        right now: (it would approve, still ask). What it actually takes is what is waiting when it is turned on."""
+        rows = [r for r in self.pending() if self.clients.is_active(r.client["id"])]
         n = sum(1 for r in rows if self._yolo_excluded(r) is None)
         return n, len(rows) - n
 
     def _yolo_take_waiting(self):
         """Approve every waiting request YOLO mode covers, as if it had just arrived (called under `gate`, right
         after On). A request whose rating is still on its way is waited for off this thread, as on arrival; if
-        the window ends first it simply stays with the human, who already has its prompt. Returns how many it
-        took (approved now or after their rating)."""
-        took = 0
+        the window ends first it simply stays with the human, who already has its prompt. Returns (approved now,
+        left waiting for their rating). A request already waiting for its rating from an earlier On is left to that
+        wait (one thread, counted once)."""
+        took = later = 0
         for req in self.pending():
+            if getattr(req, "_yolo_rating_wait", False):
+                continue                            # an earlier On's thread decides it
             late = getattr(req, "_rating_late", None)
-            if late is not None and not late.done() and self._yolo_excluded(req) is None:
-                threading.Thread(target=self._yolo_after_rating, args=(req, late, True), daemon=True).start()
+            if late is not None and self._yolo_excluded(req) is None:
+                if not late.done():
+                    req._yolo_rating_wait = True
+                    threading.Thread(target=self._yolo_after_rating, args=(req, late, True), daemon=True).start()
+                    later += 1
+                    continue
+                _take_rating(req, late)             # its done-callback may not have run yet
+            if self._yolo_decide(req, waiting=True):
                 took += 1
-            elif self._yolo_decide(req, waiting=True):
-                took += 1
-        return took
+        return took, later
 
     def yolo_disable(self, user, channel, peer=None, client_ip=None):
         """Turn YOLO mode off now. Returns True when it was on. Allowed from the approval site and the apps."""
@@ -308,15 +324,13 @@ class YoloMixin:
 
     def _yolo_after_rating(self, req, fut, waiting=False):
         import time
-        try:
-            level = fut.result(timeout=max(1.0, min(RATING_WAIT_S, req.expires - time.time() - 5)))[0]
-            if level in ("low", "medium", "high"):
-                req.late_rating = level             # its done-callback (_rating_arrived) may not have run yet
-        except Exception:  # noqa: BLE001 -- no rating: the one already taken stands
-            pass
+        _take_rating(req, fut, timeout=max(1.0, min(RATING_WAIT_S, req.expires - time.time() - 5)))
         try:
             if waiting:                             # it already waits for the human: nothing more to send
-                self._yolo_decide(req, waiting=True)
+                try:
+                    self._yolo_decide(req, waiting=True)
+                finally:
+                    req._yolo_rating_wait = False
                 return
             with self.yolo.gate:                    # YOLO mode cannot come on between this and the human's prompt
                 if not self._yolo_decide(req):
@@ -387,6 +401,16 @@ class YoloMixin:
 
 
 RATING_WAIT_S = 30          # how long a YOLO decision waits for a late rating before using the one it has
+
+
+def _take_rating(req, fut, timeout=0):
+    """Record a late rating on `req` from its future (its done-callback, _rating_arrived, may not have run yet)."""
+    try:
+        level = fut.result(timeout=timeout)[0]
+        if level in ("low", "medium", "high"):
+            req.late_rating = level
+    except Exception:  # noqa: BLE001 -- no rating: the one already taken stands
+        pass
 
 
 def sessions_floor():
@@ -518,11 +542,13 @@ def waiting_html(waiting):
         return ""
     out = []
     if take:
-        out.append(f"<b>Also approves {take} waiting request{'' if take == 1 else 's'}</b> at once, by the same "
-                   "rules, when you turn it on.")
+        out.append(f"<b>Also approves the requests waiting when you turn it on</b> (about {take} right now), at "
+                   "once, by the same rules.")
     if keep:
         out.append(f"{keep} waiting request{' is' if keep == 1 else 's are'} of a kind it does not cover and "
                    f"{'stays' if keep == 1 else 'stay'} with you.")
+    if take:
+        out.append("Settings says how many it approved.")
     return "<p class=yolo-waiting>" + " ".join(out) + " <a href=/>See them</a>.</p>"
 
 
