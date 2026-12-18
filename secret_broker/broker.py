@@ -5272,6 +5272,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
                         code, refused_log, unoffered = 403, True, match
+                    elif notify_grant and not self.grant_minutes_ok(match.notify_grant[1]):
+                        # the offered minutes are no longer allowed (durations or max_minutes changed since the
+                        # notification went out): refuse, and do NOT spend the token, so Approve still works
+                        code, refused_log, unoffered = 409, True, match
                     else:
                         match.action_hash = None        # spent, whatever happens next
                         req = match
@@ -5388,7 +5392,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                            approver_ip=client_ip)
             if unoffered is not None:
                 self.audit("decision_refused", unoffered, channel=channel, decision=decision,
-                           reason="action not offered", approver=actor, approver_peer=peer,
+                           reason="grant no longer allowed" if code == 409 else "action not offered", approver=actor, approver_peer=peer,
                            approver_ip=client_ip)
             if refused_log:
                 self.log(f"{channel}_decide_refused", user=actor, peer=peer, client_ip=client_ip,
@@ -5929,8 +5933,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if kind == "any" and not any((self.cfg["secrets"].get(n) or {}).get("ssh") for n in req.names):
             extra["grant_covers_hidden_scripts"] = True     # option 4 covers env scripts the broker cannot read
         if channel in ("dashboard", "link", "app", "push", "telegram", "ha"):
-            self.grant_prefs.remember(self.cfg.get("allowed_user") if channel in ("telegram", "ha") else actor,
-                                      g["minutes"])
+            # keyed on the approver identity (allowed_user) whatever the channel: the app's actor is "app:<user>",
+            # and every reader (web push, the card, the apps' default_minutes) asks for allowed_user
+            self.grant_prefs.remember(self.cfg.get("allowed_user"), g["minutes"])
         self.audit("grant_created", req, kind="timed", grant_kind=kind, grant_id=g["id"], scope=kind,
                    rule_client=g["client"], grant_mode=g["mode"], **extra,
                    grant_minutes=g["minutes"], expires_at=g["expires_at"], created_by=actor, channel=channel,

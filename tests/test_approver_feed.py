@@ -617,6 +617,19 @@ class ApprovalOptions(Base):
             self.assertEqual(self.events("grant_created")[-1]["grant_kind"], kind)
             self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
 
+    def test_an_app_grant_leads_the_next_offer(self):
+        # #136 review S4: remembered under the approver identity, read back by the apps (not under "app:alice")
+        req = self.pushed()
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 60, "grant_kind": "ceiling"}),
+                         (200, {"ok": True}))
+        self.result(req.id)
+        self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
+        user = self.broker.cfg["allowed_user"]
+        self.assertEqual(self.broker.grant_prefs.minutes(user, self.broker.grant_durations()), 60)
+        self.assertEqual(self.broker.grant_prefs.minutes("app:" + user, ()), 30)     # nothing under the actor
+        nxt = self.pushed("/next")
+        self.assertEqual(approver_api.request_view(self.broker, nxt, api=3)["default_minutes"], 60)
+
     def test_a_kind_not_offered_or_malformed_is_400_and_claims_nothing(self):
         self.broker.summarizer = t._Stub("Deletes things", "high")
         req = self.pushed()

@@ -32,7 +32,9 @@ class Lines(unittest.TestCase):
                          "Read authentik: /api/v3/x")
         self.assertEqual(prompt.code_line(R("http", {"method": "POST", "url": "https://komodo.lan/write",
                                                      "body": json.dumps({"type": "UpdateStack"})})),
-                         "Send POST to komodo: /write (UpdateStack)")
+                         "Send POST to komodo: /write (type=`UpdateStack`)")
+        self.assertEqual(prompt.code_line(R("http", {"method": "POST", "url": "https://k.lan/w",
+                                                     "body": json.dumps({"op": "safe`now"})})), "Send POST to k: /w")
         self.assertEqual(prompt.code_line(R("http", {"method": "DELETE", "url": "https://hs.lan/api/devices/v"})),
                          "Delete /api/devices/v on hs")
 
@@ -57,6 +59,7 @@ class Lines(unittest.TestCase):
     def test_machine(self):
         self.assertEqual(prompt.machine_of(R("http", {}, peer_name="devbox")), "sheridan-dev-box (devbox)")
         self.assertEqual(prompt.machine_of(R("http", {}, peer_name="Sheridan-Dev-Box")), "sheridan-dev-box")
+        self.assertEqual(prompt.machine_of(R("http", {}, peer_name="dev-box")), "sheridan-dev-box")    # contained
         legacy = {"id": "legacy", "name": "shared key (legacy)"}
         self.assertEqual(prompt.machine_of(R("http", {}, client=legacy, peer_name="devbox")), "devbox")
         self.assertEqual(prompt.machine_of(R("http", {}, client=legacy)), "10.0.0.20")
@@ -144,6 +147,16 @@ class Notified(t.Dashboard):
         self.broker._by_id[rid].notify_grant = None
         self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 403)
         self.assertEqual(self.broker._by_id[rid].status, "pending")      # refused without spending the token
+        self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "approve"}), 200)
+        self.assertEqual(self.events("grant_created"), [])
+
+    def test_a_grant_no_longer_allowed_is_refused_without_spending_the_token(self):
+        rid = self.ask()
+        d = self.pushed()
+        self.broker.grants_cfg["durations"] = [15]          # 30 was offered; it is no longer allowed
+        self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 409)
+        self.assertEqual(self.broker._by_id[rid].status, "pending")
+        self.assertEqual(self.events("decision_refused")[-1]["reason"], "grant no longer allowed")
         self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "approve"}), 200)
         self.assertEqual(self.events("grant_created"), [])
 

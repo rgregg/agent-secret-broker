@@ -68,7 +68,7 @@ def _service_path(url):
 
 
 def _json_op(spec):
-    """The body's `type`/`op`/`action` field when the body is a small JSON object (shown in parentheses)."""
+    """The body's `type`/`op`/`action` field when the body is a small JSON object, shown as code: " (type=`x`)"."""
     body = spec.get("body")
     if not isinstance(body, str) or len(body) > 65536:
         return ""
@@ -79,8 +79,8 @@ def _json_op(spec):
     if isinstance(obj, dict):
         for k in ("type", "op", "action"):
             v = obj.get(k)
-            if isinstance(v, str) and v.isprintable() and 0 < len(v) <= 40:
-                return f" ({v})"
+            if isinstance(v, str) and v.isprintable() and 0 < len(v) <= 40 and "`" not in v:
+                return f" ({k}=`{v}`)"      # quoted as the request's own value, never read as a description
     return ""
 
 
@@ -151,7 +151,7 @@ def machine_of(req):
     legacy = (getattr(req, "client", None) or {}).get("id") == "legacy"
     if legacy or not client:
         return peer_name or getattr(req, "peer", None) or client or "an unknown machine"
-    if peer_name and peer_name.lower() != client.lower():
+    if peer_name and peer_name.lower() not in client.lower():     # "nas-agent" already says "nas"
         return f"{client} ({peer_name})"
     return client
 
