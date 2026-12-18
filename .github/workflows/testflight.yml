@@ -16,6 +16,11 @@ on:
   push:
     tags: ["v[0-9]*"]
   workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload to TestFlight (off: archive, sign, export and check only)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -43,9 +48,10 @@ jobs:
             echo "::notice::TestFlight upload skipped: set ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (ios/ASBApprover/README.md)"
           fi
 
-  # On the self-hosted Mac mini, like the Mac app's release (macos.yml). Automatic signing makes an Apple
-  # Development certificate the first time and keeps it in the runner user's login keychain, so later runs reuse it
-  # instead of making a new one each time; the distribution certificate is cloud-managed and never on the Mac.
+  # On the self-hosted Mac mini, like the Mac app's release (macos.yml). No certificate or keychain on the runner:
+  # the archive is signed ad hoc, and the export signs it with the cloud-managed distribution certificate, which
+  # never leaves Apple. A manual run with "upload" off stops after the checks, to try a signing change without
+  # sending a build.
   upload:
     name: ASBApprover iOS to TestFlight
     needs: secrets
@@ -101,18 +107,19 @@ jobs:
           grep -q 'BEGIN PRIVATE KEY' "$KEY" || { echo "ASC_KEY_P8 is not a .p8 key (paste the whole file)"; exit 1; }
           echo "ASC_KEY_DIR=$DIR" >> "$GITHUB_ENV"
           echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
-      - name: archive (automatic signing)
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      # Archived unsigned, then signed ad hoc with the entitlements (sign-archive.sh), so the runner needs no
+      # Apple Development certificate: the runner VM is shared, and the account already holds a development
+      # certificate "for this machine" whose private key the VM lacks, which automatic signing can only fix by
+      # revoking it. The export below signs for distribution with the cloud-managed certificate.
+      - name: archive (unsigned)
         run: |
           xcodebuild archive -project "$PROJECT" -scheme ASBApprover -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" \
             -derivedDataPath ios/ASBApprover/build/DerivedData \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGNING_ALLOWED=NO \
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD"
+      - name: sign the archive ad hoc with its entitlements
+        run: ios/ASBApprover/sign-archive.sh "$ARCHIVE" "$PROJECT"
       # Exported locally first, so the checks below see exactly what is signed for the App Store.
       - name: export for App Store Connect (cloud signing)
         env:
@@ -166,6 +173,7 @@ jobs:
           codesign --verify --deep --strict "$APP"
           echo "ok: $VERSION ($BUILD), aps-environment production"
       - name: upload to TestFlight
+        if: inputs.upload != false
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}

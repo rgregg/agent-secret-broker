@@ -130,10 +130,10 @@ sends them to `api.push.apple.com`. Once, about 15 minutes:
    invitation (email, or it shows in TestFlight), **Install**. Later builds arrive there; turn on automatic updates
    in TestFlight to get them without asking.
 
-If the run fails at the archive with `errSecInternalComponent`, the runner user's login keychain on the Mac mini is
-locked. Sitting at the Mac mini (or over Screen Sharing), logged in as the user the runner runs as, open Terminal and
-run `security unlock-keychain ~/Library/Keychains/login.keychain-db`; it asks for that user's login password. Never
-put that command or the password in CI or a chat. Then run the workflow again.
+The runner needs no certificate or keychain: CI archives unsigned, signs the archive ad hoc with the app's
+entitlements (`ios/ASBApprover/sign-archive.sh`), and the export signs it for the App Store with the cloud-managed
+distribution certificate. To try a change without sending a build, run the workflow from `main` with **upload**
+off: it stops after checking the exported app.
 
 ### From Xcode (development)
 
