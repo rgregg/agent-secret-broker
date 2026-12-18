@@ -3043,20 +3043,30 @@ A **standing approval** lets later requests for a secret through without a tap. 
 (no expiry) and **timed grants** (at most 60 minutes). Choosing one approves the current request as usual and creates
 the approval.
 
-**The card is settings, then one action.** Settings are outlined chips in labelled rows, never buttons:
+**The card leads with what to decide on.** The credential is the card's heading; below it are the risk (a solid
+badge), the description (marked **AI** when a model wrote it from the request, which the agent can influence) and the
+**Machine** asking (the client, and the machine list's name and address it connected from, or the address with a
+"Name this machine" link). The risk reasons, the full summary, the client and claimed source, the request details
+and the note are under a collapsed **Advanced**.
 
-- **How long:** **Once** (the default), the timed durations (5 / 15 / 30 min, 1 hr), and each Always the card offers
+**Then settings, then one action.** Settings are outlined chips in labelled rows, never buttons:
+
+- **How long:** **Once**, the timed durations (5 / 15 / 30 min, 1 hr), and each Always the card offers
   (**Always**; **Always, this script** for an env request over a verified script; **Always: this host** for an SSH
   login to a pinned server). An Always that is not offered shows as a disabled chip whose tooltip says why.
 - **Covers** (timed only): **This request**, **Up to <rating>**, **Anything on this credential**. Option 4 is never
   the default pick, and its short warning shows while it is picked.
+- **Default pick:** where a timed approval is offered, the approver's last duration (the same remembered value the
+  notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>** (or **This request** at high risk,
+  where option 3 is not offered). Otherwise **Once**.
 - **Who** (option 2 and Always only, when offered): **This client only** (default) / **Any client**. Options 3 and 4
   are always this client only.
 - **Expires** (Always: this host only): Never / 30 days / 90 days.
 
 Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
-spells out the result ("Approve once", "Approve this request for 15 min, any client", "Always approve reads only (GET,
-HEAD, OPTIONS), rated low or lower, this client only"), and a secondary outlined **Deny**.
+spells out the result ("Approve once", "Allow for 30 min, this client only" (option 3, its subtitle saying what it
+covers), "Approve this request for 15 min, any client", "Always approve reads only (GET, HEAD, OPTIONS), rated low or
+lower, this client only"), and a secondary outlined **Deny** on its left.
 
 The chips are radios the server never reads for a standing approval: every reachable combination has its own submit
 button whose value carries all of it, and per-card CSS shows only the button for the checked chips (no script), so

@@ -43,7 +43,7 @@ class Pages(t.Dashboard):
             b = body.decode()
             self.assertIn("viewport-fit=cover", b, path)
             self.assertIn("<meta name=theme-color content='#ffffff' media='(prefers-color-scheme: light)'>", b)
-            self.assertIn("<meta name=theme-color content='#161b22' media='(prefers-color-scheme: dark)'>", b)
+            self.assertIn("<meta name=theme-color content='#171d26' media='(prefers-color-scheme: dark)'>", b)
             self.assertIn("<meta name=apple-mobile-web-app-capable content=yes>", b)
             self.assertIn("<meta name=mobile-web-app-capable content=yes>", b)
             self.assertIn("<meta name=apple-mobile-web-app-status-bar-style content=default>", b)
@@ -112,6 +112,22 @@ class Pages(t.Dashboard):
         # the same bytes are inlined, so the home-screen icon needs no extra (SSO-gated) fetch
         import base64
         self.assertIn(base64.b64encode(body).decode(), self.hdr("/")[2].decode())
+
+    def test_pwa_icons_and_the_header_logo_come_from_one_source(self):
+        from secret_broker import icon as icon_mod
+        m = json.loads(self.hdr("/manifest.webmanifest")[2])
+        self.assertEqual([i["src"] for i in m["icons"]], ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"])
+        for path, size, raw in (("/icon-192.png", 192, icon_mod.PNG_192), ("/icon-512.png", 512, icon_mod.PNG_512)):
+            st, hd, body = self.hdr(path)
+            self.assertEqual((st, hd["Content-Type"]), (200, "image/png"))
+            self.assertEqual(body, raw)
+            self.assertEqual(int.from_bytes(body[16:20], "big"), size)
+            self.assertEqual(self.hdr(path, user="mallory")[0], 403)
+        page = self.hdr("/")[2].decode()
+        self.assertIn("<span class=logo aria-hidden=true></span>", page)     # the mark, not a letter
+        self.assertIn('.logo{background:url("data:image/svg+xml,', page)
+        self.assertIn('<link rel=icon href="data:image/svg+xml,', page)
+        self.assertNotIn("<img", page)
 
 
 for _n in dir(t.Dashboard):         # reuse its helpers, not its tests
