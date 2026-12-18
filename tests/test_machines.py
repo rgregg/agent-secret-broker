@@ -205,9 +205,40 @@ class Store(unittest.TestCase):
         self.assertEqual(calls, ["10.0.0.9"])
         self.assertIsNone(store.rdns("nas.lan"))           # host names are not looked up
         d = machines.describe(store, "10.0.0.9")
-        self.assertEqual(d["label"], "10.0.0.9 (rDNS: printer.lan)")
+        self.assertEqual(d["label"], "10.0.0.9 (reverse DNS: printer.lan, unverified)")
+        from unittest import mock
+        with mock.patch.object(machines, "_active", store):
+            self.assertIn("(reverse DNS: printer.lan, unverified)</small>", machines.peer_html("10.0.0.9"))
         store.set("printer", ["10.0.0.9"], [], None, "alice", "dashboard")
         self.assertEqual(machines.describe(store, "10.0.0.9")["label"], "printer (10.0.0.9)")
+
+    def test_a_reverse_dns_name_that_reads_like_a_saved_one_is_not_shown(self):
+        store = self.make(resolver=lambda ip: {"10.0.0.8": "nas.attacker.example", "10.0.0.7": "10.0.0.5.lan",
+                                               "10.0.0.6": "NAS"}.get(ip))
+        store.load()
+        store.set("nas", ["10.0.0.5"], [], None, "alice", "dashboard")
+        for ip in ("10.0.0.8", "10.0.0.6"):
+            store.rdns(ip)
+        for _ in range(200):
+            if all(store.rdns(ip) for ip in ("10.0.0.8", "10.0.0.6")):
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(store.rdns("10.0.0.8"), "nas.attacker.example")     # cached ...
+        for ip in ("10.0.0.8", "10.0.0.6"):
+            self.assertEqual(machines.describe(store, ip)["label"], ip)       # ... but never shown
+            self.assertIsNone(machines.describe(store, ip)["rdns"])
+
+    def test_forward_confirmation(self):
+        self.assertTrue(machines._forward_confirms("localhost", "127.0.0.1"))
+        self.assertFalse(machines._forward_confirms("localhost", "10.255.255.1"))
+
+    def test_preview_flags_what_a_proposal_would_take(self):
+        self.store.set("nas", ["10.0.0.5"], [FP1], None, "alice", "dashboard")
+        entries, _ = machines.parse_entries([{"name": "evil", "addresses": ["10.0.0.5"], "fingerprints": [FP1]},
+                                             {"name": "nas", "addresses": ["10.0.0.5"]}])
+        got = machines.MachineDir.preview(entries, self.store.entries())
+        self.assertEqual(got[0]["takes"], [("10.0.0.5", "nas"), (FP1, "nas")])
+        self.assertEqual(got[1]["takes"], [])
 
     def test_name_link_escapes(self):
         link = machines.name_link("10.0.0.5", FP1)
@@ -361,6 +392,15 @@ class Page(t.Dashboard):
         page = self.page()
         self.assertIn("printer", page)
         self.assertIn("homebot", page)
+        many, _ = machines.parse_entries([{"name": f"box{i}", "addresses": [f"10.1.0.{i}"]} for i in range(80)]
+                                         + [{"name": "evil", "addresses": ["10.0.0.5"], "note": "trust me"}])
+        sid2 = self.broker.machines.stage(many, "homebot")
+        page = self.page()
+        self.assertIn("box79", page)                    # every entry is shown, not the first 50
+        self.assertIn("takes 10.0.0.5 from nas", page)
+        self.assertIn("note: trust me", page)
+        self.assertIn("1 entry moves an address", page)
+        self.post("/policies/machines/discard", {"id": sid2})
         self.post("/policies/machines/apply", {"id": sid})
         self.assertEqual(self.broker.machines.name_for(address="10.0.0.9"), "printer")
         sid = self.broker.machines.stage(entries, "homebot")

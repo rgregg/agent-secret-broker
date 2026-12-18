@@ -8427,18 +8427,28 @@ def _machines_section(store, csrf, prefill=None):
            "only: no rule, grant, pin or allowed host reads them. An agent can only propose names "
            "(<code>asb hosts import</code>); a proposal waits here until you apply it.</p>"]
     for st in store.staged():
-        rows = "".join(
-            f"<tr><td data-label=Machine>{e(p['name'])}</td><td data-label=Addresses>{e(', '.join(p['addresses']) or '-')}</td>"
-            f"<td data-label=Change>{ {'new': 'new', 'changed': 'adds addresses', 'same': 'already listed'}[p['status']]}</td></tr>"
-            for p in machines_mod.MachineDir.preview(st["entries"][:50], store.entries()))
-        more = (f"<p><small class=muted>and {len(st['entries']) - 50} more</small></p>" if len(st["entries"]) > 50 else "")
+        prev = machines_mod.MachineDir.preview(st["entries"], store.entries())
+        rows = []
+        for p in prev:          # every entry, in full: what is applied is exactly what is shown
+            change = {"new": "new", "changed": "adds addresses", "same": "already listed"}[p["status"]]
+            if p["takes"]:
+                change = ("<span class='pill warn'>takes " + ", ".join(f"{e(x)} from {e(n)}" for x, n in p["takes"])
+                          + "</span>")
+            fps = "".join(f"<br><code class=fp>{e(f)}</code>" for f in p["fingerprints"])
+            note = f"<br><small class=muted>note: {e(p['note'])}</small>" if p.get("note") else ""
+            rows.append(f"<tr><td data-label=Machine>{e(p['name'])}{note}</td>"
+                        f"<td data-label=Addresses>{e(', '.join(p['addresses']) or '-')}{fps}</td>"
+                        f"<td data-label=Change>{change}</td></tr>")
+        moves = sum(1 for p in prev if p["takes"])
+        warn = (f"<p class=hint><b>{moves} entr{'y moves' if moves == 1 else 'ies move'} an address or host key away "
+                "from a machine you named.</b> Check those before applying.</p>" if moves else "")
         label = f": {e(st['label'])}" if st.get("label") else ""
         out.append(
             f"<div class=card><b>Proposed by {e(st['client'])}</b>{label} <small class=muted>"
             f"{len(st['entries'])} machine{'' if len(st['entries']) == 1 else 's'}"
-            f"{' ' + localtime_mod.tag(st['at'], 'd') if st.get('at') else ''}</small>"
-            f"<table class=rules><thead><tr><th>Machine</th><th>Addresses</th><th>Change</th></tr></thead>"
-            f"<tbody>{rows}</tbody></table>{more}"
+            f"{' ' + localtime_mod.tag(st['at'], 'd') if st.get('at') else ''}</small>{warn}"
+            f"<table class=rules><thead><tr><th>Machine</th><th>Addresses and host keys</th><th>Change</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
             f"<form method=post action='/policies/machines/apply' class=inline>{tok}"
             f"<input type=hidden name=id value='{e(st['id'])}'><button class='btn approve'>Apply</button></form> "
             f"<form method=post action='/policies/machines/discard' class=inline>{tok}"
@@ -9333,9 +9343,14 @@ def client_handler(broker, client_key):
         def _machines_propose(self):
             """An agent proposes machine names: they wait on the Policies page until the approver applies them. An
             agent never names a machine itself: a name shown beside an approval must be the approver's."""
-            n = int(self.headers.get("Content-Length", 0) or 0)
-            if n > MACHINES_FORM_LIMIT:
-                return _json(self, 413, {"error": "machine list too large"})
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                n = -1
+            if n < 0 or n > MACHINES_FORM_LIMIT:
+                self.close_connection = True
+                return _json(self, 400 if n < 0 else 413,
+                             {"error": "bad request" if n < 0 else "machine list too large"})
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
             except (ValueError, UnicodeDecodeError):

@@ -307,10 +307,16 @@ An SSH login still says which names are verified (pinned, saved by host key) and
   (`GET /v1/machines`, `asb hosts list`) and only **propose** names (`POST /v1/machines/propose`,
   `asb hosts import|set`): a proposal waits on the Policies page, showing each entry as new, adding addresses or
   already listed, until the approver applies or discards it. At most 5 proposals wait at once (429 after that).
-- **Unnamed addresses.** A card shows an unnamed IP address with its reverse DNS name when one resolves
-  ("10.0.0.9 (rDNS: printer.lan)"; looked up in the background with a 2 s limit and cached for an hour, never
-  waited on, and only a label: a PTR record says whatever its zone's owner says), and a **Name this machine** link
-  that opens the Policies page's form with the address (and a verified host key) filled in.
+- **Unnamed addresses.** A card shows an unnamed IP address with its reverse DNS name when one resolves, set apart
+  in small muted text and marked unverified ("10.0.0.9 (reverse DNS: printer.lan, unverified)"). A PTR record says
+  whatever its zone's owner says, so the name is shown only when it is forward-confirmed (it resolves back to the
+  address) and never when it reads like one of your names (equal to a saved name or address, or its first label
+  equal to a saved name). Lookups run in the background with a 2 s limit, are cached for an hour and are never
+  waited on. Next to it is a **Name this machine** link that opens the Policies page's form with the address (and a
+  verified host key) filled in.
+- **Reviewing a proposal.** Every entry is shown in full (addresses, host keys, note) and Apply applies exactly
+  those. An entry that would move an address or host key away from a machine you named is flagged
+  ("takes 10.0.0.5 from nas"), with a count above the table.
 - **Import.** The dashboard, the app and `asb hosts import` take a JSON list, or `{"machines": [...]}`, of up to
   2000 entries (`address`, `ip` or `host` are accepted for a single address). A new name is added; a listed one gets
   these addresses and keys added to its own. Invalid entries are skipped and listed.

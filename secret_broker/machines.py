@@ -234,6 +234,14 @@ class MachineDir:
             e = self._by_name.get(str(name or "").lower())
             return json.loads(json.dumps(e)) if e else None
 
+    def collides(self, host):
+        """Would a reverse-DNS `host` read like one of the approver's names? Equal to a name or a listed address, or
+        its first label equal to a name ("nas.attacker.example" next to a saved "nas")."""
+        h = str(host or "").lower()
+        first = h.split(".", 1)[0]
+        with self._lock:
+            return h in self._by_name or first in self._by_name or h in self._by_addr
+
     def staged(self):
         with self._lock:
             return json.loads(json.dumps(self._staged))
@@ -386,8 +394,14 @@ class MachineDir:
 
     @staticmethod
     def preview(entries, current):
-        """For a proposal on the page: each entry as {"name", "addresses", "status": new|changed|same}."""
+        """For a proposal on the page: each entry as {"name", "addresses", "fingerprints", "note", "status":
+        new|changed|same, "takes": [(address or key, from machine)]}. `takes` lists what applying it would move away
+        from another machine (an address names one machine), so a proposal cannot quietly re-label one."""
         cur = {e["name"].lower(): e for e in current}
+        owner = {}
+        for e in current:
+            for x in e["addresses"] + e["fingerprints"]:
+                owner[x] = e["name"]
         out = []
         for e in entries:
             c = cur.get(e["name"].lower())
@@ -397,8 +411,10 @@ class MachineDir:
                 st = "same"
             else:
                 st = "changed"
+            takes = [(x, owner[x]) for x in e["addresses"] + e["fingerprints"]
+                     if x in owner and owner[x].lower() != e["name"].lower()]
             out.append({"name": e["name"], "addresses": e["addresses"], "fingerprints": e["fingerprints"],
-                        "note": e.get("note"), "status": st})
+                        "note": e.get("note"), "status": st, "takes": takes})
         return out
 
     # -- reverse DNS for unnamed addresses -------------------------------------
@@ -426,8 +442,28 @@ class MachineDir:
         name = clean_address(name) if name else None
         if name and is_ip(name):
             name = None
+        if name and self._resolver is _reverse_dns and not _forward_confirms(name, ip):
+            name = None         # forward-confirmed only: the PTR name must resolve back to this address
         with self._rdns_lock:
             self._rdns[ip] = (self._clock() + RDNS_TTL, name)
+
+
+def _forward_confirms(name, ip):
+    """Does `name` resolve to `ip`? (FCrDNS, with the same time limit.)"""
+    box = {}
+
+    def run():
+        try:
+            box["ips"] = {ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(name, None)}
+        except (OSError, UnicodeError, ValueError):
+            box["ips"] = set()
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(RDNS_TIMEOUT)
+    try:
+        return ipaddress.ip_address(ip) in box.get("ips", set())
+    except ValueError:
+        return False
 
 
 def _reverse_dns(ip):
@@ -455,25 +491,33 @@ def shown(address, fp=None):
 
 def peer_html(peer, name=None):
     """The card line for the machine a request came from: its name and address, or the address with its reverse DNS
-    and a "Name this machine" link. HTML; every part escaped."""
+    (set apart and marked unverified) and a "Name this machine" link. HTML; every part escaped."""
     import html
     if not peer:
         return ""
-    if name:
-        return f"Connected from <b>{html.escape(name)}</b> ({html.escape(str(peer))})"
-    d = shown(peer)
+    d = {"name": name} if name else shown(peer)
     if d["name"]:
         return f"Connected from <b>{html.escape(d['name'])}</b> ({html.escape(str(peer))})"
-    return f"Connected from {html.escape(d['label'])} {name_link(peer)}"
+    return f"Connected from {html.escape(str(peer))}{rdns_html(d.get('rdns'))} {name_link(peer)}"
+
+
+def rdns_html(rd):
+    """A reverse-DNS name beside an unnamed address: small, muted, and said to be unverified (a PTR record is
+    whatever its zone's owner says; it is never formatted like a name you saved)."""
+    import html
+    return (f" <small class=muted>(reverse DNS: {html.escape(rd)}, unverified)</small>" if rd else "")
 
 
 def describe(store, address, fp=None):
-    """How a card shows one address: {"address", "name", "rdns", "label"}. `label` is "name (address)", or
-    "address (rDNS: host)", or the address."""
+    """How a card shows one address: {"address", "name", "rdns", "label"}. `label` (plain text) is "name (address)",
+    or "address (reverse DNS: host, unverified)", or the address. A reverse-DNS name that matches a name or address
+    in the machine list is not shown: it would read like one of yours."""
     name = store.name_for(address=address, fp=fp) if store else None
     rd = None if name or store is None else store.rdns(address)
+    if rd and store.collides(rd):
+        rd = None
     label = (f"{name} ({address})" if name and name.lower() != str(address).lower()
-             else f"{address} (rDNS: {rd})" if rd else str(address))
+             else f"{address} (reverse DNS: {rd}, unverified)" if rd else str(address))
     return {"address": address, "name": name, "rdns": rd, "label": label}
 
 

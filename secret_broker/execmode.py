@@ -612,8 +612,9 @@ def describe_html(req):
     script in full with its hash)."""
     sp = req.spec
     from . import machines as machines_mod
-    named = f"{sp['machine']} ({sp['host']})" if sp.get("machine") else machines_mod.shown(sp["host"])["label"]
-    where = (f"<b>Run on {html.escape(named)}</b> as <code>{html.escape(sp['user'])}</code> "
+    named = f"{sp['machine']} ({sp['host']})" if sp.get("machine") else sp["host"]
+    rd = "" if sp.get("machine") else machines_mod.rdns_html(machines_mod.shown(sp["host"])["rdns"])
+    where = (f"<b>Run on {html.escape(named)}</b>{rd} as <code>{html.escape(sp['user'])}</code> "
              f"(port {sp['port']}, timeout {sp['timeout_s']}s) for {html.escape(req.source)}:")
     if "script" in sp:
         sc = sp["script"]
