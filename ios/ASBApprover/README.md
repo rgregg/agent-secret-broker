@@ -43,7 +43,7 @@ are generated, never checked in.
     open ios/ASBApprover/ASBApprover.xcodeproj
 
 CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's unit tests on an iOS simulator and
-builds the app for a device without signing.
+builds the app for a device without signing. `.github/workflows/testflight.yml` signs and uploads it (see Install).
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
 `ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extension
@@ -74,7 +74,8 @@ come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **
    Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**. A key
    of its own, rather than one TaskTask already uses, means revoking either never breaks the other.
 5. **Devices, +.** The iPhone's UDID (Finder shows it when the iPhone is connected: click the line under its name).
-   Skip it if the iPhone is already registered for TaskTask development.
+   Skip it if the iPhone is already registered for TaskTask development. CI's automatic signing needs the team to
+   have at least one registered device, even for a TestFlight build.
 
 The Mac app keeps its own App ID, `io.github.rgregg.asb-approver` (`macos/ASBApprover/README.md`); nothing here changes it. No
 provisioning profiles by hand: in Xcode, Settings, Accounts, add the Apple ID that is in the team; Xcode's automatic
@@ -97,14 +98,43 @@ sees, inside its container:
 
 ## Install
 
-**From Xcode (first):** connect the iPhone, pick it as the run destination, Run (the team is already set).
-A development build uses the APNs sandbox and lasts a year; the app tells the broker which service its token
-belongs to.
+### TestFlight
 
-**TestFlight (later):** App Store Connect, Apps, **+**, New App: iOS, name `ASB Approver` (any free name), bundle id
-`com.ryangregg.asb-approver.ios`, SKU `asb-approver-ios`, access Full. Then Product, Archive in Xcode, Distribute
-App, TestFlight Internal Only. Internal testers need no review; builds expire after 90 days. A CI upload needs an App
-Store Connect API key with the **App Manager** role (not built yet).
+CI (`.github/workflows/testflight.yml`) archives the app on the Mac mini runner, signs it with Xcode's cloud-managed
+distribution certificate and uploads it to TestFlight on every `v*` tag, or when run by hand (Actions, testflight,
+**Run workflow**; or `gh workflow run testflight.yml`). The build number always increases; the version is the tag's.
+Without its three secrets the workflow is skipped. A TestFlight build takes production APNs tokens, and the broker
+sends them to `api.push.apple.com`. Once, about 15 minutes:
+
+1. **App record.** <https://appstoreconnect.apple.com>, **Apps**, **+**, **New App**: platform iOS, name
+   `ASB Approver` (any free name), primary language English (U.S.), bundle id `com.ryangregg.asb-approver.ios`, SKU
+   `asb-approver-ios`, user access Full Access. Create.
+2. **API key.** **Users and Access**, **Integrations**, **App Store Connect API**, **Team Keys**, **+**. Name
+   `ASB CI`, access **Admin**: cloud-managed distribution signing refuses any lower role (App Manager can upload but
+   not sign). Generate, then **Download API Key** (only once), and note its **Key ID** and the **Issuer ID** shown
+   above the list.
+3. **Repo secrets, yourself.** GitHub, the repo, **Settings**, **Secrets and variables**, **Actions**, **New
+   repository secret**, three times: `ASC_KEY_ID` (the Key ID), `ASC_ISSUER_ID` (the Issuer ID), `ASC_KEY_P8` (the
+   whole `.p8` file opened in a text editor, from `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----`).
+   Never paste them into a chat or give them to an agent. Then delete the downloaded `.p8` or keep it in your
+   password manager.
+4. **First build.** Actions, **testflight**, **Run workflow** (or push a `v*` tag). Once it is green, App Store
+   Connect needs a few minutes to process the build.
+5. **Internal tester.** App Store Connect, the app, **TestFlight**, **Internal Testing**, **+** next to the heading:
+   group `Me`, tick **Enable automatic distribution**, add yourself (your account must have a role in the team).
+   Internal builds need no review and expire after 90 days, so a release at least every 90 days keeps it installed.
+6. **iPhone.** Install **TestFlight** from the App Store, sign in with the same Apple Account, open the
+   invitation (email, or it shows in TestFlight), **Install**. Later builds arrive there; turn on automatic updates
+   in TestFlight to get them without asking.
+
+If the run fails at the archive with `errSecInternalComponent`, the runner user's login keychain on the Mac mini is
+locked: unlock it there once (`security unlock-keychain ~/Library/Keychains/login.keychain-db`) and run it again.
+
+### From Xcode (development)
+
+Connect the iPhone, pick it as the run destination, Run (the team is already set). A development build uses the APNs
+sandbox and lasts a year; the app tells the broker which service its token belongs to, so a development install and
+a TestFlight install can both be registered.
 
 ## First run
 
