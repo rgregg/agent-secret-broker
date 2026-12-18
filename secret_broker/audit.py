@@ -18,6 +18,30 @@ import time
 GENESIS = "0" * 64
 
 
+def read_lines(path, start, stop):
+    """The complete lines of `path` between byte offsets `start` and `stop`, each with its newline, one at a time
+    (buffered reads), so memory stays bounded by one line however large the log or the range is. A last line with
+    no newline yet (a record being written) is not yielded: the caller resumes from the end of the last line it got."""
+    with open(path, "rb") as f:
+        f.seek(start)
+        pos = start
+        while pos < stop:
+            line = f.readline()
+            if not line.endswith(b"\n"):
+                return
+            pos += len(line)
+            yield line
+
+
+def skip_partial_line(path, pos):
+    """The offset of the first line that starts at or after `pos` (pos itself when it starts a line)."""
+    if pos <= 0:
+        return 0
+    with open(path, "rb") as f:
+        f.seek(pos - 1)
+        return pos - 1 + len(f.readline())
+
+
 class AuditLog:
     def __init__(self, path):
         self._path = path

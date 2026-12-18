@@ -24,6 +24,8 @@ import urllib.parse
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
+from . import audit as audit_mod
+
 DEFAULT_LIMIT, MAX_LIMIT = 100, 500
 MAX_SCAN_LINES = 50_000          # lines examined per query before giving up (truncated=true)
 MAX_BODY_BYTES = 256 * 1024      # response cap
@@ -434,12 +436,9 @@ class AuditView:
                 self._pos += len(f.readline())
         if st.st_size == self._pos:
             return True
-        with open(self._path, "rb") as f:
-            f.seek(self._pos)
-            chunk = f.read(st.st_size - self._pos)
-        end = chunk.rfind(b"\n") + 1
         off = self._pos
-        for line in chunk[:end].splitlines(keepends=True):
+        # one line at a time (never the whole window at once): a half-written last line is not yielded
+        for line in audit_mod.read_lines(self._path, self._pos, st.st_size):
             try:
                 rec = json.loads(line)
                 seq = rec["seq"]
@@ -466,7 +465,7 @@ class AuditView:
                         self._req.popitem(last=False)
                 lst.append(seq)
             off += len(line)
-        self._pos += end
+        self._pos = off
         return True
 
     def bounds(self):

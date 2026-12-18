@@ -2623,7 +2623,9 @@ the server.
 It is derived from the audit log, which stays the only record: events sharing a
 request id are folded into one row (and one event list), incrementally, with at
 most the most recent 5000 requests kept in memory; a detail view reads that
-index, not the file. No values, header values or bodies are ever shown (the log
+index, not the file. The log is read one line at a time, never whole, and the
+first read after a start covers only its newest 64 MB (a request whose
+`requested` event is older is not listed). No values, header values or bodies are ever shown (the log
 does not contain them). "(not collected)" in the pop-over marks an approval
 whose result the client never fetched.
 

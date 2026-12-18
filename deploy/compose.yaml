@@ -39,9 +39,11 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    # The limit covers the broker and the `bw serve` it starts (about 110-150 MB on its own); with less than 512M the
+    # kernel can kill the broker under load (older builds read the whole audit log at once, which alone did it).
     deploy:
       resources:
-        limits: {cpus: "1.0", memory: 256M}
+        limits: {cpus: "1.0", memory: 512M}
 
   # Any reverse proxy that authenticates you and forwards the user's identity in
   # the header named by `identity_header` works. This example uses an authentik
