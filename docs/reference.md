@@ -2575,6 +2575,20 @@ If the broker uses `approval_proxy_secret_file`, the receipt route's `reverse_pr
 - `push_receipt_flood`: `peer`, `limit_per_min`, `unknown`, and `final` on the minute's total (written late,
   see above).
 
+### Times: the viewer's own zone (`display_timezone`)
+
+Every time the approval site shows (the history list and request details, Settings, Policies, Clients, plan cards,
+certificate expiry) is sent as `<time datetime="...Z">` with the UTC instant, and the page formats it in the
+browser's own time zone and locale (for example `Dec 17, 2:05 PM`; hover for the full time and zone). Relative
+times ("3m ago", "in 12 min") stay relative. Without JavaScript the text is UTC and says so (`2026-12-17 22:05 UTC`).
+Notification text has no browser to format it: the YOLO mode push says its end time in `display_timezone` (an IANA
+name, default `America/Los_Angeles`; an unknown name stops the broker at startup). The audit log, the history and
+audit APIs and every JSON response stay UTC ISO 8601.
+
+```json
+"display_timezone": "America/New_York"
+```
+
 ## Request history
 
 The Requests tab (`/`) shows pending cards on top and, below them, the recent

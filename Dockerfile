@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-c
 # the broker drives for remote commands: `ssh`, `ssh-agent`, `ssh-add`; it still runs as `nobody`)
 FROM python:3.12-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-client \
+ && apt-get install -y --no-install-recommends openssh-client tzdata \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=bw /out/bw /usr/local/bin/bw
 WORKDIR /app

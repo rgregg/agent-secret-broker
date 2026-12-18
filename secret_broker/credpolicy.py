@@ -11,6 +11,7 @@ import html
 import time
 
 from . import clients as clients_mod
+from . import localtime
 from . import credlinks, guidance, guidancesuggest, sshhosts, sshrules, uirules
 
 
@@ -49,7 +50,7 @@ def standing_card(name, rows, csrf, cnames):
         return "<div class='card empty'>No standing approvals</div>"
     out = []
     for r in rows:
-        who = e(r["created_by"]) + (f" <small class=muted>{e(r['created_at'])}</small>" if r["created_at"] else "")
+        who = e(r["created_by"]) + (f" <small class=muted>{localtime.tag(r['created_at'])}</small>" if r["created_at"] else "")
         if r["kind"] == "legacy":
             out.append(
                 "<tr><td data-label=Covers colspan=5><b>approval: allow</b> "
@@ -80,7 +81,7 @@ def shared_standing_section(rows, csrf, cnames):
     e = html.escape
     out = []
     for r in rows:
-        who = e(r["created_by"]) + (f" <small class=muted>{e(r['created_at'])}</small>" if r["created_at"] else "")
+        who = e(r["created_by"]) + (f" <small class=muted>{localtime.tag(r['created_at'])}</small>" if r["created_at"] else "")
         exp = ("never" if r["expires_at"] is None else
                f"<time data-gexp='{int(r['expires_at'])}'>{e(_in_min(r['left_s']))}</time>")
         mark = f"<br><small class=muted>{ORPHAN}</small>" if r.get("orphan") else ""

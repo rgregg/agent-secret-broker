@@ -168,9 +168,10 @@ class YoloState:
                 self._timer = None
 
 
-def _hm(t):
-    import time
-    return time.strftime("%H:%M", time.localtime(t))
+def _hm(t, tz):
+    """'2:05 PM PST': a push body has no browser to put it in the reader's zone, so the display time zone."""
+    from . import localtime
+    return localtime.text(t, tz)
 
 
 class YoloMixin:
@@ -194,7 +195,7 @@ class YoloMixin:
         self.log("yolo_on", minutes=minutes, until=_iso(st["until"]), channel=channel, user=user, peer=peer,
                  client_ip=client_ip, **({"replaced_until": _iso(prev["until"])} if prev else {}))
         self._yolo_notify("yolo-on", "YOLO mode is ON",
-                          f"Almost every request is approved without asking until {_hm(st['until'])} ({minutes} min), "
+                          f"Almost every request is approved without asking until {_hm(st['until'], getattr(self, 'display_tz', None))} ({minutes} min), "
                           "whatever its risk. Turn it off on the approval site or in the Approver app.", st["until"])
         self._yolo_bump()
         return st

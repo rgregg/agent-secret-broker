@@ -32,6 +32,7 @@ import time
 from . import autorules
 from . import destguard
 from . import execmode
+from . import localtime
 from . import guidance as guidance_mod
 from . import proposals as proposals_mod
 from . import sessionrules
@@ -514,8 +515,8 @@ def section_html(store, config_entries, csrf, secret):
                  if store.load_problem != "unreadable" else "")
               + "Check it, then re-add what you still want.</p>")
     rows = "".join(
-        f"<tr><td data-label=Entry><span class=mono>{e(d['entry'])}</span></td><td data-label=Added>{e(d['at'])}"
-        f"<br><small class=muted>{e(d['by'])}</small></td><td data-label=Expires>{e(d['expires_at'] or 'never')}</td>"
+        f"<tr><td data-label=Entry><span class=mono>{e(d['entry'])}</span></td><td data-label=Added>{localtime.tag(d['at'])}"
+        f"<br><small class=muted>{e(d['by'])}</small></td><td data-label=Expires>{localtime.tag(d['expires_at']) or 'never'}</td>"
         "<td><form method=post action='/policies/exec_readonly/remove'>"
         f"<input type=hidden name=csrf value='{e(csrf)}'><input type=hidden name=secret value='{e(secret)}'>"
         f"<input type=hidden name=entry value='{e(d['entry'])}'>"

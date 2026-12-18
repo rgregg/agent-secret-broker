@@ -24,6 +24,7 @@ from . import clients as C
 from . import clientver
 from . import credlinks
 from . import emailsafe
+from . import localtime
 
 esc = html.escape
 
@@ -217,7 +218,7 @@ def _row_and_dialogs(broker, cid, name, state, legacy, seen, seen_abs, source, v
         acts.append(ctl_link("revoke", f"Revoke {name}: permanent", v_id, "bad"))
     elif state == "revoked":
         acts.append(_form("/clients/remove", csrf, {"id": cid}, ctl_button("trash", f"Remove {name} from the list")))
-    seen_txt = f"seen <time title='{esc(seen_abs, quote=True)}'>{esc(seen)}</time>" if seen_abs else "never seen"
+    seen_txt = f"seen {localtime.tag(seen_abs, 'title', text=seen)}" if seen_abs else "never seen"
     burst = getattr(broker, "probe_bursts", {}).get(cid)
     burst_txt = ""
     if burst and time.time() - burst[0] < BURST_SHOWN_S:
@@ -246,7 +247,7 @@ def _details(broker, cid, name, state, legacy, rec, seen, source, vtext, upgrade
     rows = [("Status", state_icon(state, None if not legacy else ("Allowed" if state == "active" else "Denied"))
              + f" {esc(STATE_LABEL[state] if not legacy else ('Allowed (shared key)' if state == 'active' else 'Denied'))}"),
             ("Client id", f"<code>{esc(cid)}</code>"),
-            ("Last seen", esc(seen) + (f" <span class=muted>from {esc(source)}</span>" if source else "")),
+            ("Last seen", (localtime.tag(rec["last_seen"], "title", text=seen) if rec.get("last_seen") else esc(seen)) + (f" <span class=muted>from {esc(source)}</span>" if source else "")),
             ("Requests served", str(rec["requests"])),
             ("Version", esc(vtext) + (f"<br>{icon('upgrade', upgrade, 'warn')} <small>{esc(upgrade)}</small>" if upgrade else "")),
             ("Effective ceiling", esc(ceiling))]
@@ -255,13 +256,13 @@ def _details(broker, cid, name, state, legacy, rec, seen, source, vtext, upgrade
     else:
         rows[2:2] = [("Host it claimed", (emailsafe.text(rec["claim"] or "-")
                                           + " <small class=muted>(unverified, typed by the client)</small>")),
-                     ("Enrolled", f"{esc(C.iso(rec['created']))} <span class=muted>approved by {esc(rec['approved_by'] or '?')}"
+                     ("Enrolled", f"{localtime.tag(rec['created'])} <span class=muted>approved by {esc(rec['approved_by'] or '?')}"
                                   f" from {esc(rec['enrolled_from'] or '?')}</span>")]
         if state == "disabled" and rec.get("disabled_at"):
-            rows.append(("Disabled", f"{esc(C.iso(rec['disabled_at']))} <span class=muted>by "
+            rows.append(("Disabled", f"{localtime.tag(rec['disabled_at'])} <span class=muted>by "
                                      f"{esc(rec.get('disabled_by') or 'unknown')}</span>"))
         if state == "revoked":
-            rows.append(("Revoked", f"{esc(C.iso(rec['revoked_at'])) if rec['revoked_at'] else ''} "
+            rows.append(("Revoked", f"{localtime.tag(rec['revoked_at'])} "
                                     f"<span class=muted>by {esc(rec['revoked_by'] or 'unknown')}</span>"))
     rows.append(("Rules", f"<a href='#{esc(r_id)}' data-dlg='{esc(r_id)}' aria-haspopup=dialog>"
                           f"{n} rule{'' if n == 1 else 's'} of its own</a>"))
