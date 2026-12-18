@@ -116,19 +116,33 @@ struct FullTextView: View {
     }
 }
 
-/// Plain text cut after `lines` lines, with Show all / Show less expanding it in place (a model's summary).
+/// Plain text cut after `lines` lines, with Show all / Show less expanding it in place (a model's summary). The
+/// button shows only when the text really is cut: the whole text is measured against the space the cut text takes.
 struct ExpandableText: View {
     let text: String
     var lines: Int = 4
     @State private var expanded = false
+    @State private var truncated = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: text)
-                .lineLimit(expanded || !Self.isLong(text, lines: lines) ? nil : lines)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(expanded ? nil : lines)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if Self.isLong(text, lines: lines) {
+                .background(alignment: .topLeading) {
+                    if !expanded {
+                        // Fits: the whole text fits where the cut one is drawn. Otherwise the second view is chosen.
+                        ViewThatFits(in: .vertical) {
+                            Text(verbatim: text)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .onAppear { truncated = false }
+                            Color.clear
+                                .onAppear { truncated = true }
+                        }
+                    }
+                }
+            if truncated {
                 Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
                     .font(.subheadline)
                     .buttonStyle(.borderless)
@@ -139,13 +153,6 @@ struct ExpandableText: View {
             if Demo.expandText { expanded = true }
             #endif
         }
-    }
-
-    /// Whether `text` may not fit in `lines` lines on the narrowest iPhone at large text: more line breaks than
-    /// that, or more than about 22 characters a line.
-    static func isLong(_ text: String, lines: Int) -> Bool {
-        let breaks = text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
-        return breaks >= lines || text.count > lines * 22
     }
 }
 

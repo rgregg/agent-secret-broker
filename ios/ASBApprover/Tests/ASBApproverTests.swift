@@ -140,11 +140,6 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(HistoryText.decidedBy(expired), "Nobody (it expired unanswered)")
     }
 
-    func testLongSummaryGetsShowAll() {
-        XCTAssertFalse(ExpandableText.isLong("Lists the files in a bucket.", lines: 4))
-        XCTAssertTrue(ExpandableText.isLong(String(repeating: "word ", count: 30), lines: 4))
-    }
-
     func testDecisionBarIsLeftOutWithoutButtons() {
         let denyOnly = PendingRequest(id: "r1", mode: "plan", created: 0, expires: 60, credentials: ["svc"],
                                       client: .init(name: nil, id: nil), actions: [.deny])

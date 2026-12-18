@@ -44,7 +44,8 @@ enum Demo {
             id: "demo-pending-1", mode: "http", created: now - 40, expires: now + 260, credentials: ["github-pat"],
             client: .init(name: "claude on build-server-01", id: "c-7f3a"),
             summary: "Posts a review comment on pull request 1234 that asks for the failing integration test to be "
-                + "fixed before merging.",
+                + "fixed before merging. The comment quotes the failing assertion and the last 20 lines of the CI log, "
+                + "and marks the review as requesting changes, which blocks the merge until it is resolved.",
             summarySource: "model",
             risk: .init(level: "medium", reasons: ["writes to a repository (POST)",
                                                    "the model rated it medium: it changes shared state"]),

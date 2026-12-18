@@ -283,6 +283,9 @@ struct RiskBadge: View {
         if let level, !level.isEmpty {
             Text(verbatim: level.uppercased())
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize()
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .foregroundStyle(.white)

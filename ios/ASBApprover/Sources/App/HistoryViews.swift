@@ -108,6 +108,7 @@ struct OutcomeBadge: View {
             .font(.caption.weight(.semibold))
             .lineLimit(1)
             .fixedSize()
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .foregroundStyle(color)
