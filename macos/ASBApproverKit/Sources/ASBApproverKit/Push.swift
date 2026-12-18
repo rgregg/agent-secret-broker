@@ -127,14 +127,45 @@ public enum PromptCategory {
     public static let enterValue = "ASB_ENTER_VALUE"
     public static let enterValueOnly = "ASB_ENTER_VALUE_ONLY"
     public static let all = [approveDeny, deny, none, review, reviewOnly, enterValue, enterValueOnly]
+
+    /// Design v2: "Allow N min" + Deny (`apns.grant_category`), one category per duration because a category's
+    /// button titles are fixed. Sent only to a device that registered the `grant` feature.
+    public static let grantPrefix = "ASB_GRANT_DENY_"
+    public static let grantMinutesMax = 60
+    public static let grantMinutes = Array(1...grantMinutesMax)
+
+    public static func grant(minutes: Int) -> String { grantPrefix + String(minutes) }
+
+    /// The "Allow N min" button's action identifier, which carries N (the response names the action, not the
+    /// category).
+    public static let grantActionPrefix = "asb.grant."
+
+    public static func grantAction(minutes: Int) -> String { grantActionPrefix + String(minutes) }
+
+    /// N from an "Allow N min" action identifier, or nil for any other action.
+    public static func grantMinutes(fromAction action: String) -> Int? {
+        guard action.hasPrefix(grantActionPrefix) else { return nil }
+        let digits = action.dropFirst(grantActionPrefix.count)
+        guard !digits.isEmpty, digits.count <= 3, digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let m = Int(digits), (1...grantMinutesMax).contains(m) else { return nil }
+        return m
+    }
+}
+
+/// What this app can show, sent when it registers (`features`, approver API version 4).
+public enum DeviceFeatures {
+    public static let grant = "grant"
+    /// The first approver API version that takes `features`.
+    public static let minimumAPIVersion = 4
 }
 
 extension APIClient {
     /// `POST /v1/approver/devices` with this iPhone's APNs token -> the broker's id for it. The same token again
     /// updates its entry (and returns the same id).
-    public func registerDevice(token: Data, environment: APNsEnvironment, name: String) async throws -> String {
+    public func registerDevice(token: Data, environment: APNsEnvironment, name: String,
+                               features: [String] = []) async throws -> String {
         let body = try JSONSerialization.data(withJSONObject: Self.deviceBody(token: token, environment: environment,
-                                                                              name: name))
+                                                                              name: name, features: features))
         let base = baseURL
         let (data, resp) = try await authorized { bearer in
             Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/devices", token: bearer, body: body)
@@ -184,8 +215,15 @@ extension APIClient {
         }
     }
 
-    static func deviceBody(token: Data, environment: APNsEnvironment, name: String) -> [String: Any] {
-        ["token": hex(token), "environment": environment.rawValue, "name": String(name.prefix(64))]
+    /// `features` is sent only when non-empty: a broker older than API version 4 refuses an unknown key.
+    static func deviceBody(token: Data, environment: APNsEnvironment, name: String,
+                           features: [String] = []) -> [String: Any] {
+        var body: [String: Any] = ["token": hex(token), "environment": environment.rawValue,
+                                   "name": String(name.prefix(64))]
+        if !features.isEmpty {
+            body["features"] = features
+        }
+        return body
     }
 
     /// An APNs device token as the broker wants it: lowercase hex.

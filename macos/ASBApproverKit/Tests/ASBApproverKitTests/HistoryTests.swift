@@ -50,7 +50,8 @@ final class HistoryTests: XCTestCase {
             HistoryEntry(id: "x", mode: "http", credentials: [], outcome: o, requested: 0).outcomeKind
         }
         XCTAssertEqual(kind("auto-approved"), .approved)
-        XCTAssertEqual(kind("failed"), .denied)
+        XCTAssertEqual(kind("denied"), .denied)
+        XCTAssertEqual(kind("failed"), .other)            // grey: nobody decided it
         XCTAssertEqual(kind("expired"), .missed)
         XCTAssertEqual(kind("unknown"), .other)
     }

@@ -77,6 +77,25 @@ CATEGORIES = {
     "enter_value": "ASB_ENTER_VALUE",
     "enter_value_only": "ASB_ENTER_VALUE_ONLY",
 }
+# design v2: "Allow N min" + Deny, for an app that registered with the `grant` feature (DEVICE_FEATURES). One category
+# per duration (iOS action titles are fixed per category): ASB_GRANT_DENY_<minutes>, 1..GRANT_MINUTES_MAX. A device
+# without the feature gets ASB_APPROVE_DENY for the same prompt (downgrade).
+GRANT_PREFIX = "ASB_GRANT_DENY_"
+GRANT_MINUTES_MAX = 60
+DEVICE_FEATURES = ("grant",)
+
+
+def grant_category(minutes):
+    return f"{GRANT_PREFIX}{int(minutes)}" if 1 <= int(minutes) <= GRANT_MINUTES_MAX else None
+
+
+def downgrade(category, device):
+    """The category `device` can show: a grant category only for an app that said it has them."""
+    if category.startswith(GRANT_PREFIX) and "grant" not in (device.get("features") or ()):
+        return CATEGORIES["approve_deny"]
+    return category
+
+
 _KEYS = frozenset({"type", "team_id", "key_id", "key_file", "topic", "receipt_s", "resend_unconfirmed", "actions"})
 
 
@@ -320,27 +339,30 @@ class DeviceStore:
             json.dump(data, f, indent=1)
         os.replace(tmp, self._path)
 
-    def add(self, user, token, environment, name):
-        """Register (or refresh) a device -> (device id, created). Raises ValueError on a bad value or too many."""
+    def add(self, user, token, environment, name, features=()):
+        """Register (or refresh) a device -> (device id, created). Raises ValueError on a bad value or too many.
+        `features`: what the app can show (DEVICE_FEATURES; unknown ones are dropped); re-registering replaces it."""
         token = str(token or "").lower()
         if not TOKEN_RE.fullmatch(token):
             raise ValueError("token")
         if environment not in ENVIRONMENTS:
             raise ValueError("environment")
         name = clean_name(name)
+        features = sorted({f for f in features or () if f in DEVICE_FEATURES})
         now = int(self._clock())
         with self._lock:
             data = self._load()
             for d in data["devices"]:
                 if d["token"] == token:
-                    d.update(user=user, environment=environment, name=name, updated=now)
+                    d.update(user=user, environment=environment, name=name, updated=now, features=features)
                     self._save(data)
                     return d["id"], False
             if sum(1 for d in data["devices"] if d.get("user") == user) >= MAX_DEVICES:
                 raise ValueError("too_many")
             did = secrets.token_urlsafe(9)
             data["devices"].append({"id": did, "user": user, "token": token, "environment": environment,
-                                    "name": name, "created": now, "updated": now, "last_ok": None,
+                                    "name": name, "features": features, "created": now, "updated": now,
+                                    "last_ok": None,
                                     "last_error": None, "last_receipt": None})
             self._save(data)
             return did, True
@@ -366,7 +388,7 @@ class DeviceStore:
 
     def view(self, user=None):
         """What the app and the dashboard may show: never the token."""
-        return [{k: d.get(k) for k in ("id", "name", "environment", "created", "last_ok", "last_error",
+        return [{k: d.get(k) for k in ("id", "name", "environment", "features", "created", "last_ok", "last_error",
                                        "last_receipt", "unconfirmed_since")}
                 for d in self.all() if user is None or d.get("user") == user]
 
@@ -554,9 +576,10 @@ class ApnsNotifier:
             if not [d for d in devices if self._push_one(d, n.rid, payload, n.expires_at, n.tag, 1)]:
                 raise notify.NotifyError("no registered iPhone accepted the push")
             return
-        category = self.category(n)
+        best = self.category(n)
         ok = []
         for d in devices:
+            category = downgrade(best, d)                   # an older app has no "Allow N min" category
             nonce = secrets.token_urlsafe(16)
             w = self._expect(n, d, nonce, category)         # before the send: a fast receipt may beat Apple's 200
             if self._push_one(d, n.rid, self.payload(n, d["id"], nonce, category), n.expires_at, n.tag, 1):

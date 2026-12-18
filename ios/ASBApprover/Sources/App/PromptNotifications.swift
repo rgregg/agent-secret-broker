@@ -7,6 +7,8 @@ import ASBApproverKit
 ///
 /// - Approve runs without opening the app, but only on an unlocked iPhone: from the Lock Screen iOS asks for Face ID
 ///   or the passcode first (`.authenticationRequired`). There is no extra check on an unlocked iPhone.
+/// - "Allow N min" (design v2, ASB_GRANT_DENY_<N>) is Approve plus a timed approval for N minutes; it needs the same
+///   unlock. Its action identifier carries N; the app sends the request's own offer for N (`notificationGrant`).
 /// - Deny never asks.
 @MainActor
 final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
@@ -37,7 +39,13 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewsPlaceholder, options: [])
         }
-        return [
+        let grants = PromptCategory.grantMinutes.map { m in
+            category(PromptCategory.grant(minutes: m),
+                     [UNNotificationAction(identifier: PromptCategory.grantAction(minutes: m),
+                                           title: "Allow " + ApprovalChoices.Duration.minutes(m).label,
+                                           options: [.authenticationRequired]), deny])
+        }
+        return Set(grants).union([
             category(PromptCategory.approveDeny, [approve, deny]),
             category(PromptCategory.deny, [deny]),
             category(PromptCategory.none, []),
@@ -45,7 +53,7 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             category(PromptCategory.reviewOnly, [review]),
             category(PromptCategory.enterValue, [enter, deny]),
             category(PromptCategory.enterValueOnly, [enter]),
-        ]
+        ])
     }
 
     static let hiddenPreviewsPlaceholder = "Approval needed"

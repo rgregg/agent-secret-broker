@@ -154,6 +154,36 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(r.summarySource, "model")
     }
 
+    /// Design v2 (level 3): the four facts, the remembered duration and the default grant; a default the request
+    /// does not offer is dropped, and a malformed `prompt` is no prompt (not a decoding failure).
+    func testDecodesThePromptFactsAndTheDefaultGrant() throws {
+        var row = Fixtures.row("r1", notified: true, actions: ["deny", "approve", "grant:exact:15", "grant:ceiling:30"])
+        row["prompt"] = ["credential": "github-token", "description": "Lists open pull requests.",
+                         "short": "Lists open pull requests.", "ai": true, "risk": "low",
+                         "machine": "laptop (agent-box)"] as [String: Any]
+        row["default_minutes"] = 30
+        row["default_grant"] = "grant:ceiling:30"
+        var bad = Fixtures.row("r2", notified: true, actions: ["deny", "approve", "grant:exact:15"])
+        bad["prompt"] = "not an object"
+        bad["default_grant"] = "grant:any:60"
+        let data = try JSONSerialization.data(withJSONObject: Fixtures.page(7, [row, bad]))
+        let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data)
+        let r = page.requests[0]
+        XCTAssertEqual(r.prompt, PendingRequest.Prompt(credential: "github-token",
+                                                       description: "Lists open pull requests.",
+                                                       short: "Lists open pull requests.", ai: true, risk: "low",
+                                                       machine: "laptop (agent-box)"))
+        XCTAssertEqual(r.defaultMinutes, 30)
+        XCTAssertEqual(r.defaultGrant, .grant(kind: .ceiling, minutes: 30))
+        XCTAssertEqual(r.notificationGrant(minutes: 30), .grant(kind: .ceiling, minutes: 30))
+        XCTAssertEqual(r.notificationGrant(minutes: 15), .grant(kind: .exact, minutes: 15))
+        XCTAssertNil(r.notificationGrant(minutes: 60))
+        let b = page.requests[1]
+        XCTAssertNil(b.prompt)
+        XCTAssertNil(b.defaultGrant)                // not offered
+        XCTAssertNil(b.notificationGrant(minutes: 60))
+    }
+
     func testConfigDecodes() throws {
         let json = #"{"issuer": "https://idp.example.test/application/o/asb-approver/", "client_id": "abc", "scopes": ["openid", "profile", "offline_access"], "api_version": 1}"#
         let cfg = try JSONDecoder.approverAPI().decode(ApproverConfig.self, from: Data(json.utf8))

@@ -5,7 +5,7 @@
 #
 #   ios/ASBApprover/screenshots.sh path/to/Debug-iphonesimulator/ASBApprover.app OUT_DIR [screen ...]
 #
-# Screens: list request requestExpanded requestError history historyDetail (the default: all of them). Files are
+# Screens: list request requestExpanded requestAdvanced requestError history historyDetail (the default: all of them). Files are
 # named <device>-<light|dark>-<size>-<screen>.png; size is default, xxxl, or ax5 (the largest accessibility size,
 # request screens only, where the decision bar stacks its buttons). The simulators it creates are deleted at the end.
 set -euo pipefail
@@ -13,7 +13,7 @@ APP="$1"
 OUT="$2"
 shift 2
 SCREENS=("$@")
-[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request requestExpanded requestError history historyDetail)
+[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request requestExpanded requestAdvanced requestError history historyDetail)
 mkdir -p "$OUT"
 BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
 

@@ -4,8 +4,8 @@ import ASBApproverKit
 // Every string that comes from a request is attacker-influenced and is shown with `Text(verbatim:)` only: never
 // Markdown, attributed or HTML text.
 
-/// One pending request: what it is, the approval card's setting chips, everything else the broker sends about it,
-/// and the decision bar pinned to the bottom of the screen (the one approve button the chips set, and Deny), so
+/// One pending request: the four facts (design v2), the approval card's setting chips (opening on "Allow for N
+/// min" where the broker offers it), a review to read, everything else under a collapsed Advanced, and the decision bar pinned to the bottom of the screen (the one approve button the chips set, and Deny), so
 /// deciding never needs a scroll.
 struct RequestDetailView: View {
     let model: AppModel
@@ -14,6 +14,8 @@ struct RequestDetailView: View {
     @State private var duration: ApprovalChoices.Duration = .once
     @State private var coverID: String?
     @State private var asking: Asking?
+    @State private var advanced = false
+    @State private var picked = false
 
     /// A question asked before sending (a review's confirm, Always, or a grant of anything with the credential).
     struct Asking: Identifiable {
@@ -58,40 +60,42 @@ struct RequestDetailView: View {
         Form {
             Section {
                 RequestSummary(request: request, expandable: true)
-                if request.summarySource == "model" {
-                    Text("Summary written by a model; not verified.").font(.footnote).foregroundStyle(.secondary)
+                if request.prompt?.ai ?? (request.summarySource == "model") {
+                    Text("AI: written by a model from the request; not verified.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let hold = request.hold, !hold.isEmpty {
                     Text(verbatim: hold).foregroundStyle(.orange)
                 }
             }
-            if let target = request.target, !target.isEmpty {
-                Section("Request") {
-                    CodeText(text: target, title: "Request")
-                }
-            }
             if !choices.durations.isEmpty {
                 approveSettings(choices)
-            }
-            if let reasons = request.risk?.reasons, !reasons.isEmpty {
-                Section("Why this rating") {
-                    ForEach(Array(reasons.enumerated()), id: \.offset) { _, reason in
-                        Text(verbatim: reason)
-                    }
-                }
-            }
-            if let details = request.details, details != .null {
-                DetailSections(details: details)
             }
             if let review = request.review {
                 Section("Review") {
                     CodeText(text: review.text, title: "Review", lines: 12)
                 }
             }
-            if request.browserUrl != nil {
-                Section {
-                    Button("Open on the approval site") { model.openInBrowser(request) }
+            Section {
+                Button {
+                    withAnimation { advanced.toggle() }
+                } label: {
+                    HStack {
+                        Text("Advanced")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .rotationEffect(.degrees(advanced ? 90 : 0))
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .accessibilityValue(Text(verbatim: advanced ? "shown" : "hidden"))
+            } footer: {
+                if !advanced {
+                    Text("The request itself, why it got this rating, and its details.")
+                }
+            }
+            if advanced {
+                advancedSections(request)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -109,8 +113,42 @@ struct RequestDetailView: View {
                         openSite: { model.openInBrowser(request) })
         }
         .onAppear {
-            if !choices.durations.contains(duration), let first = choices.durations.first {
-                duration = first
+            #if DEBUG
+            if Demo.expandAdvanced {
+                advanced = true
+            }
+            #endif
+            // Once per screen: the broker's default ("Allow for N min"), else Once. A later refresh keeps the pick.
+            if !picked || !choices.durations.contains(duration) {
+                let first = choices.initialSelection
+                duration = first.duration
+                coverID = first.coverID
+                picked = true
+            }
+        }
+    }
+
+    /// What is not one of the four facts: the request itself, the rating's reasons, its details, the site link.
+    @ViewBuilder
+    private func advancedSections(_ request: PendingRequest) -> some View {
+        if let target = request.target, !target.isEmpty {
+            Section("Request") {
+                CodeText(text: target, title: "Request")
+            }
+        }
+        if let reasons = request.risk?.reasons, !reasons.isEmpty {
+            Section("Why this rating") {
+                ForEach(Array(reasons.enumerated()), id: \.offset) { _, reason in
+                    Text(verbatim: reason)
+                }
+            }
+        }
+        if let details = request.details, details != .null {
+            DetailSections(details: details)
+        }
+        if request.browserUrl != nil {
+            Section {
+                Button("Open on the approval site") { model.openInBrowser(request) }
             }
         }
     }
@@ -156,7 +194,8 @@ struct RequestDetailView: View {
                             button: "Always approve", decision: decision, digest: nil)
         } else if case .grant(_, let minutes) = decision, let question = cover?.confirm {
             asking = Asking(title: "Keep approving?", message: question,
-                            button: "Approve for \(ApprovalChoices.long(minutes))", decision: decision, digest: nil)
+                            button: ApprovalChoices(request: request).buttonTitle(.minutes(minutes), cover: cover),
+                            decision: decision, digest: nil)
         } else {
             model.decide(request, decision)
         }

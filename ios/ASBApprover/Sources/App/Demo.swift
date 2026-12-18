@@ -3,13 +3,15 @@ import Foundation
 import ASBApproverKit
 
 /// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
-/// `request`, `requestExpanded`, `requestError`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
+/// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
 /// sign-in. Release builds (TestFlight) do not contain it.
 @MainActor
 enum Demo {
     static var isOn = false
     /// Expandable text starts expanded (screen `requestExpanded`).
     static var expandText = false
+    /// The request screen's Advanced starts open (screen `requestAdvanced`).
+    static var expandAdvanced = false
 
     /// Starts demo mode when the launch arguments ask for it. True when it did.
     static func start(_ model: AppModel) -> Bool {
@@ -25,6 +27,9 @@ enum Demo {
         case "request": model.path = [.request(pending[0].id)]
         case "requestExpanded":
             expandText = true
+            model.path = [.request(pending[0].id)]
+        case "requestAdvanced":
+            expandAdvanced = true
             model.path = [.request(pending[0].id)]
         case "requestError":
             model.decideError = "The decision may not have reached the broker: Couldn't reach the broker. "
@@ -70,13 +75,23 @@ enum Demo {
             grantLabels: ["exact": "this exact request",
                           "ceiling": "web requests with github-pat rated medium or lower",
                           "any": "anything with github-pat, at any risk level"],
-            grantConfirm: ["any": "Approve anything with github-pat for 15 minutes, at any risk level?"]),
+            grantConfirm: ["any": "Approve anything with github-pat for 15 minutes, at any risk level?"],
+            prompt: .init(credential: "github-pat",
+                          description: "Posts a review comment on pull request 1234 that asks for the failing "
+                            + "integration test to be fixed before merging, and marks the review as requesting changes.",
+                          short: "Posts a review comment on pull request 1234 asking for the failing test to be fixed.",
+                          ai: true, risk: "medium", machine: "claude on build-server-01 (build-server-01)"),
+            defaultMinutes: 15, defaultGrant: .grant(kind: .ceiling, minutes: 15)),
         PendingRequest(
             id: "demo-pending-2", mode: "exec", created: now - 12, expires: now + 288, credentials: ["agent-ssh"],
             client: .init(name: "codex", id: "c-91bd"), summary: "Restarts the nginx service on the NAS.",
             risk: .init(level: "high", reasons: ["runs a command that changes a service"]),
             target: "Run on nas.lan as ryan: sudo systemctl restart nginx && journalctl -u nginx --since '-5 min'",
-            notified: true, bannerActions: [.deny, .approve], actions: [.deny, .approve]),
+            notified: true, bannerActions: [.deny, .approve], actions: [.deny, .approve],
+            prompt: .init(credential: "agent-ssh", description: "Restarts the nginx service on the NAS.",
+                          short: "Restarts the nginx service on the NAS.", ai: true, risk: "high",
+                          machine: "codex (laptop)"),
+            defaultMinutes: 15),
     ]
 
     static let history: [HistoryEntry] = [
@@ -92,6 +107,10 @@ enum Demo {
         HistoryEntry(id: "demo-h3", mode: "env", modeLabel: "run with secret", credentials: ["openai", "anthropic"],
                      what: "env", outcome: "expired", risk: "medium", client: .init(name: "laptop", id: "c-02aa"),
                      requested: now - 8_000, decided: now - 7_700, scope: "nobody answered: it expired"),
+        HistoryEntry(id: "demo-h6", mode: "http", modeLabel: "web request", credentials: ["unifi"],
+                     what: "GET https://unifi.example/proxy/network/api/s/default/stat/sta", outcome: "failed",
+                     risk: "low", client: .init(name: "homebot", id: "c-4b77"), requested: now - 20_000,
+                     decided: now - 19_990, decidedBy: "app:ryan", channel: "the approver app", scope: "once"),
         HistoryEntry(id: "demo-h4", mode: "http", modeLabel: "web request", credentials: ["home-assistant"],
                      what: "POST https://ha.example/api/services/light/turn_off", outcome: "auto-approved",
                      risk: "low", client: .init(name: "voice", id: "c-5e10"), requested: now - 90_000,

@@ -144,7 +144,7 @@ class Routes(Base):
         code, hdrs, got = self.app("GET", P + "/config", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(got, {"issuer": self.issuer.url, "client_id": CLIENT,
-                               "scopes": ["openid", "profile", "offline_access"], "api_version": 3,
+                               "scopes": ["openid", "profile", "offline_access"], "api_version": 4,
                                "web_url": "https://secrets.example"})
         self.assertEqual(hdrs.get("Content-Type"), "application/json")
 

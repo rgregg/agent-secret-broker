@@ -26,6 +26,7 @@ from cryptography.x509.oid import NameOID
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from secret_broker import apns, audit_api, notify, presence  # noqa: E402
+import test_e2e as t  # noqa: E402
 from secret_broker.notify import NotifyError  # noqa: E402
 
 TOKEN = "ab" * 32
@@ -892,3 +893,67 @@ for _n in dir(ah.Base):            # reuse the helpers, not the inherited tests
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GrantPrompt(ApiBase):
+    """Design v2: "Allow N min" + Deny on the iPhone, only for an app that registered the `grant` feature."""
+    enrolled_agent = True       # timed grants are never offered to the legacy shared key
+
+    def setUp(self):
+        super().setUp()
+        self.broker.summarizer = t._Stub("Reads things", "low")
+
+    def push(self):
+        self.ask()
+        self.broker.flush_notifications(10)
+        return self.apple.alerts()[-1]["body"]
+
+    def register_with(self, features, token=TOKEN):
+        return self.app("POST", P + "/devices", {"token": token, "environment": "production", "name": "x",
+                                                 "features": features})
+
+    def test_an_app_with_the_feature_gets_allow_n_min(self):
+        self.assertEqual(self.register_with(["grant", "later-thing"])[0], 200)
+        self.assertEqual(self.app("GET", P + "/devices")[2]["devices"][0]["features"], ["grant"])
+        self.assertEqual(self.push()["aps"]["category"], "ASB_GRANT_DENY_30")       # 30 min with no history
+        self.broker.grant_prefs.remember(self.broker.cfg.get("allowed_user"), 15)
+        self.assertEqual(self.push()["aps"]["category"], "ASB_GRANT_DENY_15")      # the approver's last duration
+        page = self.app("GET", P + "/pending?wait=0&api=3")[2]["requests"][-1]
+        self.assertEqual(page["default_grant"], "grant:ceiling:15")                 # what the button sends
+
+    def test_an_older_app_keeps_approve_and_deny(self):
+        self.assertEqual(self.register()[0], 200)
+        self.assertEqual(self.push()["aps"]["category"], "ASB_APPROVE_DENY")
+        self.assertEqual(self.app("GET", P + "/devices")[2]["devices"][0]["features"], [])
+
+    def test_each_device_gets_what_it_can_show(self):
+        self.register_with(["grant"])
+        self.register(token=TOKEN2)
+        self.ask()
+        self.broker.flush_notifications(10)
+        got = sorted(a["body"]["aps"]["category"] for a in self.apple.alerts())
+        self.assertEqual(got, ["ASB_APPROVE_DENY", "ASB_GRANT_DENY_30"])
+
+    def test_no_grant_where_the_banner_may_not_approve(self):
+        """approve_max_risk bounds "Allow N min" as it bounds Approve: a banner that may not approve gets Deny only."""
+        self.register_with(["grant"])
+        self.apns.action_policy = notify.parse_action_policy({"approve_max_risk": "low"}, "x")
+        self.broker.summarizer = t._Stub("x", "medium")
+        self.assertEqual(self.push()["aps"]["category"], "ASB_DENY")
+
+    def test_no_grant_where_none_is_offered(self):
+        self.register_with(["grant"])
+        self.broker.grants_cfg = dict(self.broker.grants_cfg, enabled=False)
+        self.assertEqual(self.push()["aps"]["category"], "ASB_APPROVE_DENY")
+
+    def test_bad_features_are_refused(self):
+        for bad in ("grant", [1], ["x"] * 17, {"grant": True}):
+            self.assertEqual(self.register_with(bad)[0], 400, bad)
+
+    def test_grant_category_bounds(self):
+        self.assertEqual(apns.grant_category(60), "ASB_GRANT_DENY_60")
+        self.assertIsNone(apns.grant_category(0))
+        self.assertIsNone(apns.grant_category(61))
+        self.assertEqual(apns.downgrade("ASB_GRANT_DENY_5", {"features": []}), "ASB_APPROVE_DENY")
+        self.assertEqual(apns.downgrade("ASB_GRANT_DENY_5", {"features": ["grant"]}), "ASB_GRANT_DENY_5")
+        self.assertEqual(apns.downgrade("ASB_DENY", {}), "ASB_DENY")
