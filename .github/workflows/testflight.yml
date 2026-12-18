@@ -162,6 +162,8 @@ jobs:
           test "$(get CFBundleShortVersionString "$APP/Info.plist")" = "$VERSION"
           test "$(get CFBundleVersion "$APP/Info.plist")" = "$BUILD"
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
+          test "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" = "[1]" \
+            || { echo "not iPhone-only: App Store Connect wants all four orientations for iPad (90474)"; exit 1; }
           APPEX="$APP/PlugIns/ASBApproverReceipt.appex"
           test "$(get CFBundleIdentifier "$APPEX/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get CFBundleVersion "$APPEX/Info.plist")" = "$BUILD"

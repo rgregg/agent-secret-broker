@@ -104,6 +104,14 @@ jobs:
           test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
           test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
+          # iPhone only (UIDeviceFamily [1]) for the app and the extension: a build that also targets iPad must
+          # support all four orientations, and App Store Connect refuses it (error 90474).
+          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"; do
+            test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1]" || { echo "UIDeviceFamily is not [1] in $P"; exit 1; }
+          done
+          if /usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations~ipad' "$APP/Info.plist" >/dev/null 2>&1; then
+            echo "iPad orientations present in an iPhone-only app"; exit 1
+          fi
           # Export compliance: declared, so TestFlight builds are not held for the question.
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
           xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
