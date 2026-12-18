@@ -21,6 +21,9 @@
   policy text; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
 
+`/history` and `/history/request` are the approval site's History list and detail pop-over as JSON
+(approver_history).
+
 `handle` answers the `/v1/approver/*` routes on the client listener (dispatched before the client
 key check). Every route but `config` needs the approver's OIDC bearer token; the agent's client key
 is refused there, and a JWT authenticates nothing else.
@@ -627,7 +630,7 @@ def _web_url(base):
 
 _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
            PREFIX + "/decide": "POST", PREFIX + "/presence": "POST", PREFIX + "/displayed": "POST",
-           PREFIX + "/yolo/off": "POST",
+           PREFIX + "/yolo/off": "POST", PREFIX + "/history": "GET", PREFIX + "/history/request": "GET",
            PREFIX + "/devices": ("GET", "POST"), PREFIX + "/devices/remove": "POST", PREFIX + "/receipt": "POST"}
 _APNS_ROUTES = (PREFIX + "/devices", PREFIX + "/devices/remove", PREFIX + "/receipt")     # 404 without `apns`
 _BAD = object()             # a body or query read that already answered / was invalid
@@ -769,6 +772,27 @@ def _pending(h, broker, app, query):
                     "yolo": yolo_view(broker)}, headers)
 
 
+def _history(h, broker, p, query):
+    """`GET /history?limit=N` (the newest finished requests) and `GET /history/request?id=ID` (one in full); see
+    approver_history."""
+    from . import approver_history as hist_mod     # it imports this module
+    from . import history as history_mod
+    q = urllib.parse.parse_qs(query, keep_blank_values=True)
+    if p == PREFIX + "/history":
+        limit = _qint(q, "limit")
+        if limit is _BAD:
+            return _reply(h, 400, {"error": "bad request"})
+        limit = min(max(hist_mod.LIST_DEFAULT if limit is None else limit, 1), hist_mod.LIST_MAX)
+        return _reply(h, 200, hist_mod.list_view(broker, limit))
+    ids = q.get("id") or []
+    if len(ids) != 1 or not history_mod.valid_id(ids[0]):
+        return _reply(h, 400, {"error": "bad request"})
+    code, body = hist_mod.detail_view(broker, ids[0])
+    if code == 200:
+        broker.log("request_detail_viewed", peer=h._ip, request_id=ids[0], channel="app")
+    return _reply(h, code, body)
+
+
 def yolo_view(broker):
     """YOLO mode as the apps show it: None when off, else its deadline (epoch seconds) and the seconds left.
     The apps can only turn it off (POST yolo/off); turning it on is the approval site's alone."""
@@ -902,6 +926,9 @@ def handle(h, broker, method, path):
     claims, token = auth
     if p == PREFIX + "/pending":
         _pending(h, broker, app, u.query)
+        return True
+    if p in (PREFIX + "/history", PREFIX + "/history/request"):
+        _history(h, broker, p, u.query)
         return True
     user = claims.get(app.cfg["username_claim"])
     if p == PREFIX + "/devices" and method == "GET":

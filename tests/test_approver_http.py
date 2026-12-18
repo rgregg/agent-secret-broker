@@ -420,6 +420,107 @@ class Decide(Base):
         self.assertNotIn(self.token().split(".")[-1], text)
 
 
+class History(Base):
+    """GET /history and /history/request: the approval site's History list and detail pop-over as JSON."""
+
+    def decided(self, decision="approve", path="/x", **extra):
+        rid = self.ask(path)
+        self.broker.flush_notifications(10)
+        code, _, _ = self.app("POST", P + "/decide", {"id": rid, "decision": decision, **extra})
+        self.assertEqual(code, 200)
+        self.result(rid)
+        return rid
+
+    def test_needs_the_bearer_token(self):
+        for path in ("/history", "/history/request?id=abcdefgh12"):
+            code, _, got = self.app("GET", P + path, token=None)
+            self.assertEqual((code, got), (401, {"error": "unauthorized"}), path)
+            self.assertEqual(self.app("GET", P + path, headers={"X-Client-Key": "k"})[0], 401, path)
+            self.assertEqual(self.app("POST", P + path, {})[0], 405, path)
+
+    def test_lists_finished_requests_newest_first_without_pending_ones(self):
+        approved = self.decided("approve", "/first?token=hunter2")
+        waiting = self.ask("/third")
+        denied = self.decided("deny", "/second")        # a denial holds new requests for svc back a while
+        code, hdrs, got = self.app("GET", P + "/history")
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        ids = [r["id"] for r in got["requests"]]
+        self.assertEqual(ids[:2], [denied, approved])
+        self.assertNotIn(waiting, ids)
+        self.assertEqual(got["total"], len(ids))
+        a, d = got["requests"][1], got["requests"][0]
+        self.assertEqual((a["outcome"], a["credentials"], a["mode"], a["mode_label"]),
+                         ("approved", ["svc"], "http", "web request"))
+        self.assertTrue(a["what"].startswith("GET http://127.0.0.1:"), a["what"])
+        self.assertTrue(a["what"].endswith("/first?..."), a["what"])         # never the query string
+        self.assertEqual((a["decided_by"], a["channel"], a["scope"]), ("app:alice", "the approver app", "once"))
+        self.assertGreaterEqual(a["decided"], a["requested"])
+        self.assertEqual((d["outcome"], d["scope"]), ("denied", "denied"))
+        self.assertNotIn("hunter2", json.dumps(got))
+
+    def test_limit(self):
+        for i in range(3):
+            self.decided("approve", f"/n{i}")
+        got = self.app("GET", P + "/history?limit=2")[2]
+        self.assertEqual((len(got["requests"]), got["total"]), (2, 3))
+        self.assertEqual(len(self.app("GET", P + "/history?limit=0")[2]["requests"]), 1)
+        for q in ("limit=x", "limit=-1", "limit=1.5"):
+            self.assertEqual(self.app("GET", P + "/history?" + q)[0], 400, q)
+
+    def test_detail(self):
+        rid = self.decided("approve", "/one?secret=hunter2")
+        code, _, got = self.app("GET", P + "/history/request?id=" + rid)
+        self.assertEqual(code, 200)
+        self.assertEqual((got["id"], got["outcome"], got["scope"], got["decided_by"]),
+                         (rid, "approved", "once", "app:alice"))
+        req = [f for f in got["fields"] if f["label"] == "Request"]
+        self.assertEqual(len(req), 1)
+        self.assertTrue(req[0]["code"])
+        self.assertTrue(req[0]["value"].endswith("/one?..."))
+        events = [e["event"] for e in got["timeline"]]
+        self.assertEqual(events[0], "requested")
+        self.assertIn("decided", events)
+        self.assertNotIn("hunter2", json.dumps(got))
+        self.assertEqual(self.events("request_detail_viewed")[-1]["request_id"], rid)
+
+    def test_detail_refusals(self):
+        waiting = self.ask("/w")
+        self.assertEqual(self.app("GET", P + "/history/request?id=" + waiting)[:3:2], (409, {"error": "still waiting"}))
+        self.assertEqual(self.app("GET", P + "/history/request?id=nosuchrequest1")[:3:2], (404, {"error": "not found"}))
+        for q in ("", "?id=", "?id=a/b", "?id=short", "?id=abcdefgh12&id=abcdefgh13"):
+            self.assertEqual(self.app("GET", P + "/history/request" + q)[0], 400, q)
+
+
+class Scope(unittest.TestCase):
+    """What a person's decision covered, from its `decided` event."""
+
+    def test_words(self):
+        from secret_broker import approver_history as h
+        self.assertEqual(h.scope({"decision": "deny"}), "denied")
+        self.assertEqual(h.scope({"decision": "approve"}), "once")
+        self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 15, "grant_kind": "exact"}),
+                         "for 15 min: this exact request")
+        self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 60, "grant_kind": "any"}),
+                         "for 60 min: anything with this credential")
+        self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 30}), "for 30 min")
+        self.assertEqual(h.scope({"decision": "approve", "always_requested": True}), "always (a standing rule)")
+        self.assertEqual(h.scope({"decision": "approve", "always_requested": True, "always_bound": "script"}),
+                         "always, for this script")
+        self.assertEqual(h.scope({"decision": "approve", "ssh_rule_requested": True}), "always, for this server")
+
+    def test_yolo_and_expired(self):
+        from secret_broker import approver_history as h
+        row = {"via": "user", "outcome": "approved", "mode": "http"}
+        evs = [{"event": "decided", "ts": 5, "channel": "yolo", "decision": "approve", "yolo": True,
+                "yolo_by": "alice"}, {"event": "approved", "ts": 6}]
+        self.assertEqual(h.decision(row, evs), {"by": "YOLO mode (turned on by alice)", "channel": "YOLO mode",
+                                                "scope": "approved without asking (YOLO mode)", "at": 5})
+        row = {"via": None, "outcome": "expired", "mode": "http", "approver": None}
+        self.assertEqual(h.decision(row, [{"event": "expired", "ts": 9}]),
+                         {"by": None, "channel": None, "scope": "nobody answered: it expired", "at": 9})
+
+
 class AppPresence(Base):
     ttl = 300
 

@@ -53,6 +53,7 @@ from . import httpcheck
 from . import masking
 from . import notify as notify_mod
 from . import approver_api as approver_mod
+from . import approver_history as approver_history_mod
 from . import presence as presence_mod
 from .notify import NotifyError  # noqa: F401 -- re-exported
 from . import grants as grants_mod
@@ -9673,35 +9674,7 @@ def approval_handler(broker):
             good, bad = ("approved", "auto-approved"), ("denied", "failed")
             items = []
             for r in rows:
-                if r["mode"] == "http":
-                    what = f"{r['method'] or ''} {r['url'] or ''}".strip()
-                    if r.get("download"):
-                        what += f" ({downloads_mod.MARK})"
-                elif r["mode"] == "store":
-                    what = ("change allowed hosts" if r.get("hosts_added") or r.get("hosts_removed")
-                            else f"{r['op'] or 'store'} credential")
-                elif r["mode"] == "ssh_sign":
-                    what = r.get("ssh_headline") or r.get("ssh_what") or "ssh signature"
-                elif r["mode"] == "credential":
-                    what = "credential request"
-                elif r["mode"] == "sudo":
-                    what = "run as root: " + sudo_mod.display_text(r.get("argv") or [])[:100]
-                elif r["mode"] == "exec":
-                    what = (f"run on {r.get('exec_host') or '?'}: "
-                            + sudo_mod.display_text(r.get("argv") or [])[:100] if not r.get("script_digest") else
-                            f"run a script on {r.get('exec_host') or '?'}")
-                elif r["mode"] == "plan":
-                    what = "plan"
-                elif r["mode"] == "session":
-                    what = ("WebSocket session for " if r.get("session_kind") == "ws" else "http session for ") + ", ".join(r["names"])
-                elif r["mode"] == "rules":
-                    what = "policy proposal"
-                elif r["mode"] == "ws_message":
-                    what = "WebSocket message " + str(r.get("message_type") or "")
-                elif r["mode"] == "guidance":
-                    what = f"guidance proposal ({len(r['names'])} credential{'' if len(r['names']) == 1 else 's'})"
-                else:
-                    what = "env"
+                what = approver_history_mod.what(r)
                 kind = "ok" if r["outcome"] in good else "bad" if r["outcome"] in bad else "plain"
                 when = localtime_mod.tag(r["time"], "auto") or html.escape(r["time"])
                 items.append(
