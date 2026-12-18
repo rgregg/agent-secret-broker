@@ -43,7 +43,9 @@ class NotifyError(Exception):
 
 RISK_LEVELS = ("low", "medium", "high")
 APPROVE_MAX_RISK = ("none",) + RISK_LEVELS
-ACTION_LABELS = {"deny": "Deny", "approve": "Approve"}      # display order
+ACTION_LABELS = {"deny": "Deny", "grant": "Allow", "approve": "Approve"}      # display order
+# "grant": the timed "Allow N min" button (its label carries the minutes: Notification.grant_label). Offered exactly
+# where Approve is (the policy's approve_max_risk bounds both; the default, high, allows every rating).
 DEFAULT_POLICY = {"approve_max_risk": "high", "deny": True}
 
 
@@ -72,6 +74,14 @@ class Notification:
     # an approval prompt (someone is waiting on a decision); False for a notice such as YOLO mode's, which
     # web push then sends without a receipt code, so the delivery watchdog never follows it up or resends it
     prompt: bool = True
+    # the four facts of the approval prompt (prompt.facts); empty for a notice
+    credential: str = ""
+    machine: str = ""
+    short: str = ""
+    description: str = ""
+    ai: bool = False
+    default_minutes: int = 0
+    grant_label: str = ""           # "Allow 30 min" when the grant action is offered
 
     def for_transport(self, transport):
         """The notification as `transport` should see it: only the actions it can carry."""
@@ -125,7 +135,7 @@ def leaves(transport):
 
 
 def make_notification(*, rid, tag, title, text, names, risk, url, source, summary,
-                      expires_at, transport, default_policy=None):
+                      expires_at, transport, default_policy=None, facts=None, grant_minutes=None):
     """Build the Notification for a request, in one place, applying the action
     policy per transport: policy = the transport's own `action_policy` if set,
     else `default_policy` (the global `notify_actions`), else the defaults. A
@@ -133,18 +143,29 @@ def make_notification(*, rid, tag, title, text, names, risk, url, source, summar
     per = {}
     for leaf in leaves(transport):
         pol = getattr(leaf, "action_policy", None) or default_policy or DEFAULT_POLICY
-        ids = action_ids_for(pol, risk, tuple(getattr(leaf, "supports_actions", ()) or ()))
+        sup = tuple(getattr(leaf, "supports_actions", ()) or ())
+        ids = action_ids_for(pol, risk, sup)
+        if grant_minutes and "grant" in sup and "approve" in ids:    # never past the policy's approve_max_risk
+            ids = [i for i in ACTION_LABELS if i in ids or i == "grant"]
         per[id(leaf)] = [Action(i, ACTION_LABELS[i]) for i in ids]
     # the shared token (and so what it may decide) covers only transports that carry it; a leaf
     # with `carries_token = False` (the approver app) keeps its own entry in `per` only
     carriers = [per[id(leaf)] for leaf in leaves(transport) if getattr(leaf, "carries_token", True)]
     union = [Action(i, ACTION_LABELS[i]) for i in ACTION_LABELS
              if any(a.id == i for acts in carriers for a in acts)]
+    f = facts or {}
     return Notification(
         rid=rid, tag=tag, title=title, text=text, names=list(names), risk=risk, url=url,
         source=source, summary=summary, expires_at=expires_at, actions=union,
         action_token=secrets.token_urlsafe(16) if union else None,   # 128 bits
-        transport_actions=per)
+        transport_actions=per, credential=f.get("credential", ""), machine=f.get("machine", ""),
+        short=f.get("short", ""), description=f.get("description", ""), ai=bool(f.get("ai")),
+        default_minutes=f.get("default_minutes") or 0,
+        grant_label=f"Allow {_fmt_minutes(grant_minutes)}" if grant_minutes else "")
+
+
+def _fmt_minutes(m):
+    return f"{m // 60} hr" if m >= 60 and m % 60 == 0 else f"{m} min"
 
 
 class LegacyAdapter:

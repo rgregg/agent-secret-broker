@@ -475,7 +475,14 @@ class ApnsNotifier:
 
     def payload(self, n, device_id, nonce, category):
         body = ", ".join(n.names) if n.names else "Waiting for your approval: open it to read and decide"
-        return {"aps": {"alert": {"title": n.title[:120], "body": body[:200]}, "category": category,
+        alert = {"title": n.title[:120], "body": body[:200]}
+        if getattr(n, "description", "") and getattr(n, "credential", ""):
+            # design v2: credential / "{Risk} risk · {machine}" / what the agent is trying to do (long form, 4 lines)
+            from . import prompt as prompt_mod
+            alert = {"title": prompt_mod.clip_middle(n.credential, prompt_mod.TITLE_MAX),
+                     "subtitle": f"{prompt_mod.risk_word(n.risk)} · {n.machine}"[:80],
+                     "body": ("AI: " if n.ai else "") + prompt_mod.cut_words(n.description, 136 if n.ai else 140)}
+        return {"aps": {"alert": alert, "category": category,
                         "interruption-level": "time-sensitive", "mutable-content": 1, "thread-id": "asb",
                         "sound": "default"},
                 "asb": {"v": 1, "id": n.rid, "dev": device_id, "rc": nonce,

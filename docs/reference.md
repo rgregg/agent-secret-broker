@@ -1463,6 +1463,26 @@ Which buttons a request gets is decided centrally:
 - `approve_max_risk`: `none|low|medium|high` (default `high`); Approve is offered
   when the request risk is at or below it (no verdict counts as high).
 - `deny` (default `true`).
+- **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
+  button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
+  rating). Its kind is option 3 (`ceiling`:
+  this kind of request up to this rating) where the card offers it, else option 2 (`exact`: this request again);
+  never option 4 (`any`), which needs the card's second confirmation. Its minutes are the approver's last "Allow
+  for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
+  `timed_grants.durations`. The broker fixes both when it sends the notification (`req.notify_grant`): a token
+  channel never picks either, and the button is refused (403, token not spent) where none was offered. No grant
+  button for the shared key, for a kind no grant covers, or where notifications have no buttons at all (credential
+  requests, root commands, plans, proposals, held WebSocket messages, a changed or new host key). Web push shows it
+  as the first button ("Allow 30 min", then Deny; Approve once is on the page when only two buttons fit).
+
+Every prompt leads with four facts (`prompt.py`): the **credential**, what the agent is trying to do (the model's
+description where the kind may show agent-influenced text, else a line built from the request: "Read authentik:
+/api/v3/providers", "Run `uptime` on frigate (10.0.1.175) as ryan"; marked as AI-written in the apps), the
+**risk**, and the **machine** asking (the verified client name, plus its machine-list name when different). Web push
+title and body: `{credential} · {Risk} risk`, then `{short description} From {machine}.`, the description prefixed
+`AI:` when the model wrote it (at most 32 and 90
+characters; never a URL, query string, fingerprint, token or script body). APNs: title `{credential}`, subtitle
+`{Risk} risk · {machine}`, body the long description (140 characters).
 
 Precedence, most specific first: the `actions` object inside a `notify` entry
 (e.g. `{"type": "webpush", "actions": {...}}`); for webpush only, the older
@@ -1832,6 +1852,10 @@ At level 3 (the approval options, "Standing approvals" below) a row offers each 
 `grant:<kind>:<minutes>` (`exact`, `ceiling`, `any`; a session too), and carries `grant_labels` (`{kind: what it
 covers}`, the card's words, for example "web calls with this credential rated low or lower") and `grant_confirm`
 (`{kind: question}`, for `any`: the apps ask it before sending). The apps compose no policy wording of their own.
+Level 3 rows also carry `prompt` (`{"credential", "description", "short", "ai", "risk", "machine"}`: the four facts
+above; `ai` true when the description is the model's, unverified), `default_minutes` (the approver's last "Allow for"
+duration, or 30) and `default_grant` (the action id the main **Allow for** button sends: `grant:ceiling:<m>`, else
+`grant:exact:<m>`, or null).
 
 `banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
 decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
@@ -2391,7 +2415,8 @@ when the request is decided (by any channel), expires, or the broker restarts.
 as every other POST there; the worker's fetch sends the SSO session cookie).
 It requires `X-Requested-With: asb`, `Content-Type: application/json` and a
 same-origin request; no CSRF form token, since the single-use token plays that
-role. Body (max 2 KB): `{"rid": "...", "token": "...", "decision": "approve"|"deny"}`
+role. Body (max 2 KB): `{"rid": "...", "token": "...", "decision": "approve"|"deny"|"grant"}` (`grant`: the
+notification's **Allow N min** button; its kind and minutes are the ones the broker put on the notification)
 (`rid` optional; without it the token alone selects the pending request).
 
 | Status | Meaning |
