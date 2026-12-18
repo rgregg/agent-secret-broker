@@ -1,0 +1,155 @@
+#if DEBUG
+import Foundation
+import ASBApproverKit
+
+/// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
+/// `request`, `requestExpanded`, `requestError`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
+/// sign-in. Release builds (TestFlight) do not contain it.
+@MainActor
+enum Demo {
+    static var isOn = false
+    /// Expandable text starts expanded (screen `requestExpanded`).
+    static var expandText = false
+
+    /// Starts demo mode when the launch arguments ask for it. True when it did.
+    static func start(_ model: AppModel) -> Bool {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-ASBDemo") else { return false }
+        let screen = i + 1 < args.count ? args[i + 1] : "list"
+        isOn = true
+        model.brokerURLText = "https://broker.example"
+        model.state = .ready
+        model.requests = pending
+        model.loadHistory()
+        switch screen {
+        case "request": model.path = [.request(pending[0].id)]
+        case "requestExpanded":
+            expandText = true
+            model.path = [.request(pending[0].id)]
+        case "requestError":
+            model.decideError = "The decision may not have reached the broker: Couldn't reach the broker. "
+                + "Away from home, connect Tailscale."
+            model.path = [.request(pending[0].id)]
+        case "history": model.path = [.allHistory]
+        case "historyDetail": model.path = [.history(history[0].id)]
+        default: model.path = []
+        }
+        return true
+    }
+
+    static let now = Date().timeIntervalSince1970
+
+    static let pending: [PendingRequest] = [
+        PendingRequest(
+            id: "demo-pending-1", mode: "http", created: now - 40, expires: now + 260, credentials: ["github-pat"],
+            client: .init(name: "claude on build-server-01", id: "c-7f3a"),
+            summary: "Posts a review comment on pull request 1234 that asks for the failing integration test to be "
+                + "fixed before merging. The comment quotes the failing assertion and the last 20 lines of the CI log, "
+                + "and marks the review as requesting changes, which blocks the merge until it is resolved.",
+            summarySource: "model",
+            risk: .init(level: "medium", reasons: ["writes to a repository (POST)",
+                                                   "the model rated it medium: it changes shared state"]),
+            target: "POST https://api.github.com/repos/example-org/a-rather-long-repository-name/pulls/1234/reviews"
+                + "/comments?per_page=100&include_resolved_threads=false",
+            details: .object([
+                "headers": .array([.array([.string("Authorization"), .string("Bearer {{GITHUB_TOKEN}}")]),
+                                   .array([.string("Accept"), .string("application/vnd.github+json")]),
+                                   .array([.string("X-GitHub-Api-Version"), .string("2022-11-28")])]),
+                "headersTotal": .number(3), "headersTruncated": .bool(false), "ctype": .string("application/json"),
+                "body": .object(["kind": .string("text"), "total": .number(212), "formatted": .bool(true),
+                                 "truncated": .bool(false),
+                                 "text": .string("{\n  \"body\": \"The integration test test_upload_resumes_after_"
+                                                 + "network_drop fails on main; please fix it before merging.\",\n"
+                                                 + "  \"event\": \"REQUEST_CHANGES\"\n}")]),
+            ]),
+            notified: true, bannerActions: [.deny, .approve],
+            actions: [.deny, .approve, .grant(kind: .exact, minutes: 15), .grant(kind: .exact, minutes: 60),
+                      .grant(kind: .ceiling, minutes: 15), .grant(kind: .ceiling, minutes: 60),
+                      .grant(kind: .any, minutes: 15), .always],
+            browserUrl: URL(string: "https://broker.example/a/demo"),
+            grantLabels: ["exact": "this exact request",
+                          "ceiling": "web requests with github-pat rated medium or lower",
+                          "any": "anything with github-pat, at any risk level"],
+            grantConfirm: ["any": "Approve anything with github-pat for 15 minutes, at any risk level?"]),
+        PendingRequest(
+            id: "demo-pending-2", mode: "exec", created: now - 12, expires: now + 288, credentials: ["agent-ssh"],
+            client: .init(name: "codex", id: "c-91bd"), summary: "Restarts the nginx service on the NAS.",
+            risk: .init(level: "high", reasons: ["runs a command that changes a service"]),
+            target: "Run on nas.lan as ryan: sudo systemctl restart nginx && journalctl -u nginx --since '-5 min'",
+            notified: true, bannerActions: [.deny, .approve], actions: [.deny, .approve]),
+    ]
+
+    static let history: [HistoryEntry] = [
+        HistoryEntry(id: "demo-h1", mode: "http", modeLabel: "web request", credentials: ["github-pat"],
+                     what: "GET https://api.github.com/repos/example-org/a-rather-long-repository-name/actions/runs?...",
+                     outcome: "approved", risk: "low", client: .init(name: "claude on build-server-01", id: "c-7f3a"),
+                     summary: "Lists the latest CI runs of the repository.", requested: now - 300, decided: now - 291,
+                     decidedBy: "app:ryan", channel: "the approver app", scope: "for 15 min: this exact request"),
+        HistoryEntry(id: "demo-h2", mode: "exec", modeLabel: "remote command", credentials: ["agent-ssh"],
+                     what: "run on nas.lan: df -h /volume1 /volume2 && zpool status -x", outcome: "denied",
+                     risk: "medium", client: .init(name: "codex", id: "c-91bd"), requested: now - 3_900,
+                     decided: now - 3_870, decidedBy: "app:ryan", channel: "the approver app", scope: "denied"),
+        HistoryEntry(id: "demo-h3", mode: "env", modeLabel: "run with secret", credentials: ["openai", "anthropic"],
+                     what: "env", outcome: "expired", risk: "medium", client: .init(name: "laptop", id: "c-02aa"),
+                     requested: now - 8_000, decided: now - 7_700, scope: "nobody answered: it expired"),
+        HistoryEntry(id: "demo-h4", mode: "http", modeLabel: "web request", credentials: ["home-assistant"],
+                     what: "POST https://ha.example/api/services/light/turn_off", outcome: "auto-approved",
+                     risk: "low", client: .init(name: "voice", id: "c-5e10"), requested: now - 90_000,
+                     decided: now - 90_000, decidedBy: "standing approval (always, any method), grant 3f2a91c0",
+                     scope: "auto-approved, nobody was asked"),
+        HistoryEntry(id: "demo-h5", mode: "sudo", modeLabel: "root command", credentials: [],
+                     what: "run as root: /usr/sbin/resize2fs /dev/sda1", outcome: "approved", risk: "high",
+                     client: .init(name: "claude", id: "c-7f3a"), requested: now - 200_000, decided: now - 199_950,
+                     decidedBy: "ryan", channel: "the approval site", scope: "once"),
+    ]
+
+    private static func opt(_ v: Any?) -> Any { v ?? NSNull() }
+
+    static func detail(_ id: String) -> HistoryDetail? {
+        guard let e = history.first(where: { $0.id == id }) else { return nil }
+        let client: [String: Any] = ["name": e.client?.name ?? "", "id": e.client?.id ?? ""]
+        let request: [String: Any] = ["label": e.mode == "http" ? "Request" : "Command", "value": e.what ?? "",
+                                      "code": true]
+        var fields: [[String: Any]] = [request]
+        if e.mode == "http" {
+            fields.append(["label": "Source (claimed by the client)", "value": "claude-code/2.3 (build-server-01)"])
+            fields.append(["label": "Why this rating", "value": "a read of public CI metadata; the model rated it low"])
+            fields.append(["label": "Upstream HTTP status", "value": "200"])
+        }
+        let headers: [[String]] = [["Authorization", "Bearer {{GITHUB_TOKEN}}"], ["Accept", "application/vnd.github+json"]]
+        var details: [String: Any] = ["headers": headers, "headers_total": 2, "headers_truncated": false]
+        details["ctype"] = NSNull()
+        details["body"] = NSNull()
+        let t0 = e.requested
+        let t1 = e.decided ?? e.requested
+        let events: [(String, Double)] = [("requested", t0), ("assessed", t0 + 2), ("notified", t0 + 2),
+                                          ("decided", t1), (e.outcome, t1), ("delivered", t1 + 1)]
+        let timeline: [[String: Any]] = events.map { ["event": $0.0, "ts": $0.1] }
+        var obj: [String: Any] = [:]
+        obj["id"] = e.id
+        obj["mode"] = e.mode
+        obj["mode_label"] = e.modeLabel ?? e.mode
+        obj["credentials"] = e.credentials
+        obj["what"] = e.what ?? ""
+        obj["outcome"] = e.outcome
+        obj["risk"] = opt(e.risk)
+        obj["client"] = client
+        obj["summary"] = opt(e.summary)
+        obj["requested"] = e.requested
+        obj["decided"] = opt(e.decided)
+        obj["decided_by"] = opt(e.decidedBy)
+        obj["channel"] = opt(e.channel)
+        obj["scope"] = opt(e.scope)
+        obj["fields"] = fields
+        if e.mode == "http" {
+            obj["details"] = details
+        } else {
+            obj["details"] = NSNull()
+        }
+        obj["details_note"] = NSNull()
+        obj["timeline"] = timeline
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return try? JSONDecoder.approverAPI().decode(HistoryDetail.self, from: data)
+    }
+}
+#endif

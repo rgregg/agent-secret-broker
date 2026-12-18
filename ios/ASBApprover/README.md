@@ -24,6 +24,10 @@ what it covers). It signs in with the same OpenID Connect client as the Mac app 
   most 2 seconds for that post. The broker follows up only an iPhone whose receipts reach it, and stops after 3
   missed prompts in a row until the next receipt, so with Tailscale off prompts are not sent twice.
 - Decisions, the list and its details go to the broker's client API with your OIDC token, like the Mac app.
+- Under the list, **History** shows the last few finished requests (approved, denied, expired) in local time, as the
+  approval site's History does; each opens what it covered: credentials, request or command, the approval scope
+  chosen, who decided and when, and the details the broker still keeps (`GET /v1/approver/history`).
+- On a request, Deny and the approve button the setting chips choose stay pinned at the bottom of the screen.
 
 ### Away from home
 
@@ -51,6 +55,13 @@ The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `A
 `io.github.rgregg.asb-approver` (`ASB_BUNDLE_ID`): changing it would break its updates and notification settings,
 so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_ID_PREFIX` in
 `macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
+
+### Screenshots
+
+A Debug build has a demo mode with fixed requests and history and no broker: launch it with `-ASBDemo list`
+(`request`, `requestExpanded`, `requestError`, `history`, `historyDetail`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
+newest Pro Max, light and dark, at the default and a large text size; CI does that on every pull request (job
+`ios-screens`, artifact `ios-screenshots`), plus the largest accessibility size for the request screens. Release builds leave the demo out.
 
 ## Apple developer portal (once)
 

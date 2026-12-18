@@ -6,6 +6,16 @@ import UIKit
 import UserNotifications
 import ASBApproverKit
 
+/// A screen the navigation stack can show.
+enum Route: Hashable {
+    /// A pending request, to decide.
+    case request(String)
+    /// A finished request from the history.
+    case history(String)
+    /// The whole history list.
+    case allHistory
+}
+
 /// The iPhone app's state: the broker session, push registration, the pending list, and decisions from the list and
 /// from notification buttons. One instance (`AppModel.shared`), on the main actor.
 ///
@@ -35,7 +45,16 @@ final class AppModel {
     /// Requests with a decision in flight.
     var busyIDs: Set<String> = []
     /// The navigation path: a tapped notification opens its request.
-    var path: [String] = []
+    var path: [Route] = []
+    /// The newest finished requests (the approval site's History), newest first.
+    var history: [HistoryEntry] = []
+    /// Finished requests the broker's history holds in all.
+    var historyTotal = 0
+    /// Why the history could not be loaded, if it could not.
+    var historyError: String?
+    var historyLoaded = false
+    /// The last load returned fewer rows than it asked for: there is nothing older to show (or the broker's cap).
+    var historyExhausted = false
     var webURL: URL?
     /// Whether the broker sends APNs prompts (its config names the app's topic).
     var brokerSendsPush = false
@@ -52,6 +71,9 @@ final class AppModel {
     @ObservationIgnored private var feed: PendingFeed?
     @ObservationIgnored private var feedTask: Task<Void, Never>?
     @ObservationIgnored private var launched = false
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
+    /// How many history rows the last load asked for (the full list's "Show more" raises it).
+    @ObservationIgnored private(set) var historyLimit = AppModel.recentHistory
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private let webAuth = WebAuthSession()
     @ObservationIgnored let shared = SharedSettings(bundle: .main)
@@ -74,6 +96,9 @@ final class AppModel {
     func launch() {
         guard !launched else { return }
         launched = true
+        #if DEBUG
+        if Demo.start(self) { return }      // screenshots: fixed data, no broker
+        #endif
         notifications.configure()
         guard let saved = SavedBroker.load() else { return }
         let client = install(saved)
@@ -99,6 +124,7 @@ final class AppModel {
             guard state != .signedOut, let feed else { return }
             Task { await feed.start() }
             refreshDevices()
+            loadHistory()
         case .background:
             foreground = false
             if let feed {
@@ -229,6 +255,11 @@ final class AppModel {
         busyIDs = []
         devices = []
         path = []
+        historyTask?.cancel()
+        history = []
+        historyTotal = 0
+        historyError = nil
+        historyLoaded = false
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
@@ -298,6 +329,9 @@ final class AppModel {
     }
 
     func refreshNotificationStatus() {
+        #if DEBUG
+        if Demo.isOn { return }
+        #endif
         Task { [weak self] in
             let s = await UNUserNotificationCenter.current().notificationSettings()
             self?.notificationsAllowed = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional
@@ -312,7 +346,11 @@ final class AppModel {
         case .page(let page):
             guard state != .signedOut else { return }
             let ids = Set(page.requests.map(\.id))
+            let settled = !Set(requests.map(\.id)).isSubset(of: ids)
             requests = page.requests
+            if settled || !historyLoaded {
+                loadHistory()           // a request left the list: it is in the history now
+            }
             busyIDs.formIntersection(ids)
             state = .ready
             PromptNotifications.removeDelivered(notIn: ids)
@@ -328,6 +366,8 @@ final class AppModel {
             requests = []
             busyIDs = []
             path = []
+            history = []
+            historyLoaded = false
         }
     }
 
@@ -368,7 +408,7 @@ final class AppModel {
             switch result {
             case .ok, .alreadyDecided, .notFound:
                 PromptNotifications.removeDelivered(requestIDs: [id])
-                if path.last == id {
+                if path.last == .request(id) {
                     path.removeLast()
                 }
             case .refused:
@@ -409,13 +449,71 @@ final class AppModel {
     }
 
     func open(_ id: String) {
-        path = [id]
+        path = [.request(id)]
     }
 
-    /// Pull to refresh (and before acting on a notification): the list, at once.
+    /// Pull to refresh (and before acting on a notification): the list, at once, and the history.
     func refresh() async {
+        loadHistory()
         guard let feed else { return }
         await feed.refreshNow()
+    }
+
+    // MARK: - History
+
+    /// Rows the list screen shows (the approval site shows 8 before "Search and filter all history").
+    static let recentHistory = 8
+
+    /// Reloads the history with `limit` rows (default: as many as last time). A load already running is replaced.
+    func loadHistory(limit: Int? = nil) {
+        if let limit {
+            historyLimit = max(limit, 1)        // the broker caps it (LIST_MAX) and answers with fewer
+        }
+        #if DEBUG
+        if Demo.isOn {
+            history = Array(Demo.history.prefix(historyLimit))
+            historyTotal = Demo.history.count
+            historyExhausted = history.count < historyLimit
+            historyLoaded = true
+            return
+        }
+        #endif
+        guard let api, state != .signedOut else { return }
+        let want = historyLimit
+        historyTask?.cancel()
+        historyTask = Task { [weak self] in
+            do {
+                let page = try await api.history(limit: want)
+                guard !Task.isCancelled, let self else { return }
+                self.history = page.requests
+                self.historyTotal = page.total
+                self.historyExhausted = page.requests.count < want
+                self.historyError = nil
+                self.historyLoaded = true
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                if (error as? OIDCError) == .signInRequired {
+                    self.handle(.signInRequired)
+                } else if (error as? APIError) == .http(status: 404) {
+                    self.historyError = "This broker does not offer the history to the app yet. "
+                        + "It is on the approval site."
+                    self.historyLoaded = true
+                } else {
+                    self.historyError = "Couldn't load the history: " + Self.describe(error)
+                }
+            }
+        }
+    }
+
+    /// One finished request in full, for its detail screen.
+    func historyDetail(id: String) async throws -> HistoryDetail {
+        #if DEBUG
+        if Demo.isOn, let d = Demo.detail(id) {
+            return d
+        }
+        #endif
+        guard let api else { throw OIDCError.signInRequired }
+        return try await api.historyDetail(id: id)
     }
 
     /// A banner decision: sent only if the request is still listed and offers it on its banner.
