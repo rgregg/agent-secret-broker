@@ -59,6 +59,8 @@ targets:
         # The app icon (also shown on banners) and the menu bar template image are rendered from
         # assets/logo/ by tools/make_icon.py.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # the brand blue (#3B6FE0, the web's --accent) when the Mac's accent is set to Multicolor
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"

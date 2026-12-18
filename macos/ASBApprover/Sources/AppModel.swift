@@ -68,7 +68,7 @@ final class AppModel {
     /// then (the app relaunched by a banner button, or any launch race) wait in
     /// `queuedBannerActions` and are checked against that page.
     @ObservationIgnored private var receivedFirstPage = false
-    @ObservationIgnored private var queuedBannerActions: [(id: String, decision: Decision)] = []
+    @ObservationIgnored private var queuedBannerActions: [(id: String, pick: BannerPick)] = []
 
     let notifications: Notifications
     let presence: PresenceReporter
@@ -84,8 +84,8 @@ final class AppModel {
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         // Wired here rather than in `launch()`: the model is created in
         // `applicationWillFinishLaunching`, before any notification response can be delivered.
-        notifications.onAction = { [weak self] id, decision in
-            self?.decideFromBanner(id: id, decision)
+        notifications.onAction = { [weak self] id, pick in
+            self?.decideFromBanner(id: id, pick)
         }
         notifications.onOpen = { [weak self] id in
             self?.focus(id)
@@ -411,21 +411,20 @@ final class AppModel {
 
     /// A banner button. The banner offered only the request's `banner_actions`. Before the first
     /// page the list is not known yet, so the action is queued (never sent unchecked).
-    private func decideFromBanner(id: String, _ decision: Decision) {
+    private func decideFromBanner(id: String, _ pick: BannerPick) {
         if launched && feed == nil {
             notifications.removeDelivered([id])     // signed out: no page will come
             return
         }
         guard receivedFirstPage else {
-            queuedBannerActions.append((id: id, decision: decision))
+            queuedBannerActions.append((id: id, pick: pick))
             return
         }
-        if let request = requests.first(where: { $0.id == id }), request.review != nil, decision != .deny {
+        if let request = requests.first(where: { $0.id == id }), request.review != nil, pick != .decision(.deny) {
             focus(id)           // approved only in the popover, where the review is shown
             return
         }
-        guard let request = requests.first(where: { $0.id == id }),
-              request.bannerActions.contains(decision), request.actions.contains(decision) else {
+        guard let request = requests.first(where: { $0.id == id }), let decision = pick.resolve(request) else {
             // Not shown any more (decided elsewhere, expired): drop the stale banner.
             notifications.removeDelivered([id])
             return
@@ -440,7 +439,7 @@ final class AppModel {
         let queued = queuedBannerActions
         queuedBannerActions = []
         for action in queued {
-            decideFromBanner(id: action.id, action.decision)
+            decideFromBanner(id: action.id, action.pick)
         }
     }
 

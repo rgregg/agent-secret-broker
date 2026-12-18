@@ -245,9 +245,12 @@ author). CI only proves the app builds.
    (or "Nothing is waiting for you").
    Sign out and sign in again with the approval site's address: the window shows the approval site
    first, then the provider, and the URL field ends up showing the client URL.
-2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner "Secret
-   request [LOW]" / "<credential> from <client>" appears with Approve and Deny. Choose Approve on
-   the banner: the agent gets its response and the row leaves the popover.
+2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner titled with
+   the credential, subtitled "Low risk · <machine>", with the description ("AI: ..." when a model
+   wrote it) appears with **Allow 30 min** (your last duration) and Deny (Approve and Deny against a
+   broker without timed approvals). Choose Allow on the banner: the agent gets its response, the row
+   leaves the popover, and the next request of that kind up to that rating goes through for 30 minutes
+   without asking. The row itself offers Deny, Once, **Allow 30 min** and For….
 3. **Value entry.** Start an `asb request-credential ...` request. Its row shows Deny and
    **Open to enter value** (which opens the page where you type the value), and so does its banner.
 4. **Reviewed kinds.** Start an `asb exec` (or a root command, a plan, a `request-credential --ws`
