@@ -791,7 +791,8 @@ def _history(h, broker, p, query):
         return _reply(h, 400, {"error": "bad request"})
     code, body = hist_mod.detail_view(broker, ids[0])
     if code == 200:
-        broker.log("request_detail_viewed", peer=h._ip, request_id=ids[0], channel="app")
+        broker.log("request_detail_viewed", peer=h._ip, client_ip=h.client_address[0], request_id=ids[0],
+                   channel="app")
     return _reply(h, code, body)
 
 

@@ -48,7 +48,7 @@ struct HistoryListView: View {
                         HistoryRow(entry: entry)
                     }
                 }
-                if model.historyTotal > model.history.count, model.history.count < 100 {
+                if model.historyTotal > model.history.count, !model.historyExhausted {
                     Button("Show more (\(model.historyTotal - model.history.count) older)") {
                         model.loadHistory(limit: model.history.count + APIClient.historyLimit)
                     }

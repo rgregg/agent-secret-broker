@@ -482,7 +482,21 @@ class History(Base):
         self.assertEqual(events[0], "requested")
         self.assertIn("decided", events)
         self.assertNotIn("hunter2", json.dumps(got))
-        self.assertEqual(self.events("request_detail_viewed")[-1]["request_id"], rid)
+        viewed = self.events("request_detail_viewed")[-1]
+        self.assertEqual((viewed["request_id"], viewed["channel"], viewed["client_ip"]), (rid, "app", "127.0.0.1"))
+
+    def test_retained_exec_fingerprints_only_when_well_formed(self):
+        from secret_broker import approver_history as h
+        good = "SHA256:" + "A" * 43
+        rec = {"exec": {"host": "nas", "presented_fp": good, "pinned_fp": "<b>not a fingerprint</b>", "shown": "uptime"}}
+
+        class Store:
+            def get(self, rid):
+                return rec, "ok"
+        broker = mock.Mock(details=Store(), details_cfg={"retention_days": 7})
+        got, note = h._retained(broker, {"id": "abcdefgh12", "mode": "exec", "scripts": []})
+        self.assertIsNone(note)
+        self.assertEqual((got["exec"]["presented_fp"], got["exec"]["pinned_fp"]), (good, None))
 
     def test_detail_refusals(self):
         waiting = self.ask("/w")

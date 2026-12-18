@@ -281,7 +281,11 @@ def _retained(broker, r):
         if r["mode"] == "http":
             return displayable(rec), None
         if r["mode"] == "exec" and isinstance(rec.get("exec"), dict):
-            return {"exec": displayable(rec["exec"], ascii_only=True)}, None
+            ex = displayable(rec["exec"], ascii_only=True)
+            for k in ("presented_fp", "pinned_fp"):     # as execmode.fp_html: only a well-formed SHA256:... value
+                if k in ex and not (isinstance(ex[k], str) and exec_mod._FP_RE.fullmatch(ex[k])):
+                    ex[k] = None
+            return {"exec": ex}, None
         if r["mode"] == "env" and rec.get("scripts"):
             return {"scripts": displayable(rec["scripts"])}, None
     days = broker.details_cfg["retention_days"]

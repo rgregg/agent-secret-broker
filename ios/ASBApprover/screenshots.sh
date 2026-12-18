@@ -5,14 +5,15 @@
 #
 #   ios/ASBApprover/screenshots.sh path/to/Debug-iphonesimulator/ASBApprover.app OUT_DIR [screen ...]
 #
-# Screens: list request history historyDetail (the default: all four). Files are named
-# <device>-<light|dark>-<size>-<screen>.png. The simulators it creates are deleted at the end.
+# Screens: list request requestExpanded requestError history historyDetail (the default: all of them). Files are
+# named <device>-<light|dark>-<size>-<screen>.png; size is default, xxxl, or ax5 (the largest accessibility size,
+# request screens only, where the decision bar stacks its buttons). The simulators it creates are deleted at the end.
 set -euo pipefail
 APP="$1"
 OUT="$2"
 shift 2
 SCREENS=("$@")
-[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request history historyDetail)
+[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request requestExpanded requestError history historyDetail)
 mkdir -p "$OUT"
 BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
 
@@ -51,15 +52,17 @@ for spec in "small:$SMALL" "large:$LARGE"; do
     xcrun simctl install "$UDID" "$APP"
     for appearance in light dark; do
         xcrun simctl ui "$UDID" appearance "$appearance"
-        for size in large extra-extra-extra-large; do
+        for size in large extra-extra-extra-large accessibility-extra-extra-extra-large; do
             xcrun simctl ui "$UDID" content_size "$size"
             for screen in "${SCREENS[@]}"; do
+                case "$size:$screen" in accessibility-*:request*) ;; accessibility-*:*) continue ;; esac
                 xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
                 xcrun simctl launch "$UDID" "$BUNDLE" -ASBDemo "$screen" >/dev/null
                 sleep 4
                 label="$size"
                 [ "$size" = large ] && label=default
                 [ "$size" = extra-extra-extra-large ] && label=xxxl
+                [ "$size" = accessibility-extra-extra-extra-large ] && label=ax5
                 xcrun simctl io "$UDID" screenshot "$OUT/$NAME-$appearance-$label-$screen.png" >/dev/null
             done
         done

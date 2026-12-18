@@ -139,4 +139,22 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertTrue(HistoryText.rowLine(expired).hasSuffix("nobody answered"))
         XCTAssertEqual(HistoryText.decidedBy(expired), "Nobody (it expired unanswered)")
     }
+
+    func testLongSummaryGetsShowAll() {
+        XCTAssertFalse(ExpandableText.isLong("Lists the files in a bucket.", lines: 4))
+        XCTAssertTrue(ExpandableText.isLong(String(repeating: "word ", count: 30), lines: 4))
+    }
+
+    func testDecisionBarIsLeftOutWithoutButtons() {
+        let denyOnly = PendingRequest(id: "r1", mode: "plan", created: 0, expires: 60, credentials: ["svc"],
+                                      client: .init(name: nil, id: nil), actions: [.deny])
+        let nothing = PendingRequest(id: "r2", mode: "plan", created: 0, expires: 60, credentials: ["svc"],
+                                     client: .init(name: nil, id: nil), actions: [])
+        func bar(_ r: PendingRequest) -> DecisionBar {
+            DecisionBar(request: r, busy: false, error: nil, approveTitle: nil, approveEnabled: false, approve: {},
+                        deny: {}, enterValue: {}, openSite: {})
+        }
+        XCTAssertTrue(bar(denyOnly).hasButtons)
+        XCTAssertFalse(bar(nothing).hasButtons)
+    }
 }

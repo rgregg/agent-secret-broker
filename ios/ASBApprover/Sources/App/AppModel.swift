@@ -53,6 +53,8 @@ final class AppModel {
     /// Why the history could not be loaded, if it could not.
     var historyError: String?
     var historyLoaded = false
+    /// The last load returned fewer rows than it asked for: there is nothing older to show (or the broker's cap).
+    var historyExhausted = false
     var webURL: URL?
     /// Whether the broker sends APNs prompts (its config names the app's topic).
     var brokerSendsPush = false
@@ -465,12 +467,13 @@ final class AppModel {
     /// Reloads the history with `limit` rows (default: as many as last time). A load already running is replaced.
     func loadHistory(limit: Int? = nil) {
         if let limit {
-            historyLimit = min(max(limit, 1), 100)
+            historyLimit = max(limit, 1)        // the broker caps it (LIST_MAX) and answers with fewer
         }
         #if DEBUG
         if Demo.isOn {
             history = Array(Demo.history.prefix(historyLimit))
             historyTotal = Demo.history.count
+            historyExhausted = history.count < historyLimit
             historyLoaded = true
             return
         }
@@ -484,6 +487,7 @@ final class AppModel {
                 guard !Task.isCancelled, let self else { return }
                 self.history = page.requests
                 self.historyTotal = page.total
+                self.historyExhausted = page.requests.count < want
                 self.historyError = nil
                 self.historyLoaded = true
             } catch {

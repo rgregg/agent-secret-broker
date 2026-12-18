@@ -59,9 +59,9 @@ so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_I
 ### Screenshots
 
 A Debug build has a demo mode with fixed requests and history and no broker: launch it with `-ASBDemo list`
-(`request`, `history`, `historyDetail`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
+(`request`, `requestExpanded`, `requestError`, `history`, `historyDetail`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
 newest Pro Max, light and dark, at the default and a large text size; CI does that on every pull request (job
-`ios-screens`, artifact `ios-screenshots`). Release builds leave the demo out.
+`ios-screens`, artifact `ios-screenshots`), plus the largest accessibility size for the request screens. Release builds leave the demo out.
 
 ## Apple developer portal (once)
 

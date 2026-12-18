@@ -116,6 +116,39 @@ struct FullTextView: View {
     }
 }
 
+/// Plain text cut after `lines` lines, with Show all / Show less expanding it in place (a model's summary).
+struct ExpandableText: View {
+    let text: String
+    var lines: Int = 4
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: text)
+                .lineLimit(expanded || !Self.isLong(text, lines: lines) ? nil : lines)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if Self.isLong(text, lines: lines) {
+                Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
+                    .font(.subheadline)
+                    .buttonStyle(.borderless)
+            }
+        }
+        .onAppear {
+            #if DEBUG
+            if Demo.expandText { expanded = true }
+            #endif
+        }
+    }
+
+    /// Whether `text` may not fit in `lines` lines on the narrowest iPhone at large text: more line breaks than
+    /// that, or more than about 22 characters a line.
+    static func isLong(_ text: String, lines: Int) -> Bool {
+        let breaks = text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+        return breaks >= lines || text.count > lines * 22
+    }
+}
+
 /// A labelled value, the label above it so a long value keeps the row's whole width.
 struct FieldRow: View {
     let label: String

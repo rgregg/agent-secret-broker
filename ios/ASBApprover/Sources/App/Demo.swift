@@ -3,11 +3,13 @@ import Foundation
 import ASBApproverKit
 
 /// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
-/// `request`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
+/// `request`, `requestExpanded`, `requestError`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
 /// sign-in. Release builds (TestFlight) do not contain it.
 @MainActor
 enum Demo {
     static var isOn = false
+    /// Expandable text starts expanded (screen `requestExpanded`).
+    static var expandText = false
 
     /// Starts demo mode when the launch arguments ask for it. True when it did.
     static func start(_ model: AppModel) -> Bool {
@@ -21,6 +23,13 @@ enum Demo {
         model.loadHistory()
         switch screen {
         case "request": model.path = [.request(pending[0].id)]
+        case "requestExpanded":
+            expandText = true
+            model.path = [.request(pending[0].id)]
+        case "requestError":
+            model.decideError = "The decision may not have reached the broker: Couldn't reach the broker. "
+                + "Away from home, connect Tailscale."
+            model.path = [.request(pending[0].id)]
         case "history": model.path = [.allHistory]
         case "historyDetail": model.path = [.history(history[0].id)]
         default: model.path = []

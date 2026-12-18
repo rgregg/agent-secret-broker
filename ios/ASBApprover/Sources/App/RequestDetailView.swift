@@ -57,7 +57,7 @@ struct RequestDetailView: View {
         let choices = ApprovalChoices(request: request)
         Form {
             Section {
-                RequestSummary(request: request)
+                RequestSummary(request: request, expandable: true)
                 if request.summarySource == "model" {
                     Text("Summary written by a model; not verified.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -72,11 +72,6 @@ struct RequestDetailView: View {
             }
             if !choices.durations.isEmpty {
                 approveSettings(choices)
-            }
-            if let error = model.decideError {
-                Section {
-                    Text(verbatim: error).foregroundStyle(.red)
-                }
             }
             if let reasons = request.risk?.reasons, !reasons.isEmpty {
                 Section("Why this rating") {
@@ -100,7 +95,7 @@ struct RequestDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            DecisionBar(request: request, busy: model.busyIDs.contains(request.id),
+            DecisionBar(request: request, busy: model.busyIDs.contains(request.id), error: model.decideError,
                         approveTitle: choices.durations.isEmpty ? nil : choices.buttonTitle(duration, cover: selectedCover(choices)),
                         approveEnabled: choices.decision(duration, cover: selectedCover(choices)) != nil,
                         approve: {
@@ -192,6 +187,8 @@ struct RequestDetailView: View {
 struct DecisionBar: View {
     let request: PendingRequest
     let busy: Bool
+    /// Why the last decision did not go through: shown above the buttons, where it was tapped.
+    let error: String?
     /// nil: the app cannot approve this request.
     let approveTitle: String?
     let approveEnabled: Bool
@@ -202,9 +199,33 @@ struct DecisionBar: View {
 
     private var canDeny: Bool { request.actions.contains(.deny) }
 
+    /// Whether the bar has any button (else it is left out, not drawn empty).
+    var hasButtons: Bool {
+        canDeny || approveTitle != nil || request.entryUrl != nil || request.browserUrl != nil
+    }
+
     var body: some View {
+        if hasButtons || error != nil {
+            bar
+        }
+    }
+
+    private var bar: some View {
         VStack(spacing: 0) {
             Divider()
+            if let error {
+                Label {
+                    Text(verbatim: error)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.top, 10)
+                .accessibilityAddTraits(.isStaticText)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { buttons(fill: false) }
                 VStack(spacing: 8) { buttons(fill: true) }

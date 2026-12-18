@@ -163,6 +163,8 @@ struct NotificationWarnings: View {
 
 struct RequestSummary: View {
     let request: PendingRequest
+    /// The request screen: the whole summary is reachable (Show all) instead of cut at 3 lines.
+    var expandable = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -182,7 +184,11 @@ struct RequestSummary: View {
                 Text("Assessing…").font(.subheadline).italic().foregroundStyle(.secondary)
             }
             if let summary = request.summary, !summary.isEmpty {
-                Text(verbatim: summary).font(.body).lineLimit(3)
+                if expandable {
+                    ExpandableText(text: summary, lines: 4)
+                } else {
+                    Text(verbatim: summary).font(.body).lineLimit(3)
+                }
             }
         }
     }
