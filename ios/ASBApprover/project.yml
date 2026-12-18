@@ -56,7 +56,8 @@ targets:
     entitlements:
       path: Generated/ASBApprover.entitlements
       properties:
-        # Xcode's distribution export turns this into "production" for TestFlight.
+        # Xcode's App Store export (testflight.yml) signs it as "production": a TestFlight build registers its
+        # token as production and the broker sends to api.push.apple.com; a development build uses the sandbox.
         aps-environment: development
         # Breaks through Focus (a checkbox on the App ID; no request to Apple).
         com.apple.developer.usernotifications.time-sensitive: true
@@ -71,6 +72,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        # Export compliance: only standard HTTPS (and hashing for PKCE), which is exempt, so TestFlight builds do not
+        # wait on the encryption question.
+        ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIApplicationSupportsIndirectInputEvents: true

@@ -37,8 +37,8 @@ jobs:
 
   # The iPhone app (ios/ASBApprover, generated with XcodeGen; it shares ASBApproverKit). On an iOS simulator: the
   # Kit's tests, the app's unit tests, and builds of the app with its Notification Service Extension for the
-  # simulator and (unsigned) for a device. Nothing is signed or uploaded yet: a TestFlight upload needs the App
-  # Store Connect app record and its API key (ios/ASBApprover/README.md).
+  # simulator and (unsigned) for a device. Signing and the TestFlight upload are testflight.yml's (v* tags and
+  # manual runs).
   ios:
     name: ASBApprover iOS
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","rgregg-mac"]') }}
@@ -95,6 +95,8 @@ jobs:
           test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
           test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
+          # Export compliance: declared, so TestFlight builds are not held for the question.
+          test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
           xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
             -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 
