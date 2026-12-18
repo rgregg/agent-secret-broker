@@ -27,11 +27,31 @@ final class ApprovalChoicesTests: XCTestCase {
         XCTAssertEqual(c.decision(.once, cover: nil), .approve)
         XCTAssertEqual(c.decision(.always, cover: nil), .always)
         XCTAssertNil(c.decision(.alwaysScript, cover: nil))
-        XCTAssertEqual(c.buttonTitle(.minutes(60), cover: nil), "Approve for 1 hour")
+        XCTAssertEqual(c.buttonTitle(.minutes(60), cover: nil), "Allow for 1 hour")
+        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: c.covers(for: .minutes(15))[1]), "Allow for 15 minutes")
+        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: c.covers(for: .minutes(15))[0]),
+                       "Approve this request for 15 minutes")
+        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: any), "Approve anything for 15 minutes")
         XCTAssertEqual(c.buttonTitle(.once, cover: nil), "Approve once")
         XCTAssertEqual(c.explanation(.minutes(15), cover: any),
                        "Approves this request, and for 15 minutes also anything, without asking.")
         XCTAssertNotNil(any.confirm)        // option 4 asks first
+    }
+
+    /// Design v2: the card opens on "Allow for N min" (the broker's default grant), else Once.
+    func testInitialSelection() {
+        var r = request(["deny", "approve", "grant:exact:15", "grant:exact:30", "grant:ceiling:30", "grant:any:30"])
+        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)       // an older broker
+        r.defaultGrant = .grant(kind: .ceiling, minutes: 30)
+        var pick = ApprovalChoices(request: r).initialSelection
+        XCTAssertEqual(pick.duration, .minutes(30))
+        XCTAssertEqual(pick.coverID, "ceiling")
+        r.defaultGrant = .grant(kind: .exact, minutes: 15)
+        pick = ApprovalChoices(request: r).initialSelection
+        XCTAssertEqual(pick.duration, .minutes(15))
+        XCTAssertEqual(pick.coverID, "exact")
+        r.defaultGrant = .grant(kind: .ceiling, minutes: 15)      // not offered: no default
+        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)
     }
 
     func testDenyOnly() {

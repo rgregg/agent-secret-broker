@@ -22,6 +22,9 @@
   option 3 (`ceiling`) and is offered only where option 3 is.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
+- API version 4: `POST /devices` takes `features`. An iPhone that registers with `grant` gets "Allow N min" + Deny
+  prompts (category ASB_GRANT_DENY_<N>, apns.grant_category) where it would get Approve + Deny and a timed approval
+  is offered; its button sends `default_grant`. A device without it keeps ASB_APPROVE_DENY.
 - The machine list (`/machines`, `/machines/remove`, `/machines/import`): the approver's names for IP addresses,
   host names and SSH host keys, shown wherever a host or the requesting machine appears. Writes are the
   approver's only; an agent can only propose names (`POST /v1/machines/propose` on the client API).
@@ -73,10 +76,10 @@ SETTLED_KEEP_S = 900        # settled requests the app was notified of are repor
 MAX_SETTLED = 50
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 3               # 2: reviews; 3: approval options (see the module docstring)
+API_VERSION = 4               # 2: reviews; 3: approval options; 4: device features (see the module docstring)
 API_LEVELS = (1, 2, 3)
 _PRESENCE_KEYS = frozenset({"active", "device"})
-_DEVICE_KEYS = frozenset({"token", "environment", "name"})
+_DEVICE_KEYS = frozenset({"token", "environment", "name", "features"})
 _RECEIPT_KEYS = frozenset({"id", "device", "receipt", "alert"})
 _DISPLAYED_KEYS = frozenset({"id", "device", "alert"})
 _TAB_BAD = re.compile(r"[^A-Za-z0-9_-]")
@@ -464,8 +467,16 @@ def apns_category(broker, rid, ids):
     banner = list(ids)
     if rv is not None or browser_only(req):
         banner = [a for a in banner if a == "deny"]
-    return apns_mod.category_for_buttons(banner, review=rv is not None and "approve" in actions,
-                                         entry=review_mod.needs_value(req), approvable="approve" in actions)
+    cat = apns_mod.category_for_buttons(banner, review=rv is not None and "approve" in actions,
+                                        entry=review_mod.needs_value(req), approvable="approve" in actions)
+    if cat == apns_mod.CATEGORIES["approve_deny"]:
+        # design v2: "Allow N min" in place of Approve, where the banner may approve and a timed approval of this
+        # request is offered (option 3, else 2; the approver's remembered N). Downgraded per device (apns.downgrade).
+        g = broker._notify_grant(req, broker.grant_prefs.minutes(broker.cfg.get("allowed_user"),
+                                                                  broker.grant_durations()))
+        if g and f"grant:{g[0]}:{g[1]}" in actions and apns_mod.grant_category(g[1]):
+            return apns_mod.grant_category(g[1])
+    return cat
 
 
 def _details(broker, req):
@@ -846,17 +857,20 @@ def _presence(h, broker, body):
 
 def _devices(h, broker, method, body, user):
     """`GET /v1/approver/devices` lists the iPhones registered for APNs (never their tokens); `POST` registers one:
-    `{"token": <hex>, "environment": "production"|"sandbox", "name"?}` -> `{"ok": true, "id": <device id>}`. The same
+    `{"token": <hex>, "environment": "production"|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id": <device id>}`
+    (`features`, API version 4: what the app can show; `grant` = the "Allow N min" categories). The same
     token again updates its entry. 400 for a bad body, 409 over the device limit."""
     store = broker.apns.store
     if method == "GET":
         return _reply(h, 200, {"devices": store.view(user)})
     if (not isinstance(body, dict) or set(body) - _DEVICE_KEYS or not isinstance(body.get("token"), str)
             or not isinstance(body.get("environment"), str)
-            or ("name" in body and not isinstance(body["name"], str))):
+            or ("name" in body and not isinstance(body["name"], str))
+            or ("features" in body and not (isinstance(body["features"], list) and len(body["features"]) <= 16
+                                            and all(isinstance(f, str) for f in body["features"])))):
         return _reply(h, 400, {"ok": False})
     try:
-        did, created = store.add(user, body["token"], body["environment"], body.get("name"))
+        did, created = store.add(user, body["token"], body["environment"], body.get("name"), body.get("features"))
     except ValueError as e:
         if str(e) == "too_many":
             return _reply(h, 409, {"ok": False, "error": "too many devices; remove one first"})

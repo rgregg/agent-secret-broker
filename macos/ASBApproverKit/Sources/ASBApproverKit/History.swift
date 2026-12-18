@@ -63,11 +63,12 @@ public struct HistoryEntry: Decodable, Identifiable, Equatable, Sendable {
     public var requestedDate: Date { Date(timeIntervalSince1970: requested) }
     public var decidedDate: Date? { decided.map { Date(timeIntervalSince1970: $0) } }
 
-    /// How it ended, as a family: drives the badge's colour.
+    /// How it ended, as a family: drives the badge's colour. Failed is `other` (grey): nobody decided it, the broker
+    /// could not finish (the approval site's colours).
     public var outcomeKind: OutcomeKind {
         switch outcome {
         case "approved", "auto-approved": return .approved
-        case "denied", "failed": return .denied
+        case "denied": return .denied
         case "expired", "unreachable": return .missed
         default: return .other
         }

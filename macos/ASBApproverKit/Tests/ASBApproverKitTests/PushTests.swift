@@ -60,6 +60,19 @@ final class PushTests: XCTestCase {
         XCTAssertFalse(PromptCategory.all.contains("ASB_APPROVE_DENY_CONFIRM"))
     }
 
+    /// "Allow N min": the broker's ASB_GRANT_DENY_<N> (apns.grant_category, 1-60), and an action id that carries N.
+    func testGrantCategoriesAndActions() {
+        XCTAssertEqual(PromptCategory.grant(minutes: 30), "ASB_GRANT_DENY_30")
+        XCTAssertEqual(PromptCategory.grantMinutes.first, 1)
+        XCTAssertEqual(PromptCategory.grantMinutes.last, 60)
+        XCTAssertEqual(PromptCategory.grantAction(minutes: 15), "asb.grant.15")
+        XCTAssertEqual(PromptCategory.grantMinutes(fromAction: "asb.grant.15"), 15)
+        for bad in ["asb.grant.", "asb.grant.0", "asb.grant.61", "asb.grant.1a", "asb.grant.-5", "asb.grant.١٥",
+                    "approve", "asb.grant.0015"] {
+            XCTAssertNil(PromptCategory.grantMinutes(fromAction: bad), bad)
+        }
+    }
+
     func testReceiptAlert() {
         XCTAssertEqual(ReceiptAlert.classify(authorized: false, alertsEnabled: true, timeSensitiveEnabled: true),
                        .silenced)
@@ -111,6 +124,10 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(reg.json["token"] as? String, "0aff00")
         XCTAssertEqual(reg.json["environment"] as? String, "sandbox")
         XCTAssertEqual((reg.json["name"] as? String)?.count, 64)
+        XCTAssertNil(reg.json["features"])                  // none: an older broker refuses the key
+        _ = try await api.registerDevice(token: Data([1]), environment: .sandbox, name: "x",
+                                         features: [DeviceFeatures.grant])
+        XCTAssertEqual(s.recorded(path: "/v1/approver/devices").last?.json["features"] as? [String], ["grant"])
         let devices = try await api.devices()
         XCTAssertEqual(devices, [RegisteredDevice(id: "dev12345", name: "iPhone", environment: "sandbox", created: 1,
                                                   lastOk: 2, lastError: nil, lastReceipt: 3)])

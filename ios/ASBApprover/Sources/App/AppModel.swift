@@ -298,7 +298,7 @@ final class AppModel {
         let name = Self.deviceName()
         Task { [weak self] in
             do {
-                let id = try await api.registerDevice(token: token, environment: env, name: name)
+                let id = try await Self.register(api, token: token, environment: env, name: name)
                 guard let self else { return }
                 self.deviceID = id
                 self.shared?.deviceID = id
@@ -307,6 +307,18 @@ final class AppModel {
             } catch {
                 self?.pushProblem = "This iPhone is not registered with the broker yet: " + Self.describe(error)
             }
+        }
+    }
+
+    /// Registers with the `grant` feature (this app has the "Allow N min" categories). A broker older than API
+    /// version 4 refuses the unknown key with 400: register again without it (Approve + Deny prompts).
+    static func register(_ api: APIClient, token: Data, environment: APNsEnvironment, name: String) async throws
+        -> String {
+        do {
+            return try await api.registerDevice(token: token, environment: environment, name: name,
+                                                features: [DeviceFeatures.grant])
+        } catch let error as APIError where error == .http(status: 400) {
+            return try await api.registerDevice(token: token, environment: environment, name: name)
         }
     }
 
@@ -432,10 +444,14 @@ final class AppModel {
     func handleNotification(requestID id: String, action: String) async {
         switch action {
         case PromptNotifications.denyAction:
-            await decideFromNotification(id: id, .deny)
+            await decideFromNotification(id: id) { _ in .deny }
         case PromptNotifications.approveAction:
             // Only on an unlocked iPhone: the button asks iOS for that.
-            await decideFromNotification(id: id, .approve)
+            await decideFromNotification(id: id) { _ in .approve }
+        case _ where PromptCategory.grantMinutes(fromAction: action) != nil:
+            // "Allow N min" (also unlocked only): the request's own offer of a timed approval for N minutes.
+            let minutes = PromptCategory.grantMinutes(fromAction: action) ?? 0
+            await decideFromNotification(id: id) { $0.notificationGrant(minutes: minutes) }
         default:
             // The notification itself, Review…, Open to enter value, or a "Not sent" notice: open the request.
             open(id)
@@ -517,7 +533,8 @@ final class AppModel {
     }
 
     /// A banner decision: sent only if the request is still listed and offers it on its banner.
-    private func decideFromNotification(id: String, _ decision: Decision) async {
+    /// `pick` names the decision from the request as the broker lists it now (nil: it no longer offers one).
+    private func decideFromNotification(id: String, _ pick: (PendingRequest) -> Decision?) async {
         guard let api else {
             PromptNotifications.postFailure(requestID: id, "Sign in to ASB Approver to decide.")
             return
@@ -528,7 +545,9 @@ final class AppModel {
                 PromptNotifications.removeDelivered(requestIDs: [id])       // settled already
                 return
             }
-            guard request.bannerActions.contains(decision), request.actions.contains(decision),
+            // A grant stands in for the banner's Approve: it needs the banner to have offered Approve.
+            guard let decision = pick(request), request.actions.contains(decision),
+                  request.bannerActions.contains(decision.isGrant ? .approve : decision),
                   decision == .deny || request.review == nil else {
                 PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
                 return

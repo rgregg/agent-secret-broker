@@ -57,6 +57,16 @@ public struct ApprovalChoices: Equatable, Sendable {
         durations = out
     }
 
+    /// The chips picked when the card opens (design v2): the broker's default grant ("Allow for N min": the
+    /// approver's last duration, option 3 else 2) when it offers one, else Once (else the first duration).
+    public var initialSelection: (duration: Duration, coverID: String?) {
+        if let g = request.defaultGrant, case .grant(let kind, let m) = g, durations.contains(.minutes(m)),
+           let cover = covers(for: .minutes(m)).first(where: { $0.kind == kind }) {
+            return (.minutes(m), cover.id)
+        }
+        return (durations.first ?? .once, nil)
+    }
+
     /// The grant kinds offered for `duration`, narrowest first; empty for Once and Always.
     public func covers(for duration: Duration) -> [GrantOption] {
         guard case .minutes(let m) = duration else { return [] }
@@ -81,7 +91,13 @@ public struct ApprovalChoices: Equatable, Sendable {
     public func buttonTitle(_ duration: Duration, cover: GrantOption?) -> String {
         switch duration {
         case .once: return request.approveLabel == "Approve" ? "Approve once" : request.approveLabel
-        case .minutes(let m): return "Approve for \(Self.long(m))"
+        case .minutes(let m):
+            // Option 3 covers more than this request, so it does not say "Approve" (the web card's words).
+            switch cover?.kind {
+            case .some(.any): return "Approve anything for \(Self.long(m))"
+            case .some(.exact): return "Approve this request for \(Self.long(m))"
+            default: return "Allow for \(Self.long(m))"
+            }
         case .always: return "Always approve…"
         case .alwaysScript: return "Always approve this script…"
         }

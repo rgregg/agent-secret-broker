@@ -166,7 +166,10 @@ struct RequestSummary: View {
     /// The request screen: the whole summary is reachable (Show all) instead of cut at 3 lines.
     var expandable = false
 
+    /// Design v2's four facts: the credential, the risk, the machine asking, and what the agent is trying to do
+    /// (tagged AI when a model wrote it). From the broker's `prompt` when it sends one, else the older fields.
     var body: some View {
+        let facts = request.prompt
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(verbatim: RequestText.credentialLine(request))
@@ -176,21 +179,41 @@ struct RequestSummary: View {
                 Spacer(minLength: 4)
                 RiskBadge(level: request.risk?.level)
             }
-            (Text(verbatim: "from " + RequestText.clientName(request) + " · ") + Text(request.createdDate, style: .relative))
+            (Text(verbatim: "from " + RequestText.machine(request) + " · ") + Text(request.createdDate, style: .relative))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             if !request.notified {
                 Text("Assessing…").font(.subheadline).italic().foregroundStyle(.secondary)
             }
-            if let summary = request.summary, !summary.isEmpty {
-                if expandable {
-                    ExpandableText(text: summary, lines: 4)
-                } else {
-                    Text(verbatim: summary).font(.body).lineLimit(3)
+            if let text = RequestText.description(request, short: !expandable), !text.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if facts?.ai ?? (request.summarySource == "model") {
+                        AITag()
+                    }
+                    if expandable {
+                        ExpandableText(text: text, lines: 4)
+                    } else {
+                        Text(verbatim: text).font(.body).lineLimit(3)
+                    }
                 }
             }
         }
+    }
+}
+
+/// Marks text a model wrote from the request (which the agent can influence): read it, do not trust it.
+struct AITag: View {
+    var body: some View {
+        Text("AI")
+            .font(.caption2.weight(.bold))
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .foregroundStyle(Color.accentColor)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.accentColor, lineWidth: 1))
+            .fixedSize()
+            .accessibilityLabel("Written by AI")
     }
 }
 
@@ -310,6 +333,26 @@ enum RequestText {
 
     static func clientName(_ r: PendingRequest) -> String {
         r.client.name ?? r.client.id ?? "an unknown client"
+    }
+
+    /// The machine asking (the broker's words: the client, and the machine list's name for its address), else the
+    /// client.
+    static func machine(_ r: PendingRequest) -> String {
+        if let m = r.prompt?.machine, !m.isEmpty {
+            return m
+        }
+        return clientName(r)
+    }
+
+    /// What the agent is trying to do: the broker's description (its short form for a list row), else the summary.
+    static func description(_ r: PendingRequest, short: Bool) -> String? {
+        if let p = r.prompt {
+            let text = short && !p.short.isEmpty ? p.short : p.description
+            if !text.isEmpty {
+                return text
+            }
+        }
+        return r.summary
     }
 }
 

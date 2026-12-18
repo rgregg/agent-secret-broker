@@ -7,7 +7,7 @@ import ASBApproverKit
 final class ASBApproverTests: XCTestCase {
     func testEveryBrokerCategoryIsRegistered() {
         let ids = Set(PromptNotifications.categories().map(\.identifier))
-        XCTAssertEqual(ids, Set(PromptCategory.all))
+        XCTAssertEqual(ids, Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))))
     }
 
     @MainActor
@@ -25,6 +25,13 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertFalse(approve.options.contains(.foreground))
         // A locked iPhone that hides previews shows this, never the credential names.
         XCTAssertEqual(Set(cats.values.map(\.hiddenPreviewsBodyPlaceholder)), [PromptNotifications.hiddenPreviewsPlaceholder])
+        // "Allow N min" + Deny: the N in the title and in the action id, unlocked like Approve.
+        let allow = actions(PromptCategory.grant(minutes: 30))
+        XCTAssertEqual(allow.map(\.identifier), ["asb.grant.30", "deny"])
+        XCTAssertEqual(allow.first?.title, "Allow 30 min")
+        XCTAssertEqual(actions(PromptCategory.grant(minutes: 60)).first?.title, "Allow 1 hr")
+        XCTAssertTrue(try XCTUnwrap(allow.first).options.contains(.authenticationRequired))
+        XCTAssertFalse(try XCTUnwrap(allow.first).options.contains(.foreground))
         let deny = try XCTUnwrap(actions(PromptCategory.deny).first)
         XCTAssertFalse(deny.options.contains(.authenticationRequired))
         XCTAssertTrue(deny.options.contains(.destructive))

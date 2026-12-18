@@ -100,6 +100,12 @@ public enum Decision: Hashable, Sendable, Codable {
     }
 
     /// The wire action id.
+    /// A timed approval (any kind).
+    public var isGrant: Bool {
+        if case .grant = self { return true }
+        return false
+    }
+
     public var actionID: String {
         switch self {
         case .approve: return "approve"
@@ -304,11 +310,53 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var grantLabels: [String: String]
     /// API level 3: the question to ask before a grant of that kind (`any`), plain text.
     public var grantConfirm: [String: String]
+    /// API level 3 (design v2): the four facts an approver decides on, or nil from an older broker.
+    public var prompt: Prompt?
+    /// API level 3: the approver's last "Allow for" duration (or the broker's default), nil from an older broker.
+    public var defaultMinutes: Int?
+    /// API level 3: what the main "Allow for N min" choice sends (option 3, else 2, at `defaultMinutes`), when a
+    /// timed approval is offered; never option 4. Only ever one of `actions`.
+    public var defaultGrant: Decision?
+
+    /// The four facts (design v2). Plain text, attacker-influenced like every other field.
+    public struct Prompt: Codable, Equatable, Sendable {
+        public var credential: String
+        /// What the agent is trying to do: model-written when `ai`, else built from the request.
+        public var description: String
+        /// The same, cut for a notification or a list row.
+        public var short: String
+        /// The description was written by a model from agent-influenced text: label it, never trust it.
+        public var ai: Bool
+        /// "low", "medium", "high", or nil (not rated yet, or a plan).
+        public var risk: String?
+        /// The machine asking: the client, and the machine list's name for its address when that differs.
+        public var machine: String
+
+        public init(credential: String, description: String, short: String, ai: Bool, risk: String?,
+                    machine: String) {
+            self.credential = credential
+            self.description = description
+            self.short = short
+            self.ai = ai
+            self.risk = risk
+            self.machine = machine
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            credential = try c.decodeIfPresent(String.self, forKey: .credential) ?? ""
+            description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+            short = try c.decodeIfPresent(String.self, forKey: .short) ?? ""
+            ai = try c.decodeIfPresent(Bool.self, forKey: .ai) ?? false
+            risk = try c.decodeIfPresent(String.self, forKey: .risk)
+            machine = try c.decodeIfPresent(String.self, forKey: .machine) ?? ""
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, mode, created, expires, credentials, client, summary, summarySource, risk, target,
              details, notified, bannerActions, actions, browserUrl, alwaysScope, review, hold, entryUrl,
-             grantLabels, grantConfirm
+             grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant
     }
 
     public init(id: String, mode: String, created: Double, expires: Double, credentials: [String],
@@ -316,7 +364,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
                 target: String? = nil, details: JSONValue? = nil, notified: Bool = false,
                 bannerActions: [Decision] = [], actions: [Decision] = [.deny], browserUrl: URL? = nil,
                 review: Review? = nil, hold: String? = nil, entryUrl: URL? = nil,
-                grantLabels: [String: String] = [:], grantConfirm: [String: String] = [:]) {
+                grantLabels: [String: String] = [:], grantConfirm: [String: String] = [:], prompt: Prompt? = nil,
+                defaultMinutes: Int? = nil, defaultGrant: Decision? = nil) {
         self.id = id
         self.mode = mode
         self.created = created
@@ -337,6 +386,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         self.entryUrl = entryUrl
         self.grantLabels = grantLabels
         self.grantConfirm = grantConfirm
+        self.prompt = prompt
+        self.defaultMinutes = defaultMinutes
+        self.defaultGrant = defaultGrant
     }
 
     public init(from decoder: Decoder) throws {
@@ -365,6 +417,27 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         entryUrl = try c.decodeIfPresent(URL.self, forKey: .entryUrl)
         grantLabels = try c.decodeIfPresent([String: String].self, forKey: .grantLabels) ?? [:]
         grantConfirm = try c.decodeIfPresent([String: String].self, forKey: .grantConfirm) ?? [:]
+        prompt = try? c.decodeIfPresent(Prompt.self, forKey: .prompt)
+        defaultMinutes = try? c.decodeIfPresent(Int.self, forKey: .defaultMinutes)
+        // Lossy, and only an offered grant: a default the request does not offer is no default.
+        let grant = (try? c.decodeIfPresent(String.self, forKey: .defaultGrant)).flatMap(Decision.init(actionID:))
+        if let grant, case .grant = grant, actions.contains(grant) {
+            defaultGrant = grant
+        } else {
+            defaultGrant = nil
+        }
+    }
+
+    /// The decision a notification's "Allow N min" button sends: the default grant when it is for `minutes`, else
+    /// option 3 (then 2) at `minutes` when offered; nil when none is (the app then asks to open the request).
+    public func notificationGrant(minutes: Int) -> Decision? {
+        if let g = defaultGrant, case .grant(_, let m) = g, m == minutes {
+            return g
+        }
+        for kind in [GrantKind.ceiling, GrantKind.exact] where actions.contains(.grant(kind: kind, minutes: minutes)) {
+            return .grant(kind: kind, minutes: minutes)
+        }
+        return nil
     }
 
     /// The ways to keep approving this request offers, narrowest first: its kind (nil: a level 1-2 "up to this
