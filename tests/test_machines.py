@@ -214,7 +214,8 @@ class Store(unittest.TestCase):
 
     def test_a_reverse_dns_name_that_reads_like_a_saved_one_is_not_shown(self):
         ptr = {"10.0.0.8": "nas.attacker.example", "10.0.0.6": "NAS", "10.0.0.4": "pve2.lan.attacker.example",
-               "10.0.0.3": "nas-backup.example", "10.0.0.2": "pve.example", "10.0.0.1": "printer.lan"}
+               "10.0.0.3": "nas-backup.example", "10.0.0.2": "pve.example", "10.0.0.1": "printer.lan",
+               "10.0.0.7": "my-nas.lan"}
         store = self.make(resolver=ptr.get)
         store.load()
         store.set("nas", ["10.0.0.5"], [], None, "alice", "dashboard")
@@ -228,7 +229,7 @@ class Store(unittest.TestCase):
             threading.Event().wait(0.01)
         self.assertEqual(store.rdns("10.0.0.8"), "nas.attacker.example")     # cached ...
         self.assertEqual(machines.describe(store, "10.0.0.1")["rdns"], "printer.lan")
-        for ip in ("10.0.0.8", "10.0.0.6", "10.0.0.4", "10.0.0.3", "10.0.0.2"):
+        for ip in ("10.0.0.8", "10.0.0.6", "10.0.0.4", "10.0.0.3", "10.0.0.2", "10.0.0.7"):
             self.assertEqual(machines.describe(store, ip)["label"], ip)       # ... but never shown
             self.assertIsNone(machines.describe(store, ip)["rdns"])
 
@@ -251,6 +252,88 @@ class Store(unittest.TestCase):
         self.assertNotIn("<script", machines.name_link("<script>"))
 
 
+class Mismatch(unittest.TestCase):
+    """#135 review S1: a request whose host key is not the one listed for that address's machine never shows the
+    name as a fact; it leads with a warning naming the address and both keys."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.store = machines.MachineDir(os.path.join(d, "machines.json"), lambda ev, **f: None, lambda: 1000.0)
+        self.store.load()
+        self.store.set("nas", ["10.0.0.5"], [FP1], None, "alice", "dashboard")
+        self.store.set("box", ["10.0.0.6"], [], None, "alice", "dashboard")
+
+    def test_name_for_and_mismatch(self):
+        self.assertEqual(self.store.name_for(address="10.0.0.5", fp=FP1), "nas")
+        self.assertIsNone(self.store.name_for(address="10.0.0.5", fp=FP2))      # wrong key: no name
+        self.assertEqual(self.store.name_for(address="10.0.0.6", fp=FP2), "box")  # no keys listed: the address names it
+        self.assertTrue(self.store.needs_key("10.0.0.5"))
+        self.assertFalse(self.store.needs_key("10.0.0.6"))
+        m = self.store.mismatch("10.0.0.5", FP2)
+        self.assertEqual(m, {"name": "nas", "address": "10.0.0.5", "listed": [FP1], "presented": FP2})
+        self.assertIsNone(self.store.mismatch("10.0.0.5", FP1))
+        self.assertIsNone(self.store.mismatch("10.0.0.6", FP2))
+        self.assertEqual(self.store.first_mismatch(["nas.lan", "10.0.0.5"], FP2)["name"], "nas")
+        self.assertIsNone(self.store.first_name(["10.0.0.5"], FP2))
+
+    def test_exec_card_push_and_review_lead_with_the_warning(self):
+        from types import SimpleNamespace
+        m = self.store.mismatch("10.0.0.5", FP2)
+        sp = {"host": "10.0.0.5", "user": "root", "port": 22, "timeout_s": 30, "command": "uptime",
+              "machine_mismatch": m}
+        text = execmode.push_text(sp)
+        self.assertTrue(text.startswith("HOST KEY NOT THE ONE LISTED FOR nas, "), text)
+        self.assertNotIn("nas (10.0.0.5)", text)
+        what, _ = execmode.describe_html(SimpleNamespace(spec=sp, source="u@agent"))
+        self.assertTrue(what.startswith("<div class=kmismatch role=alert>"), what)
+        self.assertIn(html.escape(FP1), what)
+        self.assertIn(html.escape(FP2), what)
+        self.assertNotIn("Name this machine", what)
+        self.assertIn("10.0.0.5 is listed as nas with host key " + FP1 + ", but it presented " + FP2,
+                      machines.mismatch_text(m))
+
+    def test_ssh_headline_leads_with_the_warning(self):
+        m = self.store.mismatch("10.0.0.5", FP2)
+        got = sshkey.headline({"kind": "userauth", "user": "deploy"}, {"fp": FP2, "machine_mismatch": m})
+        self.assertTrue(got.startswith("Host key does not match the machine list: 10.0.0.5 is listed as nas"), got)
+        self.assertIn(FP1, got)
+        self.assertIn(FP2, got)
+
+    def test_unverified_claim_is_never_named(self):
+        got = sshkey.headline({"kind": "userauth", "user": "deploy"}, {"claimed": "10.0.0.5", "machine": "nas"})
+        self.assertNotIn("nas", got)
+        self.assertIn("Log in to 10.0.0.5 as deploy (name given by the client, not verified", got)
+
+
+class Adds(unittest.TestCase):
+    """#135 review S2: a proposal that adds an address or key to a machine you named says what and to which, and
+    Apply refuses when the list changed since the page was shown."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.store = machines.MachineDir(os.path.join(d, "machines.json"), lambda ev, **f: None, lambda: 1000.0)
+        self.store.load()
+        self.store.set("nas", ["10.0.0.5"], [], None, "alice", "dashboard")
+
+    def test_preview_lists_adds(self):
+        entries, _ = machines.parse_entries([{"name": "nas", "addresses": ["10.0.0.5", "10.0.0.99"],
+                                              "fingerprints": [FP2]}, {"name": "pve", "addresses": ["10.0.0.2"]}])
+        prev = machines.MachineDir.preview(entries, self.store.entries())
+        self.assertEqual(prev[0]["adds"], ["10.0.0.99", FP2])
+        self.assertEqual(prev[1]["adds"], [])
+
+    def test_apply_refuses_a_stale_preview(self):
+        entries, _ = machines.parse_entries([{"name": "nas", "addresses": ["10.0.0.99"]}])
+        sid = self.store.stage(entries, "homebot")
+        digest = machines.MachineDir.preview_digest(entries, self.store.entries())
+        self.store.set("nas", ["10.0.0.5", "10.0.0.99"], [], None, "alice", "dashboard")    # changed meanwhile
+        self.assertEqual(self.store.apply_staged(sid, "alice", expect=digest), machines.MachineDir.CHANGED)
+        self.assertEqual(len(self.store.staged()), 1)                                      # still waiting
+        fresh = machines.MachineDir.preview_digest(entries, self.store.entries())
+        self.assertNotEqual(self.store.apply_staged(sid, "alice", expect=fresh), machines.MachineDir.CHANGED)
+        self.assertEqual(self.store.staged(), [])
+
+
 class Shown(unittest.TestCase):
     def test_exec_notification_and_audit_carry_the_name(self):
         spec = {"host": "10.0.0.42", "user": "root", "port": 22, "timeout_s": 30, "command": "uptime",
@@ -262,8 +345,6 @@ class Shown(unittest.TestCase):
         ssh = {"kind": "userauth", "user": "deploy"}
         self.assertEqual(sshkey.headline(ssh, {"fp": FP1, "machine": "nas"}),
                          "Log in to nas as deploy (named by its host key in the machine list)")
-        got = sshkey.headline(ssh, {"claimed": "10.0.0.5", "machine": "nas"})
-        self.assertIn("Log in to nas (10.0.0.5) as deploy (name given by the client, not verified", got)
 
 
 class Agent(t.Harness):
@@ -308,6 +389,45 @@ class Agent(t.Harness):
         nonce = self.broker._by_id[json.loads(body)["id"]].nonce
         page = html.unescape(t.req(self.abase + f"/a/{nonce}", headers={"X-authentik-username": "alice"})[1])
         self.assertIn("Connected from <b>agent-box</b> (127.0.0.1)", page)
+
+
+class _PeerBase(t.Harness):
+    """#135 review S3: the requesting machine is named from X-Forwarded-For only when the socket peer is a configured
+    trusted proxy, and the card then says the address is the proxy's report."""
+    proxies = ["127.0.0.1/32"]
+
+    def tweak(self, cfg):
+        if self.proxies:
+            cfg["trusted_proxies"] = self.proxies
+
+    def create_from(self, xff):
+        self.broker.machines.set("nas", ["10.0.0.42"], [], None, "alice", "dashboard")
+        self.decision = None
+        code, body = t.req(self.base + "/v1/requests", "POST", {"mode": "env", "names": ["svc"], "argv": ["true"]},
+                           {"X-Client-Key": t.KEY, "Content-Type": "application/json", "X-Forwarded-For": xff})
+        self.assertEqual(code, 202, body)
+        self.broker.flush_notifications(10)
+        r = self.broker._by_id[json.loads(body)["id"]]
+        page = html.unescape(t.req(self.abase + f"/a/{r.nonce}", headers={"X-authentik-username": "alice"})[1])
+        return r, page
+
+
+class ProxiedPeer(_PeerBase):
+    def test_trusted_proxy_forwards_the_address_and_it_is_marked(self):
+        r, page = self.create_from("10.0.0.42")
+        self.assertEqual((r.peer, r.peer_name, r.proxy_peer), ("10.0.0.42", "nas", "127.0.0.1"))
+        self.assertIn("Connected from <b>nas</b> (10.0.0.42)", page)
+        self.assertIn("address reported by the proxy at 127.0.0.1 in X-Forwarded-For", page)
+
+
+class DirectPeer(_PeerBase):
+    proxies = None
+
+    def test_the_header_is_ignored_without_a_trusted_proxy(self):
+        r, page = self.create_from("10.0.0.42")
+        self.assertEqual((r.peer, r.peer_name, r.proxy_peer), ("127.0.0.1", None, None))
+        self.assertNotIn("nas", page.split("Claimed source", 1)[1].split("</div>", 1)[0])
+        self.assertNotIn("reported by the proxy", page)
 
 
 class Cli(t.Harness):
@@ -380,6 +500,21 @@ class Page(t.Dashboard):
         self.post("/policies/machines/remove", {"name": "nas"})
         self.assertIsNone(self.broker.machines.entry("nas"))
 
+    def digest(self, sid):
+        st = next(x for x in self.broker.machines.staged() if x["id"] == sid)
+        return machines.MachineDir.preview_digest(st["entries"], self.broker.machines.entries())
+
+    def test_adds_to_a_named_machine_is_a_warning(self):
+        self.broker.machines.set("nas", ["10.0.0.5"], [], None, "alice", "dashboard")
+        entries, _ = machines.parse_entries([{"name": "nas", "addresses": ["10.0.0.99"], "fingerprints": [FP2]}])
+        sid = self.broker.machines.stage(entries, "homebot", "trust me")
+        page = self.page()
+        self.assertIn("adds 10.0.0.99 and 1 host key", page)
+        self.assertIn("to nas", page)
+        self.assertIn("1 entry adds an address or host key to a machine you named", page)
+        self.assertIn("(the agent's words)", page)
+        self.assertIn(f"name=preview value='{self.digest(sid)}'", unshield(self.get("/policies")[1]))
+
     def test_name_this_machine_prefills_the_form(self):
         page = self.page("?machine_addr=10.0.0.77&machine_fp=" + urllib.parse.quote(FP1))
         self.assertIn("10.0.0.77", page)
@@ -405,7 +540,10 @@ class Page(t.Dashboard):
         self.assertIn("note: trust me", page)
         self.assertIn("1 entry moves an address", page)
         self.post("/policies/machines/discard", {"id": sid2})
-        self.post("/policies/machines/apply", {"id": sid})
+        code, page = self.post("/policies/machines/apply", {"id": sid})                 # no reviewed preview
+        self.assertIn("Nothing was applied", page)
+        self.assertIsNone(self.broker.machines.name_for(address="10.0.0.9"))
+        self.post("/policies/machines/apply", {"id": sid, "preview": self.digest(sid)})
         self.assertEqual(self.broker.machines.name_for(address="10.0.0.9"), "printer")
         sid = self.broker.machines.stage(entries, "homebot")
         self.post("/policies/machines/discard", {"id": sid})

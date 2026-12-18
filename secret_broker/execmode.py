@@ -516,6 +516,8 @@ def push_text(spec):
         where = f"{spec['machine']} ({where})"     # the machine directory's name for the host (a label)
     lead = {"new": "NEW HOST, ", "same_key_elsewhere": "NEW PORT, SAME KEY, ",
             "changed": "HOST KEY CHANGED, "}.get(spec.get("host_state"), "")
+    if spec.get("machine_mismatch"):
+        lead = f"HOST KEY NOT THE ONE LISTED FOR {spec['machine_mismatch']['name']}, " + lead
     return f"{lead}run on {where} as {spec['user']}: {what}"
 
 
@@ -613,7 +615,8 @@ def describe_html(req):
     sp = req.spec
     from . import machines as machines_mod
     named = f"{sp['machine']} ({sp['host']})" if sp.get("machine") else sp["host"]
-    rd = "" if sp.get("machine") else machines_mod.rdns_html(machines_mod.shown(sp["host"])["rdns"])
+    rd = ("" if sp.get("machine") or sp.get("machine_mismatch")
+          else machines_mod.rdns_html(machines_mod.shown(sp["host"])["rdns"]))
     where = (f"<b>Run on {html.escape(named)}</b>{rd} as <code>{html.escape(sp['user'])}</code> "
              f"(port {sp['port']}, timeout {sp['timeout_s']}s) for {html.escape(req.source)}:")
     if "script" in sp:
@@ -628,9 +631,9 @@ def describe_html(req):
     na = guidance_mod.non_ascii_count(text)
     if na:
         flag += f" <span class='pill warn'>Non-ASCII characters: {na} (shown as U+XXXX)</span>"
-    if not sp.get("machine"):
+    if not sp.get("machine") and not sp.get("machine_mismatch"):
         where += " " + machines_mod.name_link(sp["host"])
-    return f"{host_html(sp)}{where}{body}{flag}", WARNING
+    return f"{machines_mod.mismatch_html(sp.get('machine_mismatch'))}{host_html(sp)}{where}{body}{flag}", WARNING
 
 
 # ---------------------------------------------------------------- unpinned hosts

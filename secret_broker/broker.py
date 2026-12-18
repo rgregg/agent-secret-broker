@@ -235,7 +235,9 @@ class Request:
         self.watcher = None
         self.spec = spec
         self.source = source      # client-claimed
-        self.peer = peer          # actual socket peer
+        self.peer = peer          # the client's address: the socket peer, or the X-Forwarded-For hop when
+                                  # the socket peer is a configured trusted proxy (see `proxy_peer`)
+        self.proxy_peer = None    # that trusted proxy's socket address when `peer` came from X-Forwarded-For
         self.created = clock_mod.now()
         self.expires = self.created + ttl
         self.status = "pending"   # pending|approved|denied|expired|failed|released
@@ -2295,7 +2297,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return None
         return v["client"]
 
-    def create(self, mode, names, spec, source, peer=None, client=None):
+    def create(self, mode, names, spec, source, peer=None, client=None, socket_peer=None):
+        """`peer` is the effective client address (`effective_addr`); `socket_peer` the real socket peer, given
+        when they differ only in that `peer` was read from X-Forwarded-For through a trusted proxy."""
+        proxy_peer = socket_peer if socket_peer and peer and socket_peer != peer else None
         names, aliased = self._resolve_request_names(mode, names, source, peer, client)
         watcher = (self._sudo_ticket_claim(spec.pop("ticket", None))
                    if mode == "sudo" and isinstance(spec, dict) else None)
@@ -2446,6 +2451,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        self.sudo_cfg["ttl_s"] if mode == "sudo" else self.cfg.get("ttl_seconds", 120))
             if err is None:
                 req = Request(mode, names, spec, source, ttl, peer, client)
+                req.proxy_peer = proxy_peer
                 req.aliases_used = aliased
                 req.watcher = watcher
                 # these go straight to a human; every other mode is rated (and may be released) first
@@ -3513,13 +3519,33 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         host, port = spec["host"], spec["port"]
         pinned = bool(execprobe_mod.host_allowed(allowed, host) and sshkey.known_host_lines(raw, host, port))
         spec.update(pinned_at_intake=pinned, probe="checking")
-        machine = self.machines.name_for(address=host) if getattr(self, "machines", None) is not None else None
+        machines = getattr(self, "machines", None)
+        # a machine that lists host keys is named only once the probe shows one of them (_exec_name_host)
+        machine = (machines.name_for(address=host) if machines is not None and not machines.needs_key(host)
+                   else None)
         if machine and machine.lower() != str(host).lower():
             spec["machine"] = machine       # a label for the card, notification and history; nothing reads it
-        elif machine is None and getattr(self, "machines", None) is not None:
+        elif machine is None and machines is not None and not machines.needs_key(host):
             self.machines.rdns(host)        # warm the reverse-DNS cache for the card (an IP literal only)
         if not pinned:
             spec["host_state"] = "checking"
+
+    def _exec_name_host(self, sp, host, fp):
+        """Once the host key is known: the machine list's name for it, or (S1) a mismatch when the address is listed
+        for a machine with other host keys. A mismatch drops the name; the card shows the warning first."""
+        machines = getattr(self, "machines", None)
+        if machines is None:
+            return
+        mm = machines.mismatch(host, fp)
+        if mm:
+            sp.pop("machine", None)
+            sp["machine_mismatch"] = mm
+            return
+        name = machines.name_for(address=host, fp=fp)
+        if name and name.lower() != str(host).lower():
+            sp["machine"] = name
+        else:
+            sp.pop("machine", None)
 
     def _exec_probe_start(self, req):
         threading.Thread(target=self._exec_probe_job, args=(req,), daemon=True).start()
@@ -3648,6 +3674,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                           same_as=cls["matches"], probe_address=res.get("address"))
                 if cls["state"] == "new":
                     sp.update(self._exec_same_server(raw, host, port, key["fingerprint"]))
+            self._exec_name_host(sp, host, key["fingerprint"])
         if cls["state"] == "pinned":
             if self.exec_cfg.get("auth_precheck", True):
                 try:
@@ -3998,9 +4025,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             # destination the client claimed is there to look up (the headline keeps saying it is unverified)
             addrs = (list(host.get("names") or []) + list(host.get("saved") or []) if host.get("fp") else
                      [serverdir_mod.dest_host(x) for x in (host.get("suggested"), host.get("claimed")) if x])
-            m = machines.first_name(addrs, fp=host.get("fp"))
+            # S1: an unverified claimed destination gets no name from the machine list (it would lend an
+            # approver-chosen name to an agent's claim), and a verified key that differs from the listed ones is a
+            # mismatch, never a name
+            m = machines.first_name(addrs, fp=host.get("fp")) if host.get("fp") else None
             if m:
                 host["machine"] = m
+            mm = machines.first_mismatch(addrs, fp=host.get("fp")) if host.get("fp") else None
+            if mm:
+                host["machine_mismatch"] = mm
 
     def _hosts_problem(self, hosts):
         """ValueError (fixed text, nothing echoed) when a host in a credential an agent asks to have
@@ -7023,6 +7056,7 @@ form.inline{display:inline}
 details.card>summary{cursor:pointer;font-weight:600}
 a.namelink{font-size:.82rem;white-space:nowrap}
 code.fp{font-size:.75rem;word-break:break-all}
+.kmismatch{margin:.3rem 0 .5rem;padding:.5rem .65rem;border-left:.3rem solid var(--danger);border-radius:.3rem;background:var(--badbg);color:var(--fg)}
 td button{white-space:nowrap}
 .card,.req{background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:1rem;margin:0 0 .8rem}
 .card h2{margin-bottom:.4rem}
@@ -8430,19 +8464,39 @@ def _machines_section(store, csrf, prefill=None):
         prev = machines_mod.MachineDir.preview(st["entries"], store.entries())
         rows = []
         for p in prev:          # every entry, in full: what is applied is exactly what is shown
-            change = {"new": "new", "changed": "adds addresses", "same": "already listed"}[p["status"]]
+            change = {"new": "new", "changed": "changed", "same": "already listed"}[p["status"]]
+            parts = []
+            if p["adds"]:       # #135 review S2: what an agent adds to a machine you named, by name
+                addrs = [x for x in p["adds"] if not x.startswith("SHA256:")]
+                keys = [x for x in p["adds"] if x.startswith("SHA256:")]
+                what = ", ".join(e(x) for x in addrs)
+                if keys:
+                    what += (" and " if addrs else "") + (f"{len(keys)} host key{'' if len(keys) == 1 else 's'} ("
+                                                        + ", ".join(f"<code class=fp>{e(k)}</code>" for k in keys)
+                                                        + ")")
+                parts.append(f"<span class='pill warn'>adds {what} to {e(p['name'])}</span>")
             if p["takes"]:
-                change = ("<span class='pill warn'>takes " + ", ".join(f"{e(x)} from {e(n)}" for x, n in p["takes"])
-                          + "</span>")
+                parts.append("<span class='pill warn'>takes "
+                             + ", ".join(f"{e(x)} from {e(n)}" for x, n in p["takes"]) + "</span>")
+            if parts:
+                change = " ".join(parts)
             fps = "".join(f"<br><code class=fp>{e(f)}</code>" for f in p["fingerprints"])
             note = f"<br><small class=muted>note: {e(p['note'])}</small>" if p.get("note") else ""
             rows.append(f"<tr><td data-label=Machine>{e(p['name'])}{note}</td>"
                         f"<td data-label=Addresses>{e(', '.join(p['addresses']) or '-')}{fps}</td>"
                         f"<td data-label=Change>{change}</td></tr>")
         moves = sum(1 for p in prev if p["takes"])
-        warn = (f"<p class=hint><b>{moves} entr{'y moves' if moves == 1 else 'ies move'} an address or host key away "
-                "from a machine you named.</b> Check those before applying.</p>" if moves else "")
-        label = f": {e(st['label'])}" if st.get("label") else ""
+        adds = sum(1 for p in prev if p["adds"])
+        warn = "".join(
+            [f"<b>{moves} entr{'y moves' if moves == 1 else 'ies move'} an address or host key away from a machine "
+             "you named.</b> " if moves else "",
+             f"<b>{adds} entr{'y adds' if adds == 1 else 'ies add'} an address or host key to a machine you named"
+             "</b> (it would then show that name). " if adds else ""])
+        warn = f"<p class=hint>{warn}Check those before applying.</p>" if warn else ""
+        # the label is the agent's free text: quoted and said to be its words, never read as yours
+        label = (f": <q>{e(st['label'])}</q> <small class=muted>(the agent's words)</small>" if st.get("label")
+                 else "")
+        digest = machines_mod.MachineDir.preview_digest(st["entries"], store.entries())
         out.append(
             f"<div class=card><b>Proposed by {e(st['client'])}</b>{label} <small class=muted>"
             f"{len(st['entries'])} machine{'' if len(st['entries']) == 1 else 's'}"
@@ -8450,7 +8504,8 @@ def _machines_section(store, csrf, prefill=None):
             f"<table class=rules><thead><tr><th>Machine</th><th>Addresses and host keys</th><th>Change</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
             f"<form method=post action='/policies/machines/apply' class=inline>{tok}"
-            f"<input type=hidden name=id value='{e(st['id'])}'><button class='btn approve'>Apply</button></form> "
+            f"<input type=hidden name=id value='{e(st['id'])}'><input type=hidden name=preview value='{digest}'>"
+            f"<button class='btn approve'>Apply</button></form> "
             f"<form method=post action='/policies/machines/discard' class=inline>{tok}"
             f"<input type=hidden name=id value='{e(st['id'])}'><button class=btn>Discard</button></form></div>")
     ents = store.entries()
@@ -9482,7 +9537,7 @@ def client_handler(broker, client_key):
                 if mode != "env" and body.get("scripts") is not None:
                     raise ValueError("scripts are only allowed for env requests")
                 req = broker.create(mode, names, spec, str(body.get("source", self._ip))[:80],
-                                    peer=self._ip, client=self.client)
+                                    peer=self._ip, client=self.client, socket_peer=self.client_address[0])
             except sessions_mod.SessionError as e:
                 return _json(self, e.http, {"error": str(e), "code": e.code})
             except RecursionError:                      # a absurdly nested body: a fixed answer, no traceback
@@ -10342,8 +10397,10 @@ def approval_handler(broker):
             if path in ("/policies/machines/apply", "/policies/machines/discard"):
                 sid = one("id", 40)
                 if path.endswith("/apply"):
-                    out = m.apply_staged(sid, user)
+                    out = m.apply_staged(sid, user, expect=one("preview", 64) or "-")
                     note = ("<p>That proposal is no longer waiting.</p>" if out is None else
+                            "<p>Nothing was applied: the machine list changed since that page was shown. Check the "
+                            "proposal again below.</p>" if out == m.CHANGED else
                             f"<p>Proposal applied: {out['added']} added, {out['updated']} updated, "
                             f"{out['unchanged']} unchanged.</p>")
                 else:

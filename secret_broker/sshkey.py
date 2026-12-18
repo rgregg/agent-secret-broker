@@ -414,8 +414,7 @@ def headline(ssh, host):
             if cname not in {n.lower() for n in names}:
                 out += f"; the client says it is connecting to {claimed}, which does not match"
     elif claimed:
-        shown_as = f"{host['machine']} ({claimed})" if host.get("machine") and not host.get("fp") else claimed
-        out = (f"Log in to {shown_as} as {user} (name given by the client, not verified"
+        out = (f"Log in to {claimed} as {user} (name given by the client, not verified"
                + ("" if not host.get("fp") else "; this server's key is not in the key's known hosts") + ")")
     elif host.get("fp") and host.get("machine"):
         out = f"Log in to {host['machine']} as {user} (named by its host key in the machine list)"
@@ -425,4 +424,7 @@ def headline(ssh, host):
         out = f"Log in as {user}; the broker could not verify which server this is"
     if host.get("forwarding"):
         out += "; agent forwarding: the key can be used from that machine"
+    if host.get("machine_mismatch"):        # first, before any name (machines.mismatch_text)
+        from . import machines
+        out = machines.mismatch_text(host["machine_mismatch"]) + ". " + out
     return out

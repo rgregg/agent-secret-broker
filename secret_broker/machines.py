@@ -201,24 +201,59 @@ class MachineDir:
 
     # -- reading -------------------------------------------------------------
     def name_for(self, address=None, fp=None):
-        """The machine name for a host key fingerprint (first) or an address, or None."""
+        """The machine name for a host key fingerprint (first) or an address, or None. An address whose machine
+        lists host keys is NOT named when `fp` is given and is none of them: that is a host-key mismatch
+        (`mismatch`), never a name."""
         with self._lock:
             f = clean_fp(fp)
             if f and f in self._by_fp:
                 return self._by_name[self._by_fp[f]]["name"]
             a = clean_address(address) if address else None
             if a and a in self._by_addr:
-                return self._by_name[self._by_addr[a]]["name"]
+                e = self._by_name[self._by_addr[a]]
+                if f and e["fingerprints"]:
+                    return None
+                return e["name"]
         return None
 
+    def mismatch(self, address, fp):
+        """{"name", "address", "listed": [fingerprints], "presented": fp} when `address` belongs to a machine that
+        lists host keys and the key presented (`fp`) is none of them and names no machine; else None."""
+        f = clean_fp(fp)
+        a = clean_address(address) if address else None
+        if not f or not a:
+            return None
+        with self._lock:
+            if f in self._by_fp or a not in self._by_addr:
+                return None
+            e = self._by_name[self._by_addr[a]]
+            if not e["fingerprints"]:
+                return None
+            return {"name": e["name"], "address": a, "listed": list(e["fingerprints"]), "presented": f}
+
+    def needs_key(self, address):
+        """Whether `address` belongs to a machine that lists host keys (so it is named only once a key is seen)."""
+        a = clean_address(address) if address else None
+        with self._lock:
+            return bool(a and a in self._by_addr and self._by_name[self._by_addr[a]]["fingerprints"])
+
     def first_name(self, addresses=(), fp=None):
-        """The name for `fp`, else for the first of `addresses` that has one."""
+        """The name for `fp`, else for the first of `addresses` that has one (never one whose listed keys differ
+        from `fp`)."""
         n = self.name_for(fp=fp) if fp else None
         for a in addresses or ():
             if n:
                 break
-            n = self.name_for(address=a)
+            n = self.name_for(address=a, fp=fp)
         return n
+
+    def first_mismatch(self, addresses=(), fp=None):
+        """`mismatch` for the first of `addresses` that has one."""
+        for a in addresses or ():
+            m = self.mismatch(a, fp)
+            if m:
+                return m
+        return None
 
     def label(self, address, fp=None):
         """"name (address)" for a named machine, else the address as given."""
@@ -235,13 +270,13 @@ class MachineDir:
             return json.loads(json.dumps(e)) if e else None
 
     def collides(self, host):
-        """Would a reverse-DNS `host` read like one of the approver's names? It does when it equals or merely starts
-        with a saved name or a listed host name ("pve2.lan.attacker.example", "nas-backup.example" next to a saved
-        "pve2.lan" or "nas"). Hiding it loses only a hint, so the test is broad."""
+        """Would a reverse-DNS `host` read like one of the approver's names? It does when it contains a saved name or
+        a listed host name anywhere ("pve2.lan.attacker.example", "my-nas.lan" next to a saved "pve2.lan" or "nas"):
+        on a home LAN, DHCP puts client-chosen host names in DNS. Hiding it loses only a hint, so the test is broad."""
         h = str(host or "").lower()
         with self._lock:
             keys = list(self._by_name) + [a for a in self._by_addr if not is_ip(a)]
-        return h in self._by_addr or any(h.startswith(k) for k in keys if k)
+        return h in self._by_addr or any(k in h for k in keys if k)
 
     def staged(self):
         with self._lock:
@@ -373,11 +408,18 @@ class MachineDir:
         self._log("machines_proposed", proposal=sid, entries=len(entries), client_name=client_name)
         return sid
 
-    def apply_staged(self, sid, user, channel="dashboard"):
+    CHANGED = "changed"     # apply_staged: the list changed since the reviewed preview (nothing applied)
+
+    def apply_staged(self, sid, user, channel="dashboard", expect=None):
+        """Apply a proposal -> import_entries' counts, None when it is no longer waiting, or CHANGED when `expect`
+        (the `preview_digest` the approver reviewed) no longer matches: what would be applied is not what was
+        shown, so nothing is applied and the page shows it again."""
         with self._lock:
             s = next((x for x in self._staged if x["id"] == sid), None)
             if s is None:
                 return None
+            if expect is not None and expect != self.preview_digest(s["entries"], self._entries_locked()):
+                return self.CHANGED
             self._staged.remove(s)
         out = self.import_entries(s["entries"], user, channel, source="proposal",
                                   label=f"proposal {sid} from {s['client']}")
@@ -393,11 +435,23 @@ class MachineDir:
         self._log("machines_proposal_discarded", proposal=sid, client_name=s["client"], user=user, channel=channel)
         return True
 
+    def _entries_locked(self):
+        return [json.loads(json.dumps(self._by_name[k])) for k in sorted(self._by_name)]
+
+    @staticmethod
+    def preview_digest(entries, current):
+        """A short hash of `preview(entries, current)`: sent with the Apply form, checked by apply_staged."""
+        import hashlib
+        raw = json.dumps(MachineDir.preview(entries, current), sort_keys=True, default=list)
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
     @staticmethod
     def preview(entries, current):
         """For a proposal on the page: each entry as {"name", "addresses", "fingerprints", "note", "status":
-        new|changed|same, "takes": [(address or key, from machine)]}. `takes` lists what applying it would move away
-        from another machine (an address names one machine), so a proposal cannot quietly re-label one."""
+        new|changed|same, "takes": [(address or key, from machine)], "adds": [address or key]}. `takes` lists what
+        applying it would move away from another machine (an address names one machine), so a proposal cannot
+        quietly re-label one; `adds` lists what it adds to a machine you already named (an agent's address or host
+        key would then carry your name), so that is never quiet either."""
         cur = {e["name"].lower(): e for e in current}
         owner = {}
         for e in current:
@@ -414,8 +468,10 @@ class MachineDir:
                 st = "changed"
             takes = [(x, owner[x]) for x in e["addresses"] + e["fingerprints"]
                      if x in owner and owner[x].lower() != e["name"].lower()]
+            adds = ([x for x in e["addresses"] + e["fingerprints"] if x not in c["addresses"] + c["fingerprints"]]
+                    if c is not None else [])
             out.append({"name": e["name"], "addresses": e["addresses"], "fingerprints": e["fingerprints"],
-                        "note": e.get("note"), "status": st, "takes": takes})
+                        "note": e.get("note"), "status": st, "takes": takes, "adds": adds})
         return out
 
     # -- reverse DNS for unnamed addresses -------------------------------------
@@ -500,6 +556,24 @@ def peer_html(peer, name=None):
     if d["name"]:
         return f"Connected from <b>{html.escape(d['name'])}</b> ({html.escape(str(peer))})"
     return f"Connected from {html.escape(str(peer))}{rdns_html(d.get('rdns'))} {name_link(peer)}"
+
+
+def mismatch_text(m):
+    """Plain text for a host-key mismatch (`MachineDir.mismatch`): the address, the listed name, both keys."""
+    return (f"Host key does not match the machine list: {m['address']} is listed as {m['name']} with host key "
+            f"{', '.join(m['listed'])}, but it presented {m['presented']}")
+
+
+def mismatch_html(m):
+    """The card's warning for a host-key mismatch, shown first: never the name as a plain fact."""
+    import html
+    if not m:
+        return ""
+    keys = ", ".join(f"<code class=fp>{html.escape(k)}</code>" for k in m["listed"])
+    return (f"<div class=kmismatch role=alert><b>Host key does not match the machine list.</b> "
+            f"{html.escape(m['address'])} is listed as <b>{html.escape(m['name'])}</b> with host key {keys}, "
+            f"but it presented <code class=fp>{html.escape(m['presented'])}</code>. The name is not shown as this "
+            f"machine's: treat it as an unknown server.</div>")
 
 
 def rdns_html(rd):

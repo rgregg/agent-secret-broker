@@ -203,6 +203,9 @@ def _exec(broker, req):
                      "approval page.")
     lines = []
     confirm = None
+    if sp.get("machine_mismatch"):      # first, before anything that names the host (#135 review S1)
+        from . import machines as machines_mod
+        lines += [machines_mod.mismatch_text(sp["machine_mismatch"]) + ".", ""]
     if st in exec_mod.HOST_STATES:
         fp = sp.get("presented_fp") if exec_mod.host_fields_ok(sp) else None
         if fp is None:
