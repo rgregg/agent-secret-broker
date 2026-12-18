@@ -191,6 +191,35 @@ pub struct PendingRequest {
     pub grant_labels: BTreeMap<String, String>,
     /// API level 3: the question to ask before a grant of that kind (`any`), plain text.
     pub grant_confirm: BTreeMap<String, String>,
+    /// API level 3 (design v2): the four facts an approver decides on; `None` from an older broker.
+    pub prompt: Option<Prompt>,
+    /// API level 3: the approver's last "Allow for" duration (or the broker's default).
+    pub default_minutes: Option<u32>,
+    /// API level 3: what the main "Allow for N min" choice sends (option 3, else 2), when the request offers a
+    /// timed approval; never option 4, and only ever one of `actions`.
+    pub default_grant: Option<Decision>,
+}
+
+/// The four facts (design v2). Plain text, attacker-influenced like every other field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Prompt {
+    #[serde(default)]
+    pub credential: String,
+    /// What the agent is trying to do: model-written when `ai`, else built from the request.
+    #[serde(default)]
+    pub description: String,
+    /// The same, cut for a banner or a collapsed row.
+    #[serde(default)]
+    pub short: String,
+    /// The description was written by a model from agent-influenced text: label it, never trust it.
+    #[serde(default)]
+    pub ai: bool,
+    /// "low", "medium", "high", or `None` (not rated yet, or a plan).
+    #[serde(default)]
+    pub risk: Option<String>,
+    /// The machine asking: the client, and the machine list's name for its address when that differs.
+    #[serde(default)]
+    pub machine: String,
 }
 
 impl PendingRequest {
@@ -246,6 +275,13 @@ struct RawRequest {
     grant_labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
     grant_confirm: Option<BTreeMap<String, String>>,
+    // Lossy: a malformed value is no value, never a failure of the whole page.
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    default_minutes: Option<Value>,
+    #[serde(default)]
+    default_grant: Option<Value>,
 }
 
 fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
@@ -259,6 +295,16 @@ fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
 impl<'de> Deserialize<'de> for PendingRequest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let r = RawRequest::deserialize(d)?;
+        let actions = lossy(r.actions);
+        let default_grant = r
+            .default_grant
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(Decision::from_action_id)
+            .filter(|g| {
+                matches!(g, Decision::Grant(Some(k), _) if *k != GrantKind::Any)
+                    && actions.contains(g)
+            });
         Ok(PendingRequest {
             id: r.id,
             mode: r.mode,
@@ -273,7 +319,7 @@ impl<'de> Deserialize<'de> for PendingRequest {
             details: r.details.filter(|v| !v.is_null()),
             notified: r.notified.unwrap_or(false),
             banner_actions: lossy(r.banner_actions),
-            actions: lossy(r.actions),
+            actions,
             browser_url: r.browser_url,
             always_scope: r.always_scope,
             review: r.review,
@@ -281,6 +327,14 @@ impl<'de> Deserialize<'de> for PendingRequest {
             entry_url: r.entry_url,
             grant_labels: r.grant_labels.unwrap_or_default(),
             grant_confirm: r.grant_confirm.unwrap_or_default(),
+            prompt: r.prompt.and_then(|v| serde_json::from_value(v).ok()),
+            default_minutes: r
+                .default_minutes
+                .as_ref()
+                .and_then(Value::as_u64)
+                .and_then(|m| u32::try_from(m).ok())
+                .filter(|m| *m > 0),
+            default_grant,
         })
     }
 }
@@ -313,6 +367,9 @@ impl PendingRequest {
             entry_url: None,
             grant_labels: BTreeMap::new(),
             grant_confirm: BTreeMap::new(),
+            prompt: None,
+            default_minutes: None,
+            default_grant: None,
         }
     }
 }
@@ -380,6 +437,48 @@ pub struct OidcEndpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Design v2 (level 3): the four facts and the default grant. A default the request does not offer, option 4,
+    /// or a malformed value is no default; a malformed `prompt` is no prompt, not a failure of the page.
+    #[test]
+    fn prompt_facts_and_default_grant_decode_lossily() {
+        let row = |prompt: Value, grant: Value, minutes: Value| {
+            serde_json::from_value::<PendingRequest>(serde_json::json!({
+                "id": "r", "mode": "http", "created": 0.0, "expires": 1.0,
+                "actions": ["deny", "approve", "grant:exact:15", "grant:ceiling:30", "grant:any:30"],
+                "prompt": prompt, "default_grant": grant, "default_minutes": minutes,
+            }))
+            .unwrap()
+        };
+        let r = row(
+            serde_json::json!({"credential": "gh", "description": "Lists PRs.", "short": "Lists PRs.",
+                               "ai": true, "risk": "low", "machine": "laptop (agent-box)"}),
+            "grant:ceiling:30".into(),
+            30.into(),
+        );
+        let p = r.prompt.clone().unwrap();
+        assert_eq!(
+            (p.credential.as_str(), p.ai, p.machine.as_str()),
+            ("gh", true, "laptop (agent-box)")
+        );
+        assert_eq!(r.default_minutes, Some(30));
+        assert_eq!(
+            r.default_grant,
+            Some(Decision::Grant(Some(GrantKind::Ceiling), 30))
+        );
+        for bad in ["grant:any:30", "grant:ceiling:60", "approve", "grant:30"] {
+            assert_eq!(
+                row(Value::Null, bad.into(), Value::Null).default_grant,
+                None,
+                "{bad}"
+            );
+        }
+        let junk = row("not an object".into(), 5.into(), "x".into());
+        assert_eq!(
+            (junk.prompt, junk.default_grant, junk.default_minutes),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn decision_ids_round_trip() {

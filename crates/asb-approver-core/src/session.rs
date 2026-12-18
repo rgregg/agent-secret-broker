@@ -338,7 +338,8 @@ impl Session {
         self.send(id, Decision::Approve, true, reviewed)
     }
 
-    /// A banner button. The banner offered only the request's `banner_actions`. Before the first page the list
+    /// A banner button. The banner offered only the request's `banner_actions` (a timed approval in place of its
+    /// Approve: `banner_may`). Before the first page the list
     /// is not known yet, so the action is queued (never sent unchecked).
     pub fn decide_from_banner(&mut self, id: &str, d: Decision) -> Vec<Effect> {
         if self.launched && !self.has_feed {
@@ -351,9 +352,9 @@ impl Session {
         match self.requests.iter().find(|r| r.id == id) {
             // A request with a review is approved only in the window, where the review is shown.
             Some(r) if r.review.is_some() && d != Decision::Deny => self.focus(id),
-            Some(r) if r.banner_actions.contains(&d) && r.actions.contains(&d) => {
-                self.send(id, d, false, None)
-            }
+            Some(r) if banner_may(r, d) && r.actions.contains(&d) => self.send(id, d, false, None),
+            // "Allow N min" whose offer changed since the banner was posted: show the request instead.
+            Some(_) if matches!(d, Decision::Grant(..)) => self.focus(id),
             // Not shown any more (decided elsewhere, expired): drop the stale banner.
             _ => self.withdraw(vec![id.to_string()]),
         }
@@ -477,6 +478,17 @@ impl Session {
             self.posted.remove(id);
         }
         vec![Effect::Withdraw(ids)]
+    }
+}
+
+/// Whether a banner may send `d` for `r`: one of its `banner_actions`, or (design v2's "Allow N min") exactly the
+/// request's default grant (option 3 or 2, never 4) where the banner offers Approve.
+fn banner_may(r: &PendingRequest, d: Decision) -> bool {
+    match d {
+        Decision::Grant(..) => {
+            r.default_grant == Some(d) && r.banner_actions.contains(&Decision::Approve)
+        }
+        _ => r.banner_actions.contains(&d),
     }
 }
 
@@ -929,5 +941,30 @@ mod tests {
         );
         assert!(s.decide_error.as_deref().unwrap().contains("changed"));
         assert!(s.busy.is_empty());
+    }
+
+    /// A banner's "Allow N min" sends exactly the request's default grant, and only where its banner may approve;
+    /// an offer that changed since the banner was posted opens the request instead.
+    #[test]
+    fn a_banner_grant_is_exactly_the_default_grant() {
+        use crate::models::GrantKind;
+        let g = Decision::Grant(Some(GrantKind::Ceiling), 30);
+        let other = Decision::Grant(Some(GrantKind::Exact), 30);
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        s.requests[0].actions.extend([g, other]);
+        s.requests[0].default_grant = Some(g);
+        assert!(s
+            .decide_from_banner("a", other)
+            .contains(&Effect::PresentWindow));
+        assert_eq!(s.decide_from_banner("a", g), vec![send("a", g, false)]);
+        let mut s = ready();
+        s.handle(page(&["b"]));
+        s.requests[0].actions.push(g);
+        s.requests[0].default_grant = Some(g);
+        s.requests[0].banner_actions = vec![Decision::Deny];
+        assert!(s
+            .decide_from_banner("b", g)
+            .contains(&Effect::PresentWindow));
     }
 }

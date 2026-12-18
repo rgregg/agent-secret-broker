@@ -27,6 +27,7 @@ banner.yolo > revealer > widget { background-color: @error_bg_color; color: @err
 .request.focused { background-color: alpha(@accent_bg_color, 0.10); }
 .request-summary label { font-weight: normal; }
 .request-summary label.heading, .request-summary label.risk { font-weight: bold; }
+.request-summary label.ai-tag { font-weight: bold; font-size: 0.75em; padding: 0 4px; border-radius: 3px; color: @accent_color; border: 1px solid @accent_color; }
 ";
 
 pub fn install_css() {
@@ -585,8 +586,9 @@ impl Ui {
     }
 }
 
-/// One pending request. Collapsed: credential names, client, age, risk badge and summary. Expanded: also the
-/// target, the risk reasons, the masked details and the mode. Returns the row, its first button and its age label.
+/// One pending request. Collapsed: design v2's four facts (credential, risk badge, the machine asking, and what
+/// the agent is trying to do, marked AI when a model wrote it). Expanded (the advanced view): also the target, the
+/// risk reasons, the masked details and the mode. The main action is "Allow N min" where the broker offers one. Returns the row, its first button and its age label.
 fn request_row(
     app: &App,
     window: &adw::ApplicationWindow,
@@ -643,7 +645,7 @@ fn request_row(
     col.append(&title_row);
     let sub = caption(&format!(
         "from {} · {}",
-        text::client_name(r),
+        text::machine(r),
         text::age(r.created, now)
     ));
     sub.set_wrap(false);
@@ -654,16 +656,23 @@ fn request_row(
         assessing.add_css_class("italic");
         col.append(&assessing);
     }
-    if let Some(summary) = r.summary.as_deref().filter(|s| !s.is_empty()) {
-        let l = label(summary);
+    if let Some(summary) = text::description(r, !expanded) {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        if text::description_is_ai(r) {
+            let tag = gtk::Label::new(Some("AI"));
+            tag.add_css_class("ai-tag");
+            tag.set_valign(gtk::Align::Start);
+            tag.set_tooltip_text(Some("Written by a model from the request; not verified."));
+            line.append(&tag);
+        }
+        let l = label(&summary);
+        l.set_hexpand(true);
         if !expanded {
             l.set_lines(2);
             l.set_ellipsize(pango::EllipsizeMode::End);
         }
-        col.append(&l);
-        if r.summary_source.as_deref() == Some("model") {
-            col.append(&caption("Summary written by a model; not verified."));
-        }
+        line.append(&l);
+        col.append(&line);
     }
     if let Some(hold) = r.hold.as_deref().filter(|h| !h.is_empty()) {
         let l = caption(hold);
@@ -772,6 +781,14 @@ fn request_row(
             b.add_css_class("suggested-action");
             let (a, req, w) = (app.clone(), r.clone(), window.clone());
             b.connect_clicked(move |_| confirm_review(&a, &w, &req, &question));
+            push(b.upcast());
+        } else if let Some(g @ Decision::Grant(_, m)) = r.default_grant {
+            // Design v2's main action: the approver's usual duration (option 3, else 2; never 4). Once stays.
+            let once = decide_button("Once", Decision::Approve);
+            once.set_tooltip_text(Some("Approve this request only"));
+            push(once.upcast());
+            let b = decide_button(&format!("Allow {}", text::short_duration(m)), g);
+            b.add_css_class("suggested-action");
             push(b.upcast());
         } else {
             let b = decide_button(&text::approve_label(r), Decision::Approve);

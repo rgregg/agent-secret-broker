@@ -26,8 +26,52 @@ pub fn client_name(r: &PendingRequest) -> String {
         .unwrap_or_else(|| "an unknown client".into())
 }
 
-/// Banner title: "Secret request [RISK]" (approximates the Web Push title; the broker sends no push text).
+/// The machine asking (the broker's machine-list words, design v2), else the client.
+pub fn machine(r: &PendingRequest) -> String {
+    r.prompt
+        .as_ref()
+        .map(|p| p.machine.clone())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| client_name(r))
+}
+
+/// What the agent is trying to do: the broker's description (its short form when `short`), else the summary.
+pub fn description(r: &PendingRequest, short: bool) -> Option<String> {
+    if let Some(p) = &r.prompt {
+        let t = if short && !p.short.is_empty() {
+            &p.short
+        } else {
+            &p.description
+        };
+        if !t.is_empty() {
+            return Some(t.clone());
+        }
+    }
+    r.summary.clone().filter(|s| !s.is_empty())
+}
+
+/// Whether the description was written by a model (show it marked AI).
+pub fn description_is_ai(r: &PendingRequest) -> bool {
+    match &r.prompt {
+        Some(p) => p.ai,
+        None => r.summary_source.as_deref() == Some("model"),
+    }
+}
+
+pub fn risk_word(level: Option<&str>) -> &'static str {
+    match level.map(str::to_ascii_lowercase).as_deref() {
+        Some("low") => "Low risk",
+        Some("medium") => "Medium risk",
+        Some("high") | Some("critical") => "High risk",
+        _ => "Unrated",
+    }
+}
+
+/// Banner title: the credential (design v2), else "Secret request [RISK]" from an older broker.
 pub fn banner_title(r: &PendingRequest) -> String {
+    if let Some(p) = r.prompt.as_ref().filter(|p| !p.credential.is_empty()) {
+        return p.credential.clone();
+    }
     match r
         .risk
         .as_ref()
@@ -39,18 +83,49 @@ pub fn banner_title(r: &PendingRequest) -> String {
     }
 }
 
-/// Banner body: "<credentials> from <client>". Never the summary, target or details.
+/// Banner body (design v2): "<Risk> risk · <machine>", then what the agent is trying to do ("AI: " first when a
+/// model wrote it). From an older broker: "<credentials> from <client>". Never the target or details.
 pub fn banner_body(r: &PendingRequest) -> String {
-    format!("{} from {}", credential_line(r), client_name(r))
+    match &r.prompt {
+        Some(p) => {
+            let head = format!("{} · {}", risk_word(p.risk.as_deref()), machine(r));
+            match description(r, true) {
+                Some(d) => format!("{head}\n{}{d}", if p.ai { "AI: " } else { "" }),
+                None => head,
+            }
+        }
+        None => format!("{} from {}", credential_line(r), client_name(r)),
+    }
 }
 
-/// The banner's buttons: Approve and Deny, only Deny, or none, from the request's `banner_actions`.
+/// A banner button's label: "Allow 30 min" for the default grant, else Approve / Deny.
+pub fn banner_label(d: Decision) -> String {
+    match d {
+        Decision::Grant(_, m) => format!("Allow {}", short_duration(m)),
+        Decision::Approve => "Approve".into(),
+        _ => "Deny".into(),
+    }
+}
+
+/// "30 min", "1 hr", "2 d" (a chip or a banner button).
+pub fn short_duration(minutes: u32) -> String {
+    if minutes.is_multiple_of(1440) {
+        format!("{} d", minutes / 1440)
+    } else if minutes.is_multiple_of(60) {
+        format!("{} hr", minutes / 60)
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+/// The banner's buttons: Approve (or, design v2, "Allow N min": the default grant) and Deny, only Deny, or none,
+/// from the request's `banner_actions`. A grant needs the banner's Approve (`approve_max_risk` bounds both).
 pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
     let a = &r.banner_actions;
     // A request with a review or a value to type is never approved from a banner (the broker never offers it).
     let approvable = r.review.is_none() && r.entry_url.is_none();
     if approvable && a.contains(&Decision::Approve) && a.contains(&Decision::Deny) {
-        vec![Decision::Approve, Decision::Deny]
+        vec![r.default_grant.unwrap_or(Decision::Approve), Decision::Deny]
     } else if a.contains(&Decision::Deny) {
         vec![Decision::Deny]
     } else {
@@ -473,6 +548,59 @@ mod tests {
     use super::*;
     use crate::models::Risk;
     use serde_json::json;
+
+    fn v2(ai: bool) -> PendingRequest {
+        let mut r = PendingRequest::sample("x");
+        r.prompt = Some(crate::models::Prompt {
+            credential: "github-pat".into(),
+            description:
+                "Posts a review comment on pull request 1234 asking for the test to be fixed."
+                    .into(),
+            short: "Posts a review comment on PR 1234.".into(),
+            ai,
+            risk: Some("medium".into()),
+            machine: "claude (build-01)".into(),
+        });
+        r
+    }
+
+    /// Design v2: credential / "<Risk> risk · <machine>" / the description, marked AI when a model wrote it.
+    #[test]
+    fn banner_text_is_the_four_facts() {
+        let r = v2(true);
+        assert_eq!(banner_title(&r), "github-pat");
+        assert_eq!(
+            banner_body(&r),
+            "Medium risk · claude (build-01)\nAI: Posts a review comment on PR 1234."
+        );
+        assert_eq!(
+            banner_body(&v2(false)),
+            "Medium risk · claude (build-01)\nPosts a review comment on PR 1234."
+        );
+        assert_eq!(machine(&r), "claude (build-01)");
+        assert_eq!(
+            description(&r, false).as_deref(),
+            Some("Posts a review comment on pull request 1234 asking for the test to be fixed.")
+        );
+        assert!(description_is_ai(&r));
+    }
+
+    /// "Allow N min" + Deny where the broker offers a default grant and the banner may approve.
+    #[test]
+    fn banner_offers_allow_n_min_in_place_of_approve() {
+        let mut r = v2(true);
+        let g = Decision::Grant(Some(GrantKind::Ceiling), 30);
+        r.actions.push(g);
+        r.default_grant = Some(g);
+        assert_eq!(banner_buttons(&r), vec![g, Decision::Deny]);
+        assert_eq!(banner_label(g), "Allow 30 min");
+        assert_eq!(
+            banner_label(Decision::Grant(Some(GrantKind::Exact), 60)),
+            "Allow 1 hr"
+        );
+        r.banner_actions = vec![Decision::Deny]; // approve_max_risk: no Approve, so no Allow either
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+    }
 
     #[test]
     fn banner_text() {
