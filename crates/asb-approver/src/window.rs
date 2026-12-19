@@ -888,7 +888,9 @@ fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest
     dialog.present(Some(window));
 }
 
-/// A grant whose kind needs a second tap (option 4, anything with this credential) asks the broker's question.
+/// A grant whose kind needs a second tap (option 4, anything with this credential; a root command's every root
+/// command from this machine) asks the broker's question. On a request whose review asks its own question (a root
+/// command) the dialog asks both, and the grant is sent with that review's digest, pinned now.
 fn confirm_grant(
     app: &App,
     window: &adw::ApplicationWindow,
@@ -897,7 +899,15 @@ fn confirm_grant(
     duration: &str,
     question: &str,
 ) {
-    let dialog = adw::AlertDialog::new(Some(&format!("Approve for {duration}?")), Some(question));
+    let review = r
+        .review
+        .as_ref()
+        .and_then(|v| v.confirm.clone().map(|q| (q, v.digest.clone())));
+    let message = match &review {
+        Some((q, _)) => format!("{q}\n\n{question}"),
+        None => question.to_string(),
+    };
+    let dialog = adw::AlertDialog::new(Some(&format!("Approve for {duration}?")), Some(&message));
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("grant", &format!("Approve for {duration}"));
     dialog.set_response_appearance("grant", adw::ResponseAppearance::Destructive);
@@ -906,7 +916,10 @@ fn confirm_grant(
     let (a, id) = (app.clone(), r.id.clone());
     dialog.connect_response(None, move |_, response| {
         if response == "grant" {
-            a.decide(&id, d);
+            match &review {
+                Some((_, digest)) => a.decide_confirmed(&id, d, digest),
+                None => a.decide(&id, d),
+            }
         }
     });
     dialog.present(Some(window));

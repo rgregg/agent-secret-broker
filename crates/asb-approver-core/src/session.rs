@@ -325,9 +325,16 @@ impl Session {
     /// on, pinned then and sent as is: if the review changed while the dialog was open, the broker answers 409
     /// and nothing is approved under text the user did not see.
     pub fn approve_confirmed(&mut self, id: &str, digest: &str) -> Vec<Effect> {
+        self.decide_confirmed(id, Decision::Approve, digest)
+    }
+
+    /// `approve_confirmed` for any approving decision the request offers: a timed grant on a request whose review
+    /// asks a question (a root command's "every root command from this machine"), after the window asked both.
+    pub fn decide_confirmed(&mut self, id: &str, d: Decision, digest: &str) -> Vec<Effect> {
         match self.requests.iter().find(|r| r.id == id) {
             Some(r)
-                if r.actions.contains(&Decision::Approve)
+                if d != Decision::Deny
+                    && r.actions.contains(&d)
                     && r.review.as_ref().is_some_and(|v| v.confirm.is_some()) => {}
             _ => return vec![],
         }
@@ -335,7 +342,7 @@ impl Session {
             digest: digest.to_string(),
             confirmed: true,
         });
-        self.send(id, Decision::Approve, true, reviewed)
+        self.send(id, d, true, reviewed)
     }
 
     /// A banner button. The banner offered only the request's `banner_actions` (a timed approval in place of its
@@ -920,6 +927,33 @@ mod tests {
                 }),
             }]
         );
+    }
+
+    #[test]
+    fn a_root_grant_is_sent_only_confirmed_with_the_review_digest() {
+        let mut s = ready();
+        let FeedEvent::Page(mut page) = reviewed_page() else {
+            unreachable!()
+        };
+        let root = Decision::Grant(Some(crate::models::GrantKind::Root), 30);
+        page.requests[0].actions.push(root);
+        s.handle(FeedEvent::Page(page));
+        assert_eq!(s.decide_from_window("s", root), vec![]); // never without both questions answered
+        assert_eq!(
+            s.decide_confirmed("s", root, "d1"),
+            vec![Effect::Send {
+                id: "s".into(),
+                decision: root,
+                from_window: true,
+                reviewed: Some(Reviewed {
+                    digest: "d1".into(),
+                    confirmed: true
+                }),
+            }]
+        );
+        let other = Decision::Grant(Some(crate::models::GrantKind::Any), 30);
+        assert_eq!(s.decide_confirmed("s", other, "d1"), vec![]); // not offered
+        assert_eq!(s.decide_confirmed("s", Decision::Deny, "d1"), vec![]);
     }
 
     #[test]

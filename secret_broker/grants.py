@@ -99,6 +99,13 @@ HARD_MAX_MINUTES = 60                       # the approval options' hard cap (de
 LEGACY_MAX_MINUTES = 24 * 60                # still accepted in the config, clipped to HARD_MAX_MINUTES
 RISK_CEILINGS = risk_mod.AUTO_MAX          # none|low|medium|high
 GRANT_KINDS = ("exact", "ceiling", "any")
+# Root commands (`asb sudo`, mode sudo): their own kind, never one of the three above. A root grant names no
+# credential, is for exactly one enrolled client (the machine's sudo client, through its root helper) and covers only
+# root commands from it; nothing else covers a root command (approvalopts.covers, Broker._root_grant_claim).
+ROOT_KIND = "root"
+ROOT_MODE = "sudo"
+ROOT_TARGET = ["root-helper", "root"]     # through the root helper, as root (sudomode.TARGET_USERS)
+STORE_KINDS = GRANT_KINDS + (ROOT_KIND,)
 MAX_PER_SET = 20                            # active grants per credential set
 MAX_PER_CLIENT = 50                         # active grants per client
 
@@ -168,7 +175,7 @@ def store_key(g):
     return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, m)
 
 
-FAMILIES = ("http", "env", "exec", "ssh_sign", "http_session", "ws_session", "ws_message", "*", LEGACY)
+FAMILIES = ("http", "env", "exec", "ssh_sign", "http_session", "ws_session", "ws_message", "*", LEGACY, ROOT_MODE)
 
 
 class GrantStore:
@@ -228,11 +235,22 @@ class GrantStore:
         return g
 
     @staticmethod
+    def _check_root(names, kind, mode, client, target):
+        """A root grant is exactly: no names, mode sudo, one concrete client, the root-helper target; and only a root
+        grant has mode sudo. Raises ValueError otherwise."""
+        if (kind == ROOT_KIND) != (mode == ROOT_MODE):
+            raise ValueError("a root grant has mode sudo, and only a root grant does")
+        if kind == ROOT_KIND and (names or client in (clients_mod.ANY, None)
+                                  or list(target or ()) != ROOT_TARGET):
+            raise ValueError("a root grant names no credential and is for one enrolled client")
+
+    @staticmethod
     def _parse_new(raw_g):
         names = sorted({str(n)[:80] for n in raw_g["secrets"]})
         kind, mode = raw_g["kind"], raw_g["mode"]
-        if not names or kind not in GRANT_KINDS or mode not in FAMILIES:
+        if (not names and kind != ROOT_KIND) or kind not in STORE_KINDS or mode not in FAMILIES:
             raise ValueError("bad entry")
+        GrantStore._check_root(names, kind, mode, clients_mod.parse_scope(raw_g.get("client")), raw_g.get("target"))
         g = {"id": str(raw_g["id"])[:16], "secrets": names, "kind": kind, "mode": mode,
              "client": clients_mod.parse_scope(raw_g.get("client")), "minutes": int(raw_g["minutes"]),
              "created_at": float(raw_g["created_at"]), "expires_at": float(raw_g["expires_at"]),
@@ -362,10 +380,11 @@ class GrantStore:
             target=None, match=None, bounds=None, max_risk=None, origin=None, check=None):
         """Record a grant. Returns the new grant (a copy), None when `check` (called under the store lock) refused,
         or the string "cap" when a cap is reached. Raises ValueError for a malformed grant."""
-        if kind not in GRANT_KINDS:
+        if kind not in STORE_KINDS:
             raise ValueError("unknown grant kind")
         if mode not in FAMILIES:
             raise ValueError("unknown grant mode")
+        self._check_root(sorted(frozenset(names)), kind, mode, client, target)
         if kind == "exact" and match is None and bounds is None:
             raise ValueError("an exact grant needs a fingerprint or bounds")
         if kind == "ceiling" and max_risk not in RISK_LEVELS:
@@ -403,7 +422,7 @@ class GrantStore:
     def candidates(self, names, client):
         """Active grants for exactly this set of names that apply to `client` (its own, then any-client ones; never
         another client's), narrowest kind first. With no client, only any-client grants."""
-        order = {k: i for i, k in enumerate(GRANT_KINDS)}
+        order = {k: i for i, k in enumerate(STORE_KINDS)}
         want = frozenset(names)
         with self._lock:
             self._expire_locked()

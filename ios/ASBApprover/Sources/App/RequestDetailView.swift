@@ -187,8 +187,16 @@ struct RequestDetailView: View {
 
     private func approve(_ request: PendingRequest, _ decision: Decision, cover: GrantOption?) {
         if let review = request.review, let question = review.confirm {
-            asking = Asking(title: request.approveLabel + "?", message: question, button: request.approveLabel,
-                            decision: decision, digest: review.digest)
+            // A grant that asks its own question too (a root command's "every root command from this machine")
+            // asks both at once; the review's digest is pinned now, as for Approve.
+            if case .grant(_, let minutes) = decision, let grantQuestion = cover?.confirm {
+                asking = Asking(title: "Keep approving?", message: question + "\n\n" + grantQuestion,
+                                button: ApprovalChoices(request: request).buttonTitle(.minutes(minutes), cover: cover),
+                                decision: decision, digest: review.digest)
+            } else {
+                asking = Asking(title: request.approveLabel + "?", message: question, button: request.approveLabel,
+                                decision: decision, digest: review.digest)
+            }
         } else if decision == .always || decision == .alwaysScript {
             asking = Asking(title: "Always approve?", message: Self.alwaysMessage(request, decision),
                             button: "Always approve", decision: decision, digest: nil)

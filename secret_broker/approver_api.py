@@ -16,9 +16,10 @@
   `reviewed`. Level 1 (an older app, which cannot show it) still sees them as deny-only. A credential request
   whose value is typed on the page gets `entry_url` and stays deny-only: only that page can take a value.
 - API level 3 (`/pending?api=3`): the approval options of docs/proposals/approval-options.md. Timed grants are offered
-  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`) with `grant_labels` ({kind: what it covers}) and
-  `grant_confirm` ({kind: the second-tap question}, for `any`), the same words as the card, so the app composes no
-  policy text; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
+  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`; on a root command only `root`: every root command
+  from that machine) with `grant_labels` ({kind: what it covers}) and `grant_confirm` ({kind: the second-tap question},
+  for `any` and `root`), the same words as the card, so the app composes no policy text. An app that does not know a
+  kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
@@ -63,7 +64,7 @@ MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forg
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "grant_kind", "always", "rule_scope", "device", "reviewed",
                    "confirmed"})
-GRANT_KINDS = ("exact", "ceiling", "any")
+GRANT_KINDS = ("exact", "ceiling", "any", "root")     # root: a root command's grant (every root command, this machine)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096

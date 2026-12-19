@@ -3852,13 +3852,30 @@ the whole result.
   hidden characters are refused, 400). `user` is `root` (the only value in v1). `cwd` is an absolute
   path. `invoker` is the local user who asked, shown as unverified. `names` must be absent or empty.
 - Off by default. `"sudo": {"enabled": true, "clients": ["c-1a2b3c4d"], "ttl_s": 300,
-  "max_pending_per_client": 3}` (validated at startup). Only the client ids listed may ask (others
-  get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
-- Always HIGH by code with no model call. Never auto-approved: `approval: allow`, Always, timed grants,
-  SSH rules and `auto_modes` cannot reach it, and a form post asking for one is refused (400) and
+  "max_pending_per_client": 3, "timed_grants": true}` (validated at startup). Only the client ids listed may ask
+  (others get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
+- Always HIGH by code with no model call. Never auto-approved by policy: `approval: allow`, Always, credential timed
+  grants, SSH rules, `auto_modes` and YOLO mode cannot reach it, and a form post asking for one is refused (400) and
   claims nothing. No notification button can decide it; the notification carries the command and a link,
-  and only the approval page approves. The card shows the command shell-quoted, with every non-ASCII
-  character as `<U+XXXX>`.
+  and only the approval page or an approver app showing the command approves. The card shows the command
+  shell-quoted, with every non-ASCII character as `<U+XXXX>`.
+- Timed approval for root ("root grant"). Where `timed_grants.enabled` and `sudo.timed_grants` (default true) are on,
+  the card and the approver apps (API level 3, action `grant:root:<minutes>`) offer, besides Approve once, "Approve
+  every root command from this machine for N min" with the same duration chips as any timed approval (the approver's
+  last duration is remembered for all of them). It is never the default pick: Approve once is, and the Covers chip
+  "Every root command" must be picked, with a warning, before the button shows (the apps ask the `grant_confirm`
+  question). The card, the apps (`grant_labels.root`) and the `grant_created` record (`grant_covers`, with the
+  deadline) say the scope: every root command from that machine, whatever the command, until it expires.
+  - A root grant is its own kind (`root`, mode `sudo`). It names no credential, is pinned to the requesting enrolled
+    client (the machine's sudo client, through its root helper) and covers only root commands from that client. It
+    never covers another machine or any other kind of request, and no credential grant, Always or rule covers a root
+    command. It is never for "any client", never for the shared key, and only while the client is on
+    `sudo.clients` and `sudo.timed_grants` is on.
+  - Each root command it approves is recorded: `grant_used` carries `grant_kind: "root"`, the grant id and `command`,
+    the exact command line (shell-quoted, tab and newline shown as `<U+0009>`/`<U+000A>`), besides the `argv` words
+    every sudo event carries; then `approved` with `via: "policy"`.
+  - It expires at its deadline (at most 60 minutes, `timed_grants.max_minutes`), and can be revoked on the Policies
+    page like any grant (one, or all); revoking or removing the client ends it.
 - Result: `GET /v1/requests/<id>` returns `{"status": "approved", "approved": true}` once, then
   `{"status": "released"}`; denial and expiry are final, as for every mode.
 - Audit: `requested` carries `argv` (first 50 words, each clipped to 300), `argc`, `cwd`, `target_user`

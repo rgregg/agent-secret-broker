@@ -38,11 +38,13 @@ public struct ApproverConfig: Codable, Equatable, Sendable {
 }
 
 /// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, or anything with the credential.
+/// again, anything of this kind of use up to this request's rating, or anything with the credential; on a root
+/// command only `root`: every root command from that machine.
 public enum GrantKind: String, Hashable, Sendable, Codable, CaseIterable {
     case exact
     case ceiling
     case `any`
+    case root
 }
 
 /// One way to keep approving a request (see `PendingRequest.grantOptions`).
@@ -457,6 +459,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
             switch kind {
             case .some(.exact): fallback = "this exact request again"
             case .some(.any): fallback = "anything with this credential"
+            case .some(.root): fallback = "every root command from this machine"
             default: fallback = "requests like this, up to this risk rating"
             }
             let label = (grantLabels[key]?.isEmpty == false ? grantLabels[key] : nil) ?? fallback
@@ -464,6 +467,10 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
             if kind == GrantKind.any && confirm == nil {
                 confirm = "Approve \(label) for the chosen time? Every matching request from this machine is approved "
                     + "without asking until then, whatever its risk rating."
+            }
+            if kind == GrantKind.root && confirm == nil {
+                confirm = "Approve \(label) for the chosen time? Every root command from this machine is approved "
+                    + "without asking until then, whatever the command."
             }
             return GrantOption(kind: kind, label: label, minutes: minutes, confirm: confirm)
         }

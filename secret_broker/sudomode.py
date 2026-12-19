@@ -9,10 +9,15 @@ asked; it names no credential and the approved answer carries no value, only
 Invariants (enforced in broker.py, tested in tests/test_sudo_mode.py):
   * off by default: `sudo.enabled` must be true AND the requesting client's id must be in
     `sudo.clients`;
-  * HIGH by code with no model call, never auto-approved (`approval: allow`, Always, timed
-    grants, SSH rules, a client's auto_modes: none of them can reach this mode);
-  * no notification button can decide it: only the approval page can, after the human read
-    the exact command;
+  * HIGH by code with no model call, never auto-approved by policy (`approval: allow`, Always,
+    credential grants, SSH rules, a client's auto_modes and YOLO mode: none of them can reach
+    this mode). The one exception is a root grant the human made on purpose ("allow every root
+    command from this machine for N min", `sudo.timed_grants`): its own kind, pinned to the
+    requesting enrolled client, covering only root commands from it until it expires, and
+    nothing else covers a root command (grants.ROOT_KIND, approvalopts.covers_root). Each root
+    command a grant approves is audited with its exact command line;
+  * no notification button can decide it: only the approval page or an approver app showing
+    the exact command can;
   * the command is untrusted text. Hidden characters are rejected, every non-ASCII character
     is shown as <U+XXXX> on the card, and arguments are shown shell-quoted so the word
     boundaries are unambiguous;
@@ -30,7 +35,7 @@ from . import guidance as guidance_mod
 from . import scripts as scripts_mod
 
 MODE = "sudo"
-DEFAULTS = {"enabled": False, "clients": [], "ttl_s": 300, "max_pending_per_client": 3}
+DEFAULTS = {"enabled": False, "clients": [], "ttl_s": 300, "max_pending_per_client": 3, "timed_grants": True}
 TTL_MIN, TTL_MAX = 60, 900
 MAX_ARGS = 64
 MAX_ARG_CHARS = 4096
@@ -53,8 +58,9 @@ def _int(v):
 
 
 def parse_config(raw, field="sudo"):
-    """Validate `sudo` -> {"enabled", "clients", "ttl_s", "max_pending_per_client"}. None means the
-    defaults (off). Raises ValueError naming the field."""
+    """Validate `sudo` -> {"enabled", "clients", "ttl_s", "max_pending_per_client", "timed_grants"}. None means
+    the defaults (off; `timed_grants`, whether the card offers a root grant, defaults to true). Raises ValueError
+    naming the field."""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -63,8 +69,9 @@ def parse_config(raw, field="sudo"):
         if k not in DEFAULTS:
             raise ValueError(f"{field}.{k} is not a known option")
     out = {**DEFAULTS, **raw}
-    if not isinstance(out["enabled"], bool):
-        raise ValueError(f"{field}.enabled must be true or false")
+    for k in ("enabled", "timed_grants"):
+        if not isinstance(out[k], bool):
+            raise ValueError(f"{field}.{k} must be true or false")
     if not isinstance(out["clients"], list) or not all(
             isinstance(c, str) and clients_mod.ID_RE.fullmatch(c) for c in out["clients"]):
         raise ValueError(f"{field}.clients must be a list of client ids such as c-1a2b3c4d")
@@ -135,6 +142,27 @@ def visible(text):
 def display_text(argv):
     """The command as one plain-text line for any display: shell-quoted, whitespace controls visible."""
     return visible(shlex.join(argv))
+
+
+def machine_label(req):
+    """The requesting machine as the root-grant texts name it: its enrolled client's name, and the machine list's
+    name for its address when that differs. Plain text."""
+    client = (getattr(req, "client", None) or {}).get("name") or "this machine"
+    pname = getattr(req, "peer_name", None)
+    return f"{client} ({pname})" if pname and pname.lower() not in client.lower() else client
+
+
+def grant_label(machine):
+    """What a root grant covers, in the card's, the apps' and the audit's words."""
+    return (f"every root command from {machine}, whatever the command, until it expires "
+            "(each one is still recorded in the audit log)")
+
+
+def grant_confirm(machine):
+    """The second question before a root grant is made."""
+    return (f"Approve every root command from {machine} for the chosen time? Any command its root helper asks to "
+            "run as root is approved without asking until then, whatever it is. Each one is still recorded in "
+            "the audit log, and what it changes stays after the grant ends.")
 
 
 def push_text(spec, machine=None):

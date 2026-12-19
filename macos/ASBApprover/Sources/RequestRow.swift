@@ -22,13 +22,16 @@ struct RequestRow: View {
         let digest: String
     }
 
-    /// A grant whose kind asks first (option 4, anything with this credential), while it is being asked.
+    /// A grant whose kind asks first (option 4, anything with this credential; a root command's every root command
+    /// from this machine), while it is being asked. On a request whose review asks its own question the dialog asks
+    /// both, and `digest` pins the review shown then.
     @State private var pendingGrant: PendingGrant?
 
     struct PendingGrant: Equatable {
         let decision: Decision
         let duration: String
         let question: String
+        var digest: String? = nil
     }
 
     private var expanded: Bool { model.expandedIDs.contains(request.id) }
@@ -91,7 +94,11 @@ struct RequestRow: View {
                             titleVisibility: .visible,
                             presenting: pendingGrant) { asked in
             Button(role: .destructive) {
-                model.decide(request, asked.decision)
+                if let digest = asked.digest {
+                    model.decideConfirmed(request, asked.decision, digest: digest)
+                } else {
+                    model.decide(request, asked.decision)
+                }
                 pendingGrant = nil
             } label: {
                 Text(verbatim: "Approve for \(asked.duration)")
@@ -271,9 +278,14 @@ struct RequestRow: View {
                                 Button(Self.durationLabel(minutes)) {
                                     let decision = Decision.grant(kind: option.kind, minutes: minutes)
                                     if let question = option.confirm {
+                                        let review = request.review.flatMap { r in
+                                            r.confirm.map { (question: $0, digest: r.digest) }
+                                        }
                                         pendingGrant = PendingGrant(decision: decision,
                                                                     duration: Self.durationLabel(minutes),
-                                                                    question: question)
+                                                                    question: review.map { $0.question + "\n\n" }
+                                                                        .map { $0 + question } ?? question,
+                                                                    digest: review?.digest)
                                     } else {
                                         model.decide(request, decision)
                                     }
