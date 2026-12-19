@@ -401,8 +401,14 @@ final class AppModel {
     /// (pinned then): it is sent as is, so if the review changed while the dialog was open the broker answers
     /// 409 and nothing is approved under text the user did not see.
     func approveConfirmed(_ request: PendingRequest, digest: String) {
-        guard request.actions.contains(.approve), request.review?.confirm != nil else { return }
-        send(id: request.id, .approve, fromPopover: true, reviewed: Reviewed(digest: digest, confirmed: true))
+        decideConfirmed(request, .approve, digest: digest)
+    }
+
+    /// `approveConfirmed` for any approving decision the request offers: a timed grant on a request whose review
+    /// asks a question (a root command's "every root command from this machine"), after the popover asked both.
+    func decideConfirmed(_ request: PendingRequest, _ decision: Decision, digest: String) {
+        guard decision != .deny, request.actions.contains(decision), request.review?.confirm != nil else { return }
+        send(id: request.id, decision, fromPopover: true, reviewed: Reviewed(digest: digest, confirmed: true))
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the

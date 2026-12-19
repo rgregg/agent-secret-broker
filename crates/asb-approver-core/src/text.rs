@@ -204,7 +204,7 @@ pub fn approve_label(r: &PendingRequest) -> String {
 }
 
 /// One way to keep approving that a request offers: its kind (`None`: a level 1-2 "up to this rating"), what it
-/// covers in the broker's words, the minutes offered and, for `any`, the question to ask first.
+/// covers in the broker's words, the minutes offered and, for `any` and `root`, the question to ask first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantOption {
     pub kind: Option<GrantKind>,
@@ -214,7 +214,8 @@ pub struct GrantOption {
 }
 
 /// The grant options of `r`, narrowest first, from its `actions` (and the level-3 `grant_labels` /
-/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any` always asks first.
+/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any` and `root` always ask
+/// first.
 pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
     let mut kinds: Vec<Option<GrantKind>> = vec![None];
     kinds.extend(GrantKind::ALL.into_iter().map(Some));
@@ -242,6 +243,7 @@ pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
                     match kind {
                         Some(GrantKind::Exact) => "this exact request again",
                         Some(GrantKind::Any) => "anything with this credential",
+                        Some(GrantKind::Root) => "every root command from this machine",
                         _ => "requests like this, up to this risk rating",
                     }
                     .into()
@@ -251,6 +253,12 @@ pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
                     format!(
                         "Approve {label} for the chosen time? Every matching request from this machine is \
                          approved without asking until then, whatever its risk rating."
+                    )
+                })),
+                Some(GrantKind::Root) => Some(r.grant_confirm.get("root").cloned().unwrap_or_else(|| {
+                    format!(
+                        "Approve {label} for the chosen time? Every root command from this machine is \
+                         approved without asking until then, whatever the command."
                     )
                 })),
                 _ => r.grant_confirm.get(key).cloned(),
@@ -650,6 +658,37 @@ mod tests {
         );
         assert_eq!(o[1].kind, Some(GrantKind::Any));
         assert_eq!(o[1].confirm.as_deref(), Some("Approve anything? Really."));
+    }
+
+    #[test]
+    fn a_root_grant_is_offered_with_the_brokers_words_and_always_asks() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![
+            Decision::Deny,
+            Decision::Approve,
+            Decision::from_action_id("grant:root:15").unwrap(),
+            Decision::from_action_id("grant:root:30").unwrap(),
+        ];
+        r.grant_labels.insert(
+            "root".into(),
+            "every root command from nas, whatever the command, until it expires".into(),
+        );
+        let o = grant_options(&r);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].kind, Some(GrantKind::Root));
+        assert_eq!(o[0].minutes, vec![15, 30]);
+        assert!(o[0].label.starts_with("every root command from nas"));
+        assert!(o[0]
+            .confirm
+            .as_deref()
+            .unwrap()
+            .contains("Every root command from this machine"));
+        r.grant_confirm
+            .insert("root".into(), "Approve every root command? Really.".into());
+        assert_eq!(
+            grant_options(&r)[0].confirm.as_deref(),
+            Some("Approve every root command? Really.")
+        );
     }
 
     #[test]

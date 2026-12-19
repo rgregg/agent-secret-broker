@@ -916,6 +916,13 @@ impl App {
         self.apply(fx);
     }
 
+    /// A timed grant after the user answered yes to both the review's question and the grant's (see
+    /// `Session::decide_confirmed`).
+    pub fn decide_confirmed(&self, id: &str, d: Decision, digest: &str) {
+        let fx = self.session.borrow_mut().decide_confirmed(id, d, digest);
+        self.apply(fx);
+    }
+
     pub fn toggle_expanded(&self, id: &str) {
         self.session.borrow_mut().toggle_expanded(id);
         self.refresh();

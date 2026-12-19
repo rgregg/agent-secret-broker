@@ -195,7 +195,11 @@ def view(mode, spec, names, client_id, level, target=None, hidden=False):
 def covers(grant, v):
     """(True, None) when grant `grant` covers request view `v`, else (False, reason) with reason one of
     names, client, mode, target, fingerprint, bounds, method, script_not_visible, risk. The caller checks the
-    deadline (the store drops expired grants) and the operator's timed_grants.max_risk cap."""
+    deadline (the store drops expired grants) and the operator's timed_grants.max_risk cap. A root grant (kind
+    `root`) never covers anything here, and a root command (mode sudo, family None) is never covered here: root
+    grants are matched only by `covers_root`."""
+    if grant.get("kind") == "root" or grant.get("mode") == "sudo" or v["mode"] == "sudo":
+        return False, "mode"
     if frozenset(grant["secrets"]) != v["names"]:
         return False, "names"
     if v["family"] is None:
@@ -245,6 +249,19 @@ def covers(grant, v):
         return False, "method"
     if gmode != ANY_FAMILY and v["hidden"]:
         return False, "script_not_visible"      # converted from before approval options: those never covered one
+    return True, None
+
+
+def covers_root(grant, mode, client_id):
+    """(True, None) when root grant `grant` covers a root command (mode sudo) from client `client_id`, else
+    (False, reason): mode (not a root grant, or not a root command) or client (another machine). The caller checks
+    the deadline (the store drops expired grants)."""
+    if grant.get("kind") != "root" or grant.get("mode") != "sudo" or mode != "sudo":
+        return False, "mode"
+    if grant.get("secrets") or list(grant.get("target") or ()) != ["root-helper", "root"]:
+        return False, "mode"
+    if not client_id or grant.get("client") != client_id:
+        return False, "client"
     return True, None
 
 

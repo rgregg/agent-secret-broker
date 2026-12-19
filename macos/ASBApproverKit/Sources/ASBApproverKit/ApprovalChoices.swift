@@ -95,6 +95,7 @@ public struct ApprovalChoices: Equatable, Sendable {
             // Option 3 covers more than this request, so it does not say "Approve" (the web card's words).
             switch cover?.kind {
             case .some(.any): return "Approve anything for \(Self.long(m))"
+            case .some(.root): return "Approve every root command for \(Self.long(m))"
             case .some(.exact): return "Approve this request for \(Self.long(m))"
             default: return "Allow for \(Self.long(m))"
             }

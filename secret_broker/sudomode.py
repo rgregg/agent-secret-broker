@@ -9,10 +9,15 @@ asked; it names no credential and the approved answer carries no value, only
 Invariants (enforced in broker.py, tested in tests/test_sudo_mode.py):
   * off by default: `sudo.enabled` must be true AND the requesting client's id must be in
     `sudo.clients`;
-  * HIGH by code with no model call, never auto-approved (`approval: allow`, Always, timed
-    grants, SSH rules, a client's auto_modes: none of them can reach this mode);
-  * no notification button can decide it: only the approval page can, after the human read
-    the exact command;
+  * HIGH by code with no model call, never auto-approved by policy (`approval: allow`, Always,
+    credential grants, SSH rules, a client's auto_modes and YOLO mode: none of them can reach
+    this mode). The one exception is a root grant the human made on purpose ("allow every root
+    command from this machine for N min", `sudo.timed_grants`): its own kind, pinned to the
+    requesting enrolled client, covering only root commands from it until it expires, and
+    nothing else covers a root command (grants.ROOT_KIND, approvalopts.covers_root). Each root
+    command a grant approves is audited with its exact command line;
+  * no notification button can decide it: only the approval page or an approver app showing
+    the exact command can;
   * the command is untrusted text. Hidden characters are rejected, every non-ASCII character
     is shown as <U+XXXX> on the card, and arguments are shown shell-quoted so the word
     boundaries are unambiguous;
@@ -30,7 +35,7 @@ from . import guidance as guidance_mod
 from . import scripts as scripts_mod
 
 MODE = "sudo"
-DEFAULTS = {"enabled": False, "clients": [], "ttl_s": 300, "max_pending_per_client": 3}
+DEFAULTS = {"enabled": False, "clients": [], "ttl_s": 300, "max_pending_per_client": 3, "timed_grants": True}
 TTL_MIN, TTL_MAX = 60, 900
 MAX_ARGS = 64
 MAX_ARG_CHARS = 4096
@@ -39,6 +44,7 @@ AUDIT_ARGS, AUDIT_ARG_CHARS = 50, 300
 TARGET_USERS = ("root",)                    # v1: root only
 _BAD_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")      # tab and newline are legal inside an argument
 _INVOKER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+AUDIT_COMMAND_CHARS = 4096                  # grant_used.command: the command line, clipped (with its full sha256)
 TICKET_TTL_S = 600                          # `asb sudo` gets one just before it runs the helper
 MAX_TICKETS = 256
 TICKET_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -53,8 +59,9 @@ def _int(v):
 
 
 def parse_config(raw, field="sudo"):
-    """Validate `sudo` -> {"enabled", "clients", "ttl_s", "max_pending_per_client"}. None means the
-    defaults (off). Raises ValueError naming the field."""
+    """Validate `sudo` -> {"enabled", "clients", "ttl_s", "max_pending_per_client", "timed_grants"}. None means
+    the defaults (off; `timed_grants`, whether the card offers a root grant, defaults to true). Raises ValueError
+    naming the field."""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -63,8 +70,9 @@ def parse_config(raw, field="sudo"):
         if k not in DEFAULTS:
             raise ValueError(f"{field}.{k} is not a known option")
     out = {**DEFAULTS, **raw}
-    if not isinstance(out["enabled"], bool):
-        raise ValueError(f"{field}.enabled must be true or false")
+    for k in ("enabled", "timed_grants"):
+        if not isinstance(out[k], bool):
+            raise ValueError(f"{field}.{k} must be true or false")
     if not isinstance(out["clients"], list) or not all(
             isinstance(c, str) and clients_mod.ID_RE.fullmatch(c) for c in out["clients"]):
         raise ValueError(f"{field}.clients must be a list of client ids such as c-1a2b3c4d")
@@ -137,10 +145,60 @@ def display_text(argv):
     return visible(shlex.join(argv))
 
 
+def machine_label(req):
+    """The requesting machine as the root-grant texts name it: the machine list's name for its address and the
+    address ("nas (10.0.0.5)"), else the address, then the enrolled client it asks through ("client root-helper").
+    Several helpers may share a client name; the machine is what the approver must recognise. Plain text."""
+    client = (getattr(req, "client", None) or {}).get("name") or "unknown"
+    pname, peer = getattr(req, "peer_name", None), getattr(req, "peer", None)
+    where = f"{pname} ({peer})" if pname and peer else (pname or peer)
+    return f"{where}; client {client}" if where else f"client {client}"
+
+
+def grant_label(machine):
+    """What a root grant covers, in the card's, the apps' and the audit's words."""
+    return (f"every root command from {machine} (whatever the command), until it expires "
+            "(each one is still recorded in the audit log)")
+
+
+def grant_confirm(machine):
+    """The second question before a root grant is made."""
+    return (f"Approve every root command from {machine} for the chosen time? Any command its root helper asks to "
+            "run as root is approved without asking until then, whatever it is. Each one is still recorded in "
+            "the audit log, and what it changes stays after the grant ends.")
+
+
 def push_text(spec, machine=None):
     """One line for a notification: the command, clipped; `machine` is the requesting machine's name in the machine
     list (it runs there)."""
     return f"run as root{' on ' + machine if machine else ''}: " + display_text(spec["argv"])[:200]
+
+
+def audit_command(argv):
+    """The exact command line for an audit record, clipped to AUDIT_COMMAND_CHARS: {"command", "command_chars",
+    "command_sha256"} (the sha256 and length are of the whole line, so a clipped one can still be matched). The
+    request's history detail keeps the full command."""
+    import hashlib
+    text = display_text(argv)
+    out = {"command": text[:AUDIT_COMMAND_CHARS], "command_chars": len(text),
+           "command_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    if len(text) > AUDIT_COMMAND_CHARS:
+        out["command_clipped"] = True
+    return out
+
+
+def details_record(spec):
+    """What the request-details store keeps for a root command (the history pop-over): the whole command line,
+    unclipped, its directory and who asked. The audit log keeps a clipped line and its sha256 (audit_command)."""
+    return {"command": display_text(spec["argv"]), "cwd": spec.get("cwd"), "invoker": spec.get("invoker")}
+
+
+def retained_html(rec):
+    """HTML for `details_record`: the full command, every non-ASCII character shown as <U+XXXX>."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("command"), str):
+        raise ValueError("bad record")
+    return (f"<h3>Full command</h3><pre class=crpurpose><code>{_esc(rec['command'])}</code></pre>"
+            f"<p class=muted><small>{len(rec['command'])} characters</small></p>")
 
 
 def audit_fields(spec):

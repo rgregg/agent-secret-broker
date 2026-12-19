@@ -3260,10 +3260,10 @@ approval never both act. A request released by a standing approval ends
   (default `true`), `durations` (minutes offered; 1-6 distinct whole numbers > 0
   and <= `max_minutes`; default `[5, 15, 30, 60]`), `max_minutes` (cap, default and at most 60; an older config's
   larger value, up to 1440, still loads and is cut to 60, as are its longer durations), `kinds` (which options the
-  card offers, default `["exact", "ceiling", "any"]`) and `max_risk` (`none|low|medium|high`, default `high` = no
-  ceiling). `enabled: false` hides the timed block,
-  rejects timed choices and ignores persisted timed grants; Always is unaffected.
-  Settings shows "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any); Always
+  card offers, default `["exact", "ceiling", "any", "root"]`; `root` is a root command's grant, see Root commands)
+  and `max_risk` (`none|low|medium|high`, default `high` = no ceiling). `enabled: false` hides the timed block,
+  rejects timed choices and ignores persisted timed grants (and ends every root grant); Always is unaffected.
+  Settings shows "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root); Always
   up to low risk, or the level of the request it was chosen on" ("(up to medium risk)" when `max_risk` is lowered).
 
 ### Legacy `approval: allow`
@@ -3852,13 +3852,41 @@ the whole result.
   hidden characters are refused, 400). `user` is `root` (the only value in v1). `cwd` is an absolute
   path. `invoker` is the local user who asked, shown as unverified. `names` must be absent or empty.
 - Off by default. `"sudo": {"enabled": true, "clients": ["c-1a2b3c4d"], "ttl_s": 300,
-  "max_pending_per_client": 3}` (validated at startup). Only the client ids listed may ask (others
-  get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
-- Always HIGH by code with no model call. Never auto-approved: `approval: allow`, Always, timed grants,
-  SSH rules and `auto_modes` cannot reach it, and a form post asking for one is refused (400) and
+  "max_pending_per_client": 3, "timed_grants": true}` (validated at startup). Only the client ids listed may ask
+  (others get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
+- Always HIGH by code with no model call. Never auto-approved by policy: `approval: allow`, Always, credential timed
+  grants, SSH rules, `auto_modes` and YOLO mode cannot reach it, and a form post asking for one is refused (400) and
   claims nothing. No notification button can decide it; the notification carries the command and a link,
-  and only the approval page approves. The card shows the command shell-quoted, with every non-ASCII
-  character as `<U+XXXX>`.
+  and only the approval page or an approver app showing the command approves. The card shows the command
+  shell-quoted, with every non-ASCII character as `<U+XXXX>`.
+- Timed approval for root ("root grant"). Where `timed_grants.enabled` and `sudo.timed_grants` (default true) are on,
+  `timed_grants.kinds` lists `root` (it does by default) and `timed_grants.max_risk` is `high` (the default: a root
+  command is always rated high, so any lower cap offers none), the card and the approver apps (API level 3, action `grant:root:<minutes>`) offer, besides Approve once, "Approve
+  every root command from this machine for N min" with the same duration chips as any timed approval (the approver's
+  last duration is remembered for all of them). It is never the default pick: Approve once is, and the Covers chip
+  "Every root command" must be picked, with a warning, before the button shows (the apps ask the `grant_confirm`
+  question). The card, the apps (`grant_labels.root`) and the `grant_created` record (`grant_covers`, with the
+  deadline and the client id) say the scope: every root command from that machine, whatever the command, until it
+  expires. The machine is named by the machine list's name and its address (else the address), then the enrolled
+  client it asks through: "every root command from nas (10.0.1.20); client root-helper". The apps send one
+  `confirmed: true` for the review's question and the grant's, which they ask together in one dialog; the broker
+  cannot tell which questions an app showed (as for `any`).
+  - A root grant is its own kind (`root`, mode `sudo`). It names no credential, is pinned to the requesting enrolled
+    client (the machine's sudo client, through its root helper) and covers only root commands from that client. It
+    never covers another machine or any other kind of request, and no credential grant, Always or rule covers a root
+    command. It is never for "any client" and never for the shared key.
+  - Each root command it approves is recorded: `grant_used` carries `grant_kind: "root"`, the grant id and `command`,
+    the exact command line (shell-quoted, tab and newline shown as `<U+0009>`/`<U+000A>`; clipped to 4096 characters,
+    with `command_chars`, `command_sha256` of the whole line and `command_clipped` when it was cut), besides the
+    `argv` words every sudo event carries; then `approved` with `via: "policy"`. The request details (the history
+    pop-over, `request_details`) keep the whole command for every root command.
+  - It expires at its deadline (at most 60 minutes, `timed_grants.max_minutes`), and can be revoked on the Policies
+    page like any grant (one, or all). It also ends, for good, as soon as its client may no longer have one: the client
+    revoked, set to never auto-approve or taken off `sudo.clients`, or `sudo.enabled`, `sudo.timed_grants` or
+    `timed_grants.enabled` off, or `root` dropped from `timed_grants.kinds`, or `timed_grants.max_risk` below `high`
+    (checked at startup, on every root command, when the Policies page lists grants and every 15 seconds). Each is
+    audited `grant_revoked` with `revoked_by: "broker"` and the `reason`; turning the setting back on never revives
+    it.
 - Result: `GET /v1/requests/<id>` returns `{"status": "approved", "approved": true}` once, then
   `{"status": "released"}`; denial and expiry are final, as for every mode.
 - Audit: `requested` carries `argv` (first 50 words, each clipped to 300), `argc`, `cwd`, `target_user`

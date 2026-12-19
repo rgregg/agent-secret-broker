@@ -1,14 +1,16 @@
 """Request mode `sudo`: a root helper asks the broker before running a command as root.
 
 The properties: off by default and only for clients on `sudo.clients`; always HIGH by code
-whatever a model says about its description; decided only by a human on the approval page (never a policy, grant,
-Always or notification button); the approval carries no value, only {"approved": true}, delivered once;
+whatever a model says about its description; decided only by a human on the approval page or an approver app (never a
+policy, credential grant, Always or notification button; a root grant the human made for that machine is in
+test_sudo_grants.py); the approval carries no value, only {"approved": true}, delivered once;
 the audit log keeps the command's words and nothing else.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -149,7 +151,8 @@ class Sudo(SudoBase):
             self.decide(rid, decision)
             self.assertEqual(self.result_now(rid)["status"], "pending", decision)
         self.assertEqual(self.events("approved"), [])
-        self.assertFalse(self.broker.grant_eligibility(self.broker._by_id[rid])[0])
+        # the only grant a root command offers is a root grant (tests/test_sudo_grants.py)
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["root"])
         self.assertFalse(self.broker.always_allow_eligibility(self.broker._by_id[rid])[0])
 
     def test_audit_keeps_the_command_words_only(self):
@@ -193,8 +196,9 @@ class Sudo(SudoBase):
             self.assertIn("Run as root", body)
             self.assertIn("&#x27;two words&#x27;", body)         # one argument, quoted: not two
             self.assertIn("&lt;U+00E9&gt;", body)               # non-ASCII is never shown as itself
-            self.assertNotIn("approve_grant", body)
-            self.assertNotIn("Always", body)
+            # only a root grant (every root command from this machine, tests/test_sudo_grants.py), never an Always
+            self.assertEqual(set(re.findall(r"approve_grant_([a-z]+)_", body)), {"root"})
+            self.assertNotIn("approve_always", body)
         self.decide(rid, "approve")
         status, body = self.get("/?view=all")
         self.assertEqual(status, 200)
@@ -237,7 +241,9 @@ class Sudo(SudoBase):
         body = self.get(f"/request/{rid}")[1]
         self.assertIn("41 words in all", body)
         self.assertIn("longword28", body)
-        self.assertNotIn("longword29", body)       # history keeps the first 30 words, /bin/echo included
+        kept = body.split("<h3>Full command")[0]
+        self.assertNotIn("longword29", kept)       # history keeps the first 30 words, /bin/echo included
+        self.assertIn("longword39", body)          # the request details keep the whole command
 
     def test_html_in_a_command_is_escaped_on_every_page(self):
         evil = "<script>alert(1)</script>"

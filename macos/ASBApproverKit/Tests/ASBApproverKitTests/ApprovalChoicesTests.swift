@@ -38,6 +38,22 @@ final class ApprovalChoicesTests: XCTestCase {
         XCTAssertNotNil(any.confirm)        // option 4 asks first
     }
 
+    /// A root command offers only a root grant (every root command from that machine): it always asks first, says
+    /// so on its button, and is never the card's default pick.
+    func testRootGrant() {
+        let r = request(["deny", "approve", "grant:root:15", "grant:root:30"],
+                        labels: ["root": "every root command from nas, whatever the command, until it expires"])
+        let c = ApprovalChoices(request: r)
+        XCTAssertEqual(c.durations, [.once, .minutes(15), .minutes(30)])
+        XCTAssertEqual(c.initialSelection.duration, .once)
+        let root = c.covers(for: .minutes(30))[0]
+        XCTAssertEqual(root.kind, .root)
+        XCTAssertEqual(c.decision(.minutes(30), cover: root), .grant(kind: .root, minutes: 30))
+        XCTAssertEqual(c.buttonTitle(.minutes(30), cover: root), "Approve every root command for 30 minutes")
+        XCTAssertTrue(root.confirm?.contains("Every root command from this machine") ?? false)
+        XCTAssertEqual(Decision(actionID: "grant:root:15"), .grant(kind: .root, minutes: 15))
+    }
+
     /// Design v2: the card opens on "Allow for N min" (the broker's default grant), else Once.
     func testInitialSelection() {
         var r = request(["deny", "approve", "grant:exact:15", "grant:exact:30", "grant:ceiling:30", "grant:any:30"])

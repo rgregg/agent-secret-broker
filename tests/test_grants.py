@@ -663,7 +663,7 @@ class Config(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(grants_mod.parse_config(None), {
             "enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
-            "kinds": ["exact", "ceiling", "any"]})
+            "kinds": ["exact", "ceiling", "any", "root"]})
 
     def test_validation_names_fields(self):
         self.bad("x", "timed_grants must")
@@ -1118,7 +1118,7 @@ class Pages(Base):
 
     def test_settings_line_and_card_durations(self):
         _, s = self.get("/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60 min (exact, ceiling, any); "
+        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60 min (exact, ceiling, any, root); "
                       "Always up to low risk", s)
         self.http()
         _, page = self.get("/")

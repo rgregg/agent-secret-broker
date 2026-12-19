@@ -18,22 +18,30 @@ pub struct ApproverConfig {
 }
 
 /// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, or anything with the credential.
+/// again, anything of this kind of use up to this request's rating, or anything with the credential; on a root
+/// command only `Root`: every root command from that machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GrantKind {
     Exact,
     Ceiling,
     Any,
+    Root,
 }
 
 impl GrantKind {
-    pub const ALL: [GrantKind; 3] = [GrantKind::Exact, GrantKind::Ceiling, GrantKind::Any];
+    pub const ALL: [GrantKind; 4] = [
+        GrantKind::Exact,
+        GrantKind::Ceiling,
+        GrantKind::Any,
+        GrantKind::Root,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             GrantKind::Exact => "exact",
             GrantKind::Ceiling => "ceiling",
             GrantKind::Any => "any",
+            GrantKind::Root => "root",
         }
     }
 
