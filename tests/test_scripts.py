@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -674,9 +675,9 @@ class ReadOnlyFailsClosed(unittest.TestCase):
 
 class ScrubberIsLinear(unittest.TestCase):
     def timed(self, text):
-        t0 = time.monotonic()
+        t0 = time.thread_time()             # CPU time: the work, which a loaded runner cannot stretch
         out = S.scrub(text)
-        dt = time.monotonic() - t0
+        dt = time.thread_time() - t0
         self.assertLess(dt, 1.0, repr(text[:30]))
         return out
 
@@ -690,6 +691,44 @@ class ScrubberIsLinear(unittest.TestCase):
         for c in cases:
             out = self.timed(c[:n])
             self.assertIsInstance(out, str)
+
+    def test_many_jwt_starts_in_one_run_are_linear(self):
+        # Every "eyJ" after a "." starts a new candidate in the same run of JWT characters. Re-scanning the run for
+        # each one was quadratic (about 5 s of CPU at MAX_TEXT, 20 s at MAX_SCRUB_CHARS, all of it before the
+        # budget was looked at). Measured in CPU time so a loaded runner cannot make it fail.
+        for text in ("eyJ." * (S.MAX_TEXT // 4), "eyJ." * (S.MAX_SCRUB_CHARS // 4), "eyJa." * (S.MAX_TEXT // 5),
+                     ("eyJ" + "a" * 9 + ".") * (S.MAX_TEXT // 13), "eyJ" + "eyJabcdefghijk." * (S.MAX_TEXT // 15)):
+            # a generous budget, so what is measured is the work: the 50 ms default would rightly withhold the
+            # 64 KB case on a slow, loaded runner (it takes about 20 ms on a fast one), which is not the point here
+            t0 = time.thread_time()
+            out = S.scrub(text, budget=60)
+            self.assertLess(time.thread_time() - t0, 0.5, repr(text[:30]))
+            self.assertNotEqual(out, S.WITHHELD)
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        self.assertEqual(S.scrub("eyJ." * 2000), "eyJ." * 2000)          # no JWT: shown as is
+        self.assertEqual(S.scrub("eyJ." * 2000 + jwt + " echo"), "eyJ." * 2000 + S.REDACTED + " echo")
+
+    def test_jwt_detection_matches_the_plain_rescan(self):
+        # The linear JWT scan finds exactly the spans of the obvious (quadratic) one on mixed input.
+        def plain(text):
+            spans, pos = [], 0
+            while True:
+                m = S._JWT_PREFIX.search(text, pos)
+                if not m:
+                    return spans
+                end = S._run(text, m.end(), S._JWTCH, len(text))
+                parts = text[m.start():end].split(".")
+                if len(parts) >= 3 and len(parts[0]) >= 11 and len(parts[1]) >= 8 and len(parts[2]) >= 4:
+                    spans.append((m.start(), end))
+                    pos = end
+                else:
+                    pos = m.end()
+        rnd = random.Random(7)
+        toks = ["eyJ", ".", "a", "abcdefgh", "eyJabcdefghijk", " ", "-", "x."]
+        with mock.patch.object(S, "_FIXED", ()):
+            for _ in range(20000):
+                text = "".join(rnd.choice(toks) for _ in range(rnd.randint(0, 30)))
+                self.assertEqual(S._fixed_spans(text, S._clock() + 60), plain(text), repr(text))
 
     def test_realistic_redaction_still_works(self):
         out = S.scrub("TOKEN=Zk9sd2VyUXRXZXJ0eTEyMzQ1\ncurl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' x\n"
