@@ -700,6 +700,19 @@ class ScrubberIsLinear(unittest.TestCase):
         self.assertIn("echo done", out)
         self.assertIn("TOKEN=" + S.REDACTED, out)
 
+    def test_budget_counts_cpu_time_not_waiting(self):
+        # A busy machine (CI running eight units at once) stalls the scrubbing thread without it doing any work: that
+        # must not use up the budget and withhold an ordinary text (the flaky test_hostile_text_is_escaped).
+        real = S._fixed_spans
+
+        def stalled(text, deadline):
+            time.sleep(S.BUDGET_S * 4)          # wall-clock time passes; this thread uses no CPU
+            return real(text, deadline)
+        text = "echo before\nTOKEN=Zk9sd2VyUXRXZXJ0eTEyMzQ1\n"
+        with mock.patch.object(S, "_fixed_spans", stalled):
+            out = S.scrub(text)
+        self.assertEqual(out, "echo before\nTOKEN=" + S.REDACTED + "\n")
+
     def test_budget_exceeded_withholds_everything(self):
         text = "echo before\nTOKEN=Zk9sd2VyUXRXZXJ0eTEyMzQ1\n" * 50
         self.assertEqual(S.scrub(text, budget=-1), S.WITHHELD)

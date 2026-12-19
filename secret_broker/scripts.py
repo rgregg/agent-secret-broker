@@ -46,10 +46,13 @@ MAX_SIZE = 1 << 40
 # Linear time by construction: fixed-prefix patterns have bounded quantifiers,
 # keyword rules look only at a bounded window after each keyword hit (hits are
 # capped), and a wall-clock budget makes the scrubber fail closed: when it runs
-# out of time the WHOLE text is withheld, never sent half-scrubbed.
+# out of time the WHOLE text is withheld, never sent half-scrubbed. The budget counts the scrubbing thread's own
+# CPU time, not wall-clock time: it bounds the work, so a busy machine (other threads holding the GIL, other
+# processes on the CPU) never withholds a text the scrubber would have finished well within it.
 REDACTED = "[redacted]"
 WITHHELD = "[scrub budget exceeded; text withheld]"
 BUDGET_S = 0.05
+_clock = time.thread_time  # CPU seconds of the calling thread (see above)
 MAX_HITS = 200
 MAX_SCRUB_CHARS = 2 * MAX_TEXT
 _ID_AFTER = 64          # identifier characters examined after a keyword
@@ -96,7 +99,7 @@ def _keyword_spans(text, deadline):
         if m.start() < last:
             continue
         hits += 1
-        if hits % 32 == 0 and time.monotonic() > deadline:
+        if hits % 32 == 0 and _clock() > deadline:
             raise _Budget
         if len(spans) > MAX_HITS:
             raise _Budget                                   # cap reached: fail closed
@@ -149,7 +152,7 @@ def _userinfo_spans(text, deadline):
                 spans.append((p, q))
                 if len(spans) > MAX_HITS:
                     raise _Budget
-        if time.monotonic() > deadline:
+        if _clock() > deadline:
             raise _Budget
     pos = 0
     while True:
@@ -167,7 +170,7 @@ def _userinfo_spans(text, deadline):
                 spans.append((u + 1, q))
                 if len(spans) > MAX_HITS:
                     raise _Budget
-        if time.monotonic() > deadline:
+        if _clock() > deadline:
             raise _Budget
     return spans
 
@@ -188,7 +191,7 @@ def _fixed_spans(text, deadline):
                 pos = end
             else:
                 pos = m.end()
-        if time.monotonic() > deadline:
+        if _clock() > deadline:
             raise _Budget
     pos = 0
     while True:
@@ -256,14 +259,14 @@ def scrub(text, budget=None):
         return ""
     if len(text) > MAX_SCRUB_CHARS:
         return WITHHELD
-    deadline = time.monotonic() + (BUDGET_S if budget is None else budget)
+    deadline = _clock() + (BUDGET_S if budget is None else budget)
     try:
         text = _apply(text, _fixed_spans(text, deadline))
         spans = _private_key_spans(text)
         text = _apply(text, spans)
         text = _apply(text, _userinfo_spans(text, deadline))
         text = _apply(text, _keyword_spans(text, deadline))
-        if time.monotonic() > deadline:
+        if _clock() > deadline:
             raise _Budget
     except _Budget:
         return WITHHELD
