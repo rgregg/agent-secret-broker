@@ -417,8 +417,6 @@ class Config(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execmode.check_allowed(CFG, {"id": "c-00000000"})
         with self.assertRaises(PermissionError):
-            execmode.check_allowed(CFG, {"id": "c-1a2b3c4d", "legacy": True})     # listed id, legacy key
-        with self.assertRaises(PermissionError):
             execmode.check_allowed(CFG, None)
         off = execmode.parse_config({"enabled": False, "clients": ["c-1a2b3c4d"]})
         with self.assertRaises(PermissionError) as cm:

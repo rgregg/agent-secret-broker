@@ -20,7 +20,7 @@ import test_e2e as t  # noqa: E402  (module import only)
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import notify  # noqa: E402
-from secret_broker.broker import CHANNELS, Broker, serve  # noqa: E402
+from secret_broker.broker import CHANNELS, Broker  # noqa: E402
 
 HOOK = "h" * 40
 PATH = "/v1/hooks/ha/decide"
@@ -141,7 +141,7 @@ class Validation(unittest.TestCase):
         ok = notify.parse_ha_hook({"key_file": "/f", "allowed_devices": ["a"]}, lambda p: HOOK)
         self.assertEqual(ok, {"key": HOOK, "allowed_devices": ["a"]})
 
-    def test_broker_refuses_bad_hook_and_equal_keys(self):
+    def test_broker_refuses_bad_hook(self):
         d = tempfile.mkdtemp()
         p = os.path.join(d, "v.json")
         with open(p, "w") as f:
@@ -149,11 +149,6 @@ class Validation(unittest.TestCase):
         with self.assertRaises(ValueError):
             Broker({"approve_base_url": "https://s", "ha_hook": {"key": "x"}},
                    t.FileBackend(p), t.FakeNotifier(), None)
-        b = Broker({"approve_base_url": "https://s", "ha_hook": {"key": t.KEY + "x" * 40}},
-                   t.FileBackend(p), t.FakeNotifier(), None)
-        with self.assertRaises(ValueError):
-            b.ha_hook = {"key": t.KEY, "allowed_devices": []}
-            serve(b, ("127.0.0.1", 0), ("127.0.0.1", 0), t.KEY)
 
 
 class Hook(t.Dashboard):

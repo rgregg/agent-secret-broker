@@ -101,9 +101,11 @@ def main():
     cport, aport = free_port(), free_port()
     up = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
     threading.Thread(target=up.serve_forever, daemon=True).start()
-    key = secrets.token_urlsafe(24)
-    open(os.path.join(root, "client_key"), "w").write(key)
-    os.chmod(os.path.join(root, "client_key"), 0o600)
+    key = "asbc1_" + secrets.token_urlsafe(32)
+    # the agent is an enrolled client: clients.json sits beside the audit log
+    sys.path.insert(0, REPO)
+    from secret_broker import clients as clients_mod
+    clients_mod.seed_file(os.path.join(root, "clients.json"), "e2e-agent", key)
     vault = {"Svc": {"token": "e2e-fake-secret-value"}}
     vault["Svc"]["broker"] = json.dumps({
         "name": "svc", "vars": {"SVC_TOKEN": {"item": "Svc", "field": "token"}},
@@ -112,7 +114,6 @@ def main():
     json.dump(vault, open(vpath, "w"))
     cfg = {
         "backend": {"type": "file", "path": vpath},
-        "client_key_file": os.path.join(root, "client_key"),
         "approve_base_url": f"http://localhost:{args.port}",
         "allowed_user": USER, "identity_header": HDR,
         "approval_trusted_peers": ["127.0.0.1/32"],

@@ -1,5 +1,7 @@
 # Proposal: plan mode (task-scoped grants for unattended jobs)
 
+> **Update, 2026-12-18:** the shared client key (`client_key_file`, `legacy_client_key`, the `legacy` pseudo-client) has since been removed; every request comes from an enrolled client. What this document says about the legacy shared key is history. See "The removed shared key" in docs/reference.md.
+
 Status: **v1 implemented** (revision 3; see "Deviations in the v1 implementation" at the end). Closes issue #5 ("task-scoped grants") and is
 designed together with issue #18 (http sessions), as #5's follow-up comment asks. It builds on
 per-client credentials (merged, see "Clients" in reference.md) and on the http sessions design

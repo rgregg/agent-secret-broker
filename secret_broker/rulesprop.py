@@ -7,7 +7,7 @@ all of them with one tick). Nothing in this module applies anything; Broker._app
 same paths as the Policies page:
 
   * a rule goes into the credential's stored `auto_rules` (vault metadata, uirules.py), validated by the same
-    parser (autorules.parse_stored). Stored rules never match the legacy shared key, take effect at once and can be
+    parser (autorules.parse_stored). Stored rules apply only to enrolled clients, take effect at once and can be
     revoked one by one on the credential's Policies page;
   * an `exec.readonly` entry goes into the broker's own stored list (ReadonlyStore: `exec_readonly.json` beside the
     audit log), merged with the config list wherever the classifier reads it, and is removable on an SSH key's
@@ -357,7 +357,7 @@ def rule_notes(rule, sc):
         out.append("Opens a whole WebSocket session without asking." +
                    (" Message types are pinned to the rule's list." if rule.get("allow_send") is not None
                     else " Whatever the credential's own lists allow can be sent."))
-    out.append("Any enrolled client (never the legacy shared key)." if not rule["clients"]
+    out.append("Any enrolled client." if not rule["clients"]
                else f"Only for client{'s' if len(rule['clients']) > 1 else ''} {', '.join(sorted(rule['clients']))}.")
     return out
 

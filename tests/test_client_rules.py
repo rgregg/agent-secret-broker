@@ -38,8 +38,6 @@ ANY = clients_mod.ANY
 
 class ClientMixin:
     """Enroll clients directly through the broker API (the HTTP path is covered in test_clients)."""
-    enrolled_agent = False      # these tests make and count their own clients
-
     def mk(self, name):
         secret = "asbc1_" + pysecrets.token_urlsafe(32)
         with mock.patch.object(clients_mod, "SUBMIT_HOUR", (999, 999)):
@@ -115,9 +113,9 @@ class ClientMixin:
         return rid
 
 
-class Legacy:
-    """A stand-in client for the shared key."""
-    secret, id, name = KEY, "legacy", "shared key (legacy)"
+class Agent:
+    """The harness's own enrolled client (test-agent, secret KEY): just another client, with no rules of its own."""
+    secret, name = KEY, "test-agent"
 
 
 # ---------------------------------------------------------------------------- Always and timed grants
@@ -135,7 +133,7 @@ class StandingScope(ClientMixin, tg.Base):
         self.assertEqual(self.events("grant_created")[0]["rule_client"], a.id)
         self.assert_auto(a, path="/again")
         self.assert_asked(b)                                                    # A's Always never applies to B
-        self.assert_asked(Legacy)                                               # nor to the shared key
+        self.assert_asked(Agent)                                                # nor to any other client
         self.assert_auto(a, path="/third")
 
     def test_any_client_is_an_explicit_choice(self):
@@ -146,7 +144,7 @@ class StandingScope(ClientMixin, tg.Base):
         (e,) = self.live_standing()
         self.assertNotIn("client", e)                                           # global rules keep the old shape
         self.assertNotIn("client", self.stored_standing()[0])
-        for c in (a, b, Legacy):
+        for c in (a, b, Agent):
             self.assert_auto(c)
 
     def test_unrecognised_scope_values_fall_back_to_the_requesting_client(self):
@@ -168,12 +166,12 @@ class StandingScope(ClientMixin, tg.Base):
         self.assertEqual(g["client"], a.id)
         self.assert_auto(a, path="/y")
         self.assert_asked(b)
-        self.assert_asked(Legacy)
+        self.assert_asked(Agent)
         rid = self.http_as(b, path="/z")
         self.assertEqual(self.card(rid, "approve_grant_15", scope="any"), 303)   # option 2 may be for any client
         self.settle(rid)
         self.assertEqual(sorted(g["client"] for g in self.broker.active_grants()), [ANY, a.id])
-        self.assert_asked(Legacy, path="/z")                             # never the shared key (design 7.3)
+        self.assert_auto(Agent, path="/z")                               # an any-client grant covers every client
         self.assert_auto(b, path="/z")
         rid = self.http_as(b, path="/w")
         self.assertEqual(self.card(rid, "approve_grant_any_15", scope="any"), 303)   # option 4 ignores the scope
@@ -196,7 +194,6 @@ class StandingScope(ClientMixin, tg.Base):
         a, b = self.mk("alpha"), self.mk("bravo")
         self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=a.id)
         self.assertEqual(self.broker.grants.candidates(["svc"], b.id), [])
-        self.assertEqual(self.broker.grants.candidates(["svc"], "legacy"), [])
         self.assertEqual(self.broker.grants.candidates(["svc"], None), [])
         self.assertTrue(self.broker.grants.candidates(["svc"], a.id))
 
@@ -207,7 +204,7 @@ class StandingScope(ClientMixin, tg.Base):
         self.broker._add_always("svc", "http", "any", "alice", ANY)
         self.assert_auto(a, method="POST", path="/p")
         self.assert_auto(b, method="POST", path="/p2")
-        # drop the global rule: A keeps GET only; B and legacy keep nothing
+        # drop the global rule: A keeps GET only; B keeps nothing
         gid = next(e["id"] for e in self.live_standing() if "client" not in e)
         self.assertTrue(self.broker.revoke_grant(gid, "alice"))
         self.assert_auto(a, method="GET", path="/g")
@@ -289,14 +286,15 @@ class StandingScope(ClientMixin, tg.Base):
         a = self.mk("alpha")
         self.broker._add_always("svc", "http", "any", "alice", a.id)
         self.broker._add_always("svc", "env", "any", "alice", ANY)
+        # a grant saved for the removed shared key still lists, labelled as removed (it can never match)
         self.broker.grants.add(["other"], 15, "any", "http", "alice", "dashboard", "r", client="legacy")
         pol = self.get("/credentials/svc?tab=policies")[1]                      # svc's two Always entries
         self.assertIn("<th>Applies to</th>", pol)
         self.assertIn("<td data-label='Applies to'>alpha</td>", pol)
         self.assertIn("<td data-label='Applies to'>any client</td>", pol)
         other = self.get("/credentials/other?tab=policies")[1]                  # other's timed grant
-        self.assertIn("<td data-label='Applies to'>shared key (legacy)</td>", other)
-        self.assertNotIn("shared key (legacy)", pol)                            # each on its own credential's page
+        self.assertIn("<td data-label='Applies to'>shared key (removed)</td>", other)
+        self.assertNotIn("shared key", pol)                                     # each on its own credential's page
         self.broker.revoke_client(a.id, "alice")
         self.assertNotIn("<td data-label='Applies to'>alpha</td>", self.get("/credentials/svc?tab=policies")[1])
 
@@ -342,7 +340,7 @@ class Migration(ClientMixin, tg.Base):
         (e,) = self.broker.cfg["secrets"]["svc"]["standing"]
         self.assertNotIn("client", e)
         a = self.mk("alpha")
-        for c in (a, Legacy, self.mk("bravo")):
+        for c in (a, Agent, self.mk("bravo")):
             self.assert_auto(c)
         row = [r for r in self.broker.standing_rows() if r["kind"] == "always"][0]
         self.assertEqual(row["client"], ANY)
@@ -379,7 +377,7 @@ class Migration(ClientMixin, tg.Base):
         self.assertEqual(g["client"], ANY)
         a = self.mk("alpha")
         self.assertEqual(b.grants.candidates(["svc"], a.id)[0]["id"], "g1")
-        self.assertEqual(b.grants.candidates(["svc"], "legacy"), [])    # never the shared key (design 7.3)
+        self.assertEqual(b.grants.candidates(["svc"], self.agent_id)[0]["id"], "g1")    # global: every client
 
     def test_client_grants_are_stored_where_an_older_broker_will_not_read_them(self):
         a = self.mk("alpha")
@@ -417,7 +415,7 @@ class Ceilings(ClientMixin, tg.Base):
     def test_global_default_applies_to_everyone_without_an_override(self):
         a = self.mk("alpha")
         self.assert_auto(a)
-        self.assert_auto(Legacy)
+        self.assert_auto(Agent)
 
     def test_a_client_set_to_never_auto_approve_always_prompts(self):
         a, b = self.mk("alpha"), self.mk("bravo")
@@ -428,7 +426,7 @@ class Ceilings(ClientMixin, tg.Base):
         self.broker.decide_via("dashboard", rid, "deny", "alice")
         self.broker._denied_at.clear()
         self.assert_auto(b)
-        self.assert_auto(Legacy)
+        self.assert_auto(Agent)
 
     def test_never_blocks_always_grants_and_ssh_rules_for_that_client_only(self):
         a, b = self.mk("alpha"), self.mk("bravo")
@@ -453,7 +451,7 @@ class Ceilings(ClientMixin, tg.Base):
         self.override(a, auto_approve_max="medium")
         self.assert_auto(a)
         self.assert_asked(b)
-        self.assert_asked(Legacy)
+        self.assert_asked(Agent)
 
     def test_a_client_can_be_tightened_below_the_global_default(self):
         a, b = self.mk("alpha"), self.mk("bravo")
@@ -558,8 +556,8 @@ class SshScope(ClientMixin, sr.Base):
         self.assertEqual(self.sent(), n)                                   # A: no prompt
         rid = self.ask_as(b, *self.login())
         self.assertEqual(self.r(rid).status, "pending")                    # B: asked
-        rid = self.ask_as(Legacy, *self.login())
-        self.assertEqual(self.r(rid).status, "pending")                    # shared key: asked
+        rid = self.ask_as(Agent, *self.login())
+        self.assertEqual(self.r(rid).status, "pending")                    # any other client: asked
 
     def test_any_client_is_an_explicit_choice_and_keeps_the_old_shape(self):
         a, b = self.mk("alpha"), self.mk("bravo")
@@ -567,7 +565,7 @@ class SshScope(ClientMixin, sr.Base):
         (rule,) = self.stored_rules()
         self.assertNotIn("client", rule)
         self.assertEqual(set(rule), set(sshrules.RULE_KEYS) - {"client"})
-        for c in (b, Legacy):
+        for c in (b, Agent):
             self.assertTrue(self.released(self.ask_as(c, *self.login())))
 
     def test_global_and_client_rules_resolution(self):
@@ -596,7 +594,7 @@ class SshScope(ClientMixin, sr.Base):
         rules = sshrules.parse([sr.R(sr.HOST, label="web")], "ssh_rules")
         self.assertNotIn("client", rules[0])
         self.broker.cfg["secrets"]["deploy"]["ssh_rules"] = rules
-        for c in (a, Legacy):
+        for c in (a, Agent):
             self.assertTrue(self.released(self.ask_as(c, *self.login())))
         self.assertEqual(sshrules.serialize(rules), rules)
 
@@ -616,11 +614,9 @@ class SshScope(ClientMixin, sr.Base):
         res = self.broker.add_ssh_rule("deploy", sr.HOST.fp, "deploy", "never", True, "alice", client=a.id)
         self.assertEqual(res["status"], "created")
         self.assertEqual(self.live_rules()[0]["client"], a.id)
-        for bad in ("c-00000000", "everyone", "legacy-ish", ""):
+        for bad in ("c-00000000", "everyone", "legacy-ish", "", "legacy"):     # legacy: the removed shared key
             res = self.broker.add_ssh_rule("deploy", sr.OTHER.fp, "deploy", "never", True, "alice", client=bad)
             self.assertEqual(res["status"], "refused", bad)
-        res = self.broker.add_ssh_rule("deploy", sr.OTHER.fp, "deploy", "never", True, "alice", client="legacy")
-        self.assertEqual(res["status"], "created")
         res = self.broker.add_ssh_rule("deploy", sr.THIRD.fp, "deploy", "never", True, "alice", client=ANY)
         self.assertEqual(res["status"], "created")
         self.broker.revoke_client(a.id, "alice")
@@ -636,7 +632,7 @@ class SshScope(ClientMixin, sr.Base):
         self.assertIn("name=client", page)
         self.assertIn("Any client (every machine)", page)
         self.assertIn(f"<option value='{a.id}'>Only alpha</option>", page)
-        self.assertIn("<option value='legacy'>Only shared key (legacy)</option>", page)
+        self.assertNotIn("value='legacy'", page)                       # the removed shared key is not a choice
 
     def test_manual_add_through_the_page_posts_the_client(self):
         a = self.mk("alpha")

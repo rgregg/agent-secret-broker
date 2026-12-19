@@ -121,13 +121,6 @@ class HttpAlways(AlwaysMixin, SBase):
                 for row in self.broker.active_sessions():
                     self.broker.revoke_session(row["pid"], "ryan")
 
-    def test_legacy_key_is_not_offered(self):
-        r = self.ask(KEY, methods=["GET"])
-        req = self.broker._by_id[r["id"]]
-        ok, why = self.broker.session_always_eligibility(req)
-        self.assertFalse(ok)
-        self.assertTrue(why)
-
     def test_token_channel_never_creates(self):
         r, req = self.asked()
         req.offered = ("approve", "deny")

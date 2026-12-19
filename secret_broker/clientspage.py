@@ -183,27 +183,16 @@ def _client(broker, c, rules, csrf, now, threshold):
     vtext, upgrade = _version_bits(c.get("client_version"), threshold)
     seen = _ago(c["last_seen"], now)
     return _row_and_dialogs(
-        broker, cid=cid, name=name, state=state, legacy=False, seen=seen, seen_abs=C.iso(c["last_seen"]) if c["last_seen"] else "",
+        broker, cid=cid, name=name, state=state, seen=seen, seen_abs=C.iso(c["last_seen"]) if c["last_seen"] else "",
         source=c["last_source"], vtext=vtext, upgrade=upgrade, rules=rules, csrf=csrf, rec=c)
 
 
-def _legacy(broker, rules, csrf, now, threshold):
-    leg = broker.clients.legacy_row()
-    allowed = broker.clients.cfg["legacy"] == "allow"
-    vtext, upgrade = _version_bits(leg.get("client_version"), threshold)
-    return _row_and_dialogs(
-        broker, cid=C.LEGACY_ID, name=C.LEGACY_NAME, state="active" if allowed else "denied", legacy=True,
-        seen=_ago(leg["last_seen"], now), seen_abs=C.iso(leg["last_seen"]) if leg["last_seen"] else "",
-        source=leg["last_source"], vtext=vtext, upgrade=upgrade, rules=rules, csrf=csrf, rec=leg)
-
-
-def _row_and_dialogs(broker, cid, name, state, legacy, seen, seen_abs, source, vtext, upgrade, rules, csrf, rec):
+def _row_and_dialogs(broker, cid, name, state, seen, seen_abs, source, vtext, upgrade, rules, csrf, rec):
     n = len(rules)
     d_id, r_id, n_id, v_id = f"cd-{cid}", f"cr-{cid}", f"cn-{cid}", f"cv-{cid}"
     row_id = f"cl-{cid}"
-    live = not legacy and state in ("active", "disabled")
-    label = ("Allowed (shared key)" if state == "active" else "Denied: legacy_client_key is deny") if legacy else None
-    st = state_icon(state, label)
+    live = state in ("active", "disabled")
+    st = state_icon(state)
     up = icon("upgrade", upgrade, "warn") if upgrade else ""
     rule_lbl = f"{n} rule{'' if n == 1 else 's'} for {name}: view" if n else f"No rules of its own for {name}"
     rules_btn = ctl_link("rules", rule_lbl, r_id, extra=f"<span class=cnt>{n}</span>")
@@ -225,52 +214,44 @@ def _row_and_dialogs(broker, cid, name, state, legacy, seen, seen_abs, source, v
         burst_txt = (f"<span class=burst>{icon('info', 'More than 10 exec requests a minute for servers that did not '
                                             'answer (audited exec_probe_burst)', 'warn')}"
                      f" exec probe burst {esc(_ago(burst[0], time.time()))}</span>")
-    meta = (f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>{burst_txt}"
-            + (f"<span>{'allowed' if state == 'active' else 'denied'} by configuration</span>" if legacy else ""))
+    meta = f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>{burst_txt}"
     row = (f"<li class='crow st-{esc(state)}' id='{row_id}'>"
            f"<span class=cstat>{st}</span>"
            f"<div class=cmain><a class=cname href='#{d_id}' data-dlg='{d_id}' aria-haspopup=dialog>{esc(name)}</a>"
-           f"<span class=idn>{'shared key' if legacy else esc(cid)}</span>"
+           f"<span class=idn>{esc(cid)}</span>"
            f"<div class=cmeta>{meta}</div></div>"
            f"<div class=cact>{''.join(acts)}</div></li>")
-    dialogs = [_dialog(d_id, f"{st} {esc(name)}", _details(broker, cid, name, state, legacy, rec, seen, source, vtext,
+    dialogs = [_dialog(d_id, f"{st} {esc(name)}", _details(broker, cid, name, state, rec, seen, source, vtext,
                                                           upgrade, n, r_id, n_id, v_id, row_id, csrf), row_id),
-               _dialog(r_id, f"Rules for {esc(name)}", _rules_body(rules, csrf, name, legacy, cid), row_id)]
+               _dialog(r_id, f"Rules for {esc(name)}", _rules_body(rules, csrf, name, cid), row_id)]
     if live:
         dialogs.append(_dialog(n_id, f"Rename {esc(name)}", _rename_body(cid, name, csrf, row_id), row_id))
         dialogs.append(_dialog(v_id, f"Revoke {esc(name)}", _revoke_body(cid, name, csrf, row_id), row_id))
     return row, "".join(dialogs)
 
 
-def _details(broker, cid, name, state, legacy, rec, seen, source, vtext, upgrade, n, r_id, n_id, v_id, row_id, csrf):
+def _details(broker, cid, name, state, rec, seen, source, vtext, upgrade, n, r_id, n_id, v_id, row_id, csrf):
     ceiling = broker.client_ceiling_text(cid)
-    rows = [("Status", state_icon(state, None if not legacy else ("Allowed" if state == "active" else "Denied"))
-             + f" {esc(STATE_LABEL[state] if not legacy else ('Allowed (shared key)' if state == 'active' else 'Denied'))}"),
+    rows = [("Status", state_icon(state) + f" {esc(STATE_LABEL[state])}"),
             ("Client id", f"<code>{esc(cid)}</code>"),
             ("Last seen", (localtime.tag(rec["last_seen"], "title", text=seen) if rec.get("last_seen") else esc(seen)) + (f" <span class=muted>from {esc(source)}</span>" if source else "")),
             ("Requests served", str(rec["requests"])),
             ("Version", esc(vtext) + (f"<br>{icon('upgrade', upgrade, 'warn')} <small>{esc(upgrade)}</small>" if upgrade else "")),
             ("Effective ceiling", esc(ceiling))]
-    if legacy:
-        rows.insert(2, ("Applies to", "every machine using the shared key"))
-    else:
-        rows[2:2] = [("Host it claimed", (emailsafe.text(rec["claim"] or "-")
-                                          + " <small class=muted>(unverified, typed by the client)</small>")),
-                     ("Enrolled", f"{localtime.tag(rec['created'])} <span class=muted>approved by {esc(rec['approved_by'] or '?')}"
-                                  f" from {esc(rec['enrolled_from'] or '?')}</span>")]
-        if state == "disabled" and rec.get("disabled_at"):
-            rows.append(("Disabled", f"{localtime.tag(rec['disabled_at'])} <span class=muted>by "
-                                     f"{esc(rec.get('disabled_by') or 'unknown')}</span>"))
-        if state == "revoked":
-            rows.append(("Revoked", f"{localtime.tag(rec['revoked_at'])} "
-                                    f"<span class=muted>by {esc(rec['revoked_by'] or 'unknown')}</span>"))
+    rows[2:2] = [("Host it claimed", (emailsafe.text(rec["claim"] or "-")
+                                      + " <small class=muted>(unverified, typed by the client)</small>")),
+                 ("Enrolled", f"{localtime.tag(rec['created'])} <span class=muted>approved by {esc(rec['approved_by'] or '?')}"
+                              f" from {esc(rec['enrolled_from'] or '?')}</span>")]
+    if state == "disabled" and rec.get("disabled_at"):
+        rows.append(("Disabled", f"{localtime.tag(rec['disabled_at'])} <span class=muted>by "
+                                 f"{esc(rec.get('disabled_by') or 'unknown')}</span>"))
+    if state == "revoked":
+        rows.append(("Revoked", f"{localtime.tag(rec['revoked_at'])} "
+                                f"<span class=muted>by {esc(rec['revoked_by'] or 'unknown')}</span>"))
     rows.append(("Rules", f"<a href='#{esc(r_id)}' data-dlg='{esc(r_id)}' aria-haspopup=dialog>"
                           f"{n} rule{'' if n == 1 else 's'} of its own</a>"))
     body = _kv(rows)
-    if legacy:
-        body += ("<p><small class=muted>Set <code>legacy_client_key</code> to <code>deny</code> in the broker config "
-                 "once every machine is enrolled. It cannot be disabled or revoked from this page.</small></p>")
-    elif state in ("active", "disabled"):
+    if state in ("active", "disabled"):
         toggle = (_form("/clients/disable", csrf, {"id": cid}, f"<button class='btn'>{_svg('pause')} Disable</button>")
                   if state == "active" else
                   _form("/clients/enable", csrf, {"id": cid}, f"<button class='btn approve'>{_svg('play')} Enable</button>"))
@@ -284,7 +265,7 @@ def _details(broker, cid, name, state, legacy, rec, seen, source, vtext, upgrade
     return body
 
 
-def _rules_body(rules, csrf, name, legacy, cid=None):
+def _rules_body(rules, csrf, name, cid=None):
     if not rules:
         return ("<p>No rules of its own.</p><p><small class=muted>It still gets the rules set for any client, and "
                 "every other request asks you.</small></p>")
@@ -323,9 +304,6 @@ def section(broker, csrf, now=None, flash=""):
     threshold = clientver.threshold(store.cfg.get("min_version"))
     by_client = rule_rows(broker, csrf)
     items, dialogs = [], []
-    r, d = _legacy(broker, by_client.get(C.LEGACY_ID, []), csrf, now, threshold)
-    items.append(r)
-    dialogs.append(d)
     for c in store.rows():
         r, d = _client(broker, c, by_client.get(c["id"], []), csrf, now, threshold)
         items.append(r)
@@ -348,6 +326,8 @@ def section(broker, csrf, now=None, flash=""):
                  "or enrollment is in effect now but is only in memory; if the broker restarts before the "
                  "write succeeds, a revoked client would work again. The write is retried every few "
                  "seconds. Check the disk.</div>")
+    if not items:
+        items.append("<li class=crow><span class=muted>No clients are enrolled yet.</span></li>")
     return (f"<h1>Clients</h1>{note}{wait}{hint}<div class=cl><ul class=cl-list>{''.join(items)}</ul>{''.join(dialogs)}</div>"
             "<p><small class=muted>A rule made for one client never applies to another; rules for "
             "<i>any client</i> apply to all. Rules are listed per client above (open its rules) and in full on each "

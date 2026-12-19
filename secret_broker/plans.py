@@ -99,12 +99,14 @@ DEFAULTS = {
     "max_inflight": 4, "max_body_bytes": 16384, "max_pending": 4, "max_active_per_client": 2,
     "max_pending_per_client": 1, "submits_per_hour": 6,
     "allow_any_body": False, "allow_root_prefix": False, "allow_graphql_mutation": False,
-    "allow_legacy": False,
     "allowed_request_headers": ["Accept", "Content-Type", "Content-Length", "If-None-Match", "User-Agent"],
     "deny_secrets": [],
 }
 MINUTES_CEILING = 720
-_BOOLS = ("enabled", "allow_any_body", "allow_root_prefix", "allow_graphql_mutation", "allow_legacy")
+_BOOLS = ("enabled", "allow_any_body", "allow_root_prefix", "allow_graphql_mutation")
+# Options left over from the removed shared client key: accepted and ignored (startup warns; see
+# clients.deprecation_warnings), so an old config still starts.
+_DEPRECATED = ("allow_legacy",)
 _RANGES = {"default_minutes": (1, MINUTES_CEILING), "max_minutes": (1, MINUTES_CEILING),
            "pending_ttl_s": (120, 3600), "max_rules": (1, 50), "max_uses_per_rule": (1, 10000),
            "max_total_uses": (1, 100000), "rate_per_min": (1, 600), "max_inflight": (1, 32),
@@ -133,6 +135,7 @@ def parse_config(raw, field="plans"):
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError(f"{field} must be an object")
+    raw = {k: v for k, v in raw.items() if k not in _DEPRECATED}
     for k in raw:
         if k not in DEFAULTS:
             raise ValueError(f"{field}.{k} is not a known option")

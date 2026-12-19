@@ -71,7 +71,6 @@ On the Docker host:
 
     # files the container reads (mode 600, owned by uid 65534 = nobody)
     printf '%s' 'THE-MASTER-PASSWORD'  > secrets/bw_master_password
-    head -c 32 /dev/urandom | base64   > secrets/client_key       # the CLI's key
     printf 'BW_CLIENTID=user.xxxx\nBW_CLIENTSECRET=yyyy\n' > secrets/broker.env
     chown -R 65534:65534 data bw secrets && chmod 600 secrets/* && chmod 700 bw
 
@@ -87,7 +86,6 @@ Settings are a JSON object in the `BROKER_CONFIG` environment variable of
 | Key | Meaning |
 |---|---|
 | `backend` | `{"type": "bw", "server_url": "https://vault.example.com", "master_password_file": "/run/secrets/bw_master_password", "organization": "Agents", "collection": "Agent Secrets", "serve": true}` |
-| `client_key_file` | The key the CLI sends (`/run/secrets/client_key`) |
 | `approve_base_url` | The exact public URL of the approval site, for example `https://asb.example.com`. Also used for the link in notifications and for CSRF checks |
 | `approve_extra_origins` | Optional. Up to 4 more origins the approval site is reached under (`https://host[:port]`, no path or wildcard). Origin checks accept these as well as `approve_base_url`; links and push stay on `approve_base_url` |
 | `allowed_user` | The SSO username that may approve |

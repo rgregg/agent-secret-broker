@@ -260,7 +260,8 @@ class StrictHarness(t.Harness):
         self.notifier = FakeNotifier(on_send=lambda url: None)
         self.audit = os.path.join(d, "audit.jsonl")
         self.broker = Broker(cfg, FileBackend(vault_path), self.notifier, self.audit, dest_guard=self.guard)
-        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), KEY)
+        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
+        t.enroll_key(self.broker, "test-agent", KEY)
         # (serve() registers the really bound ports itself)
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{self.a.server_address[1]}"

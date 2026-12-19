@@ -2,7 +2,7 @@
 # Secrets (mode 600, owned by uid 65534) live in ./secrets, never in this file.
 #   BROKER_CONFIG       settings JSON (see config.example.json); the list of
 #                       secrets lives in the vault, not in a file
-#   ./secrets/*          client_key, notify tokens, vault credentials
+#   ./secrets/*          notify tokens, vault credentials (agents enroll with `asb enroll`; no shared key)
 services:
   broker:
     image: ghcr.io/rgregg/agent-secret-broker:latest
@@ -15,7 +15,7 @@ services:
     environment:
       HOME: /tmp
       BITWARDENCLI_APPDATA_DIR: /bw   # persistent: keeps ONE stable device identity
-      BROKER_CONFIG: '{"backend": {"type": "bw", "server_url": "https://vault.example.com", "master_password_file": "/run/secrets/bw_master_password", "organization": "My Org", "collection": "Secrets", "serve": true}, "client_key_file": "/run/secrets/client_key", "approve_base_url": "https://secrets.example.com", "allowed_user": "alice", "identity_header": "X-authentik-username", "audit_log": "/data/audit.jsonl", "approval_trusted_peers": ["172.30.50.10/32"], "approval_trusted_proxies": ["172.30.50.10/32"], "approval_proxy_secret_file": "/run/secrets/approval_proxy_secret"}'
+      BROKER_CONFIG: '{"backend": {"type": "bw", "server_url": "https://vault.example.com", "master_password_file": "/run/secrets/bw_master_password", "organization": "My Org", "collection": "Secrets", "serve": true}, "approve_base_url": "https://secrets.example.com", "allowed_user": "alice", "identity_header": "X-authentik-username", "audit_log": "/data/audit.jsonl", "approval_trusted_peers": ["172.30.50.10/32"], "approval_trusted_proxies": ["172.30.50.10/32"], "approval_proxy_secret_file": "/run/secrets/approval_proxy_secret"}'
     volumes:
       - ./data:/data
       - ./bw:/bw               # owned by uid 65534, mode 700

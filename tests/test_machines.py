@@ -364,7 +364,7 @@ class Agent(t.Harness):
         self.assertEqual((out["entries"], len(out["problems"])), (1, 1))
         self.assertIsNone(self.broker.machines.name_for(address="10.0.0.99"))     # staged, not applied
         staged = self.broker.machines.staged()
-        self.assertEqual((staged[0]["client"], staged[0]["label"]), ("shared key (legacy)", "from unifi"))
+        self.assertEqual((staged[0]["client"], staged[0]["label"]), ("test-agent", "from unifi"))
         self.assertEqual(self.events("machines_proposed")[0]["entries"], 1)
 
     def test_bad_and_too_many_proposals(self):

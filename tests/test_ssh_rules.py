@@ -61,7 +61,6 @@ class NoMeta:
 
 
 class Base(th.HostBase):
-    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     decision = None
     ttl = 600
     rules = None

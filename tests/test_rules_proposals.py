@@ -3,7 +3,7 @@
 The safety properties: a proposal is HIGH by code with no model call, can never be auto-approved or decided from a
 notification button or a token channel, shows its content only on the approval card, applies only what the human
 ticked (or everything, with the reviewed Apply-all tick), stores rules where the Policies page keeps them (live, no
-redeploy, never matching the legacy key), and audits names and counts only.
+redeploy, matching only enrolled clients), and audits names and counts only.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import hashlib
@@ -317,7 +317,8 @@ class Safety(Base):
         self.assertIn("https://127.0.0.1/api/states (GET, HEAD)", page)
         self.assertIn("Can change things: POST requests are released without asking.", page)
         self.assertIn("Covers every path on the host.", page)
-        self.assertIn("Any enrolled client (never the legacy shared key).", page)
+        self.assertIn("Any enrolled client.", page)
+        self.assertNotIn("shared key", page)
         self.assertIn("This program can print file contents", page)
         self.assertIn("Agent's note (unverified): AGENT-NOTE-CANARY-7d1e &lt;b&gt;bold&lt;/b&gt;", page)
         self.assertNotIn("<b>bold</b>", page)
@@ -387,9 +388,9 @@ class Apply(Base):
         self.assertEqual(code, 202, body)
         hits = [e for e in self.events("approved") if e.get("decision_source") == "ui_rule"]
         self.assertEqual([(e["rule_name"], e["id"]) for e in hits], [("alpha reads", json.loads(body)["id"])])
-        code, body = self.api("POST", "/v1/requests", call)                  # the legacy key: never a rule
+        code, body = self.api("POST", "/v1/requests", call)                  # the harness's test-agent: any client
         self.assertEqual(code, 202, body)
-        self.assertEqual(len([e for e in self.events("approved") if e.get("decision_source") == "ui_rule"]), 1)
+        self.assertEqual(len([e for e in self.events("approved") if e.get("decision_source") == "ui_rule"]), 2)
 
     def test_apply_all_tick_applies_everything(self):
         rid = self.one()
@@ -470,12 +471,12 @@ class Apply(Base):
         self.assertEqual(req.gclasses, {"rule alpha: s": "invalid"})
         self.assertEqual([r["name"] for r in self.stored()], ["alpha reads"])
 
-    def test_stored_rules_never_match_the_legacy_key(self):
+    def test_stored_rules_never_match_a_request_with_no_client(self):
         rid = self.one(rules=[rule()])
         self.rdecide(rid, apply_all="1")
         self.settle(rid)
         [r] = self.stored()
-        self.assertFalse(autorules._client_ok(r, {"id": "legacy", "legacy": True}))
+        self.assertFalse(autorules._client_ok(r, None))
         self.assertTrue(autorules._client_ok(r, {"id": "c-12345678"}))
 
     def test_deny_and_expiry_apply_nothing(self):

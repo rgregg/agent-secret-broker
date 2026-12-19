@@ -2,7 +2,7 @@
 
 The properties: strict parsing (a typo is an error, human-only modes are refused at load); a rule matches only
 on facts the broker verified; it approves at any risk and whatever the secret's `approval` says; it never
-reaches a client set to never auto-approve or the legacy shared key; everything that does not match prompts
+reaches a client set to never auto-approve or a request with no client; everything that does not match prompts
 exactly as before; and the audit log records the rule's name, which the agent never sees.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
@@ -25,8 +25,7 @@ FP = "SHA256:" + "A" * 43
 
 
 class Enrolled(ClientMixin):
-    """Requests are made by an enrolled client named `box`; the harness's default key is the legacy shared key,
-    which no rule ever matches."""
+    """Requests are made by an enrolled client named `box` (the harness's own test-agent is another client)."""
 
     def setUp(self):
         super().setUp()
@@ -120,7 +119,7 @@ class Parse(unittest.TestCase):
 
 
 class Match(unittest.TestCase):
-    CLIENT = {"id": BOX, "name": "box", "legacy": False}
+    CLIENT = {"id": BOX, "name": "box"}
 
     def rules(self, *r):
         return autorules.parse(list(r))
@@ -195,20 +194,19 @@ class Match(unittest.TestCase):
         self.assertIsNone(autorules.find(one, "env", ["a", "b"], spec, self.CLIENT))         # b is not covered
         self.assertIsNone(autorules.find(both, "env", ["a", "b", "c"], spec, self.CLIENT))   # neither is c
 
-    def test_clients_limit_a_rule_and_the_legacy_key_never_matches(self):
+    def test_clients_limit_a_rule_and_no_client_never_matches(self):
         spec = {"argv": ["echo"]}
         open_rule = self.rules({"name": "e", "mode": "env", "secret": "a", "argv": ["echo"]})
         scoped = self.rules({"name": "e", "mode": "env", "secret": "a", "argv": ["echo"],
                              "clients": [BOX, "c-99999999"]})
-        legacy = {"id": "legacy", "name": "legacy", "legacy": True}
         self.assertIsNotNone(autorules.find(open_rule, "env", ["a"], spec, self.CLIENT))
-        self.assertIsNone(autorules.find(open_rule, "env", ["a"], spec, legacy))
+        self.assertIsNone(autorules.find(open_rule, "env", ["a"], spec, None))
         self.assertIsNotNone(autorules.find(scoped, "env", ["a"], spec, self.CLIENT))
         self.assertIsNotNone(autorules.find(scoped, "env", ["a"], spec,
-                                            {"id": "c-99999999", "name": "z", "legacy": False}))
+                                            {"id": "c-99999999", "name": "z"}))
         self.assertIsNone(autorules.find(scoped, "env", ["a"], spec,
-                                         {"id": "c-22222222", "name": "box", "legacy": False}))   # same name, other id
-        self.assertIsNone(autorules.find(scoped, "env", ["a"], spec, legacy))
+                                         {"id": "c-22222222", "name": "box"}))   # same name, other id
+        self.assertIsNone(autorules.find(scoped, "env", ["a"], spec, None))
 
 
 class SshRules(Enrolled, th.HostBase):
@@ -265,18 +263,6 @@ class SshRules(Enrolled, th.HostBase):
         code, body = self.sign(th.login(th.SID_A))          # no bind, no host key in the data
         self.assertEqual(code, 202)
         self.assertEqual(self.result_status(json.loads(body)["id"]), "pending")
-
-    def test_the_legacy_shared_key_never_matches_a_rule(self):
-        for r in self.broker._by_id.values():
-            r.status = "expired"
-        body = {"mode": "ssh_sign", "names": ["deploy"], "flags": 0,
-                "data_b64": base64.b64encode(th.hostbound(th.SID_A, self.host)).decode(),
-                "binds": [self.host.bind(th.SID_A)]}
-        code, out = self.api("POST", "/v1/requests", body, key=t.KEY)
-        self.assertEqual(code, 202, out)
-        _, b = self.api("GET", f"/v1/requests/{json.loads(out)['id']}?wait=0", key=t.KEY)
-        self.assertEqual(json.loads(b)["status"], "pending")
-        self.assertEqual(self.events("auto_rule_used"), [])
 
     def test_a_client_set_to_never_auto_approve_still_prompts(self):
         self.broker.client_never_auto = lambda cid: True

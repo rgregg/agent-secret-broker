@@ -897,7 +897,6 @@ if __name__ == "__main__":
 
 class GrantPrompt(ApiBase):
     """Design v2: "Allow N min" + Deny on the iPhone, only for an app that registered the `grant` feature."""
-    enrolled_agent = True       # timed grants are never offered to the legacy shared key
 
     def setUp(self):
         super().setUp()

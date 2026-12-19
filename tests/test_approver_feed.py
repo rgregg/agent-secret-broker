@@ -35,7 +35,6 @@ def failing_fetch(url):
 
 
 class Base(t.Dashboard):
-    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     approver_cfg = {"issuer": ISSUER, "client_id": "asb-app"}
     grants = None
     fetch = staticmethod(fake_fetch)

@@ -44,7 +44,7 @@ def spec(command="systemctl status nginx", host=H, user=A, **kw):
     return s
 
 
-CLIENT = {"id": AGENT, "name": "agent", "legacy": False}
+CLIENT = {"id": AGENT, "name": "agent"}
 
 
 def find(rules, s, names=("deploy",), client=CLIENT):
@@ -165,16 +165,15 @@ class Matcher(unittest.TestCase):
             self.assertIsNotNone(find(rules, spec()), name)                  # control: the command form matches
             self.assertIsNone(find(rules, spec(script={"text": "systemctl status nginx", "interpreter": "sh"})), name)
 
-    def test_host_account_client_and_legacy(self):
+    def test_host_account_and_client(self):
         for name, rules in self.both().items():
             self.assertIsNotNone(find(rules, spec()), name)
             self.assertIsNone(find(rules, spec(host="other.example.com")), name)
             self.assertIsNone(find(rules, spec(user="root")), name)
             self.assertIsNone(find(rules, spec(user="Ryan")), name)
-            self.assertIsNone(find(rules, spec(), client={"id": AGENT, "name": "legacy", "legacy": True}), name)
         scoped = autorules.parse([cfg_rule(clients=[AGENT])])
         self.assertIsNotNone(find(scoped, spec()))
-        self.assertIsNone(find(scoped, spec(), client={"id": "c-00000000", "name": "o", "legacy": False}))
+        self.assertIsNone(find(scoped, spec(), client={"id": "c-00000000", "name": "o"}))
 
     def test_a_rule_on_one_credential_never_approves_another(self):
         for name, rules in self.both().items():

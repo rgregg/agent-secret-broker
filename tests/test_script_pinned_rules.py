@@ -24,7 +24,7 @@ from secret_broker import autorules, scripts as S, uirules  # noqa: E402
 TEXT = "#!/bin/sh\ncurl -s https://api.example.com/status\n"
 EDITED = TEXT.replace("status", "statuz")
 SHA = hashlib.sha256(TEXT.encode()).hexdigest()
-CLIENT = {"id": "c-0a0b0c0d", "name": "box", "legacy": False}
+CLIENT = {"id": "c-0a0b0c0d", "name": "box"}
 
 
 def entry(text=TEXT, path="/srv/job.sh", sha=None, size=None, truncated=False):

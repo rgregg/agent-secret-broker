@@ -56,17 +56,13 @@ def load_asb():
 
 class CBase(tg.Base):
     """tg.Base plus helpers to enroll, approve and call as a client."""
-    enrolled_agent = False      # these tests count and enroll clients themselves
     enroll_cfg = None
-    legacy = None
     extra = None
 
     def tweak(self, cfg):
         super().tweak(cfg)
         if self.enroll_cfg is not None:
             cfg["enrollment"] = self.enroll_cfg
-        if self.legacy is not None:
-            cfg["legacy_client_key"] = self.legacy
         cfg.update(self.extra or {})
 
     def setUp(self):
@@ -92,7 +88,7 @@ class CBase(tg.Base):
         return out
 
     def as_client(self, secret, method, path, body=None):
-        secret = getattr(self, "agent_key", KEY) if secret is None else secret   # None: the harness's agent (enrolled or the shared key)
+        secret = self.agent_key if secret is None else secret   # None: the harness's own enrolled agent
         code, text, _ = self.raw(method, path, body, {"X-Client-Key": secret})
         if method == "POST" and path == "/v1/requests":
             self.broker.flush_notifications(10)
@@ -137,6 +133,10 @@ class CBase(tg.Base):
     def audit_text(self):
         return _fast.read_audit_text(self.audit)
 
+    def rows(self, broker=None):
+        """The enrolled clients other than the harness's own test-agent (newest first)."""
+        return [c for c in (broker or self.broker).clients.rows() if c["name"] != "test-agent"]
+
     def tearDown(self):
         super().tearDown()
 
@@ -174,15 +174,13 @@ class Helpers(unittest.TestCase):
 
     def test_config_parser(self):
         d = clients_mod.parse_config({})
-        self.assertEqual((d["legacy"], d["enrollment"]["ttl_s"], d["enrollment"]["max_pending"], d["overrides"]),
-                         ("allow", 600, 3, {}))
-        ok = clients_mod.parse_config({"legacy_client_key": "deny", "enrollment": {"ttl_s": 120, "max_pending": 2},
-                                       "clients": {"c-0a1b2c3d": {"risk": {"auto_approve_max": "none"}},
-                                                   "legacy": {"risk": {"auto_modes": ["http"]}}}})
+        self.assertEqual((d["enrollment"]["ttl_s"], d["enrollment"]["max_pending"], d["overrides"]),
+                         (600, 3, {}))
+        self.assertNotIn("legacy", d)
+        ok = clients_mod.parse_config({"enrollment": {"ttl_s": 120, "max_pending": 2},
+                                       "clients": {"c-0a1b2c3d": {"risk": {"auto_approve_max": "none"}}}})
         self.assertEqual(ok["overrides"]["c-0a1b2c3d"], {"auto_approve_max": "none"})
-        self.assertEqual(ok["overrides"]["legacy"], {"auto_modes": ["http"]})
-        for bad, frag in (({"legacy_client_key": "maybe"}, "legacy_client_key"),
-                          ({"enrollment": []}, "enrollment"),
+        for bad, frag in (({"enrollment": []}, "enrollment"),
                           ({"enrollment": {"nope": 1}}, "enrollment.nope"),
                           ({"enrollment": {"ttl_s": 5}}, "enrollment.ttl_s"),
                           ({"enrollment": {"ttl_s": True}}, "enrollment.ttl_s"),
@@ -259,7 +257,7 @@ class Enrollment(CBase):
         self.assertIn("note=enrolldeny", hdr["Location"])
         self.assertEqual(json.loads(self.raw("GET", "/v1/enroll/" + body["id"])[1]), {"status": "denied"})
         self.assertEqual(self.as_client(secret, "GET", "/v1/status")[0], 401)
-        self.assertEqual(self.broker.clients.rows(), [])
+        self.assertEqual(self.rows(), [])
         self.assertEqual(self.events("enroll_decided")[-1]["decision"], "denied")
         # the same source waits before the next try
         code2, body2, _, _ = self.enr("laptop")
@@ -276,7 +274,7 @@ class Enrollment(CBase):
         self.assertIn("note=stale", hdr["Location"])             # too late to approve
         self.broker.sweep_enrollments()
         self.assertEqual(self.events("enroll_decided")[-1]["decision"], "expired")
-        self.assertEqual(self.broker.clients.rows(), [])
+        self.assertEqual(self.rows(), [])
 
     def test_configurable_ttl(self):
         self.broker.clients.cfg["enrollment"]["ttl_s"] = 45
@@ -311,7 +309,7 @@ class Enrollment(CBase):
         self.assertEqual(len(self.broker.clients.pending()), 2)
         status, _, hdr = self.decide_enroll(body["id"], name="laptop-2")
         self.assertIn("note=enrolled", hdr["Location"])
-        self.assertEqual(sorted(c["name"] for c in self.broker.clients.rows()), ["laptop", "laptop-2"])
+        self.assertEqual(sorted(c["name"] for c in self.rows()), ["laptop", "laptop-2"])
 
     def test_invalid_input(self):
         good = clients_mod.hash_secret("x")
@@ -426,7 +424,7 @@ class Enrollment(CBase):
         self.assertEqual(code, 409)
 
     def test_client_list_cap(self):
-        with mock.patch.object(clients_mod, "MAX_CLIENTS", 2):
+        with mock.patch.object(clients_mod, "MAX_CLIENTS", 3):        # test-agent, one, two
             self.new_client("one")
             self.new_client("two")
             self.assertEqual(self.enr("three")[0], 429)
@@ -451,12 +449,12 @@ class EndpointIsolation(CBase):
 
     def test_the_endpoint_cannot_create_a_request_or_change_a_policy(self):
         before = (len(self.broker._by_id), dict(self.broker.cfg["secrets"]["svc"]).get("approval"),
-                  len(self.broker.grants.active()), len(self.broker.clients.rows()))
+                  len(self.broker.grants.active()), len(self.rows()))
         self.raw("POST", "/v1/enroll", {"mode": "env", "names": ["svc"], "argv": ["echo"]})
         self.raw("POST", "/v1/enroll", {"name": "x", "hash": "0" * 64, "claim": "a@b", "mode": "env"})
         self.enr("laptop")
         after = (len(self.broker._by_id), dict(self.broker.cfg["secrets"]["svc"]).get("approval"),
-                 len(self.broker.grants.active()), len(self.broker.clients.rows()))
+                 len(self.broker.grants.active()), len(self.rows()))
         self.assertEqual(before, after)
         self.assertEqual(len(self.broker.clients.pending()), 1)          # and nothing but a pending card
         self.assertEqual(self.broker.pending(), [])
@@ -489,7 +487,7 @@ class EndpointIsolation(CBase):
         self.assertEqual(self.raw("POST", "/v1/hooks/ha/decide", {"rid": eid, "decision": "approve", "token": "x"},
                                   {"Authorization": "Bearer nope"})[0] in (403, 404), True)
         self.assertEqual(len(self.broker.clients.pending()), 1)
-        self.assertEqual(self.broker.clients.rows(), [])
+        self.assertEqual(self.rows(), [])
 
     def test_approval_actions_need_the_human_identity_and_csrf(self):
         code, body, _, _ = self.enr("laptop")
@@ -502,7 +500,7 @@ class EndpointIsolation(CBase):
             {"id": eid, "decision": "approve", "csrf": self.broker.csrf_token("alice")}).encode(),
             base=self.abase)[0], 403)                            # no identity header
         self.assertEqual(len(self.broker.clients.pending()), 1)
-        self.assertEqual(self.broker.clients.rows(), [])
+        self.assertEqual(self.rows(), [])
         self.assertEqual(self.decide_enroll(eid)[0], 303)
 
     def test_unknown_decision_or_id_changes_nothing(self):
@@ -538,22 +536,21 @@ class Auth(CBase):
         self.assertEqual(code, 202, body)
         return json.loads(body)["id"]
 
-    def test_legacy_key_is_one_client(self):
+    def test_every_request_names_its_enrolled_client(self):
         rid = self.http()
         req = self.broker._by_id[rid]
-        self.assertEqual((req.client["id"], req.client["name"], req.client["legacy"]),
-                         ("legacy", "shared key (legacy)", True))
+        self.assertEqual(req.client, {"id": self.agent_id, "name": "test-agent"})
         rec = self.events("requested")[-1]
-        self.assertEqual((rec["client_id"], rec["client_name"]), ("legacy", "shared key (legacy)"))
-        self.assertIn("shared key (legacy)", self.get("/")[1])
-        self.assertIn("shared key (legacy)", self.get("/clients")[1])
-        self.assertEqual(self.broker.clients.legacy_row()["requests"], 1)
+        self.assertEqual((rec["client_id"], rec["client_name"]), (self.agent_id, "test-agent"))
+        self.assertNotIn("shared key", self.get("/")[1])
+        self.assertNotIn("shared key", self.get("/clients")[1])
+        self.assertEqual(self.broker.clients.get(self.agent_id)["requests"], 1)
 
     def test_a_client_cannot_poll_another_clients_request(self):
         a, b = self.new_client("alpha"), self.new_client("bravo")
         rid = self.http_as(a["secret"])
         self.assertEqual(self.as_client(b["secret"], "GET", f"/v1/requests/{rid}?wait=0")[0], 404)
-        self.assertEqual(self.as_client(KEY, "GET", f"/v1/requests/{rid}?wait=0")[0], 404)
+        self.assertEqual(self.as_client(KEY, "GET", f"/v1/requests/{rid}?wait=0")[0], 404)   # the harness's agent
         self.assertEqual(self.as_client(a["secret"], "GET", f"/v1/requests/{rid}?wait=0")[0], 200)
 
     def test_failures_are_audited_rate_limited_and_secret_free(self):
@@ -581,12 +578,12 @@ class Auth(CBase):
             calls.append(1)
             return real(a, b)
         with mock.patch.object(clients_mod.hmac, "compare_digest", spy):
-            view, why = self.broker.clients.authenticate("asbc1_nope", KEY)
+            view, why = self.broker.clients.authenticate("asbc1_nope")
             self.assertEqual((view, why), (None, "bad_key"))
             first = len(calls)
-            view, why = self.broker.clients.authenticate(KEY, KEY)
-            self.assertEqual((view["id"], why), ("legacy", "ok"))
-        self.assertEqual(first, 3)                               # two clients + the legacy key, no early exit
+            view, why = self.broker.clients.authenticate(KEY)
+            self.assertEqual((view["id"], why), (self.agent_id, "ok"))
+        self.assertEqual(first, 3)                               # three clients, no early exit
         self.assertEqual(len(calls), 6)
         src = open(os.path.join(os.path.dirname(__file__), "..", "secret_broker", "clients.py")).read()
         body = src[src.index("def authenticate"):src.index("def touch")]
@@ -604,28 +601,66 @@ class Auth(CBase):
         self.assertIn("ago", page)
 
 
-class Legacy(CBase):
-    legacy = "deny"
+class SharedKeyRemoved(CBase):
+    """The shared client key (`client_key_file` / `legacy_client_key`) is gone: its settings are ignored with a
+    warning, and its value is just another unknown key."""
+    extra = {"client_key_file": "/run/secrets/client_key", "legacy_client_key": "allow",
+             "clients": {"legacy": {"risk": {"auto_modes": ["http"]}}}, "plans": {"allow_legacy": True}}
 
-    def test_deny_refuses_the_shared_key_with_a_clear_error(self):
-        code, text = self.as_client(KEY, "GET", "/v1/status")
-        self.assertEqual(code, 401)
-        self.assertIn("asb enroll", text)
-        c = self.new_client("alpha")
-        self.assertEqual(self.as_client(c["secret"], "GET", "/v1/status")[0], 200)
-        self.assertEqual(self.events("client_auth_failed")[-1]["reason"], "legacy_denied")
-        self.assertIn("denied", self.get("/clients")[1])
-        self.assertEqual(json.loads(self.as_client(c["secret"], "GET", "/v1/status")[1])["features"]["legacy_client_key"],
-                         "deny")
+    def test_old_settings_are_ignored_and_the_broker_starts(self):
+        self.assertEqual(self.broker.clients_cfg["overrides"], {})
+        self.assertNotIn("allow_legacy", self.broker.plans_cfg)
+        warnings = clients_mod.deprecation_warnings(self.broker.cfg)
+        self.assertEqual(len(warnings), 4, warnings)
+        for w, key in zip(warnings, ("client_key_file", "legacy_client_key", "clients.legacy", "plans.allow_legacy")):
+            self.assertTrue(w.startswith(key + " is no longer used"), w)
+            self.assertTrue(w.endswith("ignored"), w)
+        self.assertEqual(clients_mod.deprecation_warnings({"enrollment": {}}), [])
+        features = json.loads(self.api("GET", "/v1/status")[1])["features"]
+        self.assertNotIn("legacy_client_key", features)
+        self.assertEqual(self.api("GET", "/v1/secrets")[0], 200)          # the enrolled agent is unaffected
 
+    def test_the_old_shared_value_is_an_unknown_key(self):
+        # whatever the shared key's file held, presenting it is a bad key like any other
+        code, text = self.as_client("the-old-shared-key", "GET", "/v1/status")
+        self.assertEqual((code, json.loads(text)), (401, {"error": "bad client key"}))
+        self.assertEqual(self.events("client_auth_failed")[-1]["reason"], "bad_key")
+        self.assertNotIn("the-old-shared-key", self.audit_text())
 
-class LegacyAllowDefault(CBase):
-    def test_default_allow_keeps_everything_working(self):
-        self.assertEqual(self.broker.clients_cfg["legacy"], "allow")
-        self.assertEqual(self.api("GET", "/v1/status")[0], 200)
-        self.assertEqual(self.api("GET", "/v1/secrets")[0], 200)
-        rid = self.http()
-        self.assertEqual(self.broker._by_id[rid].status, "pending")
+    def test_old_history_with_the_shared_keys_client_id_still_reads(self):
+        # an entry an older build wrote for the shared key: its client id and name are what they were
+        rid = "OldSharedKeyReq0123456789"
+        self.broker.log("requested", id=rid, mode="http", names=["svc"], source="bob@old-box", peer="10.0.0.9",
+                        method="GET", url="https://api.example.com/x", client_id="legacy",
+                        client_name="shared key (legacy)")
+        self.broker.log("approved", id=rid, names=["svc"], mode="http", approver="alice", via="dashboard",
+                        client_id="legacy", client_name="shared key (legacy)")
+        code, page, _ = self.get(f"/request/{rid}")
+        self.assertEqual(code, 200, page[:300])
+        self.assertIn("the shared key, since removed", page)
+        code, page, _ = self.get("/?view=all")
+        self.assertEqual(code, 200)
+        self.assertIn(f"data-id='{rid}'", page)                          # listed in the history
+        self.assertEqual(clients_mod.scope_label("legacy", self.broker.clients.names()), "shared key (removed)")
+        from secret_broker import approver_history
+        code, body = approver_history.detail_view(self.broker, rid)          # the approver apps' history detail
+        self.assertEqual(code, 200)
+        self.assertIn(rid, json.dumps(body))
+        self.assertIn(rid, json.dumps(approver_history.list_view(self.broker, 25)))
+
+    def test_main_warns_once_per_old_setting_and_keeps_starting(self):
+        from secret_broker import __main__ as main_mod
+        cfg = {"client_key_file": "/nonexistent/never-read", "legacy_client_key": "deny"}
+        buf = io.StringIO()
+        with mock.patch.object(main_mod, "load_settings", return_value=cfg), \
+                mock.patch.object(main_mod, "build_backend", side_effect=SystemExit("stop here")), \
+                mock.patch("sys.argv", ["secret_broker"]), contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                main_mod.main()
+        self.assertEqual(str(cm.exception), "stop here")                # got past config validation
+        lines = buf.getvalue().splitlines()
+        self.assertEqual([ln.split(" ")[1] for ln in lines], ["client_key_file", "legacy_client_key"])
+        self.assertTrue(all(ln.startswith("warning: ") for ln in lines), lines)
 
 
 # ---------------------------------------------------------------------------- revoke, rename, remove
@@ -713,7 +748,8 @@ class Administration(CBase):
         page = self.get("/clients")[1]
         # the compact list moved the detail into per-client dialogs (see test_clients_page.py for the layout);
         # everything this test asked for is still on the page
-        for needle in ("Clients", "alpha", a["id"], "bob@laptop", "unverified", "shared key (legacy)",
+        self.assertNotIn("shared key", page)
+        for needle in ("Clients", "alpha", a["id"], "bob@laptop", "unverified", "test-agent",
                        "Revoke alpha", "Rename alpha", "Last seen", "Requests served", "Status",
                        "Effective ceiling", "asb enroll"):
             self.assertIn(needle, unshield(page), needle)
@@ -745,10 +781,10 @@ class Persistence(CBase):
         self.post("/clients/revoke", {"id": a["id"]})
         self.broker.clients.flush()
         b2 = self.restart()
-        self.assertEqual({c["name"]: c["state"] for c in b2.clients.rows()}, {"alpha": "revoked", "bravo-2": "active"})
-        view, why = b2.clients.authenticate(b["secret"], KEY)
+        self.assertEqual({c["name"]: c["state"] for c in self.rows(b2)}, {"alpha": "revoked", "bravo-2": "active"})
+        view, why = b2.clients.authenticate(b["secret"])
         self.assertEqual((view["id"], view["name"], why), (b["id"], "bravo-2", "ok"))
-        self.assertEqual(b2.clients.authenticate(a["secret"], KEY)[1], "revoked")
+        self.assertEqual(b2.clients.authenticate(a["secret"])[1], "revoked")
         self.assertEqual(b2.clients.get(a["id"])["requests"], 1)
 
     def test_the_file_holds_hashes_only_and_is_private(self):
@@ -776,9 +812,9 @@ class Persistence(CBase):
             f.write(junk)
         b2 = self.restart()
         self.assertTrue(b2.clients.broken)
-        self.assertEqual(b2.clients.rows(), [])
+        self.assertEqual(self.rows(b2), [])
         self.assertEqual(b2.clients.submit("x", "0" * 64, "a@b", "1.2.3.4")[0], 503)
-        self.assertEqual(b2.clients.authenticate(KEY, KEY)[1], "ok")         # the legacy key still works
+        self.assertEqual(b2.clients.authenticate(KEY)[1], "clients_unavailable")   # fail closed: no key works
         self.assertEqual(open(path).read(), junk)                            # never overwritten
         ev = [r for r in _fast.read_jsonl(self.audit) if r["event"] == "clients_file_corrupt"]
         self.assertEqual(len(ev), 1)
@@ -796,7 +832,7 @@ class Persistence(CBase):
         with mock.patch("os.replace", boom), contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             status, page, hdr = self.decide_enroll(body["id"])
         self.assertIn("note=enrollsave", hdr["Location"])
-        self.assertEqual(self.broker.clients.rows(), [])                   # nothing half-enrolled
+        self.assertEqual(self.rows(), [])                   # nothing half-enrolled
         self.assertEqual(len(self.broker.clients.pending()), 1)            # still waiting for another try
         self.assertEqual(self.as_client(secret, "GET", "/v1/status")[0], 401)
         for text in (self.audit_text(), buf.getvalue(), page, *self.seen):
@@ -908,7 +944,7 @@ class CliEnroll(CBase):
         rc, out, err, ps = self.run_cli("enroll", "--name", "build-box", "--url", self.base,
                                         human=self.approve, snapshot_ps=True)
         self.assertEqual(rc, 0, err)
-        row = self.broker.clients.rows()[0]
+        row = self.rows()[0]
         self.assertEqual(out.strip(), f"enrolled: build-box ({row['id']})")
         cfg = json.load(open(self.cfgfile))
         self.assertEqual(cfg["url"], self.base)
@@ -938,7 +974,7 @@ class CliEnroll(CBase):
         self.assertEqual(rc, 0, err)
         import socket
         want = re.sub(r"[^a-z0-9_.-]+", "-", socket.gethostname().split(".")[0].lower()).strip("-.")[:32] or "client"
-        self.assertEqual(self.broker.clients.rows()[0]["name"], want)
+        self.assertEqual(self.rows()[0]["name"], want)
 
     def test_denied_exit_4_and_nothing_written(self):
         rc, out, err, _ = self.run_cli("enroll", "--name", "box", "--url", self.base,
@@ -1036,7 +1072,7 @@ class CliEnroll(CBase):
                                             human=self.approve, snapshot_ps=True)
             self.assertEqual(rc, 0, err)
             secret = json.load(open(self.cfgfile))["key"]
-            cid = self.broker.clients.rows()[0]["id"]
+            cid = self.rows()[0]["id"]
             h = clients_mod.hash_secret(secret)
             rc, o2, e2, ps2 = self.run_cli("http", "svc", "GET", f"http://127.0.0.1:{self.up.server_address[1]}/x",
                                            "-H", "Authorization: Bearer {{SVC_TOKEN}}",

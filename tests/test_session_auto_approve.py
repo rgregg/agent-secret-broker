@@ -112,13 +112,13 @@ class HttpAuto(HttpRuleBase):
             self.broker._denied_at.clear()
         self.assertEqual(len(self.events("approved")), 1)                       # only the control
 
-    def test_the_rule_never_applies_to_the_legacy_key_an_unlisted_client_or_a_never_auto_client(self):
+    def test_the_rule_never_applies_to_an_unlisted_client_or_a_never_auto_client(self):
         self.use_config_rule()
         r, req = self.asked(methods=["GET"])                                    # control
         self.assertEqual(req.status, "approved")
         self.broker._sess.clear()
         r = self.ask(KEY, methods=["GET"])
-        self.assertEqual(r["status"], "pending")                                # legacy shared key
+        self.assertEqual(r["status"], "pending")                                # the harness's test-agent: not listed
         other = self.new_client("other")
         r = self.ask(other["secret"], methods=["GET"])
         self.assertEqual(r["status"], "pending")                                # not in the rule's clients
@@ -291,7 +291,7 @@ class WsAuto(WsBase):
         r = self.wask(self.key, url=self.wurl("/api/websocket?v=2"))
         self.assertEqual(r["status"], "approved")
 
-    def test_the_legacy_key_and_other_clients_still_ask(self):
+    def test_other_clients_still_ask(self):
         self.use_config_rule()
         self.assertEqual(self.wask(self.key)["status"], "approved")             # control
         self.broker._sess.clear()

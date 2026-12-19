@@ -46,12 +46,11 @@ class Config(unittest.TestCase):
                 clients_mod.parse_config({"clients": {"update_notice": bad}})
         # a client id key still works beside it
         d = clients_mod.parse_config({"clients": {"update_notice": False,
-                                                  "legacy": {"risk": {"auto_approve_max": "none"}}}})
-        self.assertEqual(d["overrides"]["legacy"], {"auto_approve_max": "none"})
+                                                  "c-0a1b2c3d": {"risk": {"auto_approve_max": "none"}}}})
+        self.assertEqual(d["overrides"]["c-0a1b2c3d"], {"auto_approve_max": "none"})
 
 
 class OnTheWire(tc.CBase):
-    legacy = "allow"
 
     def status(self, secret=None):
         code, text = self.as_client(secret or tc.KEY, "GET", "/v1/status")

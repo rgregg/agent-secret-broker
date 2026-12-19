@@ -90,7 +90,7 @@ def _enroll_client(broker, name="agent1", secret="asb_c_" + "a" * 32):
     assert code == 202, (code, out)
     st, _ = broker.decide_enrollment(out["id"], "approve", name, "alice")
     assert st == "approved", st
-    view, why = broker.clients.authenticate(secret, None)
+    view, why = broker.clients.authenticate(secret)
     assert view is not None, why
     return view
 
@@ -102,11 +102,11 @@ class F1LockOrderTests(t.Harness):
 
     def tweak(self, cfg):
         cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1", "localhost"]
-        cfg["plans"] = {"enabled": True, "allow_legacy": True}
+        cfg["plans"] = {"enabled": True}
         cfg["sessions"] = {"enabled": True}
         cfg["ws_sessions"] = {"enabled": True}
         cfg["timed_grants"] = {"enabled": True, "durations": [15], "max_minutes": 60}
-        cfg["plans"] = {"enabled": True, "allow_legacy": True}
+        cfg["plans"] = {"enabled": True}
         cfg["ws_sessions"] = {"enabled": True}
 
     def setUp(self):
@@ -131,7 +131,7 @@ class F1LockOrderTests(t.Harness):
         caps = {"max_frames": 10, "max_bytes": 4096, "max_frame": 1024, "idle_s": 60,
                 "recv_queue_frames": 10, "recv_queue_bytes": 4096}
         ws = ws_mod.WsSession(
-            "ws-sid-canary-1234567890", "ws-sid-c", {"id": "legacy", "name": "legacy", "legacy": True},
+            "ws-sid-canary-1234567890", "ws-sid-c", self.agent,
             "wsother", "127.0.0.1:443", 300, caps, b.sessions_clock(), "alice",
             lambda: b.sessions_clock(), _FakeWsConn(), ["S3CR3T-WS-VALUE"],
         )
@@ -176,7 +176,7 @@ class F1LockOrderTests(t.Harness):
                 "scheme": "https", "path_prefix": "/ok", "max_uses": 2,
             }],
         }
-        req = b.submit_plan(raw, "agent@host")
+        req = b.submit_plan(raw, "agent@host", client=self.agent)
         code, _ = b.decide_plan("approve_confirmed", "alice", rid=req.id, granted_s=300)
         self.assertEqual(code, 200)
         b.wait(req.id, 5)
@@ -196,7 +196,7 @@ class F1LockOrderTests(t.Harness):
 
         def run_try_use():
             frozen = plans_mod.freeze({"method": "GET", "url": "https://127.0.0.1:443/ok", "headers": {}})
-            m = b.plans.try_use("legacy", req.plan_id, ["svc"], frozen, b._plan_live, b.plan_client_ok, b.plans_cfg)
+            m = b.plans.try_use(self.agent_id, req.plan_id, ["svc"], frozen, b._plan_live, b.plan_client_ok, b.plans_cfg)
             if isinstance(m, plans_mod.Match):
                 m.release()
             out["match"] = type(m).__name__
@@ -241,7 +241,7 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
 
     def tweak(self, cfg):
         cfg["notify_presence"] = {"enabled": True, "ttl_s": 25, "fallback_s": 10, "transports": ["telegram"]}
-        cfg["plans"] = {"enabled": True, "allow_legacy": True}
+        cfg["plans"] = {"enabled": True}
         cfg["store"] = {"create": "prompt"}
 
     def setUp(self):
@@ -259,7 +259,7 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
         req = b.create("store", ["newcred"], {
             "op": "create", "value": "S3CR3T-STORE-CANARY",
             "allowed_hosts": ["api.example.com"], "var": "API_KEY",
-        }, "agent@host")
+        }, "agent@host", client=self.agent)
         self.assertIn(req.id, b._held)
 
         # Trigger presence fallback release on a background thread; it pauses inside send_to.
@@ -312,7 +312,7 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
                 "secret": "svc", "method": "GET", "host": "127.0.0.1", "port": 443,
                 "scheme": "https", "path_prefix": "/p", "max_uses": 1,
             }],
-        }, "agent@host")
+        }, "agent@host", client=self.agent)
         self.assertIn(req.id, b._held)
 
         self.now += 20
@@ -349,7 +349,7 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
         b.notifier = notify.MultiNotifier([leaf])
         b.presence.beat("alice", True, "tab1")
 
-        req = b.create("env", ["svc"], {"argv": ["echo", "hi"]}, "agent@host")
+        req = b.create("env", ["svc"], {"argv": ["echo", "hi"]}, "agent@host", client=self.agent)
         self.assertIn(req.id, b._held)
 
         self.now += 20
@@ -398,7 +398,7 @@ class F2F9PresenceReleaseRaceTests(t.Harness):
                 b.notifier = notify.MultiNotifier([webpush, telegram])
                 b.presence.beat("alice", True, "tab1")
 
-                req = b.create("env", ["svc"], {"argv": ["echo", "overlap"]}, "agent@host")
+                req = b.create("env", ["svc"], {"argv": ["echo", "overlap"]}, "agent@host", client=self.agent)
                 self.assertIn(req.id, b._held)
                 self.assertTrue(webpush.in_send.wait(5))
 
@@ -710,7 +710,7 @@ class F4WsHoldInitRaceTests(t.Harness):
                 "recv_queue_frames": 10, "recv_queue_bytes": 4096}
         sid = secrets.token_urlsafe(24)
         ws = ws_mod.WsSession(
-            sid, sid[:8], {"id": "legacy", "name": "legacy", "legacy": True},
+            sid, sid[:8], self.agent,
             "ws", "127.0.0.1:443", 300, caps, b.sessions_clock(), "alice",
             lambda: b.sessions_clock(), _FakeWsConn(), ["S3CR3T-WS-HOLD"],
         )
@@ -739,7 +739,7 @@ class F4WsHoldInitRaceTests(t.Harness):
             return req
 
         b._enqueue_request = intercept_enqueue
-        out = b.ws_send(ws.id, '{"type":"reboot"}', {"id": "legacy", "name": "legacy", "legacy": True})
+        out = b.ws_send(ws.id, '{"type":"reboot"}', self.agent)
         self.assertEqual(out["status"], "pending")
         self.assertTrue(observed["routing_at_enqueue"])
         self.assertTrue(observed["has_session"])
@@ -792,14 +792,13 @@ class F5SessionOpenDisableRaceTests(t.Harness):
 
 
 class F6F7CatalogGenAndBindingsTests(t.Harness):
-    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     """F6 & F7: _cfg_gen bumps on credential CRUD and credential_bindings TOCTOU closure."""
 
     decision = None
 
     def tweak(self, cfg):
         cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1", "localhost"]
-        cfg["plans"] = {"enabled": True, "allow_legacy": True}
+        cfg["plans"] = {"enabled": True}
         cfg["sessions"] = {"enabled": True}
         cfg["ws_sessions"] = {"enabled": True}
         cfg["timed_grants"] = {"enabled": True, "durations": [15], "max_minutes": 60}
@@ -869,7 +868,7 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
 
     def test_f7_credential_bindings_counts_deciding_and_blocks_delete(self):
         b = self.broker
-        req = b.create("env", ["svc"], {"argv": ["true"]}, "agent@host")
+        req = b.create("env", ["svc"], {"argv": ["true"]}, "agent@host", client=self.agent)
         in_release = threading.Event()
         release_go = threading.Event()
         orig_release = b._release
@@ -913,7 +912,7 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
         self.assertTrue(in_delete.wait(5))
 
         with self.assertRaises(PermissionError) as cm:
-            b.create("env", ["svc"], {"argv": ["true"]}, "agent@host")
+            b.create("env", ["svc"], {"argv": ["true"]}, "agent@host", client=self.agent)
         self.assertIn("being modified", str(cm.exception))
 
         release_delete.set()
@@ -1046,20 +1045,20 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
 
         # Build valid requests before marking credentials busy so we test each guarded entry point.
         who = {"via": "user", "approver": "alice", "channel": "dashboard"}
-        agent, _ = b.clients.authenticate(self.agent_key, None)   # enrolled: the shared key gets no grant
+        agent, _ = b.clients.authenticate(self.agent_key)
         req_http = b.create("http", ["svc"], {
             "method": "GET", "url": "https://127.0.0.1/ok", "headers": {},
         }, "agent@host", client=agent)
         req_http.risk = {"level": "low", "model": "stub", "reasons": []}
         req_sess = b.create("session", ["svc"], {
             "hosts": ["127.0.0.1"], "methods": ["GET"], "ttl_s": 120, "max_calls": 5, "purpose": "t",
-        }, "agent@host")
+        }, "agent@host", client=self.agent)
         req_sess.spec["final"] = (120, 5)
         req_ws = b._enqueue_request("ws_session", ["wsbusy"], {
             "scheme": "ws", "host": "127.0.0.1", "port": 80, "target": "/api/websocket",
             "max_bytes": 4096, "max_frame_bytes": 1024, "idle_s": 60,
             "sig": b._ws_sig(b.cfg["secrets"]["wsbusy"]), "final": (120, 5),
-        }, "agent@host", 60, None, None)
+        }, "agent@host", 60, None, self.agent)
 
         self.assertTrue(b._acquire_cred_manage("svc"))
         self.assertTrue(b._acquire_cred_manage("wsbusy"))
@@ -1070,7 +1069,7 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
                     "v": 1, "task": "check", "ttl_seconds": 300,
                     "rules": [{"secret": "svc", "method": "GET", "host": "127.0.0.1", "port": 443,
                                "scheme": "https", "path_prefix": "/p", "max_uses": 1}],
-                }, "agent@host")
+                }, "agent@host", client=self.agent)
             self.assertEqual(cm.exception.code, 409)
             self.assertIn("being modified", cm.exception.body["error"])
 
@@ -1116,7 +1115,7 @@ class F10PlanClaimExpiryRaceTests(t.Harness):
     decision = None
 
     def tweak(self, cfg):
-        cfg["plans"] = {"enabled": True, "allow_legacy": True, "pending_ttl_s": 120}
+        cfg["plans"] = {"enabled": True, "pending_ttl_s": 120}
 
     def test_f10_plan_approval_succeeds_if_pending_ttl_ticks_before_activate(self):
         b = self.broker
@@ -1131,7 +1130,7 @@ class F10PlanClaimExpiryRaceTests(t.Harness):
                 "secret": "svc", "method": "GET", "host": "127.0.0.1", "port": 443,
                 "scheme": "https", "path_prefix": "/ok", "max_uses": 1,
             }],
-        }, "agent@host")
+        }, "agent@host", client=self.agent)
         # Ensure PlanStore pending_until is aligned to our fake clock.
         b.plans.set_request(req.plan_id, req.id, now[0] + 120)
 

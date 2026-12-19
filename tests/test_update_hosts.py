@@ -232,7 +232,7 @@ class BitwardenServe(Base):
                     "allowed_hosts": ["a.example.com", "b.example.com"], "approval": "prompt"})
         self.broker = Broker({"approve_base_url": "https://secrets.example", "allowed_user": "alice",
                               "ttl_seconds": 30}, b, self.notifier, self.audit)
-        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), t.KEY)
+        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))   # clients.json keeps test-agent
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{self.a.server_address[1]}"
 

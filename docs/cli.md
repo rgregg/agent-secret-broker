@@ -20,7 +20,8 @@ has the exact commands. In short:
 
 `--url` is the broker's client API (port 8800 behind TLS). `asb enroll` gives the machine its own key, after
 you approve it on the approval page (see [Several machines and several users](#several-machines-and-several-users)).
-Instead of `client.json` you can set `SECRET_BROKER_URL` and `SECRET_BROKER_KEY` in the environment.
+Instead of `client.json` you can set `SECRET_BROKER_URL` and `SECRET_BROKER_KEY` (an enrolled client's key) in the
+environment.
 
 The deprecated Python client (`client/asb`, needs Python 3) still works with the same `client.json`, but gets no
 new features.
@@ -365,7 +366,7 @@ read a rendering of every rule once and approve the whole plan (for a duration y
 that match a rule then run with no prompt until the deadline. A call that does not match is **refused**
 (exit 8, with a reason class such as `no_rule` and `why: path`), never turned into a prompt; making it
 without `--plan` asks as usual. Do not submit a plan for one call. Plans need this machine's own credential
-(`asb enroll`; the shared key cannot submit), end at their absolute deadline, cannot be renewed and are lost
+(`asb enroll`), end at their absolute deadline, cannot be renewed and are lost
 when the broker restarts (exit 7, `kind: unknown`: submit again). `asb help plan` has the manifest format and
 the matching rules (exact host, segment-aligned path, no query string on a write unless its keys are listed,
 ASCII paths with only `%20` percent-encoded, a fixed header allowlist, exact GraphQL documents, no redirects); the
@@ -549,7 +550,7 @@ value; it goes through stdin and the audit log records the operation, never the 
 
 ## Several machines and several users
 
-Give every machine its own credential instead of copying one shared key around:
+Every machine needs its own credential (the broker has no shared key):
 
     asb enroll --name build-box --url https://asb-api.example.com
 
@@ -577,9 +578,8 @@ while enrolling and never an argument. No key is copied by hand.
   without asking you, and its rules are kept for when you enable it again.
 - Every request now shows the **authenticated client** (verified) next to the `user@host` text
   the client typed (unverified), in cards, history, request details and the audit log.
-- The old shared key keeps working as the single client "shared key (legacy)" until the broker
-  config sets `legacy_client_key` to `deny`; then it is refused with a message pointing at
-  `asb enroll`. Approvals always come from the one `allowed_user` signed in through your SSO,
+- A key that is not an enrolled client's, such as the old shared key, gets `bad client key` (exit 3): run
+  `asb enroll` on that machine. Approvals always come from the one `allowed_user` signed in through your SSO,
   whichever machine asked. Details: [reference.md](reference.md#clients-per-client-credentials-and-enrollment).
 
 ## Troubleshooting

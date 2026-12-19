@@ -73,8 +73,9 @@ class Config(unittest.TestCase):
         self.assertEqual((c["max_rules"], c["max_uses_per_rule"], c["max_total_uses"], c["rate_per_min"],
                           c["max_inflight"], c["max_body_bytes"], c["max_pending"], c["max_active_per_client"]),
                          (20, 500, 2000, 30, 4, 16384, 4, 2))
-        self.assertFalse(c["allow_any_body"] or c["allow_root_prefix"] or c["allow_graphql_mutation"]
-                         or c["allow_legacy"])
+        self.assertFalse(c["allow_any_body"] or c["allow_root_prefix"] or c["allow_graphql_mutation"])
+        self.assertNotIn("allow_legacy", c)
+        self.assertNotIn("allow_legacy", P.parse_config({"allow_legacy": True}))     # removed: accepted, ignored
         self.assertEqual(c["allowed_request_headers"],
                          ["Accept", "Content-Type", "Content-Length", "If-None-Match", "User-Agent"])
         self.assertEqual(c["deny_secrets"], [])
@@ -1223,8 +1224,8 @@ class FakeTime:
         self.m += s
 
 
-CLIENT = {"id": "c-aaaa1111", "name": "build-box", "legacy": False}
-OTHER = {"id": "c-bbbb2222", "name": "other", "legacy": False}
+CLIENT = {"id": "c-aaaa1111", "name": "build-box"}
+OTHER = {"id": "c-bbbb2222", "name": "other"}
 SIG = {"ledger": "sig1", "svc": "sig2"}
 
 
@@ -1442,7 +1443,7 @@ class Store(unittest.TestCase):
         pid = self.active()
         answers = []
         for client, plan in ((OTHER, pid), (CLIENT, "0" * 32), (CLIENT, "x"), (CLIENT, ""), (CLIENT, None),
-                             (CLIENT, 5), (CLIENT, pid.upper()), (CLIENT, pid + "0"), ({"id": "legacy"}, pid)):
+                             (CLIENT, 5), (CLIENT, pid.upper()), (CLIENT, pid + "0"), ({"id": "legacy"}, pid)):   # legacy: the removed shared key's id
             miss = self.store.try_use(client["id"], plan, ["ledger"], frozen(body=NOTE), live_ok, always)
             self.assertIsInstance(miss, P.Miss)
             answers.append((miss.http, miss.body(), miss.plan_id))
@@ -1877,9 +1878,9 @@ class ReviewFixes(Store):
         cfg = P.parse_config(None)
         self.assertGreaterEqual(cfg["max_pending"], 2 * cfg["max_pending_per_client"] + 1)
         s = P.PlanStore(cfg, None, self.t.now, self.t.mono)
-        a = {"id": "c-aaaa0001", "name": "a", "legacy": False}
-        b = {"id": "c-aaaa0002", "name": "b", "legacy": False}
-        c = {"id": "c-aaaa0003", "name": "c", "legacy": False}
+        a = {"id": "c-aaaa0001", "name": "a"}
+        b = {"id": "c-aaaa0002", "name": "b"}
+        c = {"id": "c-aaaa0003", "name": "c"}
         for cl in (a, b):
             self.assertIsNone(s.submit(cl, self.manifest(task="t"), "r", 3600)[1])
             self.assertEqual(s.submit(cl, self.manifest(task="u"), "r", 3600), (None, "too_many"))   # per client

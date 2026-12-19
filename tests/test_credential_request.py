@@ -109,7 +109,8 @@ class H(unittest.TestCase):
         self.broker = Broker(cfg, self.backend, self.notifier, self.audit)
         self.stub = Stub()
         self.broker.summarizer = self.stub
-        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), KEY)
+        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
+        t.enroll_key(self.broker, "test-agent", KEY)
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{self.a.server_address[1]}"
         self.opener = urllib.request.build_opener(NoFollow)
@@ -1402,6 +1403,7 @@ class UnitHelpers(unittest.TestCase):
     def test_form_never_fills_in_a_secret(self):
         class R:
             id, names, source, expires = "rid1", ["n"], "src", time.time() + 50
+            client = {"id": "c-0a0b0c0d", "name": "box"}
             spec = {"kind": "login", "purpose": "p", "hosts": [], "var": None, "cred_mode": "http"}
         body = credreq.form_html(R, "c" * 64, {"name": "n2", "hosts": "x.example.com", "token": TOK,
                                                "password": PW, "username": USR}, ["bad thing"])

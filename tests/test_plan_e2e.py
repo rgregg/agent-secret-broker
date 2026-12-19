@@ -116,7 +116,7 @@ class Overnight(PBase):
         cfg = {"approve_base_url": "https://secrets.example", "allowed_user": "alice", "ttl_seconds": self.ttl,
                "secrets": {}, "plans": self.plans_cfg}
         self.broker = Broker(cfg, self.broker.backend, self.notifier, self.audit)
-        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), KEY)
+        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))   # clients.json keeps test-agent
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{self.a.server_address[1]}"
 
@@ -322,7 +322,7 @@ class Lifecycle(PBase):
         self.assertEqual((code, r), (404, {"error": "plan not usable", "kind": "unknown"}))
         self.assertEqual(self.api("GET", f"/v1/plans/{pid}", secret=new["secret"])[0], 404)
 
-    def test_wrong_client_unknown_id_and_the_legacy_key_get_the_same_404(self):
+    def test_wrong_client_and_unknown_id_get_the_same_404(self):
         pid = self.approve()
         other = self.new_client("other-box")
         bodies = []
@@ -340,15 +340,8 @@ class Lifecycle(PBase):
         self.assertEqual(self.plan_view(pid)["uses"], 0)
         self.assertEqual(self.api("GET", f"/v1/plans/{pid}")[1]["status"], "active")        # the owner is unharmed
 
-    def test_the_legacy_key_cannot_submit_plans(self):
-        code, r = self.api("POST", "/v1/plans", {"manifest": self.manifest()}, secret=KEY)
-        self.assertEqual(code, 403)
-        self.assertIn("per-client credential", r["error"])
-        self.assertEqual(self.broker.pending(), [])
-
-    def test_the_legacy_key_may_submit_only_with_allow_legacy(self):
-        self.broker.plans_cfg["allow_legacy"] = True
-        code, r = self.api("POST", "/v1/plans", {"manifest": self.manifest()}, secret=KEY)
+    def test_any_enrolled_client_may_submit_plans(self):
+        code, r = self.api("POST", "/v1/plans", {"manifest": self.manifest()}, secret=KEY)   # the harness's test-agent
         self.assertEqual(code, 202, r)
 
     def test_plans_never_widen_allowed_hosts(self):
@@ -1278,9 +1271,6 @@ class Cli(PBase):
         rc, out, err, _ = self.cli("plan", "submit", self.write_manifest(self.manifest(v=9)))
         self.assertEqual(rc, 3, err)
         self.assertIn("v: must be 1", err)
-        rc, out, err, _ = self.cli("plan", "submit", self.write_manifest(), secret=KEY)
-        self.assertEqual(rc, 3, err)
-        self.assertIn("per-client credential", err)
 
     def test_usage_errors(self):
         for args in (["plan"], ["plan", "bogus"], ["plan", "status"], ["plan", "status", "xyz"],

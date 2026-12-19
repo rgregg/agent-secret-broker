@@ -160,8 +160,7 @@ Proposing auto-approve rules (you cannot add them; the human decides)
   Each entry may carry "note" (shown to the human, labelled as yours) and "expiry" ("30", "90" or
   "never" days). The human sees every rule's full scope and the broker's own risk notes, ticks
   entries (or all), and may shorten the expiry. Applied rules are stored on the credential and work
-  at once; they never match the legacy shared key. Exit 0 if at least one entry was applied, 4
-  denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
+  at once. Exit 0 if at least one entry was applied, 4 denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
   exact argv), never a write you have not been asked to automate, and do not retry a denial.
 
 Asking the human for a credential you do not have (you never see the value)

@@ -1,5 +1,7 @@
 # Approval options: once, this request for N minutes, up to this risk, anything
 
+> **Update, 2026-12-18:** the shared client key (`client_key_file`, `legacy_client_key`, the `legacy` pseudo-client) has since been removed; every request comes from an enrolled client. What this document says about the legacy shared key is history. See "The removed shared key" in docs/reference.md.
+
 (plus server names for SSH and remote commands, and unreachable remote hosts)
 
 Status: **decided** (Ryan, 2026-12-14; see [section 11](#11-decisions)); being implemented in the order of section 10. Written against `main` at c677d4e (the deployed

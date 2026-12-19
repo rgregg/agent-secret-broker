@@ -35,7 +35,6 @@ H = {"X-authentik-username": "alice"}
 class Base(Harness):
     decision = None
     ttl = 600
-    enrolled_agent = True       # timed grants are never offered to the legacy shared key
     grants_cfg = None
     risk = "low"
 
@@ -524,36 +523,6 @@ class Disabled(Base):
                    FakeNotifier(), self.audit)
         self.assertEqual(b.active_grants(), [])
         self.assertEqual(b.grants.active(), [])                 # and never loaded into the store
-
-
-class SharedKey(Base):
-    """Review S3 / design 7.3: the legacy shared key may be on several machines, so it is never offered a timed grant
-    and no grant (an any-client one included) ever covers it."""
-
-    def test_the_shared_key_is_offered_no_grant_and_cannot_make_one(self):
-        rid = self.http()
-        legacy_rid = json.loads(self.api("POST", "/v1/requests", {
-            "mode": "http", "names": ["svc"], "method": "GET", "url": f"http://127.0.0.1:{self.up.server_address[1]}/x",
-            "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}}, key=KEY)[1])["id"]
-        req = self.broker._by_id[legacy_rid]
-        self.assertEqual(req.client["id"], "legacy")
-        kinds, why = self.broker.grant_kinds(req)
-        self.assertEqual(kinds, [])
-        self.assertIn("shared key", why)
-        self.assertEqual(self.approve(legacy_rid, "approve_grant_any_15"), 303)  # approved once, nothing granted
-        self.assertEqual([g for g in self.broker.active_grants() if g["request_id"] == legacy_rid], [])
-        self.broker._by_id[rid].status = "expired"
-
-    def test_no_grant_covers_the_shared_key_not_even_an_any_client_one(self):
-        self.broker.grants.add(["svc"], 15, "any", "*", "alice", "dashboard", "r", origin="http")
-        self.broker.grants.add(["svc"], 15, "any", "*", "alice", "dashboard", "r", origin="http",
-                               client=self.agent_id)
-        self.assertEqual(self.broker.grants.candidates(["svc"], client="legacy"), [])
-        self.assertEqual(len(self.broker.grants.candidates(["svc"], client=self.agent_id)), 2)
-        code, body = self.api("POST", "/v1/requests", {
-            "mode": "http", "names": ["svc"], "method": "GET", "url": f"http://127.0.0.1:{self.up.server_address[1]}/x",
-            "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}}, key=KEY)
-        self.assertEqual(self.status_of(json.loads(body)["id"]), "pending")      # asks: no grant applies
 
 
 class Persistence(Base):

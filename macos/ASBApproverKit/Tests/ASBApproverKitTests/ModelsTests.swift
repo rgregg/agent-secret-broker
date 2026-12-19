@@ -15,7 +15,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(low.id, "Kj1GZvGJdOU3JxoV_aTa2g")
         XCTAssertEqual(low.mode, "http")
         XCTAssertEqual(low.credentials, ["svc"])
-        XCTAssertEqual(low.client, PendingRequest.Client(name: "shared key (legacy)", id: "legacy"))
+        XCTAssertEqual(low.client, PendingRequest.Client(name: "dev-box", id: "c-1a2b3c4d"))
         XCTAssertEqual(low.summary, "Lists the files in a bucket")
         XCTAssertNil(low.summarySource)
         XCTAssertEqual(low.risk?.level, "low")

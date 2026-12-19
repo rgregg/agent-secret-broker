@@ -8,7 +8,7 @@ asked; it names no credential and the approved answer carries no value, only
 
 Invariants (enforced in broker.py, tested in tests/test_sudo_mode.py):
   * off by default: `sudo.enabled` must be true AND the requesting client's id must be in
-    `sudo.clients`. The legacy shared key is never accepted, whatever the list says;
+    `sudo.clients`;
   * HIGH by code with no model call, never auto-approved (`approval: allow`, Always, timed
     grants, SSH rules, a client's auto_modes: none of them can reach this mode);
   * no notification button can decide it: only the approval page can, after the human read
@@ -82,9 +82,9 @@ def check_allowed(cfg, client):
     if not cfg["enabled"]:
         raise PermissionError("sudo requests are disabled")
     cid = (client or {}).get("id")
-    if (client or {}).get("legacy") or cid not in cfg["clients"]:
+    if cid not in cfg["clients"]:
         # names only the requesting client itself (never the list), so its admin knows which id to add
-        who = f" ({client.get('name')}, {cid})" if client and not client.get("legacy") else ""
+        who = f" ({client.get('name')}, {cid})" if client else ""
         raise PermissionError(f"this client{who} may not make sudo requests: an admin can add its id to "
                               "sudo.clients in the broker config")
 

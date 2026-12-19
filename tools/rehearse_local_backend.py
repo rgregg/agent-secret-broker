@@ -37,7 +37,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ASB = REPO / "client" / "asb"
-CLIENT_KEY = "rehearsal-client-key-0001"
+CLIENT_KEY = "asbc1_rehearsal-client-key-0001"     # the agent's enrolled credential (seeded in clients.json)
 USER = "tester"
 
 # Fake secrets. None of them may ever appear in a log, the audit file, CLI output
@@ -262,7 +262,6 @@ class Broker:
         cfg = {
             "backend": {"type": "local", "path": str(store), "key_source": key_source,
                         "idle_timeout": idle},
-            "client_key_file": str(rh.sec / "client_key"),
             "approve_base_url": f"http://127.0.0.1:{self.aport}",
             "allowed_user": USER, "identity_header": "X-authentik-username",
             "approval_trusted_peers": ["127.0.0.1/32"],
@@ -281,6 +280,7 @@ class Broker:
         cfg.update(extra or {})
         self.cfg = cfg
         self.write_cfg()
+        seed_agent(rh.data)                 # clients.json sits beside the audit log
         self.ap = Approver(self.aport)
 
     def write_cfg(self):
@@ -384,7 +384,6 @@ class Rehearsal:
         self.aux = serve_thread(Aux)
         self.up_port = self.up.server_address[1]
         self.aux_port = self.aux.server_address[1]
-        self.secret_file(self.sec / "client_key", CLIENT_KEY)
         self.secret_file(self.sec / "telegram_token", "fake-telegram-token")
         self.secret_file(self.sec / "model_key", "fake-model-key")
         self.secret_file(self.sec / "pass_key", SECRETS["passphrase"])
@@ -813,10 +812,7 @@ def plans_scenario(rh, g):
          "body": {"json": {"keys": ["x", "kind"], "pin": {"kind": "nightly"}}}}]}
     mf = rh.srcdir / "plan_manifest.json"
     mf.write_text(json.dumps(manifest))
-    # 1. submit: the legacy shared key may not, the client can; the human approves the card
-    rc, o, e = rh.asb(b, "plan", "submit", str(mf), "--no-wait")
-    rh.check(g, "plans: the shared legacy key cannot submit a plan (exit 3, per-client credential needed)",
-             rc == 3 and "per-client" in e, f"rc={rc} {e.strip()[:80]}")
+    # 1. submit: the client submits; the human approves the card
     seen = set(b.ap.cards())
     n_tg = len(Aux.telegram)
     sp = rh.asb_popen(b, "plan", "submit", str(mf), extra_env=env2)
@@ -900,10 +896,10 @@ def sessions_scenario(rh, g):
     p.stdin = None
     rid = b.ap.wait_card(seen, timeout=25, proc=p)
     page = b.ap.get("/")[2] if rid else ""
-    rh.check(g, "sessions: the card shows credential, hosts, methods, time limit and call cap, with no Always chips",
-             rid and all(x in page for x in ("HTTP session", "stub", "127.0.0.1", "GET, POST", "10 min", "6 calls",
-                                             "name=session_ttl_min", "HIGH RISK"))
-             and "approve_always" not in page and "approve_grant_" not in page, "")
+    want = ("HTTP session", "stub", "127.0.0.1", "GET, POST", "10 min", "6 calls", "name=session_ttl_min", "HIGH RISK")
+    missing = [x for x in want if x not in page]
+    rh.check(g, "sessions: the card shows credential, hosts, methods, time limit and call cap",
+             rid and not missing, f"missing {missing}" if missing else "")
     if rid:
         b.ap.decide(rid, "approve", {"session_max_calls": "5"})
     out, err = p.communicate(timeout=60)
@@ -966,7 +962,7 @@ def sessions_scenario(rh, g):
 def clients_scenario(rh, g):
     """Per-client credentials on the main throwaway broker: `asb enroll` end to end (the human matches the
     code and approves the card), the new credential working, a client-scoped Always that never applies to
-    the shared key, then revoke."""
+    another client (the rehearsal's own agent), then revoke."""
     b = rh.main
     home = rh.home / "enrollhome"       # outside the scanned data and log directories
     home.mkdir(exist_ok=True)
@@ -1013,16 +1009,17 @@ def clients_scenario(rh, g):
     rh.check(g, "client rules: the same client is then approved without a prompt", rc == 0 and via[-1:] == ["policy"], f"rc={rc} via={via}")
     # left undecided on purpose: a denial would start the per-name cooldown that later groups trip over
     rc, o, e, rid = rh.asb_decided(b, args, decision=None)
-    rh.check(g, "client rules: the shared key is still asked (a client's Always never applies to another)",
+    rh.check(g, "client rules: another client is still asked (a client's Always never applies to another)",
              rid is not None and rc == 5, f"rc={rc} card={bool(rid)}")
     _, _, page = b.ap.get("/clients")
-    m = re.search(r"id (c-[0-9a-f]{8})", page)
-    rh.check(g, "Clients tab lists the client and the legacy shared key",
-             bool(m) and "rehearsal-box" in page and "shared key (legacy)" in page, "")
-    if m:
-        b.ap.post("/clients/revoke", {"id": m.group(1)})
+    cid = req[-1]["client_id"] if req else ""
+    rh.check(g, "Clients tab lists the new client and the rehearsal's agent, and no shared key",
+             bool(cid) and cid in page and "rehearsal-box" in page and "rehearsal-agent" in page
+             and "shared key" not in page, "")
+    if cid:
+        b.ap.post("/clients/revoke", {"id": cid})
     rc, o, e = rh.asb(b, "status", extra_env=env2)
-    rh.check(g, "revoke: the client's next request fails (exit 3, says revoked); the shared key still works",
+    rh.check(g, "revoke: the client's next request fails (exit 3, says revoked); the other client still works",
              rc == 3 and "revoked" in e and rh.asb(b, "status")[0] == 0, f"rc={rc}")
     rh.check(g, "revoke: its own rules are removed and the audit has no key or hash",
              any(r.get("event") == "client_revoked" and r.get("rules_removed", {}).get("always") == 1 for r in b.records())
@@ -1910,7 +1907,6 @@ class DockerBroker(Broker):
         c["backend"] = {"type": "local", "path": "/data/store.enc", "idle_timeout": 300,
                         "key_source": ({"type": "file", "path": "/run/secrets/store_key"} if keymode == "file"
                                        else {"type": "env", "name": "BROKER_STORE_KEY"})}
-        c["client_key_file"] = "/run/secrets/client_key"
         c["audit_log"] = "/data/audit.jsonl"
         c["notify"][0]["bot_token_file"] = "/run/secrets/telegram_token"
         c["summary"]["api_key_file"] = "/run/secrets/model_key"
@@ -1982,6 +1978,16 @@ def docker_image(rh):
     return None, cp.stderr.strip()[-160:]
 
 
+def seed_agent(ddir):
+    """The rehearsal's agent is an enrolled client whose secret is CLIENT_KEY: write clients.json into a broker
+    data directory once (every broker on that directory shares it)."""
+    path = Path(ddir) / "clients.json"
+    if not path.exists():
+        sys.path.insert(0, str(REPO))
+        from secret_broker import clients as clients_mod
+        clients_mod.seed_file(str(path), "rehearsal-agent", CLIENT_KEY, approved_by=USER)
+
+
 def chown_dirs(rh, root, uid, mode_cmds=""):
     """chown a tree through a throwaway alpine container (we are not root)."""
     return sh(["docker", "run", "--rm", "-v", f"{root}:/w", "alpine:latest", "sh", "-c",
@@ -1995,7 +2001,7 @@ def docker_core(rh, image, keymode):
     ddir, sdir, mdir = droot / "data", droot / "secrets", droot / "meta"
     for d in (ddir, sdir, mdir):
         d.mkdir(parents=True, exist_ok=True)
-    rh.secret_file(sdir / "client_key", CLIENT_KEY)
+    seed_agent(ddir)
     rh.secret_file(sdir / "telegram_token", "fake-telegram-token")
     rh.secret_file(sdir / "model_key", "fake-model-key")
     storekey = "docker-passphrase-" + keymode if keymode == "file" else SECRETS["envkey"]
@@ -2142,12 +2148,13 @@ def scenario_H(rh):
     sh(["docker", "rm", "-f", name])
     for d in ("data", "secrets"):
         (droot / d).mkdir(parents=True, exist_ok=True)
-    rh.secret_file(droot / "secrets" / "client_key", CLIENT_KEY)
+    seed_agent(droot / "data")
+    rh.secret_file(droot / "secrets" / "telegram_token", "fake-telegram-token")
     rh.secret_file(droot / "secrets" / "store_key", "bridge-passphrase")
     cport, aport = free_port(), free_port()
     cfg = {"backend": {"type": "local", "path": "/data/store.enc", "key_source": {"type": "file", "path": "/run/secrets/store_key"}},
-           "client_key_file": "/run/secrets/client_key", "approve_base_url": f"http://127.0.0.1:{aport}", "allowed_user": USER,
-           "notify": [{"type": "telegram", "bot_token_file": "/run/secrets/client_key", "chat_id": "1", "api_base": "http://127.0.0.1:9"}],
+           "approve_base_url": f"http://127.0.0.1:{aport}", "allowed_user": USER,
+           "notify": [{"type": "telegram", "bot_token_file": "/run/secrets/telegram_token", "chat_id": "1", "api_base": "http://127.0.0.1:9"}],
            "audit_log": "/data/audit.jsonl", "approval_trusted_peers": ["172.16.0.0/12"]}
     chown_dirs(rh, droot, 65534, "chmod 700 /w/data; chmod 500 /w/secrets; chmod 400 /w/secrets/*")
     base = ["docker", "run", "--rm", "-i", "--user", "65534:65534", "-e", "HOME=/tmp", "-v", f"{droot/'data'}:/data", "-v", f"{droot/'secrets'}:/run/secrets:ro",

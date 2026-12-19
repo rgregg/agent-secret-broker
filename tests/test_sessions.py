@@ -663,7 +663,7 @@ class TimeBound(SBase):
         self.assertEqual(self.broker._sess, {})
         ev = self.events("session_expired")
         self.assertEqual(len(ev), 1)
-        self.assertEqual((ev[0]["session"], ev[0]["calls"], ev[0]["client_id"]), (sid[:8], 1, "legacy"))
+        self.assertEqual((ev[0]["session"], ev[0]["calls"], ev[0]["client_id"]), (sid[:8], 1, self.agent_id))
         self.call(sid, "GET", "/x")
         self.assertEqual(len(self.events("session_expired")), 1)      # audited once
 
@@ -729,7 +729,7 @@ class TimeBound(SBase):
                     {"approve_base_url": "https://secrets.example", "allowed_user": "alice", "secrets": {}},
                     self.broker.backend, self.notifier, os.path.join(self.dir_for_test(), "audit2.jsonl"))
         self.assertEqual(b2._sess, {})
-        client = {"id": "legacy", "name": "legacy-shared-key", "legacy": True}
+        client = self.agent
         with self.assertRaises(S.SessionError) as cm:
             b2._session_call(["unifi"], {"method": "GET", "url": self.url("/"), "headers": {}, "session": sid},
                              "x", "127.0.0.1", client)
@@ -768,7 +768,7 @@ class ClientBound(SBase):
         a, b = self.two()
         sid = self.open(key=a["secret"])
         made_up = pysecrets.token_urlsafe(24)
-        for who in (b["secret"], KEY):                        # another enrolled client, and the legacy key
+        for who in (b["secret"], KEY):                        # two other enrolled clients (KEY: the harness's agent)
             mine = self.call(sid, "GET", "/", key=who)
             fake = self.call(made_up, "GET", "/", key=who)
             self.assertEqual(mine, fake)
@@ -785,15 +785,11 @@ class ClientBound(SBase):
         self.assertEqual(self.sess(sid).calls, 0)
         self.assertEqual(self.call(sid, "GET", "/", key=a["secret"])[1]["http"]["status"], 200)
 
-    def test_the_legacy_clients_session_is_not_usable_by_an_enrolled_client(self):
+    def test_the_harness_agents_session_is_not_usable_by_another_client(self):
         a, _ = self.two()
         sid = self.open(key=KEY)
-        self.assertEqual(self.sess(sid).cid, "legacy")
+        self.assertEqual(self.sess(sid).cid, self.agent_id)
         self.assertEqual(self.call(sid, "GET", "/", key=a["secret"])[1]["code"], "session_unknown")
-
-    def test_two_machines_on_the_legacy_key_are_one_client(self):
-        sid = self.open(key=KEY)
-        self.assertEqual(self.call(sid, "GET", "/", key=KEY)[1]["http"]["status"], 200)   # documented limitation
 
     def test_expired_state_is_only_told_to_the_owner(self):
         a, b = self.two()
@@ -842,7 +838,7 @@ class ClientBound(SBase):
         with self.assertRaises(S.SessionError) as cm:
             self.broker._session_call(["unifi"], {"method": "GET", "url": self.url("/"), "headers": {},
                                                   "session": sid}, "x", "127.0.0.1",
-                                      {"id": a["id"], "name": "alice-box", "legacy": False})
+                                      {"id": a["id"], "name": "alice-box"})
         self.assertEqual(cm.exception.code, "session_unknown")
         self.assertEqual(self.st["seen"], [])
 
@@ -1078,7 +1074,6 @@ class Scope(SBase):
 
 # ------------------------------------------------------------------------- approval rules
 class Approval(SBase):
-    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     def test_always_high_no_model_and_names_only_notification(self):
         r = self.ask()
         self.assertEqual(self.model.calls, [])
@@ -1263,7 +1258,7 @@ class Observability(SBase):
         self.assertEqual(status, 200)
         self.assertIn("Active sessions", page)
         self.assertIn("<b>unifi</b>", page)
-        self.assertIn("shared key (legacy)", page)
+        self.assertIn("test-agent", page)
         self.assertIn("127.0.0.1", page)
         self.assertIn("GET, HEAD, POST, PUT", page)
         self.assertIn("1 / 9", page)
@@ -1546,7 +1541,7 @@ class Hardening(SBase):
                 if code == 403:
                     self.assertEqual(r["code"], "session_refused")
         t0 = time.time()
-        self.assertEqual(self.broker.session_status(other, {"id": "legacy", "name": "x"})[0], "ok")
+        self.assertEqual(self.broker.session_status(other, self.agent)[0], "ok")
         self.assertLess(time.time() - t0, 1.0)
 
     def test_the_scope_check_does_not_hold_the_store_lock(self):
@@ -1577,7 +1572,7 @@ class Hardening(SBase):
         t, out = self.hold(a)
         t0 = time.time()
         self.assertEqual(self.call(b, "GET", "/")[1]["http"]["status"], 200)
-        self.assertEqual(self.broker.session_status(b, {"id": "legacy", "name": "x"})[0], "ok")
+        self.assertEqual(self.broker.session_status(b, self.agent)[0], "ok")
         self.broker.sweep_sessions()
         self.assertEqual(self.broker.active_sessions()[0]["calls"] in (0, 1), True)
         status, _, hdr = self.post("/sessions/revoke", {"pid": b[:8]})
@@ -1857,7 +1852,7 @@ class Hardening(SBase):
         s = self.sess(sid)
         with mock.patch.object(time, "time", side_effect=lambda: calls.append(1) or 0.0):
             with self.broker._sess_lock:
-                self.broker._sess_lookup(sid, "legacy", self.broker.sessions_clock())
+                self.broker._sess_lookup(sid, self.agent_id, self.broker.sessions_clock())
             self.broker.sweep_sessions()
         self.assertEqual(calls, [])
         self.assertGreater(s.expires, 0)
@@ -2527,7 +2522,7 @@ class Review5(SBase):
                 inner.sent.append((req.full_url, dict(req.header_items())))
                 return inner.script.pop(0) if inner.script else Resp(200, [], b"{}")
         op = Opener()
-        sess = S.Session("a" * 32, "aaaaaaaa", {"id": "legacy", "name": "x"}, "unifi", list(hosts), ["GET", "POST"], 600,
+        sess = S.Session("a" * 32, "aaaaaaaa", {"id": "c-0a0b0c0d", "name": "x"}, "unifi", list(hosts), ["GET", "POST"], 600,
                          100, 0.0, "p", "a", lambda: 0.0)
         return sess, op, Resp
 

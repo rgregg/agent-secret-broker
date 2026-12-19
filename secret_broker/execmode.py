@@ -8,8 +8,8 @@ before anything runs. See docs/superpowers/specs/2026-11-19-remote-exec-design.m
 This module is the pure part, plain data in and out: the config parser, the request checks, the
 command grammar and read-only table, the exact payload that is sent, and the card/notification/
 audit text. Invariants (enforced in broker.py and execrun.py, tested in tests/test_exec_*.py):
-  * off by default: `exec.enabled` must be true AND the client's id in `exec.clients`; the legacy
-    shared key is never accepted;
+  * off by default: `exec.enabled` must be true AND the client's id in `exec.clients`; a request
+    with no client is never accepted;
   * the text that runs is the text that was classified and shown: a simple command is rebuilt from
     its parsed argv (`rebuild`) and that string is what the remote shell receives; anything else
     is sent byte for byte; a script goes on stdin with its SHA-256 on the card;
@@ -144,7 +144,7 @@ def check_allowed(cfg, client):
     if not cfg["enabled"]:
         raise PermissionError("remote command requests are disabled")
     cid = (client or {}).get("id")
-    if (client or {}).get("legacy") or cid not in cfg["clients"]:
+    if cid not in cfg["clients"]:
         raise PermissionError("this client may not make remote command requests")
 
 
