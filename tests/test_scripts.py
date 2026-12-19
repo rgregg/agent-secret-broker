@@ -675,9 +675,9 @@ class ReadOnlyFailsClosed(unittest.TestCase):
 
 class ScrubberIsLinear(unittest.TestCase):
     def timed(self, text):
-        t0 = time.monotonic()
+        t0 = time.thread_time()             # CPU time: the work, which a loaded runner cannot stretch
         out = S.scrub(text)
-        dt = time.monotonic() - t0
+        dt = time.thread_time() - t0
         self.assertLess(dt, 1.0, repr(text[:30]))
         return out
 
@@ -698,10 +698,12 @@ class ScrubberIsLinear(unittest.TestCase):
         # budget was looked at). Measured in CPU time so a loaded runner cannot make it fail.
         for text in ("eyJ." * (S.MAX_TEXT // 4), "eyJ." * (S.MAX_SCRUB_CHARS // 4), "eyJa." * (S.MAX_TEXT // 5),
                      ("eyJ" + "a" * 9 + ".") * (S.MAX_TEXT // 13), "eyJ" + "eyJabcdefghijk." * (S.MAX_TEXT // 15)):
+            # a generous budget, so what is measured is the work: the 50 ms default would rightly withhold the
+            # 64 KB case on a slow, loaded runner (it takes about 20 ms on a fast one), which is not the point here
             t0 = time.thread_time()
-            out = S.scrub(text)
+            out = S.scrub(text, budget=60)
             self.assertLess(time.thread_time() - t0, 0.5, repr(text[:30]))
-            self.assertNotEqual(out, S.WITHHELD)    # finished within the budget
+            self.assertNotEqual(out, S.WITHHELD)
         jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
         self.assertEqual(S.scrub("eyJ." * 2000), "eyJ." * 2000)          # no JWT: shown as is
         self.assertEqual(S.scrub("eyJ." * 2000 + jwt + " echo"), "eyJ." * 2000 + S.REDACTED + " echo")
