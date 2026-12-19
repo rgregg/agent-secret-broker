@@ -20,6 +20,7 @@ log. The audit log gets paths, sizes, hashes and marker classes only. The
 history pop-over shows the text from the separate, short-lived request-details
 store (request_details.py), cut to request_details.max_script_bytes.
 """
+import bisect
 import hashlib
 import hmac
 import html
@@ -45,7 +46,7 @@ MAX_SIZE = 1 << 40
 # goes to a model. Replaces obvious secret-looking values, not variable names.
 # Linear time by construction: fixed-prefix patterns have bounded quantifiers,
 # keyword rules look only at a bounded window after each keyword hit (hits are
-# capped), and a wall-clock budget makes the scrubber fail closed: when it runs
+# capped), and a CPU-time budget makes the scrubber fail closed: when it runs
 # out of time the WHOLE text is withheld, never sent half-scrubbed. The budget counts the scrubbing thread's own
 # CPU time, not wall-clock time: it bounds the work, so a busy machine (other threads holding the GIL, other
 # processes on the CPU) never withholds a text the scrubber would have finished well within it.
@@ -178,11 +179,14 @@ def _userinfo_spans(text, deadline):
 def _fixed_spans(text, deadline):
     spans = []
     for rx, chars, need in _FIXED:
-        pos = 0
+        pos, n = 0, 0
         while True:
             m = rx.search(text, pos)
             if not m:
                 break
+            n += 1
+            if n % 32 == 0 and _clock() > deadline:
+                raise _Budget
             end = _run(text, m.end(), chars, len(text))
             if end - m.end() >= need:
                 spans.append((m.start(), end))
@@ -193,21 +197,41 @@ def _fixed_spans(text, deadline):
                 pos = m.end()
         if _clock() > deadline:
             raise _Budget
-    pos = 0
+    pos, n = 0, 0
     while True:
         m = _JWT_PREFIX.search(text, pos)
         if not m:
             break
+        n += 1
+        if n % 32 == 0 and _clock() > deadline:
+            raise _Budget
+        # Every `eyJ` that starts inside this run of JWT characters shares its end, so the run is scanned once and
+        # each start is checked against the run's dots (a JWT is three dot-separated parts). Retrying from just
+        # after a failed start, re-scanning the run each time, was quadratic: "eyJ." * 8192 took about 5 s.
         end = _run(text, m.end(), _JWTCH, len(text))
-        parts = text[m.start():end].split(".")
-        if len(parts) >= 3 and len(parts[0]) >= 11 and len(parts[1]) >= 8 and len(parts[2]) >= 4:
-            spans.append((m.start(), end))
-            if len(spans) > MAX_HITS:
-                raise _Budget
-            pos = end
-        else:
-            pos = m.end()
+        dots, d = [], text.find(".", m.start(), end)
+        while d != -1:
+            dots.append(d)
+            d = text.find(".", d + 1, end)
+        while m is not None:
+            if _jwt_at(m.start(), dots, end):
+                spans.append((m.start(), end))
+                if len(spans) > MAX_HITS:
+                    raise _Budget
+                break
+            m = _JWT_PREFIX.search(text, m.end(), end)
+        pos = end
     return spans
+
+
+def _jwt_at(s, dots, end):
+    """Whether text[s:end] (no dots in it but those listed, ascending) splits on "." into at least three parts with
+    the first three at least 11, 8 and 4 characters long: a JWT's header, payload and signature."""
+    k = bisect.bisect_left(dots, s)
+    if k + 1 >= len(dots):
+        return False
+    third_end = dots[k + 2] if k + 2 < len(dots) else end
+    return dots[k] - s >= 11 and dots[k + 1] - dots[k] - 1 >= 8 and third_end - dots[k + 1] - 1 >= 4
 
 
 MAX_KEYS = 20
