@@ -6,6 +6,7 @@ nothing else covers a root command. The card, the approver apps and the audit re
 root command a grant approves is still audited with its exact command line.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import hashlib
 import html
 import json
 import os
@@ -18,6 +19,7 @@ from test_sudo_mode import ARGV, SudoBase  # noqa: E402
 from secret_broker import approvalopts, approver_api, grants, sudomode  # noqa: E402
 
 ROOT30 = "approve_grant_root_client_30"
+M = "127.0.0.1; client root-helper"        # the machine (its address: no machine-list name yet) and its client
 
 
 class RootGrant(SudoBase):
@@ -36,7 +38,7 @@ class RootGrant(SudoBase):
         page = html.unescape(self.get("/")[1])
         self.assertIn(ROOT30, page)
         self.assertIn("Every root command", page)
-        self.assertIn("every root command from root-helper, whatever the command, until it expires", page)
+        self.assertIn(f"every root command from {M} (whatever the command), until it expires", page)
         self.assertIn("each one is still recorded in the audit log", page.lower())
         self.assertIn("Approve every root command from this machine for 30 min", page)
         self.assertNotIn("approve_always", page)            # never an Always for a root command
@@ -48,9 +50,10 @@ class RootGrant(SudoBase):
         self.assertEqual((g["client"], g["secrets"], g["mode"], g["minutes"]), (self.helper.id, [], "sudo", 30))
         made = self.events("grant_created")[-1]
         self.assertEqual(made["grant_kind"], "root")
-        self.assertIn("every root command from root-helper, whatever the command, until it expires",
+        self.assertIn(f"every root command from {M} (whatever the command), until it expires",
                       made["grant_covers"])
         self.assertIn("expires 20", made["grant_covers"])
+        self.assertIn(f"client id {self.helper.id}", made["grant_covers"])
         n = len(self.notifier.sent)
         argv = ["/usr/bin/apt-get", "install", "-y", "a b"]
         code, b = self.ask(argv=argv)
@@ -91,15 +94,112 @@ class RootGrant(SudoBase):
         rid = self.pending()
         self.assertEqual(self.result_now(rid)["status"], "pending")
 
-    def test_revoking_the_client_or_removing_it_from_sudo_clients_ends_it(self):
+    def assert_ended_for_good(self, reason):
+        """The root grant is gone (not suspended) with an audited reason; putting the setting back never revives it."""
+        self.assertEqual(self.root_grants(), [])
+        (ev,) = [e for e in self.events("grant_revoked") if e.get("grant_kind") == "root"]
+        self.assertEqual((ev["revoked_by"], ev["rule_client"]), ("broker", self.helper.id))
+        self.assertIn(reason, ev["reason"])
+        self.broker.sudo_cfg = sudomode.parse_config({"enabled": True, "clients": [self.helper.id]})
+        self.broker.grants_cfg = grants.parse_config(None)
+        rid = self.pending()
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(self.root_grants(), [])
+
+    def test_taking_the_client_off_sudo_clients_ends_it_for_good(self):
         self.grant_it()
         self.enable(clients=[])
         code, _ = self.ask()
         self.assertEqual(code, 403)                         # refused before any grant is looked at
-        self.enable()
-        self.broker.grants.revoke_client(self.helper.id)
+        self.broker._end_root_grants()                      # the sweeper (every 15 s) ends it at once
+        self.assert_ended_for_good("sudo.clients")
+
+    def test_off_then_on_again_does_not_bring_it_back(self):
+        self.grant_it()
+        self.enable(clients=[])
+        self.enable()                                       # back before anything looked: the next request ends it
         rid = self.pending()
         self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(self.root_grants(), [])
+
+    def test_turning_root_grants_off_ends_them_for_good(self):
+        self.grant_it()
+        self.enable(timed_grants=False)
+        rid = self.pending()
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assert_ended_for_good("sudo.timed_grants")
+
+    def test_turning_timed_grants_off_ends_them_for_good(self):
+        self.grant_it()
+        self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
+        self.broker._end_root_grants()
+        self.assert_ended_for_good("time-boxed grants are off")
+
+    def test_revoking_the_client_ends_it(self):
+        self.grant_it()
+        self.broker.grants.revoke_client(self.helper.id)
+        self.assertEqual(self.root_grants(), [])
+
+    # B1: the operator's timed-grant cap and kind list govern root grants exactly like the others
+    def test_max_risk_below_high_offers_none_and_ends_a_held_one(self):
+        self.grant_it()
+        for cap in ("none", "low", "medium"):
+            self.broker.grants_cfg = grants.parse_config({"max_risk": cap})
+            rid = self.pending()
+            self.assertEqual(self.result_now(rid)["status"], "pending", cap)
+            req = self.broker._by_id[rid]
+            self.assertEqual(self.broker.grant_kinds(req)[0], [], cap)
+            self.assertNotIn("approve_grant_root", self.get("/")[1])
+            self.decide(rid, ROOT30)
+            self.assertEqual(self.result_now(rid)["status"], "pending", cap)
+            self.assertNotIn("grant:root:30", approver_api.request_view(self.broker, req, api=3)["actions"])
+        self.assertEqual(self.root_grants(), [])
+        (ev,) = [e for e in self.events("grant_revoked") if e.get("grant_kind") == "root"]
+        self.assertIn("timed_grants.max_risk is none", ev["reason"])
+
+    def test_a_kind_list_without_root_offers_none_and_ends_a_held_one(self):
+        self.grant_it()
+        self.broker.grants_cfg = grants.parse_config({"kinds": ["exact", "ceiling", "any"]})
+        rid = self.pending()
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], [])
+        self.decide(rid, ROOT30)
+        self.assertEqual(self.result_now(rid)["status"], "pending")
+        self.assertEqual(self.root_grants(), [])
+        (ev,) = [e for e in self.events("grant_revoked") if e.get("grant_kind") == "root"]
+        self.assertIn("timed_grants.kinds", ev["reason"])
+        self.assertEqual(grants.parse_config({"kinds": ["root"]})["kinds"], ["root"])
+        self.assertIn("root", grants.parse_config(None)["kinds"])
+
+    def test_a_suspended_grant_can_be_revoked_while_timed_grants_are_off(self):
+        # any kind: a credential grant is only suspended while grants are off, and the Policies page can end it
+        g = self.broker.grants.add(["svc"], 5, "any", "*", "alice", "dashboard", "r1", client=self.helper.id)
+        self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
+        self.assertTrue(self.broker.revoke_grant(g["id"], "alice"))
+        self.assertEqual(self.broker.grants.active(), [])
+        self.assertEqual(self.broker.revoke_all_grants("alice"), 0)
+
+    # S2 / S3: the machine is named; the audit line is clipped, the details keep the whole command
+    def test_the_machine_list_name_and_the_address_name_the_machine(self):
+        self.broker.machines.set("nas", ["127.0.0.1"], [], None, "alice", "dashboard")
+        self.pending()
+        page = html.unescape(self.get("/")[1])
+        self.assertIn("every root command from nas (127.0.0.1); client root-helper (whatever the command)", page)
+
+    def test_a_long_command_is_clipped_in_the_audit_and_whole_in_the_details(self):
+        self.grant_it()
+        argv = ["/bin/echo"] + [f"w{i:03d}" + "x" * 200 for i in range(40)]
+        code, b = self.ask(argv=argv)
+        rid = json.loads(b)["id"]
+        self.assertEqual(self.result(rid)["status"], "approved")
+        used = self.events("grant_used")[-1]
+        full = sudomode.display_text(argv)
+        self.assertEqual(used["command"], full[:sudomode.AUDIT_COMMAND_CHARS])
+        self.assertEqual((used["command_chars"], used["command_clipped"]), (len(full), True))
+        self.assertEqual(used["command_sha256"], hashlib.sha256(full.encode()).hexdigest())
+        body = html.unescape(self.get(f"/request/{rid}")[1])
+        self.assertIn("Full command", body)
+        self.assertIn("w039" + "x" * 200, body)
 
     def test_a_root_grant_covers_no_other_kind_of_request(self):
         self.grant_it()
@@ -157,8 +257,8 @@ class RootGrant(SudoBase):
         v = approver_api.request_view(self.broker, req, api=3)
         self.assertIn("grant:root:30", v["actions"])
         self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["root"])
-        self.assertIn("every root command from root-helper", v["grant_labels"]["root"])
-        self.assertIn("Approve every root command from root-helper", v["grant_confirm"]["root"])
+        self.assertIn(f"every root command from {M}", v["grant_labels"]["root"])
+        self.assertIn(f"Approve every root command from {M}", v["grant_confirm"]["root"])
         self.assertIsNone(v["default_grant"])               # never the default: Approve once is
         old = approver_api.request_view(self.broker, req, api=2)
         self.assertFalse([a for a in old["actions"] if a.startswith("grant:")])
@@ -178,8 +278,9 @@ class RootGrant(SudoBase):
         self.grant_it()
         rows = [r for r in self.broker.standing_rows() if r.get("grant_kind") == "root"]
         self.assertEqual(len(rows), 1)
-        self.assertIn("every root command from this client", rows[0]["covers"])
-        self.assertIn("every root command from this client", html.unescape(self.get("/policies")[1]))
+        who = f"every root command from client root-helper ({self.helper.id})"
+        self.assertIn(who, rows[0]["covers"])
+        self.assertIn(who, html.unescape(self.get("/policies")[1]))
         store = grants.GrantStore(self.broker.grants._path, lambda *a, **k: None)
         store.load()
         (g,) = [x for x in store.active() if x["kind"] == "root"]

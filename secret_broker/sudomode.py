@@ -44,6 +44,7 @@ AUDIT_ARGS, AUDIT_ARG_CHARS = 50, 300
 TARGET_USERS = ("root",)                    # v1: root only
 _BAD_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")      # tab and newline are legal inside an argument
 _INVOKER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+AUDIT_COMMAND_CHARS = 4096                  # grant_used.command: the command line, clipped (with its full sha256)
 TICKET_TTL_S = 600                          # `asb sudo` gets one just before it runs the helper
 MAX_TICKETS = 256
 TICKET_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -145,16 +146,18 @@ def display_text(argv):
 
 
 def machine_label(req):
-    """The requesting machine as the root-grant texts name it: its enrolled client's name, and the machine list's
-    name for its address when that differs. Plain text."""
-    client = (getattr(req, "client", None) or {}).get("name") or "this machine"
-    pname = getattr(req, "peer_name", None)
-    return f"{client} ({pname})" if pname and pname.lower() not in client.lower() else client
+    """The requesting machine as the root-grant texts name it: the machine list's name for its address and the
+    address ("nas (10.0.0.5)"), else the address, then the enrolled client it asks through ("client root-helper").
+    Several helpers may share a client name; the machine is what the approver must recognise. Plain text."""
+    client = (getattr(req, "client", None) or {}).get("name") or "unknown"
+    pname, peer = getattr(req, "peer_name", None), getattr(req, "peer", None)
+    where = f"{pname} ({peer})" if pname and peer else (pname or peer)
+    return f"{where}; client {client}" if where else f"client {client}"
 
 
 def grant_label(machine):
     """What a root grant covers, in the card's, the apps' and the audit's words."""
-    return (f"every root command from {machine}, whatever the command, until it expires "
+    return (f"every root command from {machine} (whatever the command), until it expires "
             "(each one is still recorded in the audit log)")
 
 
@@ -169,6 +172,33 @@ def push_text(spec, machine=None):
     """One line for a notification: the command, clipped; `machine` is the requesting machine's name in the machine
     list (it runs there)."""
     return f"run as root{' on ' + machine if machine else ''}: " + display_text(spec["argv"])[:200]
+
+
+def audit_command(argv):
+    """The exact command line for an audit record, clipped to AUDIT_COMMAND_CHARS: {"command", "command_chars",
+    "command_sha256"} (the sha256 and length are of the whole line, so a clipped one can still be matched). The
+    request's history detail keeps the full command."""
+    import hashlib
+    text = display_text(argv)
+    out = {"command": text[:AUDIT_COMMAND_CHARS], "command_chars": len(text),
+           "command_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    if len(text) > AUDIT_COMMAND_CHARS:
+        out["command_clipped"] = True
+    return out
+
+
+def details_record(spec):
+    """What the request-details store keeps for a root command (the history pop-over): the whole command line,
+    unclipped, its directory and who asked. The audit log keeps a clipped line and its sha256 (audit_command)."""
+    return {"command": display_text(spec["argv"]), "cwd": spec.get("cwd"), "invoker": spec.get("invoker")}
+
+
+def retained_html(rec):
+    """HTML for `details_record`: the full command, every non-ASCII character shown as <U+XXXX>."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("command"), str):
+        raise ValueError("bad record")
+    return (f"<h3>Full command</h3><pre class=crpurpose><code>{_esc(rec['command'])}</code></pre>"
+            f"<p class=muted><small>{len(rec['command'])} characters</small></p>")
 
 
 def audit_fields(spec):

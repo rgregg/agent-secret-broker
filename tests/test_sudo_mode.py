@@ -241,7 +241,9 @@ class Sudo(SudoBase):
         body = self.get(f"/request/{rid}")[1]
         self.assertIn("41 words in all", body)
         self.assertIn("longword28", body)
-        self.assertNotIn("longword29", body)       # history keeps the first 30 words, /bin/echo included
+        kept = body.split("<h3>Full command")[0]
+        self.assertNotIn("longword29", kept)       # history keeps the first 30 words, /bin/echo included
+        self.assertIn("longword39", body)          # the request details keep the whole command
 
     def test_html_in_a_command_is_escaped_on_every_page(self):
         evil = "<script>alert(1)</script>"

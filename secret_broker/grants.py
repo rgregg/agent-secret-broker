@@ -93,7 +93,7 @@ def covers(grant, mode, spec):
         return True
     return mode == "http" and str((spec or {}).get("method", "")).upper() in READ_METHODS
 DEFAULTS = {"enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
-            "kinds": ["exact", "ceiling", "any"]}
+            "kinds": ["exact", "ceiling", "any", "root"]}
 MAX_DURATIONS = 6
 HARD_MAX_MINUTES = 60                       # the approval options' hard cap (decided: Q5)
 LEGACY_MAX_MINUTES = 24 * 60                # still accepted in the config, clipped to HARD_MAX_MINUTES
@@ -145,9 +145,10 @@ def parse_config(raw, field="timed_grants"):
     if out["max_risk"] not in RISK_CEILINGS:
         raise ValueError(f"{field}.max_risk must be one of {', '.join(RISK_CEILINGS)}")
     k = out["kinds"]
-    if (not isinstance(k, list) or not k or any(x not in GRANT_KINDS for x in k) or len(set(k)) != len(k)):
-        raise ValueError(f"{field}.kinds must be a non-empty list of {', '.join(GRANT_KINDS)}")
-    out["kinds"] = [x for x in GRANT_KINDS if x in k]
+    if (not isinstance(k, list) or not k or any(x not in STORE_KINDS for x in k) or len(set(k)) != len(k)):
+        raise ValueError(f"{field}.kinds must be a non-empty list of {', '.join(STORE_KINDS)}")
+    # `root` (a root command's grant, see sudomode) is listed like the others: a list without it offers none
+    out["kinds"] = [x for x in STORE_KINDS if x in k]
     return out
 
 
@@ -371,6 +372,11 @@ class GrantStore:
         if gone:
             self._save_locked()
         return gone
+
+    def forget(self):
+        """Drop every grant from memory without touching the file (timed grants off: kept, unused)."""
+        with self._lock:
+            self._by_key.clear()
 
     def sweep(self):
         with self._lock:

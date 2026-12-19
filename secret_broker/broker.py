@@ -502,10 +502,14 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.machines.load()
             except Exception as e:  # noqa: BLE001 -- labels only: never stop the broker
                 self.log("machines_file_corrupt", warning="machine names were not loaded", error=str(e)[:120])
-            if self.grants_cfg["enabled"]:
-                # before the first request is served (they wait on _refreshing). If the catalog failed to load, an
-                # old-format exec grant cannot be converted and is dropped: it asks again, never widens.
-                self.grants.load()
+            # before the first request is served (they wait on _refreshing). If the catalog failed to load, an
+            # old-format exec grant cannot be converted and is dropped: it asks again, never widens. Loaded with
+            # timed grants off too (they stay unused, and can be revoked), so a root grant whose client lost the
+            # right while the broker was down ends now instead of coming back later.
+            self.grants.load()
+            self._end_root_grants()
+            if not self.grants_cfg["enabled"]:
+                self.grants.forget()        # off: the other grants stay in the file, unused, as before
             try:
                 if self._backend_ok:
                     self._check_summary_key_catalog()
@@ -2629,6 +2633,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                                                            self.details_cfg["max_script_bytes"])}
             elif req.mode == "exec":
                 rec = {"exec": exec_mod.details_record(req.spec)}
+            elif req.mode == "sudo":
+                rec = {"sudo": sudo_mod.details_record(req.spec)}     # the full command (the audit log clips it)
             else:
                 return
             self.details.put(req.id, rec)
@@ -5340,7 +5346,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         always or ssh_rule is not None or credential is not None
                         or plan is not None or session_limits is not None
                         or (grant_minutes is not None and (grant_kind != grants_mod.ROOT_KIND
-                                                           or grants_mod.ROOT_KIND not in self.grant_kinds(req)[0]))):
+                                                           or grants_mod.ROOT_KIND not in self._root_grant_kinds(req)[0]))):
                     # a root command is approved once, as shown, or with a root grant (every root command from this
                     # machine for N minutes) where the card offers one; nothing is claimed
                     req, code = None, 400
@@ -5455,6 +5461,30 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return 200, req
 
     # -- time-boxed grants (see grants.py) ----------------------------------
+    # Changing either setting ends every root grant it no longer allows, at once and for good (_end_root_grants):
+    # setting it back never revives one.
+    @property
+    def grants_cfg(self):
+        return self._grants_cfg
+
+    @grants_cfg.setter
+    def grants_cfg(self, value):
+        self._grants_cfg = value
+        self._cfg_changed_end_root_grants()
+
+    @property
+    def sudo_cfg(self):
+        return self._sudo_cfg
+
+    @sudo_cfg.setter
+    def sudo_cfg(self, value):
+        self._sudo_cfg = value
+        self._cfg_changed_end_root_grants()
+
+    def _cfg_changed_end_root_grants(self):
+        if all(getattr(self, a, None) is not None for a in ("grants", "clients", "_grants_cfg", "_sudo_cfg")):
+            self._end_root_grants()
+
     def _init_grants(self, config):
         self.grants_cfg = grants_mod.parse_config(config.get("timed_grants"))
         apath = self._audit._path
@@ -5547,6 +5577,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             time.sleep(15)
             try:
                 self.grants.sweep()         # audits grant_expired
+                self._end_root_grants()     # audits grant_revoked for a root grant whose client lost the right
             except Exception:  # noqa: BLE001 -- never let the sweeper die
                 pass
 
@@ -5632,6 +5663,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if not self.grants_cfg["enabled"]:
             return [], "time-boxed grants are off"
         if req.mode == "sudo":
+            self._end_root_grants()
             return self._root_grant_kinds(req)
         if self._internal_hit(req.names) is not None:
             return [], "this credential is internal"
@@ -5666,17 +5698,53 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         if v["hidden"] else "no grant can be made from this request")
         return out, ""
 
+    def _root_grant_problem(self, cid):
+        """Why client `cid` can neither be offered nor keep a root grant right now, or None. The same limits as
+        every timed grant (timed_grants.enabled, timed_grants.kinds, timed_grants.max_risk: a root command is always
+        rated high), then the root-command settings (sudo.enabled, sudo.timed_grants, sudo.clients) and the client
+        itself (active, not set to never auto-approve)."""
+        c = self.grants_cfg
+        if not c["enabled"]:
+            return "time-boxed grants are off"
+        if grants_mod.ROOT_KIND not in c["kinds"]:
+            return "timed_grants.kinds does not include root"
+        if not risk_mod.auto_ok("high", c["max_risk"]):
+            return f"timed_grants.max_risk is {c['max_risk']}, and a root command is always rated high"
+        if not self.sudo_cfg["enabled"]:
+            return "root commands are off (sudo.enabled)"
+        if not self.sudo_cfg["timed_grants"]:
+            return "timed approvals for root commands are off (sudo.timed_grants)"
+        if not cid or cid not in self.sudo_cfg["clients"]:
+            return "only an enrolled machine on sudo.clients can have a root grant"
+        if not self.clients.is_active(cid):
+            return "this client was revoked"
+        if self.client_never_auto(cid):
+            return "this client is set to never auto-approve"
+        return None
+
+    def _end_root_grants(self):
+        """Revoke, for good, every root grant whose client may no longer have one (_root_grant_problem): a client
+        taken off sudo.clients, root grants turned off, the cap or kind list changed. Each is audited grant_revoked
+        with the reason, so turning a setting back on never revives one. Called wherever root grants are offered,
+        used or listed, and by the grant sweeper."""
+        for g in self.grants.active():
+            if g.get("kind") != grants_mod.ROOT_KIND:
+                continue
+            why = self._root_grant_problem(g["client"])
+            if why is None:
+                continue
+            gone = self.grants.revoke(g["id"])
+            if gone is not None:
+                self.log("grant_revoked", kind="timed", grant_id=gone["id"], secrets=[], scope=grants_mod.ROOT_KIND,
+                         grant_kind=grants_mod.ROOT_KIND, mode=gone["mode"], rule_client=gone["client"],
+                         created_by=gone["created_by"], revoked_by="broker", reason=why,
+                         left_s=max(0, int(gone["expires_at"] - time.time())))
+
     def _root_grant_kinds(self, req):
         """(["root"], "") when a root command's card may offer a root grant (every root command from this machine for
         N minutes), else ([], why). Only an enrolled client allowed to make root requests."""
-        if not self.sudo_cfg["timed_grants"]:
-            return [], "timed approvals for root commands are off (sudo.timed_grants)"
-        cid = req.client["id"]
-        if not cid or cid not in self.sudo_cfg["clients"]:
-            return [], "only an enrolled machine allowed to run root commands can get a root grant"
-        if self.client_never_auto(cid):
-            return [], "this client is set to never auto-approve"
-        return [grants_mod.ROOT_KIND], ""
+        why = self._root_grant_problem(req.client["id"])
+        return ([], why) if why else ([grants_mod.ROOT_KIND], "")
 
     @staticmethod
     def _exec_grant_problem(req):
@@ -5712,7 +5780,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """Plain words for what a time-boxed grant covers (Policies pages, Clients tab, apps)."""
         kind, mode = g.get("kind", "any"), g["mode"]
         if kind == grants_mod.ROOT_KIND:
-            return ("every root command from this client (through its root helper), whatever the command; "
+            c = self.clients.get(g["client"]) or {}
+            who = f"client {c.get('name') or 'unknown'} ({g['client']})"
+            return (f"every root command from {who}, through its root helper, whatever the command; "
                     "each one is recorded in the audit log")
         where = aopts_mod.where_label(g.get("target"), self.host_names_by_fp()) if g.get("target") else None
         if kind == "any" and mode not in (aopts_mod.ANY_FAMILY,):
@@ -5761,6 +5831,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         legacy), id, name (legacy), secrets, mode, scope, covers, expires_at (None =
         never), left_s, created_by, created_at (epoch or UTC text; localtime.tag shows it), modes (legacy)."""
         rows = []
+        self._end_root_grants()
         for g in self.active_grants():
             rows.append({"kind": "timed", "id": g["id"], "secrets": g["secrets"], "names": list(g["secrets"]),
                          "mode": g["mode"],
@@ -5986,7 +6057,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         until = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(g["expires_at"]))
         self.audit("grant_created", req, kind="timed", grant_kind=grants_mod.ROOT_KIND, grant_id=g["id"],
                    scope=grants_mod.ROOT_KIND, rule_client=g["client"], grant_mode=g["mode"],
-                   grant_covers=f"{sudo_mod.grant_label(sudo_mod.machine_label(req))}; expires {until}",
+                   grant_covers=(f"{sudo_mod.grant_label(sudo_mod.machine_label(req))}; client id {cid}; "
+                                 f"expires {until}"),
                    grant_minutes=g["minutes"], expires_at=g["expires_at"], created_by=actor, channel=channel,
                    approver_peer=who.get("approver_peer"), approver_ip=who.get("approver_ip"))
 
@@ -5994,10 +6066,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """Approve a root command from a root grant for its own enrolled client. Only a root grant covers a root
         command, and a root grant covers nothing else (approvalopts.covers_root). The grant_used record carries the
         exact command line. Returns True when the request was finished here."""
-        if not self.grants_cfg["enabled"] or not self.sudo_cfg["timed_grants"]:
-            return False
+        self._end_root_grants()         # a grant whose client may no longer have one ends here, audited
         cid = req.client["id"]
-        if self._root_grant_kinds(req)[0] != [grants_mod.ROOT_KIND] or not self.clients.is_active(cid):
+        if self._root_grant_kinds(req)[0] != [grants_mod.ROOT_KIND]:
             return False
         for g in self.grants.candidates([], cid):
             ok, reason = aopts_mod.covers_root(g, req.mode, cid)
@@ -6010,7 +6081,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             left = self.grants.left_s(g)
             self.audit("grant_used", req, kind="timed", grant_kind=grants_mod.ROOT_KIND, grant_id=g["id"],
                        scope=grants_mod.ROOT_KIND, grant_minutes=g.get("minutes"), grant_left_s=left,
-                       command=sudo_mod.display_text(req.spec["argv"]))
+                       **sudo_mod.audit_command(req.spec["argv"]))
             self._release_by_policy(req, grant_id=g["id"], grant_left_s=left)
             return True
         return False
@@ -6126,7 +6197,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def revoke_all_grants(self, user, peer=None, client_ip=None, client=None):
         """End every time-boxed grant at once (design 7.2), or every one made for client id `client`. Each is
         audited grant_revoked, then one grants_revoked_all line. Returns how many were active."""
-        gone = self.grants.revoke_all(client) if self.grants_cfg["enabled"] else []
+        gone = self.grants.revoke_all(client)       # also while grants are off: ending one is always allowed
         now = time.time()
         for g in gone:
             self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g.get("kind"),
@@ -6140,7 +6211,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """End a standing approval early (timed, or Always: removed from the vault
         metadata). Returns True when it was active, False when it was not, None when
         an Always could not be removed."""
-        g = self.grants.revoke(grant_id) if self.grants_cfg["enabled"] else None
+        g = self.grants.revoke(grant_id)            # also while grants are off: ending one is always allowed
         if g is not None:
             self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g.get("kind"),
                      grant_kind=g.get("kind"), mode=g["mode"], created_by=g["created_by"], revoked_by=user,
@@ -10175,7 +10246,8 @@ def approval_handler(broker):
         def _retained_html(self, row):
             """Request details kept for a finished request (headers/body for http, script
             text for env), or a short note when they are gone. Read by the approver pages only."""
-            if broker.details is None or not (row["mode"] in ("http", "exec") or (row["mode"] == "env" and row["scripts"])):
+            if broker.details is None or not (row["mode"] in ("http", "exec", "sudo")
+                                              or (row["mode"] == "env" and row["scripts"])):
                 return ""
             days = broker.details_cfg["retention_days"]
             rec, state = broker.details.get(row["id"])
@@ -10185,6 +10257,7 @@ def approval_handler(broker):
                 try:
                     return (details_mod.html(rec) if row["mode"] == "http" else
                             exec_mod.retained_html(rec.get("exec")) if row["mode"] == "exec"
+                            else sudo_mod.retained_html(rec.get("sudo")) if row["mode"] == "sudo"
                             else scripts_mod.card_html(rec.get("scripts")))
                 except Exception:  # noqa: BLE001 -- a malformed record is just "not available"
                     state = "error"
