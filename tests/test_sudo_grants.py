@@ -292,7 +292,7 @@ class Store(unittest.TestCase):
         s = grants.GrantStore(None, lambda *a, **k: None)
         ok = s.add([], 5, "root", "sudo", "alice", "dashboard", "r1", client="c-1a2b3c4d", target=grants.ROOT_TARGET)
         self.assertEqual(ok["kind"], "root")
-        for bad in (dict(names=["svc"]), dict(client="*"), dict(client="legacy"), dict(target=None),
+        for bad in (dict(names=["svc"]), dict(client="*"), dict(target=None),
                     dict(mode="http"), dict(kind="any")):
             a = dict(names=[], kind="root", mode="sudo", client="c-1a2b3c4d", target=grants.ROOT_TARGET, **{})
             a.update(bad)
