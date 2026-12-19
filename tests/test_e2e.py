@@ -112,6 +112,7 @@ class Harness(unittest.TestCase):
                                 "allowed_hosts": ["127.0.0.1"]}},
         }
         self.tweak(cfg)
+        self.seed_dir(d)
         # The vault is the catalog: each configured secret becomes broker
         # metadata on the vault item that holds its value.
         vault_path = os.path.join(d, "vault.json")
@@ -144,6 +145,10 @@ class Harness(unittest.TestCase):
         import secrets as pysecrets
         secret = "asbc1_" + pysecrets.token_urlsafe(32)
         return secret, enroll_key(self.broker, name, secret)
+
+    def seed_dir(self, d):
+        """Subclass hook to put files (an older build's clients.json, grants.json...) in the broker's data
+        directory before it starts."""
 
     def tweak(self, cfg):
         """Subclass hook to adjust the broker config before it starts."""
@@ -664,7 +669,7 @@ class CatalogFromVault(unittest.TestCase):
         self.assertEqual(b.cfg["secrets"]["wifi"]["allowed_hosts"], [])
         with self.assertRaises(PermissionError):
             b.create("http", ["wifi"], {"method": "GET", "url": "https://x.example/", "headers": {},
-                                       "body": None}, "t")
+                                       "body": None}, "t", client={"id": "c-00000000", "name": "t"})
 
     def test_duplicate_names_drop_every_claimant(self):
         # first-wins would let a look-alike item shadow a real secret

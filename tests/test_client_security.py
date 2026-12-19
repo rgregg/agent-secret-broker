@@ -106,7 +106,7 @@ class AuditScope(ClientMixin, tg.Base):
         for needle in needles + [rb2]:
             self.assertNotIn(needle, text, "--tail")
 
-    def test_every_client_is_scoped_and_no_key_gets_the_unscoped_view(self):
+    def test_the_audit_view_shows_a_client_only_its_own_requests(self):
         out, text = self.audit_as(Agent)
         self.assertEqual({e["request"] for e in out["events"] if e["request"]}, {self.rl})
         for needle in ("alpha", "bravo", self.ca.id, self.cb.id, self.ra, self.rb):

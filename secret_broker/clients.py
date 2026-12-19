@@ -243,6 +243,7 @@ def seed_file(path, name, secret, approved_by="seed"):
                    "last_seen": None, "requests": 0, "last_source": "", "approved_by": approved_by, "claim": "",
                    "enrolled_from": "", "revoked_at": None, "revoked_by": ""})
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)            # an existing file keeps its mode through O_CREAT
     with os.fdopen(fd, "w") as f:
         json.dump({"version": 2, "clients": [rec]}, f, indent=1)
     return cid

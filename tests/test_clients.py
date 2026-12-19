@@ -34,6 +34,7 @@ from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import audit_api  # noqa: E402
 from secret_broker import clients as clients_mod  # noqa: E402
+from secret_broker import grants as grants_mod  # noqa: E402
 from secret_broker.broker import Broker, serve  # noqa: E402
 from secret_broker.notify import FakeNotifier  # noqa: E402
 
@@ -664,6 +665,81 @@ class SharedKeyRemoved(CBase):
 
 
 # ---------------------------------------------------------------------------- revoke, rename, remove
+class SharedKeyLeftovers(CBase):
+    """Data an older build wrote for the shared key (a `legacy` block in clients.json, timed grants scoped to the
+    `legacy` client in grants.json) loads, gives nobody access, and the clients.json block is dropped on the next
+    write. The control case scopes the same grant to the agent's own id, so the test can fail."""
+    own_grant = False           # Control: the same grants, scoped to the agent instead
+
+    def seed_dir(self, d):
+        self.dir = d
+        with open(os.path.join(d, "clients.json"), "w") as f:
+            json.dump({"version": 2, "clients": [],
+                       "legacy": {"last_seen": time.time(), "last_source": "10.0.0.9", "requests": 812,
+                                  "client_version": "0.9.0"}}, f)
+        if not self.own_grant:
+            gs = grants_mod.GrantStore(os.path.join(d, "grants.json"), lambda *a, **k: None, max_minutes=600)
+            for mode in ("http", "*"):
+                gs.add(["svc"], 300, "any", mode, "alice", "dashboard", "OldReq-" + mode,
+                       client=clients_mod.REMOVED_SHARED_ID)
+
+    def setUp(self):
+        super().setUp()
+        if self.own_grant:
+            for mode in ("http", "*"):
+                self.broker.grants.add(["svc"], 300, "any", mode, "alice", "dashboard", "Own-" + mode,
+                                       client=self.agent_id)
+
+    def test_a_grant_for_the_shared_key_approves_nothing(self):
+        scoped = {g["client"] for g in self.broker.grants.active()}
+        self.assertEqual(scoped, {self.agent_id if self.own_grant else clients_mod.REMOVED_SHARED_ID})
+        cands = self.broker.grants.candidates(["svc"], self.agent_id)
+        rid = self.http()
+        self.broker._by_id[rid].done.wait(2)
+        if self.own_grant:
+            self.assertEqual(len(cands), 2)
+            self.assertEqual(self.status_of(rid), "approved")
+        else:
+            self.assertEqual(cands, [])
+            self.assertEqual(self.broker.grants.candidates(["svc"], None), [])
+            self.assertEqual(self.status_of(rid), "pending")        # waits for a human
+
+    def test_the_clients_files_shared_key_block_gives_nothing_and_is_dropped(self):
+        self.assertFalse(self.broker.clients.broken)
+        self.assertFalse(self.broker.clients.is_active(clients_mod.REMOVED_SHARED_ID))
+        self.assertNotIn(clients_mod.REMOVED_SHARED_ID, [c for c, _ in self.broker.clients.active_choices()])
+        # the harness enrolling its agent was the next write
+        with open(os.path.join(self.dir, "clients.json")) as f:
+            self.assertEqual(sorted(json.load(f)), ["clients", "version"])
+        self.assertEqual(self.as_client("legacy", "GET", "/v1/status")[0], 401)
+
+
+class SharedKeyLeftoversControl(SharedKeyLeftovers):
+    own_grant = True
+
+
+class NoKeyNoAccess(CBase):
+    """Every client-API route refuses a request with no key, an empty key or the old shared key's kind of value
+    (401 or 403), so a new route that skips authentication fails here."""
+    ROUTES = ([("GET", p) for p in ("/v1/status", "/v1/secrets", "/v1/audit", "/v1/audit/verify", "/v1/machines",
+                                    "/v1/requests/abc", "/v1/sessions/abc", "/v1/plans", "/v1/plans/abc",
+                                    "/v1/ws/recv", "/v1/whatever")]
+              + [("POST", p) for p in ("/v1/requests", "/v1/plans", "/v1/sudo/ticket", "/v1/machines/propose",
+                                       "/v1/ws/send", "/v1/sessions/abc", "/v1/requests/abc/cancel", "/v1/whatever")]
+              + [("PUT", "/v1/requests"), ("DELETE", "/v1/plans/abc")])
+
+    def test_every_route_refuses_a_missing_empty_or_old_key(self):
+        bad = []
+        for hdrs in ({}, {"X-Client-Key": ""}, {"X-Client-Key": " "}, {"X-Client-Key": "legacy"},
+                     {"X-Client-Key": "the-old-shared-key-value"}, {"X-Client-Key": "asbc1_"}):
+            for method, path in self.ROUTES:
+                code = self.raw(method, path, {} if method in ("POST", "PUT") else None, hdrs)[0]
+                if code not in (401, 403):
+                    bad.append((hdrs, method, path, code))
+        self.assertEqual(bad, [])
+        self.assertEqual(self.as_client(None, "GET", "/v1/status")[0], 200)     # the enrolled agent gets in
+
+
 class Administration(CBase):
     def test_revoke_takes_effect_on_the_next_request_and_others_are_unaffected(self):
         a, b = self.new_client("alpha"), self.new_client("bravo")

@@ -1222,8 +1222,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     # -- policy -----------------------------------------------------------
     def _client_fields(self, client):
-        """client_id / client_name audit fields for a client view (none when there is no client)."""
-        return {"client_id": client["id"], "client_name": client["name"]} if client else {}
+        """client_id / client_name audit fields for a client view. Every agent request is made by an
+        authenticated client, so a missing one is a bug, not an anonymous caller."""
+        assert client, "audit fields need the client that authenticated the request"
+        return {"client_id": client["id"], "client_name": client["name"]}
 
     def _effective_auto_modes(self, sc, cid=None):
         """The credential's own `auto_modes`, else the client's `auto_modes` override, else
@@ -9433,8 +9435,8 @@ def client_handler(broker):
 
         def _ha_decide(self):
             """POST /v1/hooks/ha/decide, authenticated by the dedicated hook key
-            only (the agent client key is refused here, the hook key everywhere
-            else). Responses never carry request details."""
+            only (no client key is accepted here, and the hook key is accepted
+            nowhere else). Responses never carry request details."""
             hook = broker.ha_hook
             peer = self._ip
             if hook is None:

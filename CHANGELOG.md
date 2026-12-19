@@ -20,7 +20,8 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   (`asb` exit 3) and should run `asb enroll`.
 - Old settings do not stop the broker. `client_key_file`, `legacy_client_key`, a `clients.legacy` override and
   `plans.allow_legacy` are ignored, with one `warning: ... is no longer used ...: ignored` line each at startup.
-  The key file is never read. Remove the setting and the secret from your compose file when convenient.
+  The key file is never read. Keep `client_key_file` and its secret file until you will not roll back: an
+  older build reads that file at startup and will not start without it. Then remove both.
 - Old history stays readable. Audit entries and history keep the `legacy` client id they were written with; the
   request detail page labels it "the shared key, since removed", and a rule still scoped to it shows as
   "shared key (removed)", never matches, and can be revoked from the credential's Policies page.
