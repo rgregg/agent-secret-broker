@@ -326,6 +326,22 @@ class OutcomeContract(DBase):
         self.assertEqual(self.outcome(rid, ts.KEY, full=True), {"outcome": "complete", "bytes": n})
         self.assertEqual((self.finished(rid)["outcome"], self.finished(rid)["bytes"]), ("complete", n))
 
+    def test_audited_before_the_outcome_is_reported(self):
+        # A client told the outcome finds http_download_finished already in the audit log, however slow the write.
+        # (The audit used to follow the settle, so reading it right after the result poll was a race.)
+        n = 300000
+        rid, tk = self.ticket(f"/b/{n}/23")
+        real = self.broker.audit
+
+        def slow(event, *a, **kw):
+            if event == "http_download_finished":
+                time.sleep(0.3)
+            return real(event, *a, **kw)
+        with mock.patch.object(self.broker, "audit", slow):
+            self.assertTrue(self.fetch(rid, tk, ts.KEY)["complete"])
+            self.assertEqual(self.outcome(rid, ts.KEY), "complete")
+            self.assertEqual(self.finished(rid)["outcome"], "complete")
+
     def test_result_poll_waits_for_the_outcome(self):
         n = 1000000
         rid, tk = self.ticket(f"/b/{n}/22/stall=200000")

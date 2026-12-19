@@ -6692,11 +6692,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 except OSError:
                     pass
         finally:
-            with self._lock:
-                self.downloads.record(rid, res["outcome"], res["bytes"], time.time())
-                self.downloads.settle(rid)          # the relay's finally (plan slot, session) has run
-            self.audit("http_download_finished", req, outcome=res["outcome"], bytes=res["bytes"],
-                       duration_ms=int((time.time() - t0) * 1000))
+            # audited before the outcome is settled: a client that moves on once it is told the outcome (the result
+            # poll waits for settle) always finds the http_download_finished record already in the audit log
+            try:
+                self.audit("http_download_finished", req, outcome=res["outcome"], bytes=res["bytes"],
+                           duration_ms=int((time.time() - t0) * 1000))
+            finally:
+                with self._lock:
+                    self.downloads.record(rid, res["outcome"], res["bytes"], time.time())
+                    self.downloads.settle(rid)      # the relay's finally (plan slot, session) has run
 
     def _relay_download(self, h, req, stored, res):
         """Make the stored call (kind http, session or plan; see downloads.Tickets.issue) and relay its body.
