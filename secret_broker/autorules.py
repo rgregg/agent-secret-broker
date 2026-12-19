@@ -23,7 +23,7 @@ What a rule can and cannot do:
   * Every rule names the secret(s) it covers and says exactly what it matches. There is no "any host" or "any
     command": ssh needs an account and a server, http a host, env the full argv.
   * `clients` (names or ids) limits which enrolled clients a rule applies to. Leave it out for any enrolled
-    client; the legacy shared key never matches a rule.
+    client; a request with no client never matches a rule.
   * A client set to "never auto-approve" still prompts, and the request-time refusals (`ssh_hosts`, the vault's
     own allowed hosts, forwarding) all run before a rule is looked at.
   * Matching uses only facts the broker checked: an SSH server is matched by its verified host key (by
@@ -338,11 +338,9 @@ _path_ok = sessionrules.path_under
 
 
 def _client_ok(rule, client):
-    if not rule["clients"]:
-        return not (client or {}).get("legacy")
-    if (client or {}).get("legacy"):
+    if not client:
         return False
-    return (client or {}).get("id") in rule["clients"]
+    return not rule["clients"] or client.get("id") in rule["clients"]
 
 
 def _ssh_ok(rule, spec):

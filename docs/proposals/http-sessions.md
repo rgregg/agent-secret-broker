@@ -1,5 +1,7 @@
 # Proposal: http sessions (cookie jar and captured values for multi-step API flows)
 
+> **Update, 2026-12-18:** the shared client key (`client_key_file`, `legacy_client_key`, the `legacy` pseudo-client) has since been removed; every request comes from an enrolled client. What this document says about the legacy shared key is history. See "The removed shared key" in docs/reference.md.
+
 Status: **implemented** (issue #18; validated against a stub upstream only, see "Not covered"). See "Implementation notes and deviations" at the end.
 Relates to issue #5 (task-scoped grants), #15 (per-client credentials) and #14 (agent setup).
 

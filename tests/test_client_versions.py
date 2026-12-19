@@ -69,8 +69,8 @@ class ConfigKey(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 clients_mod.parse_config({"clients": {"min_version": bad}})
         # a client id key still works beside it
-        d = clients_mod.parse_config({"clients": {"min_version": "1.2", "legacy": {"risk": {"auto_approve_max": "none"}}}})
-        self.assertEqual(d["overrides"]["legacy"], {"auto_approve_max": "none"})
+        d = clients_mod.parse_config({"clients": {"min_version": "1.2", "c-0a1b2c3d": {"risk": {"auto_approve_max": "none"}}}})
+        self.assertEqual(d["overrides"]["c-0a1b2c3d"], {"auto_approve_max": "none"})
 
     def test_threshold_is_config_else_newest_known(self):
         from secret_broker import clients as clients_mod

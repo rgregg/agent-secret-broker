@@ -30,9 +30,9 @@ class Clock:
         return self.t
 
 
-def store(path=None, clock=None, legacy="allow"):
+def store(path=None, clock=None):
     logged = []
-    cfg = clients_mod.parse_config({"legacy_client_key": legacy})
+    cfg = clients_mod.parse_config({})
     s = clients_mod.ClientStore(path, lambda ev, **kw: logged.append((ev, kw)), cfg, clock=clock or Clock())
     s.logged = logged
     return s
@@ -80,18 +80,33 @@ class StoreStates(unittest.TestCase):
         self.assertTrue(bad.broken)
         self.assertEqual(bad.rows(), [])
 
+    def test_an_old_files_shared_key_counters_are_dropped_on_the_next_write(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "clients.json")
+        rec = {"id": "c-0a1b2c3d", "name": "alpha", "hash": "0" * 64, "state": "active", "created": 5,
+               "last_seen": None, "requests": 0, "last_source": "", "approved_by": "", "claim": "",
+               "enrolled_from": "", "revoked_at": None, "revoked_by": ""}
+        with open(p, "w") as f:
+            json.dump({"version": 2, "clients": [rec], "legacy": {"last_seen": 9, "last_source": "10.0.0.1",
+                                                                 "requests": 7, "client_version": "1.0"}}, f)
+        s = store(p)
+        self.assertFalse(s.broken)
+        self.assertEqual([c["name"] for c in s.rows()], ["alpha"])
+        s.rename("c-0a1b2c3d", "alpha-2")
+        self.assertNotIn("legacy", json.load(open(p)))
+
     def test_disable_and_enable(self):
         s = store()
         cid, secret = enrol(s)
-        self.assertEqual(s.authenticate(secret, "k")[1], "ok")
+        self.assertEqual(s.authenticate(secret)[1], "ok")
         self.assertTrue(s.is_active(cid))
         st, rec = s.disable(cid, "alice")
         self.assertEqual((st, rec["state"], rec["disabled_by"]), ("disabled", "disabled", "alice"))
-        self.assertEqual(s.authenticate(secret, "k"), (None, "disabled"))
+        self.assertEqual(s.authenticate(secret), (None, "disabled"))
         self.assertFalse(s.is_active(cid))
         self.assertEqual(s.disable(cid, "alice")[0], "already")
         self.assertEqual(s.enable(cid)[0], "enabled")
-        self.assertEqual(s.authenticate(secret, "k")[1], "ok")
+        self.assertEqual(s.authenticate(secret)[1], "ok")
         self.assertTrue(s.is_active(cid))
         self.assertEqual(s.enable(cid)[0], "not_disabled")
         self.assertEqual(s.disable("c-00000000", "alice")[0], "missing")
@@ -102,7 +117,7 @@ class StoreStates(unittest.TestCase):
         cid, secret = enrol(s)
         s.disable(cid, "alice")
         self.assertEqual(s.revoke(cid, "alice")[0], "revoked")
-        self.assertEqual(s.authenticate(secret, "k"), (None, "revoked"))
+        self.assertEqual(s.authenticate(secret), (None, "revoked"))
         self.assertEqual(s.enable(cid)[0], "not_disabled")
         self.assertEqual(s.disable(cid, "alice")[0], "revoked")
         self.assertEqual(s.get(cid)["state"], "revoked")
@@ -125,7 +140,7 @@ class StoreStates(unittest.TestCase):
         s.disable(cid, "alice")
         again = store(p)
         self.assertEqual(again.get(cid)["state"], "disabled")
-        self.assertEqual(again.authenticate(secret, "k"), (None, "disabled"))
+        self.assertEqual(again.authenticate(secret), (None, "disabled"))
         self.assertEqual(json.load(open(p))["version"], 2)
         again.enable(cid)
         self.assertEqual(store(p).get(cid)["state"], "active")
@@ -143,7 +158,7 @@ class StoreStates(unittest.TestCase):
             return real(src, dst)
         with mock.patch("os.replace", boom):
             self.assertEqual(s.disable(cid, "alice")[0], "memory_only")
-            self.assertEqual(s.authenticate(secret, "k"), (None, "disabled"))       # effective now
+            self.assertEqual(s.authenticate(secret), (None, "disabled"))       # effective now
         self.assertTrue(s.unsaved())
         clock.t += 10
         self.assertTrue(s.flush())
@@ -197,10 +212,11 @@ class StoreVersions(unittest.TestCase):
         s.flush_due()
         self.assertEqual(len(saved), 1)                                  # a fresh window again
 
-    def test_legacy_gets_a_version_too(self):
+    def test_the_removed_shared_keys_id_is_never_counted(self):
         s = store()
-        s.touch(dict(clients_mod.ClientStore.LEGACY_VIEW), "127.0.0.1", "1.0")
-        self.assertEqual(s.legacy_row()["client_version"], "1.0")
+        s.touch({"id": clients_mod.REMOVED_SHARED_ID, "name": "x"}, "127.0.0.1", "1.0")     # no such client: a no-op
+        self.assertEqual(s.rows(), [])
+        self.assertFalse(s.is_active(clients_mod.REMOVED_SHARED_ID))
 
 
 class Disabled(tc.CBase):
@@ -232,7 +248,7 @@ class Disabled(tc.CBase):
             self.assertEqual(json.loads(text), DISABLED_BODY, path)
         self.assertEqual(self.sent(), before)
         self.assertEqual(self.broker.pending(), [])
-        # the other client and the shared key are untouched
+        # the other clients are untouched
         self.assertEqual(self.as_client(self.cb["secret"], "GET", "/v1/status")[0], 200)
         self.assertEqual(self.api("GET", "/v1/status")[0], 200)
 
@@ -330,7 +346,7 @@ class Disabled(tc.CBase):
         status, _e = self.broker.decide_enrollment(body["id"], "approve", "alpha", "alice")
         self.assertEqual(status, "name_taken")                            # ... but the name stays reserved
 
-    def test_the_legacy_shared_key_has_no_row_state(self):
+    def test_the_removed_shared_keys_id_has_no_row_state(self):
         status, _, hdr = self.post("/clients/disable", {"id": "legacy"})
         self.assertIn("note=missing", hdr["Location"])
         self.assertEqual(self.api("GET", "/v1/status")[0], 200)
@@ -356,11 +372,11 @@ class VersionsOverHttp(tc.CBase):
         a = self.new_client("alpha")
         self.assertEqual(self.call("asbc1_wrong", "asb/9.9"), 401)
         self.assertEqual(self.broker.clients.get(a["id"])["client_version"], "")
-        self.assertEqual(self.broker.clients.legacy_row()["client_version"], "")
+        self.assertEqual(self.broker.clients.get(self.agent_id)["client_version"], "")
 
-    def test_the_shared_key_is_tracked_too(self):
+    def test_the_harness_agent_is_tracked_too(self):
         self.assertEqual(self.call(tc.KEY, "asb/1"), 200)
-        self.assertEqual(self.broker.clients.legacy_row()["client_version"], "1")
+        self.assertEqual(self.broker.clients.get(self.agent_id)["client_version"], "1")
 
     def test_a_disabled_client_is_still_seen_and_its_version_kept(self):
         a = self.new_client("alpha")

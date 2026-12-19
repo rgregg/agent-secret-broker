@@ -1471,7 +1471,7 @@ Which buttons a request gets is decided centrally:
   for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
   `timed_grants.durations`. The broker fixes both when it sends the notification (`req.notify_grant`): a token
   channel never picks either, and the button is refused (403, token not spent) where none was offered. No grant
-  button for the shared key, for a kind no grant covers, or where notifications have no buttons at all (credential
+  button for a kind no grant covers, or where notifications have no buttons at all (credential
   requests, root commands, plans, proposals, held WebSocket messages, a changed or new host key). Web push shows it
   as the first button ("Allow 30 min", then Deny; Approve once is on the page when only two buttons fit).
 
@@ -2796,7 +2796,7 @@ guess, and the message names the field, such as `auto_approve[2].host`):
 | `name` | all | Required, unique. What the audit log and the history show. |
 | `mode` | all | `ssh_sign`, `http`, `env`, `exec` ([Remote commands](#remote-commands-request-mode-exec)), `http_session` or `ws_session` (the last two: [Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)). |
 | `secret` or `secrets` | all | The credential name(s) the rule covers. A request that names several credentials (`asb a,b -- cmd`, or two placeholders in one call) is matched only by a rule that lists **all** of them; a rule for one of them does not cover the pair. A rule listing `[a, b]` also covers a request for just `a`. |
-| `clients` | all | Optional list of client **ids** (`c-1a2b3c4d`, shown in the Clients tab). Ids only: a name can be reused by another client, an id cannot. Leave it out for any enrolled client. The legacy shared key never matches. |
+| `clients` | all | Optional list of client **ids** (`c-1a2b3c4d`, shown in the Clients tab). Ids only: a name can be reused by another client, an id cannot. Leave it out for any enrolled client. |
 | `host` / `host_fp` | ssh_sign | Exactly one. The server: a name the key's `ssh_hosts.known_hosts` gives the server's **verified** host key, or the `SHA256:` fingerprint itself. |
 | `account` | ssh_sign | Required. The login name. |
 | `host` | http | Required. The exact host name (no scheme or port). |
@@ -2879,7 +2879,7 @@ restart and no redeploy. They differ from configuration rules in four ways:
   `exec` rule has `argv` or `script_sha256` with `interpreter`; `scheme` appears only when it is not `https`.) At most 50 per credential, names unique within a credential. An expired rule never matches, even before
   it is dropped; it is dropped by a 60 s sweep (until then it is just ignored) and audited once. If the vault write that drops it
   fails, the rule stays stored but still never matches, and `auto_rule_change_failed` is audited once.
-- **"Any client" means any enrolled client**, never the legacy shared key, exactly as for configuration rules
+- **"Any client" means any enrolled client**, exactly as for configuration rules
   (an empty `clients`). The form offers enrolled clients only. A rule pinned to a client that is later revoked
   simply stops matching; the table shows the client as "(revoked)" until the rule is revoked or expires.
 
@@ -2949,7 +2949,7 @@ changes once it is open: the same masking, header allowlists, scope checks, caps
 Policies form share the one parser). The request matches only if every host and port it asks for, every method, and for
 WebSocket the scheme, host, port, path and query are inside the rule; one thing outside means no match, and the request
 waits for a human exactly as before. A manifest the matcher cannot read, a rule for another credential or another
-mode, an unlisted client, the legacy shared key, an expired stored rule, a client set to never auto-approve: no match.
+mode, an unlisted client, an expired stored rule, a client set to never auto-approve: no match.
 The claim runs **after** the request-time refusals (the credential's allowed hosts and ports, the destination guard, the
 internal key, per-client session caps), so a rule never opens a host those would have refused.
 
@@ -2977,7 +2977,7 @@ and stores a stored session rule on the credential, exactly as the Policies form
 - **Client:** the requesting client only. **No expiry.** Name `Always: NAME session` (or `… WebSocket session`), with
   ` (2)` … ` (9)` appended when the name is taken on the credential.
 - **Already covered:** when a rule already gives this manifest the same limits, nothing is stored (`exists`).
-- **Not offered** (the card says why): an internal credential, the legacy shared key (a rule never matches it), a client
+- **Not offered** (the card says why): an internal credential, a client
   set to never auto-approve, a backend that cannot store rules, a credential at the rule cap, or a manifest a rule cannot
   describe exactly: one the session-rule matcher would not match itself (a WebSocket path with a `.` or `..` segment,
   a `%` escape, `;` or a backslash, or a query that is not plain).
@@ -3092,8 +3092,6 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
   SSH login whose server was not verified can make only option 4, and it then covers SSH signing for that key only.
 - **Client.** Options 3 and 4 are for the requesting client only. Option 2 follows the card's "Applies to" choice
   (this client or any client); the select shows only when option 2, an Always or an SSH rule is on the card.
-- **The legacy shared key** gets no option 2-4 (it cannot be told apart from another machine with the same key: the
-  card says to enroll the machine), and no grant covers it, not even an any-client one.
 - **Revoke all.** The Policies tab has **Revoke all N timed grants**, and a client's rules dialog on the Clients tab
   **Revoke all N timed approvals for <client>** (`POST /grants/revoke_all`, CSRF and sign-in guarded; audited
   `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`).
@@ -3626,7 +3624,7 @@ listed with:
   a rule that covers every path, plain http, a host the credential does not allow, an env rule's program receiving the
   values (an env rule matches exactly its words), an exec rule matching any command that starts with its words, a
   one-word exec rule, a program that can change the host, a session rule's reach, which clients it covers: "Any
-  enrolled client (never the legacy shared key)"); the
+  enrolled client."); the
   proposed expiry; the exact JSON that will be stored; the agent's note;
 - for a read-only command: what it rates low (on every host, for every key), a warning for programs that can print
   files or environment, and whether it is already on the list;
@@ -3639,7 +3637,7 @@ selected** applies the ticked entries; the rest are denied. **Deny all** and exp
 
 **Applying.** Rules are added to each credential's stored `auto_rules` (one vault write per credential), with `by`
 the approver, so they are live at once and show on the credential's Policies page, where each can be revoked; like
-every stored rule they never match the legacy shared key. A rule whose name the credential already has fails
+every stored rule they apply only to enrolled clients. A rule whose name the credential already has fails
 (`duplicate_name`), as does one past the 50-rule cap or on a backend that cannot store metadata; the others still
 apply. A session rule is checked again against the credential's allowed hosts at that moment. Each credential's
 write goes through the same spacing (`write_spacing_s`) and transient-error retry (5 s, 15 s, 45 s with jitter,
@@ -3663,8 +3661,8 @@ logged. All of these are hidden from the agent's audit view; the history pop-ove
 outcome, a failed one with its reason (`failed: rate limited`). Removing a stored read-only entry logs `exec_readonly_removed`.
 
 **What stays in the configuration.** Everything a proposal can carry is per-credential policy or the read-only list,
-which the broker can store itself. The other settings stay in `BROKER_CONFIG` on purpose: `legacy_client_key`,
-`risk.auto_approve_max` and `auto_modes`, `exec.enabled` and `exec.clients`, per-client risk ceilings, notifier and
+which the broker can store itself. The other settings stay in `BROKER_CONFIG` on purpose:
+`enrollment`, `risk.auto_approve_max` and `auto_modes`, `exec.enabled` and `exec.clients`, per-client risk ceilings, notifier and
 listener settings and the session caps decide *who may ask and how much a policy can release at all*. Letting an
 approved agent proposal change them would let one tick widen every rule at once, and some (listeners, the identity
 provider) only take effect at startup. The closest stored equivalent is what a proposal already does: narrow rules per
@@ -3854,8 +3852,8 @@ the whole result.
   hidden characters are refused, 400). `user` is `root` (the only value in v1). `cwd` is an absolute
   path. `invoker` is the local user who asked, shown as unverified. `names` must be absent or empty.
 - Off by default. `"sudo": {"enabled": true, "clients": ["c-1a2b3c4d"], "ttl_s": 300,
-  "max_pending_per_client": 3}` (validated at startup). Only the client ids listed may ask (others,
-  and the legacy shared key, get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
+  "max_pending_per_client": 3}` (validated at startup). Only the client ids listed may ask (others
+  get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
 - Always HIGH by code with no model call. Never auto-approved: `approval: allow`, Always, timed grants,
   SSH rules and `auto_modes` cannot reach it, and a form post asking for one is refused (400) and
   claims nothing. No notification button can decide it; the notification carries the command and a link,
@@ -4049,7 +4047,7 @@ comma-separated lists. A listed host that the key does not pin still goes to a h
 - Off by default. `"exec": {"enabled": true, "clients": ["c-1a2b3c4d"], "max_concurrent": 4, "max_output_bytes": 262144,
   "max_seconds": 600, "max_pending_per_client": 3, "readonly": [...], "ssh_path": null, "probe_per_client": 30,
   "probe_overall": 120, "probe_allow_cidrs": null, "auth_precheck": true}` (validated at startup). Only the
-  listed client ids may ask (others, and the legacy shared key, get 403). `GET /v1/status` shows `features.exec`.
+  listed client ids may ask (others get 403). `GET /v1/status` shows `features.exec`.
   `max_concurrent` bounds how many ssh runs go at once (the rest wait for a slot). `ssh_path` is a directory holding
   `ssh`, `ssh-agent`, `ssh-add` and `ssh-keyscan` (default: the `PATH`; the container image installs `openssh-client`); tests point it at stubs.
 
@@ -4316,8 +4314,8 @@ schema matching, windows, sessions, renewal.
   it; suspend is covered by the wall check); expiry is enforced on every use and by the 15 s sweeper.
 - **Per client.** A plan belongs to the authenticated client id; every operation re-checks it under the plan
   lock. The plan id (128 random bits, hex) is an identifier, never a bearer: it authorizes nothing without the
-  client credential. Unknown, expired, foreign and malformed ids all get the **same 404**. The shared legacy
-  key cannot submit plans (`plans.allow_legacy`, default false). Revoking a client revokes its plans.
+  client credential. Unknown, expired, foreign and malformed ids all get the **same 404**. Revoking a client revokes its
+  plans. (`plans.allow_legacy`, which let the removed shared key submit plans, is ignored with a startup warning.)
 - **Memory only.** A restart drops every plan (fail closed): calls get exit 7 `kind: unknown` and the job must
   submit again, which needs you.
 - **Before and after sending.** Immediately before the request is sent (after the vault read and header
@@ -4399,7 +4397,6 @@ channel holds a secret, header value, body, document, `task`, `description` or e
               "max_rules": 20, "max_uses_per_rule": 500, "max_total_uses": 2000, "rate_per_min": 30,
               "max_inflight": 4, "max_body_bytes": 16384, "max_pending": 4, "max_pending_per_client": 1, "max_active_per_client": 2,
               "submits_per_hour": 6, "allow_any_body": false, "allow_root_prefix": false, "allow_graphql_mutation": false,
-              "allow_legacy": false,
               "allowed_request_headers": ["Accept", "Content-Type", "Content-Length", "If-None-Match", "User-Agent"],
               "deny_secrets": []}
 
@@ -4477,11 +4474,9 @@ all sessions (they are memory only). You can revoke one at any time on the Clien
 the agent can `asb session close ID`.
 
 **Client-bound.** A session is bound to the authenticated client that opened it (see
-[Clients](#clients-per-client-credentials-and-enrollment)). A call from any other client, including the legacy
-shared key when the session belongs to an enrolled client, gets exactly the answer an unknown id gets (404,
-`session_unknown`): no oracle on whether an id exists. Ids are 192 random bits, looked up by their SHA-256 and
-compared in constant time. The legacy shared key counts as one client, `legacy`: it cannot tell machines apart, so
-machines that share it share each other's sessions; enroll each machine to separate them. Revoking a client
+[Clients](#clients-per-client-credentials-and-enrollment)). A call from any other client gets exactly the answer
+an unknown id gets (404, `session_unknown`): no oracle on whether an id exists. Ids are 192 random bits, looked up by
+their SHA-256 and compared in constant time. Revoking a client
 ends its sessions at once.
 
 **Scope (guardrails).**
@@ -5003,16 +4998,17 @@ and `BwBackend` / `BwServeBackend` against the fake `bw` of `tests/test_e2e.py`.
 
 ## Clients: per-client credentials and enrollment
 
-Every machine or user is a **client** with its own credential. This replaces copying the broker's one
-`client_key` everywhere: a leaked key can be revoked for one machine, requests are attributed to a
-verified client, and rules can be scoped to one.
+Every machine or user is a **client** with its own credential, and this is the only way in: a leaked key
+can be revoked for one machine, requests are attributed to a verified client, and rules can be scoped to
+one. (The old single shared key, `client_key_file`, was removed; see
+[The removed shared key](#the-removed-shared-key).)
 
 ### The credential
 
 The client generates 32 random bytes (`asbc1_` + base64url) locally and keeps them in `client.json`
 (0600). The broker stores only `sha256("asb-client-secret-v1\0" + secret)` and compares in constant
-time (`hmac.compare_digest` against every stored hash and the legacy key, no early exit). A request
-presents the secret in `X-Client-Key`, exactly as the shared key was. Python's standard library has no
+time (`hmac.compare_digest` against every stored hash, no early exit). A request presents the secret in
+`X-Client-Key`. Python's standard library has no
 Ed25519 signing and `asb` must stay stdlib-only, so this is a bearer secret, not a keypair.
 
 **Deviation from the issue (written reason):** the enrollment request carries the *hash*, not the
@@ -5052,8 +5048,8 @@ id (`c-` + 8 hex, random, never reused), name, hash, created, approved_by, last_
 request count, state (`active`/`disabled`/`revoked`), the unverified claim, the enrolling address, the last
 reported `asb` version, and when and by whom it was disabled. Hashes only; nothing secret. Statistics (counts, last
 seen, version) are held in memory exactly and written at most every 5 minutes (a revoke, disable, rename or
-enrollment writes at once). The legacy key is one pseudo-client `legacy` / "shared key (legacy)" whose counters and
-version are kept in the same file.
+enrollment writes at once). A `legacy` block (the removed shared key's counters, written by older builds) is
+ignored on load and dropped on the next write.
 
 The file is `"version": 2`. Older files (no version, or 1, without the version and disabled fields) load unchanged;
 an unknown `state` still makes the whole list unreadable (fail closed). **Rolling the broker back to a build before
@@ -5071,8 +5067,7 @@ enable (or revoke) disabled clients first.
   deadline) and everything that has not expired applies again after **Enable**. A disabled client keeps its name
   (a new enrollment cannot take it) and is not offered as a scope for new rules. Like revoke it takes effect in
   memory first; if the write fails it is retried (an enable that is not yet saved is lost by a restart, which leaves
-  the client disabled, the safe side). Revoke still works on a disabled client and wins. The legacy shared key has no
-  row state: `legacy_client_key` stays its only switch.
+  the client disabled, the safe side). Revoke still works on a disabled client and wins.
 - **Version tracking.** `asb` names its version in its `User-Agent` (`asb/1.1 (+https://...)`; the Python and Rust
   CLIs send the same). On every authenticated request the broker keeps the version it reports, parsed strictly
   (`asb/` then digits and dots, at most four fields) and never stored in any other form, so no client-chosen text
@@ -5124,19 +5119,19 @@ enable (or revoke) disabled clients first.
   request, every 10 s and at SIGTERM. A restart before it succeeds would lose it: fix the disk. If
   the file exists but cannot be read or parsed at startup, **no per-client credential is accepted**
   (`clients_unavailable`, `client_list: unreadable`), enrollment is off and the file is never
-  overwritten; the legacy key follows `legacy_client_key`. A missing file is a fresh install.
+  overwritten: with the shared key gone, that means no agent request is accepted until the file is
+  fixed or removed. A missing file is a fresh install.
 - Rename keeps the id; audit records carry both.
 
 ### Config
 
-    "legacy_client_key": "allow",                       // allow (default) | deny
     "enrollment": {"enabled": true, "ttl_s": 600, "max_pending": 3},
     "clients": {"min_version": "1.1",                   // optional: flag clients older than this; "none" = never
                 "update_notice": true,                  // false: do not tell clients which version is current
                 "c-1a2b3c4d": {"risk": {"auto_approve_max": "none", "auto_modes": ["http"]}}}
 
 The override block is keyed by client id (shown on the Clients tab; ids are random, so set it after
-enrolling and restart) or `legacy`. `min_version` (digits and dots, or `none`) and `update_notice` (true or false) sit beside the ids.
+enrolling and restart). `min_version` (digits and dots, or `none`) and `update_notice` (true or false) sit beside the ids.
 Validated at startup, naming the field.
 
 ### Per-client rules
@@ -5146,8 +5141,7 @@ client id.
 
 - A rule made from a card defaults to the requesting client; the card has an explicit "any client"
   choice (`rule_scope`; any unrecognised value means the requesting client). The SSH rule form on the
-  credential's Policies page has a client select (default: any client, as such rules always were). The legacy shared key is
-  one client (`legacy`), so its card rules are legacy-scoped.
+  credential's Policies page has a client select (default: any client, as such rules always were).
 - Resolution: a request is covered by a rule scoped to its client or a rule for any client (its own is
   tried first, then the global one; a read-only rule that does not cover a POST falls through to a
   global any-method rule). A rule for client A never applies to client B. Creating a client rule that a
@@ -5168,8 +5162,8 @@ client id.
 
 ### The Clients tab
 
-One compact row per client (the legacy shared key first): a **status icon** (active, disabled, revoked; the legacy
-row shows allowed/denied), the name, when it was last seen, the `asb` version with an upgrade icon when due, a
+One compact row per client (or "No clients are enrolled yet."): a **status icon** (active, disabled, revoked), the
+name, when it was last seen, the `asb` version with an upgrade icon when due, a
 **rules count**, and icon controls: rules, rename (pencil), disable/enable, revoke (X), and for a revoked row a
 trash icon that removes it from the list. Every icon is a labelled control (`aria-label` and tooltip, keyboard
 focus, a visible focus ring); colours come from the theme variables. Everything else is in four pop-over dialogs
@@ -5199,7 +5193,7 @@ trusted peer, CSRF, same-origin, fixed result notes).
 `enroll_refused`, `enroll_notify_failed`, `client_revoked` (counts of denied requests and removed
 rules), `client_disabled` (denied requests, ended sessions), `client_enabled`, `client_disabled_denied` (one per
 client per 30 s window; `suppressed` count), `client_renamed`, `client_rename_refused`, `client_removed`, `client_auth_failed` (reason
-`bad_key`/`revoked`/`legacy_denied`/`clients_unavailable`; one record per source per 30 s with a
+`bad_key`/`revoked`/`clients_unavailable`; one record per source per 30 s with a
 `suppressed` count; never key material), `clients_file_corrupt`, `clients_file_write_failed`,
 `clients_file_recovered`. Request events gain `client_id` and `client_name`; `grant_created` and
 `ssh_rule_created` gain `rule_client`. None of the new events reaches the agent API. Neither the
@@ -5207,11 +5201,28 @@ secret nor its hash is ever logged (the code is the only derived value), and no 
 
 ### What a client sees of the audit log
 
-`GET /v1/audit` is scoped: a client authenticated with its own credential receives only events
-stamped with its own `client_id` (so other clients' requests, names and ids, and system events,
-are not returned, whatever the filters, `--request`, `--after` or `--tail`), plus its own name on
-`requested`. The legacy shared key keeps the previous, unscoped view (it is many machines) but is
-told no client names at all.
+`GET /v1/audit` is scoped: every client receives only events stamped with its own `client_id` (so other
+clients' requests, names and ids, and system events, are not returned, whatever the filters, `--request`,
+`--after` or `--tail`), plus its own name on `requested`. No key gets the unscoped view.
+
+### The removed shared key
+
+Older builds also accepted one shared key for every machine (`client_key_file`, switched by
+`legacy_client_key: allow|deny`), shown as the pseudo-client `legacy` / "shared key (legacy)". It is gone:
+every request must present an enrolled client's own key. Upgrading needs nothing beyond having enrolled every
+machine (`asb enroll`) first.
+
+- **Old settings never stop the broker.** `client_key_file`, `legacy_client_key`, a `clients.legacy` override and
+  `plans.allow_legacy` are ignored; startup prints one `warning: ... is no longer used ...: ignored` line for each
+  one present, so a deploy does not depend on editing the compose file first. The key file is never read; remove the
+  setting and the secret at your convenience.
+- **The old value is just a wrong key.** Presenting it gets `401 bad client key`, audited as `client_auth_failed`
+  with reason `bad_key` like any other.
+- **Old history stays readable.** Audit entries, history and the request detail page keep the `legacy` client id
+  they were written with; the detail page labels it "the shared key, since removed", and anything that labels a
+  stored rule scope shows `legacy` as "shared key (removed)". A rule or grant still scoped to `legacy` loads but
+  can never match; revoke it from the credential's Policies page. `legacy` stays reserved as a client name.
+- `GET /v1/status` no longer reports `features.legacy_client_key`.
 
 ## Identities on pages and edge proxies
 
@@ -5539,12 +5550,12 @@ ignored) and an injectable `dest_guard=` argument of `Broker`.
   on every use; nothing is stored without your submit. It cannot stop you typing a secret you should not.
   Treat an unexpected card as a possible injection and deny it.
 - **Client credentials.** A per-client secret is a bearer token: whoever holds `client.json` is that
-  client, until you revoke it. It protects against a leaked shared key (revoke one machine, not all),
-  not against malware on the enrolled machine. The enrollment endpoint is the only unauthenticated
+  client, until you revoke it. A leak is revoked for one machine, not all; it does not protect
+  against malware on the enrolled machine. The enrollment endpoint is the only unauthenticated
   path; its worst case is a few pending cards and notifications within the caps, and an approval
   needs you to match the code. An attacker who can race a pending enrollment gains nothing unless
   you approve a card you did not start. Rate limits are per socket address, so behind a proxy they
-  are global. Until `legacy_client_key` is `deny`, anyone with the old shared key still works.
+  are global. There is no shared key: every request is made with one enrolled client's own credential.
 - **The Credentials tab shows values to you.** Anyone signed in to the approval site as the allowed user can
   press Show and read a credential's value, as in the Vaultwarden web UI; each view is in the audit log (by name,
   never the value). The approval site is as sensitive as the vault itself: keep its SSO behind a strong second

@@ -385,7 +385,7 @@ def card(name, sc, config_rules, csrf, usage, now=None, state=None, client_names
         st["open"] = True
     names = client_names or {}
     active = {cid for cid, _ in client_choices}
-    choices = [(cid, nm) for cid, nm in client_choices if cid != clients_mod.LEGACY_ID]
+    choices = list(client_choices)
     i = idx
     stored = sc.get("auto_rules") or []     # every credential gets a card: an env-only one has no hosts
     cfg_rules = [] if ssh else config_rules      # an ssh key's page shows its config rules in their own table

@@ -1,6 +1,6 @@
 usage: asb enroll [--name NAME] [--url URL] [--force]
 
-Give THIS machine its own broker credential instead of a copied shared key. asb makes a random
+Give THIS machine its own broker credential. asb makes a random
 256-bit secret locally, sends the broker only a hash of it, prints a confirmation code and waits
 for the human to approve the card with the same code on the approval page. On approval it writes
 ~/.config/secret-broker/client.json (the url, and the new secret as "key", mode 0600). The secret

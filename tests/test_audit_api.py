@@ -351,7 +351,8 @@ class Api(ApiBase):
 
     def test_response_size_cap(self):
         for i in range(30):
-            self.broker.log("discovery", peer="p", host="h.example", found=["n" * 40] * 10)
+            self.broker.log("discovery", peer="p", host="h.example", found=["n" * 40] * 10,
+                            client_id=self.agent_id, client_name="test-agent")     # the agent's own events
         self.broker.log("client_event", user="u", kind="show", ok=True)       # hidden: not counted
         old = audit_api.MAX_BODY_BYTES
         audit_api.MAX_BODY_BYTES = 2000
@@ -516,7 +517,8 @@ class Api(ApiBase):
     # -- index behavior ---------------------------------------------------------
     def test_index_follows_rotation_and_window(self):
         self.run_env()
-        n = self.get("limit=500")[1]["count"]
+        self.assertGreater(self.get("limit=500")[1]["count"], 3)       # the agent's own view
+        n = audit_api.AuditView(self.audit).query(audit_api.parse_params("limit=500"))["count"]   # the whole log
         self.assertGreater(n, 3)
         # a tiny window: only the tail is indexed, older history is flagged
         view = audit_api.AuditView(self.audit, window=600, stride=4)
@@ -595,7 +597,8 @@ class Cli(ApiBase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("hash chain intact", p.stdout)
         lines = _fast.read_audit_text(self.audit).splitlines()
-        lines[2] = lines[2].replace('"requested"', '"rewritten"')
+        i = next(i for i, ln in enumerate(lines) if '"requested"' in ln)
+        lines[i] = lines[i].replace('"requested"', '"rewritten"')
         with open(self.audit, "w") as f:
             f.write("\n".join(lines) + "\n")
         p = self.asb("audit", "verify")

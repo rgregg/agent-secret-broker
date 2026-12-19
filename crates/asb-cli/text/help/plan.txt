@@ -30,8 +30,8 @@ Exit codes: 0 ok; 3 broker refused (manifest invalid, too many plans); 4 denied 
 the human; 5 expired; 7 plan not usable (kind: ended|exhausted|closed|revoked|unknown): submit a new
 plan; 8 the call is outside the approved plan (no_rule, uses_exhausted, wrong_policy); 9 slow down
 (rate_limited or inflight_limit; prints retry_after_s); 2 usage.
-A plan is bound to this machine's own credential (run `asb enroll` first; the shared key cannot
-submit plans), has an absolute deadline, and ends when the broker restarts.
+A plan is bound to this machine's own credential (run `asb enroll` first), has an absolute
+deadline, and ends when the broker restarts.
 example: asb plan submit manifest.json && asb http ledger POST https://ledger.example.com/v1/notes \
              -H 'Authorization: Bearer {{LEDGER_TOKEN}}' -H 'Content-Type: application/json' \
              -d '{"text": "ok", "kind": "reconcile"}' --plan $PLAN_ID

@@ -267,8 +267,7 @@ Proposing auto-approve rules (you cannot add them; the human decides)
   Each entry may carry "note" (shown to the human, labelled as yours) and "expiry" ("30", "90" or
   "never" days). The human sees every rule's full scope and the broker's own risk notes, ticks
   entries (or all), and may shorten the expiry. Applied rules are stored on the credential and work
-  at once; they never match the legacy shared key. Exit 0 if at least one entry was applied, 4
-  denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
+  at once. Exit 0 if at least one entry was applied, 4 denied, 5 expired. Propose the narrowest rule that covers the real use (GET/HEAD, a path prefix,
   exact argv), never a write you have not been asked to automate, and do not retry a denial.
 
 Asking the human for a credential you do not have (you never see the value)
@@ -434,8 +433,8 @@ Exit codes: 0 ok; 3 broker refused (manifest invalid, too many plans); 4 denied 
 the human; 5 expired; 7 plan not usable (kind: ended|exhausted|closed|revoked|unknown): submit a new
 plan; 8 the call is outside the approved plan (no_rule, uses_exhausted, wrong_policy); 9 slow down
 (rate_limited or inflight_limit; prints retry_after_s); 2 usage.
-A plan is bound to this machine's own credential (run `asb enroll` first; the shared key cannot
-submit plans), has an absolute deadline, and ends when the broker restarts.
+A plan is bound to this machine's own credential (run `asb enroll` first), has an absolute
+deadline, and ends when the broker restarts.
 example: asb plan submit manifest.json && asb http ledger POST https://ledger.example.com/v1/notes \\
              -H 'Authorization: Bearer {{LEDGER_TOKEN}}' -H 'Content-Type: application/json' \\
              -d '{"text": "ok", "kind": "reconcile"}' --plan $PLAN_ID""",
@@ -733,7 +732,7 @@ proposals wait at once. Exit 0 staged or listed, 1 the list is empty, 2 usage, 3
 example: asb hosts set frigate-server-v2 10.0.0.42 --note 'NVR VM on pve2'""",
     "enroll": """usage: asb enroll [--name NAME] [--url URL] [--force]
 
-Give THIS machine its own broker credential instead of a copied shared key. asb makes a random
+Give THIS machine its own broker credential. asb makes a random
 256-bit secret locally, sends the broker only a hash of it, prints a confirmation code and waits
 for the human to approve the card with the same code on the approval page. On approval it writes
 ~/.config/secret-broker/client.json (the url, and the new secret as "key", mode 0600). The secret

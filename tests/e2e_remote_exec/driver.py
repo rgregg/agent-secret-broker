@@ -161,7 +161,7 @@ class E2E:
         # switch does not pass; the sshd listens on 127.0.0.1 only). Same device as tests/test_e2e.py.
         real_resolver = self.broker.dest_guard._resolver
         self.broker.dest_guard._resolver = lambda h, p: ["127.0.0.1"] if h.lower() in ("localhost", "alias.example.com") else real_resolver(h, p)
-        client, approval = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), "legacy-" + pysecrets.token_urlsafe(16))
+        client, approval = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
         self.servers = (client, approval)
         self.base = f"http://127.0.0.1:{client.server_address[1]}"
         secret = "asbc1_" + pysecrets.token_urlsafe(32)

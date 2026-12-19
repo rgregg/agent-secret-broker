@@ -467,9 +467,10 @@ class Listener(t.Dashboard):
         self.ask("/path-with-detail?token=SEKRIT")
         _fast.wait_until(lambda: self.sender.calls, 5, "the push to be sent")
         data = json.loads(self.sender.calls[0]["data"])
-        self.assertEqual(sorted(data), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
+        # an enrolled client: the timed-grant action comes with its label
+        self.assertEqual(sorted(data), ["actions", "body", "grant_label", "receipt", "rid", "tag", "title", "token"])
         # design v2: the prompt's facts (credential, risk / what, machine); never a query string or full URL
-        self.assertEqual((data["title"], data["body"]), ("svc · Low risk", "AI: Reads things From 127.0.0.1."))
+        self.assertEqual((data["title"], data["body"]), ("svc · Low risk", "AI: Reads things From test-agent."))
         self.assertNotIn("SEKRIT", self.sender.calls[0]["data"])
         self.assertNotIn("http://", self.sender.calls[0]["data"])
 
@@ -567,10 +568,10 @@ class PushDecide(t.Dashboard):
     def test_payload_has_actions_rid_and_token_but_no_details(self):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
-        self.assertEqual(sorted(d), ["actions", "body", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(d["actions"], ["deny", "approve"])     # the shared key: no timed grant to offer
+        self.assertEqual(sorted(d), ["actions", "body", "grant_label", "receipt", "rid", "tag", "title", "token"])
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])     # an enrolled client: a timed grant is offered
         self.assertEqual(d["rid"], rid)
-        self.assertEqual(d["body"], "AI: Reads things From 127.0.0.1.")
+        self.assertEqual(d["body"], "AI: Reads things From test-agent.")
         self.assertNotIn("SEKRIT", json.dumps(d))
         self.assertGreaterEqual(len(d["token"]), 22)       # 128 bits, base64url
 
@@ -580,7 +581,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.set_actions(deny=False)
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["grant", "approve"])
 
     def test_risk_ordering_gates_approve(self):
         self.set_actions(approve_max_risk="low")
@@ -589,7 +590,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.broker.summarizer = t._Stub("Reads things", "low")
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["deny", "approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant", "approve"])
 
     def test_no_actions_means_no_token_in_the_payload(self):
         self.set_actions(approve_max_risk="none", deny=False)

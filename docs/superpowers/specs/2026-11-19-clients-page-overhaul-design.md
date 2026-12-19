@@ -1,5 +1,7 @@
 # Clients page overhaul: design calls
 
+> **Update, 2026-12-18:** the shared client key (`client_key_file`, `legacy_client_key`, the `legacy` pseudo-client) has since been removed; every request comes from an enrolled client. What this document says about the legacy shared key is history. See "The removed shared key" in docs/reference.md.
+
 Written before the code. Each call says what it costs if wrong. Items are numbered as in the request.
 
 ## 2. Email-shaped text (decided first; it touches every page)

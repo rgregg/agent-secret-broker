@@ -21,8 +21,7 @@ Invariants (enforced in broker.py and here, tested in tests/test_sessions.py):
     deadline the session is abandoned: jar and captured values are dropped, it is marked expired,
     every further call fails with a dedicated error, `session_expired` is audited. A sweeper does
     this even when nobody calls;
-  * bound to the authenticated client: another client (or the legacy shared key, when the session
-    belongs to an enrolled client) gets exactly the answer an unknown id gets. Ids are 192 bits of
+  * bound to the authenticated client: another client gets exactly the answer an unknown id gets. Ids are 192 bits of
     randomness, looked up by their hash and compared in constant time;
   * a session can only narrow its credential: hosts inside `allowed_hosts`, http credentials only,
     methods declared up front (GET and HEAD by default), a call cap. Anything out of scope is
@@ -1285,7 +1284,7 @@ class SessionsMixin:
         """Approve a session open request from a matching `http_session` / `ws_session` rule (see sessionrules.py):
         a config rule, or one stored on the credential. Runs after every request-time refusal (the request is
         already validated against the credential's hosts, the destination guard and the internal key) and only for
-        a client that may be auto-approved; the legacy key never matches. The session gets the LOWER of what it
+        a client that may be auto-approved. The session gets the LOWER of what it
         asked for and what the rule allows, set where a human's shortened limits go. Returns True when the request
         was finished here."""
         from . import autorules
@@ -1344,7 +1343,7 @@ class SessionsMixin:
             return False, "this credential is internal"
         cid = req.client["id"]
         if not clients_mod.ID_RE.fullmatch(str(cid)) or not self.clients.is_active(cid):
-            return False, "only an enrolled client can have a session rule (not the shared key)"
+            return False, "only an active enrolled client can have a session rule"
         if self.client_never_auto(cid):
             return False, "this client is set to never auto-approve"
         if "set_meta" not in self.backend.capabilities:
@@ -1506,7 +1505,6 @@ class SessionsMixin:
         Locking: the store lock is held only for dictionary work (lookup, then charging the call);
         parsing, the scope check and the upstream call all run outside it, so no call, however hostile
         or slow, can delay another client's lookup, revoke, close or sweep."""
-        client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
         cid = client["id"]
         if not self.sessions_cfg["enabled"]:
             raise PermissionError("http sessions are disabled")

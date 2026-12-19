@@ -3,7 +3,8 @@
 Every machine (or user) that talks to the broker is a CLIENT with its own random 256-bit
 secret. The client generates the secret locally; the broker stores only a SHA-256 hash of it
 (the secret is high entropy, so a plain hash is enough) and compares in constant time. A
-request carries the secret in `X-Client-Key`, exactly as the old shared key did.
+request carries the secret in `X-Client-Key`. (The old shared key, `client_key_file`, is gone: every
+machine has its own credential.)
 
 Enrolling a new client:
 
@@ -50,8 +51,13 @@ from . import clientver
 from .clientver import LATEST_CLIENT_VERSION  # noqa: F401  (re-exported: the newest client this build knows)
 
 ANY = "*"                       # a rule scope that applies to every client
-LEGACY_ID = "legacy"
-LEGACY_NAME = "shared key (legacy)"
+# The id the removed shared key (`client_key_file`) was recorded under. Nothing authenticates as it any
+# more; it is kept only so old audit entries, history and stored rule scopes still read sensibly.
+REMOVED_SHARED_ID = "legacy"
+REMOVED_SHARED_NAME = "shared key (removed)"
+# Settings that configured the shared key. A config that still has them starts with a one-line
+# warning; they are ignored.
+DEPRECATED_KEYS = ("client_key_file", "legacy_client_key")
 ID_RE = re.compile(r"c-[0-9a-f]{8}")
 SCOPE_RE = re.compile(r"\*|legacy|c-[0-9a-f]{8}")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
@@ -59,7 +65,7 @@ CLAIM_RE = re.compile(r"[A-Za-z0-9@._:+()\[\]-]{1,120}")
 HASH_RE = re.compile(r"[0-9a-f]{64}")
 STATES = ("active", "disabled", "revoked")
 MAX_CLIENTS = 100               # rows kept (active and revoked); remove revoked rows to make room
-SECRET_PREFIX = "asbc1_"        # per-client secrets; the legacy shared key has no such prefix
+SECRET_PREFIX = "asbc1_"        # per-client secrets
 BODY_LIMIT = 1024               # bytes of an enrollment request
 DEFAULTS = {"enabled": True, "ttl_s": 600, "max_pending": 3}
 TTL_MIN, TTL_MAX = 30, 3600
@@ -75,7 +81,6 @@ STATS_FLUSH_S = 300             # buffered statistics (counts, last seen, versio
 RETRY_S = 5                     # after a failed write, retry on the next operation this much later
 FAIL_LOG_S = 30                 # one auth-failure audit record per source per window
 RATE_MAP_CAP = 4096
-LEGACY_VALUES = ("allow", "deny")
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -95,9 +100,9 @@ def confirm_code(secret_hash):
 
 def valid_name(name):
     """A client name: lowercase letters, digits, - _ . up to 32 characters, and never
-    shaped like a client id or the reserved word."""
+    shaped like a client id or the old shared key's id (still in old audit entries)."""
     return (isinstance(name, str) and NAME_RE.fullmatch(name) is not None
-            and ID_RE.fullmatch(name) is None and name != LEGACY_ID)
+            and ID_RE.fullmatch(name) is None and name != REMOVED_SHARED_ID)
 
 
 def clean_claim(text):
@@ -116,7 +121,8 @@ def scope_label(scope, names):
 
 
 def parse_scope(raw, field="client"):
-    """Validate a stored rule scope; '*' when absent. ValueError naming the field."""
+    """Validate a stored rule scope; '*' when absent. ValueError naming the field. A scope saved for
+    the removed shared key (`legacy`) still loads; no client can match it."""
     if raw is None:
         return ANY
     if not isinstance(raw, str) or not SCOPE_RE.fullmatch(raw):
@@ -125,13 +131,24 @@ def parse_scope(raw, field="client"):
 
 
 # ---------------------------------------------------------------- config
+def deprecation_warnings(cfg):
+    """One line per setting left over from the removed shared key. They never stop the broker: it
+    warns and ignores them, so a deploy does not depend on editing the config first."""
+    out = [f"{k} is no longer used (the shared client key was removed; every machine enrolls with "
+           "`asb enroll`): ignored" for k in DEPRECATED_KEYS if k in cfg]
+    block = cfg.get("clients")
+    if isinstance(block, dict) and REMOVED_SHARED_ID in block:
+        out.append(f"clients.{REMOVED_SHARED_ID} is no longer used (the shared client key was removed): ignored")
+    plans = cfg.get("plans")
+    if isinstance(plans, dict) and "allow_legacy" in plans:
+        out.append("plans.allow_legacy is no longer used (the shared client key was removed): ignored")
+    return out
+
+
 def parse_config(cfg):
-    """Validate `legacy_client_key`, `enrollment` and `clients` -> a normalized dict
-    {"legacy": allow|deny, "enrollment": {...}, "overrides": {client id: {...}}}. ValueError
-    naming the field."""
-    legacy = cfg.get("legacy_client_key", "allow")
-    if legacy not in LEGACY_VALUES:
-        raise ValueError("legacy_client_key must be allow or deny")
+    """Validate `enrollment` and `clients` -> a normalized dict {"enrollment": {...}, "overrides":
+    {client id: {...}}, ...}. ValueError naming the field. The removed shared key's settings
+    (DEPRECATED_KEYS, `clients.legacy`) are ignored; see deprecation_warnings()."""
     raw = cfg.get("enrollment")
     raw = {} if raw is None else raw
     if not isinstance(raw, dict):
@@ -159,11 +176,11 @@ def parse_config(cfg):
     if not isinstance(update_notice, bool):
         raise ValueError("clients.update_notice must be true or false")
     for cid, spec in block.items():
-        if cid in ("min_version", "update_notice"):
+        if cid in ("min_version", "update_notice", REMOVED_SHARED_ID):
             continue
         at = f"clients.{cid}"
-        if not (ID_RE.fullmatch(cid) or cid == LEGACY_ID):
-            raise ValueError(f"{at}: the key must be a client id such as c-1a2b3c4d, or legacy")
+        if not ID_RE.fullmatch(cid):
+            raise ValueError(f"{at}: the key must be a client id such as c-1a2b3c4d")
         if not isinstance(spec, dict):
             raise ValueError(f"{at} must be an object")
         extra = sorted(set(spec) - {"risk", "plans"})
@@ -187,7 +204,7 @@ def parse_config(cfg):
             from . import plans as plans_mod        # late: plans.py imports nothing from here
             ov["plans"] = plans_mod.parse_client_override(spec["plans"], f"{at}.plans")
         overrides[cid] = ov
-    return {"legacy": legacy, "enrollment": enr, "overrides": overrides, "min_version": min_version,
+    return {"enrollment": enr, "overrides": overrides, "min_version": min_version,
             "update_notice": update_notice}
 
 
@@ -217,6 +234,21 @@ def _record(r):
             "disabled_by": text(r.get("disabled_by"), 120)}
 
 
+def seed_file(path, name, secret, approved_by="seed"):
+    """Write a clients.json holding exactly one active client whose secret is `secret` -> its id. For test
+    rigs and rehearsals that start a broker process with a known agent key (the broker must not be running;
+    an existing file is replaced). A real machine enrolls with `asb enroll`."""
+    cid = "c-" + secrets.token_hex(4)
+    rec = _record({"id": cid, "name": name, "hash": hash_secret(secret), "state": "active", "created": time.time(),
+                   "last_seen": None, "requests": 0, "last_source": "", "approved_by": approved_by, "claim": "",
+                   "enrolled_from": "", "revoked_at": None, "revoked_by": ""})
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)            # an existing file keeps its mode through O_CREAT
+    with os.fdopen(fd, "w") as f:
+        json.dump({"version": 2, "clients": [rec]}, f, indent=1)
+    return cid
+
+
 def src_key(addr):
     """The key a per-source limiter uses: an IPv6 address counts as its /64 (one host can rotate through
     2^64 addresses), anything else as itself."""
@@ -243,7 +275,6 @@ class ClientStore:
         self.clock = clock
         self._lock = threading.RLock()
         self._clients = {}              # id -> record
-        self._legacy = {"last_seen": None, "last_source": "", "requests": 0, "client_version": ""}
         self._pending = {}              # enrollment id -> enrollment
         self._cooldown = {}             # source -> until
         self._rates = {}                # (kind, window) -> {key: {"t", "n"}}
@@ -279,13 +310,8 @@ class ClientStore:
                 if rec["id"] in clients:
                     raise ValueError("duplicate")
                 clients[rec["id"]] = rec
-            leg = data.get("legacy")
-            if isinstance(leg, dict) and isinstance(leg.get("requests", 0), int):
-                seen, src = leg.get("last_seen"), str(leg.get("last_source") or "")
-                self._legacy = {"last_seen": seen if isinstance(seen, (int, float)) else None,
-                                "last_source": src[:64] if src.isascii() and src.isprintable() else "",
-                                "requests": max(0, leg.get("requests", 0)),
-                                "client_version": leg.get("client_version") if clientver.valid(leg.get("client_version")) else ""}
+            # a "legacy" block (the removed shared key's counters, written by older versions) is ignored
+            # and dropped on the next write
             self._clients = clients
         except (ValueError, TypeError, KeyError):
             self._fail_closed()
@@ -293,7 +319,7 @@ class ClientStore:
     def _fail_closed(self):
         """The client list cannot be trusted: no per-client credential is accepted (a missing or
         unreadable list must never read as 'nobody was revoked'), enrollment is off and the file
-        is never overwritten. The legacy shared key follows its own setting."""
+        is never overwritten."""
         self.broken = self.unreadable = True
         self._clients = {}
         self._log("clients_file_corrupt", warning="clients file unreadable and left untouched: "
@@ -310,8 +336,7 @@ class ClientStore:
         for cid in self._revoked:       # an in-memory revocation always wins over what was loaded
             if cid in self._clients:
                 self._clients[cid]["state"] = "revoked"
-        data = {"version": 2, "clients": sorted(self._clients.values(), key=lambda c: c["created"]),
-                "legacy": self._legacy}
+        data = {"version": 2, "clients": sorted(self._clients.values(), key=lambda c: c["created"])}
         tmp = f"{self._path}.tmp"
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -359,18 +384,16 @@ class ClientStore:
     # -- authentication ----------------------------------------------------
     @staticmethod
     def view(rec):
-        return {"id": rec["id"], "name": rec["name"], "legacy": False}
+        return {"id": rec["id"], "name": rec["name"]}
 
-    LEGACY_VIEW = {"id": LEGACY_ID, "name": LEGACY_NAME, "legacy": True}
-
-    def authenticate(self, presented, legacy_key):
-        """(client view or None, reason). reason: ok | bad_key | revoked | disabled | legacy_denied.
-        Every stored hash and the legacy key are compared in constant time, with no early
-        exit, so timing does not tell which (if any) matched."""
-        view, why, _who = self.identify(presented, legacy_key)
+    def authenticate(self, presented):
+        """(client view or None, reason). reason: ok | bad_key | revoked | disabled | clients_unavailable.
+        Every stored hash is compared in constant time, with no early exit, so timing does not tell
+        which (if any) matched."""
+        view, why, _who = self.identify(presented)
         return view, why
 
-    def identify(self, presented, legacy_key):
+    def identify(self, presented):
         """authenticate() plus a third value: the view of the client whose key matched even when it is
         disabled (so the refusal can name it in the audit log), else None."""
         presented = presented if isinstance(presented, str) else ""
@@ -385,16 +408,10 @@ class ClientStore:
             revoked = found is not None and (found["state"] == "revoked" or found["id"] in self._revoked)
             disabled = found is not None and found["state"] == "disabled"
             unavailable = self.unreadable
-        is_legacy = bool(legacy_key) and hmac.compare_digest(
-            presented.encode("utf-8", "replace"), legacy_key.encode("utf-8", "replace"))
         if view is not None:
             if revoked:
                 return None, "revoked", None
             return (None, "disabled", view) if disabled else (view, "ok", view)
-        if is_legacy:
-            if self.cfg["legacy"] == "deny":
-                return None, "legacy_denied", None
-            return dict(self.LEGACY_VIEW), "ok", dict(self.LEGACY_VIEW)
         if unavailable:
             return None, "clients_unavailable", None    # could be a per-client key we cannot check
         return None, "bad_key", None
@@ -406,7 +423,7 @@ class ClientStore:
         most every STATS_FLUSH_S seconds."""
         now = self.clock()
         with self._lock:
-            tgt = self._legacy if view["legacy"] else self._clients.get(view["id"])
+            tgt = self._clients.get(view["id"])
             if tgt is None:
                 return
             tgt["last_seen"] = now
@@ -457,30 +474,24 @@ class ClientStore:
         with self._lock:
             return sorted((dict(c) for c in self._clients.values()), key=lambda c: -c["created"])
 
-    def legacy_row(self):
-        with self._lock:
-            return dict(self._legacy)
-
     def is_active(self, cid):
-        if cid == LEGACY_ID:
-            return self.cfg["legacy"] == "allow"
         with self._lock:
             rec = self._clients.get(cid)
             return rec is not None and rec["state"] == "active" and cid not in self._revoked
 
     def names(self):
-        """id -> name for every known client, for labels."""
+        """id -> name for every known client, for labels. The removed shared key's id is included so
+        an old audit entry or rule still reads sensibly."""
         with self._lock:
             out = {c["id"]: c["name"] for c in self._clients.values()}
-        out[LEGACY_ID] = LEGACY_NAME
+        out[REMOVED_SHARED_ID] = REMOVED_SHARED_NAME
         return out
 
     def active_choices(self):
-        """[(id, name)] of clients a rule may be scoped to (the legacy client first)."""
+        """[(id, name)] of clients a rule may be scoped to."""
         with self._lock:
-            act = sorted(((c["id"], c["name"]) for c in self._clients.values() if c["state"] == "active"),
-                         key=lambda x: x[1])
-        return [(LEGACY_ID, LEGACY_NAME)] + act
+            return sorted(((c["id"], c["name"]) for c in self._clients.values() if c["state"] == "active"),
+                          key=lambda x: x[1])
 
     # -- limiting ----------------------------------------------------------
     def _hit(self, kind, key, window, limit, now):
@@ -783,13 +794,13 @@ class ClientsMixin:
         return f"up to {mx} risk; modes {modes} - {src}"
 
     # -- authentication ------------------------------------------------------
-    def client_auth(self, presented, legacy_key, peer, method, path, user_agent=""):
+    def client_auth(self, presented, peer, method, path, user_agent=""):
         """(client view or None, reason). Failures are audited at most once per source per
         window (client_auth_failed), never with key material. A DISABLED client is identified but
         refused before anything else is looked at: no rule, grant, plan or session is consulted, nobody
         is notified, and the refusal is audited at most once per client per window (client_disabled_denied)."""
         version = clientver.parse_user_agent(user_agent)
-        view, why, who = self.clients.identify(presented, legacy_key)
+        view, why, who = self.clients.identify(presented)
         if why == "disabled":
             self.clients.touch(who, peer, version)
             ok, skipped = self.clients.fail_should_log("disabled:" + who["id"])
@@ -1024,7 +1035,7 @@ def from_html(req):
     """'From:' lines of a request card: the authenticated client (verified, by name and id) and
     the user@host the client claimed (unverified). Both are escaped."""
     esc = html.escape
-    c = getattr(req, "client", None) or ClientStore.LEGACY_VIEW
+    c = req.client
     from . import machines as machines_mod
     peer = getattr(req, "peer", None)
     at = f"<br>{machines_mod.peer_html(peer, getattr(req, 'peer_name', None))}" if peer else ""

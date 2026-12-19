@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_e2e as t  # noqa: E402
 import test_grants as tg  # noqa: E402
-from test_client_rules import ClientMixin, Legacy  # noqa: E402
+from test_client_rules import Agent, ClientMixin  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import clients as clients_mod  # noqa: E402
@@ -38,7 +38,7 @@ class AuditScope(ClientMixin, tg.Base):
         self.ca, self.cb = self.mk("alpha"), self.mk("bravo")
         self.ra = self.http_as(self.ca, path="/a1")
         self.rb = self.http_as(self.cb, path="/b1")
-        self.rl = self.http_as(Legacy, path="/l1")
+        self.rl = self.http_as(Agent, path="/l1")         # a third client: the harness's own agent
         for rid in (self.ra, self.rb, self.rl):
             self.broker.decide_via("dashboard", rid, "deny", "alice")
             self.broker._denied_at.clear()
@@ -48,7 +48,7 @@ class AuditScope(ClientMixin, tg.Base):
         out, text = self.audit_as(self.ca)
         self.assertTrue(out["events"])
         self.assertEqual({e["request"] for e in out["events"] if e["request"]}, {self.ra})
-        for needle in ("bravo", self.cb.id, self.rb, self.rl, "shared key", "legacy", self.cb.secret):
+        for needle in ("bravo", self.cb.id, self.rb, self.rl, "test-agent", self.agent_id, self.cb.secret):
             self.assertNotIn(needle, text)
         reqs = [e for e in out["events"] if e["event"] == "requested"]
         self.assertEqual([e["client"] for e in reqs], ["alpha"])
@@ -77,7 +77,7 @@ class AuditScope(ClientMixin, tg.Base):
     def test_asb_audit_cli_is_scoped_too(self):
         env = {"PATH": os.environ["PATH"], "HOME": self.dir if hasattr(self, "dir") else "/tmp",
                "SECRET_BROKER_URL": self.base, "SECRET_BROKER_KEY": self.ca.secret}
-        needles = ["bravo", self.cb.id, self.rb, "shared key"]
+        needles = ["bravo", self.cb.id, self.rb, "test-agent"]
         for args in (["audit", "--json"], ["audit", "--request", self.rb, "--json"],
                      ["audit", "--event", "requested"]):
             p = subprocess.run([t.CLI, *args], env=env, capture_output=True, text=True, timeout=30)
@@ -106,10 +106,10 @@ class AuditScope(ClientMixin, tg.Base):
         for needle in needles + [rb2]:
             self.assertNotIn(needle, text, "--tail")
 
-    def test_the_legacy_key_keeps_its_view_but_is_told_no_client_names(self):
-        out, text = self.audit_as(Legacy)
-        self.assertEqual({e["request"] for e in out["events"] if e["request"]}, {self.ra, self.rb, self.rl})
-        for needle in ("alpha", "bravo", self.ca.id, self.cb.id, '"client"'):
+    def test_the_audit_view_shows_a_client_only_its_own_requests(self):
+        out, text = self.audit_as(Agent)
+        self.assertEqual({e["request"] for e in out["events"] if e["request"]}, {self.rl})
+        for needle in ("alpha", "bravo", self.ca.id, self.cb.id, self.ra, self.rb):
             self.assertNotIn(needle, text)
 
 
@@ -125,7 +125,7 @@ class RevokeRace(ClientMixin, tg.Base):
                         rids.append(self.broker.create("http", ["svc"], {
                             "method": "GET", "url": f"http://127.0.0.1:{self.up.server_address[1]}/x",
                             "headers": {"Authorization": "Bearer {{SVC_TOKEN}}"}, "body": None, "body_b64": None},
-                            "src", "127.0.0.1", {"id": c.id, "name": c.name, "legacy": False}).id)
+                            "src", "127.0.0.1", {"id": c.id, "name": c.name}).id)
                     except PermissionError:
                         errs.append(1)
                     except Exception:  # noqa: BLE001
@@ -169,17 +169,19 @@ class RevokeRace(ClientMixin, tg.Base):
         self.assertEqual(self.card(rid, "approve"), 303)
         self.assertEqual(self.broker._by_id[rid].status, "denied")
         # an auto path that races the revoke: _release itself refuses
-        rid2 = self.http_as(Legacy)
+        rid2 = self.http_as(Agent)
         req = self.broker._by_id[rid2]
-        req.client = {"id": a.id, "name": "alpha", "legacy": False}
+        req.client = {"id": a.id, "name": "alpha"}
         from secret_broker.backends import BackendError
         with self.assertRaises(BackendError):
             self.broker._release(req)
 
-    def test_the_legacy_setting_is_checked_at_create_too(self):
-        self.broker.clients.cfg["legacy"] = "deny"
-        with self.assertRaises(PermissionError):
-            self.http_as(Legacy) if False else self.broker.create("env", ["svc"], {"argv": ["x"]}, "s", "127.0.0.1")
+    def test_create_needs_an_active_client(self):
+        with self.assertRaises(PermissionError):           # the removed shared key's id is no active client
+            self.broker.create("env", ["svc"], {"argv": ["x"]}, "s", "127.0.0.1",
+                               {"id": clients_mod.REMOVED_SHARED_ID, "name": "x"})
+        with self.assertRaises(TypeError):                 # and there is no default client at all
+            self.broker.create("env", ["svc"], {"argv": ["x"]}, "s", "127.0.0.1")
 
 
 class DurableRevoke(ClientMixin, tg.Base):
@@ -219,7 +221,7 @@ class DurableRevoke(ClientMixin, tg.Base):
         self.assertEqual(len(self.events("clients_file_recovered")), 1)
         b2 = self.restart()
         self.assertEqual(b2.clients.get(a.id)["state"], "revoked")
-        self.assertEqual(b2.clients.authenticate(a.secret, KEY)[1], "revoked")
+        self.assertEqual(b2.clients.authenticate(a.secret)[1], "revoked")
         self.assertNotIn("could not be saved", t.req(self.abase + "/clients", headers={"X-authentik-username": "alice"})[1])
 
     def test_the_next_operation_retries_the_save(self):
@@ -237,10 +239,10 @@ class DurableRevoke(ClientMixin, tg.Base):
             self.broker.revoke_client(a.id, "alice")
         st = self.broker.clients
         st._clients[a.id]["state"] = "active"                    # e.g. a stale reload
-        self.assertEqual(st.authenticate(a.secret, KEY)[1], "revoked")
+        self.assertEqual(st.authenticate(a.secret)[1], "revoked")
         self.assertFalse(st.is_active(a.id))
         st.flush()
-        self.assertEqual(json.load(open(st._path))["clients"][0]["state"], "revoked")
+        self.assertEqual(next(c for c in json.load(open(st._path))["clients"] if c["id"] == a.id)["state"], "revoked")
 
     def test_the_save_fsyncs_the_file_and_the_directory(self):
         calls = []
@@ -261,9 +263,9 @@ class DurableRevoke(ClientMixin, tg.Base):
         with mock.patch("builtins.open", deny):
             b2 = self.restart()
         self.assertTrue(b2.clients.unreadable and b2.clients.broken)
-        view, why = b2.clients.authenticate(a.secret, KEY)
+        view, why = b2.clients.authenticate(a.secret)
         self.assertEqual((view, why), (None, "clients_unavailable"))
-        self.assertEqual(b2.clients.authenticate(KEY, KEY)[1], "ok")            # legacy follows its setting
+        self.assertEqual(b2.clients.authenticate(KEY)[1], "clients_unavailable")   # no key at all works
         self.assertEqual(b2.clients.submit("x", "0" * 64, "a@b", "1.1.1.1")[0], 503)
         self.assertEqual(b2.status()["features"]["client_list"], "unreadable")
         self.assertNotIn("LEAKY", open(self.audit).read())
@@ -274,7 +276,7 @@ class DurableRevoke(ClientMixin, tg.Base):
         with open(self.broker.clients._path, "w") as f:
             f.write("{not json")
         b2 = self.restart()
-        self.assertEqual(b2.clients.authenticate(a.secret, KEY)[1], "clients_unavailable")
+        self.assertEqual(b2.clients.authenticate(a.secret)[1], "clients_unavailable")
 
     def test_http_message_when_the_list_is_unavailable(self):
         self.broker.clients.unreadable = True

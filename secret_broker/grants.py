@@ -403,8 +403,6 @@ class GrantStore:
     def candidates(self, names, client):
         """Active grants for exactly this set of names that apply to `client` (its own, then any-client ones; never
         another client's), narrowest kind first. With no client, only any-client grants."""
-        if client == clients_mod.LEGACY_ID:
-            return []           # the shared key may be on several machines: no timed grant covers it (design 7.3)
         order = {k: i for i, k in enumerate(GRANT_KINDS)}
         want = frozenset(names)
         with self._lock:

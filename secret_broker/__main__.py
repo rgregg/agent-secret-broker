@@ -64,7 +64,9 @@ def main():
     sessions.parse_config(cfg.get("sessions"))              # fail at startup, naming the field
     downloads.parse_config(cfg.get("downloads"))            # fail at startup, naming the field
     wd_cfg = watchdog.parse_config(cfg.get("watchdog"))     # fail at startup, naming the field
-    clients.parse_config(cfg)           # legacy_client_key, enrollment, clients: fail at startup, naming the field
+    clients.parse_config(cfg)           # enrollment, clients: fail at startup, naming the field
+    for w in clients.deprecation_warnings(cfg):     # the removed shared key's settings: warn, ignore, keep starting
+        print("warning:", w, flush=True)
     try:
         backend = build_backend(cfg)
     except BackendConfigError as e:
@@ -102,8 +104,7 @@ def main():
     bind = os.environ.get("BIND", "0.0.0.0")
     serve(broker,
           (bind, int(cfg.get("client_port") or 8800)),
-          (bind, int(cfg.get("approval_port") or 8801)),
-          _read(cfg["client_key_file"]))
+          (bind, int(cfg.get("approval_port") or 8801)))
     if wd_cfg["enabled"]:
         broker.watchdog = watchdog.Watchdog(broker.watched_locks(), watchdog.exit_on_stuck(broker.log),
                                             stuck_s=wd_cfg["stuck_s"]).start()

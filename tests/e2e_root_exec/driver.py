@@ -117,7 +117,7 @@ class E2E:
         cfg = {"approve_base_url": "https://secrets.example", "allowed_user": "alice", "ttl_seconds": 120, "secrets": {}}
         self.audit_path = os.path.join(d, "audit.jsonl")
         self.broker = Broker(cfg, FileBackend(vault), FakeNotifier(), self.audit_path)
-        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), "legacy-" + pysecrets.token_urlsafe(16))
+        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
         self.servers = (c, a)
         self.base = f"http://127.0.0.1:{c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{a.server_address[1]}"

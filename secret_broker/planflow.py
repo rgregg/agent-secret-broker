@@ -87,8 +87,6 @@ class PlansMixin:
         cfg = self.plans_cfg
         if not cfg["enabled"] or not self.clients.is_active(cid):
             return False
-        if cid == clients_mod.LEGACY_ID and not cfg["allow_legacy"]:
-            return False
         if self.client_never_auto(cid):
             return False
         return (self.client_override(cid).get("plans") or {}).get("enabled", True)
@@ -146,13 +144,10 @@ class PlansMixin:
         """POST /v1/plans. `raw` is the parsed manifest. Returns the pending card (a Request with
         mode "plan"); raises PlanRefused with a ready response."""
         from .broker import Request
-        client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
         cid, cfg = client["id"], self.plans_cfg
         rej = lambda code, msg, cls: self._plan_reject(client, source, peer, code, msg, cls)  # noqa: E731
         if not cfg["enabled"]:
             rej(403, "plans are disabled", "disabled")
-        if client["legacy"] and not cfg["allow_legacy"]:
-            rej(403, "plans need a per-client credential: run `asb enroll` first", "legacy_client")
         if not self.plan_client_ok(cid):
             rej(403, "this client may not use plans", "client_policy")
         pre = self.internal_snapshot()      # pre-refresh: only decides how to refresh, never a decision
@@ -287,14 +282,13 @@ class PlansMixin:
             raise
         except Exception as e:  # noqa: BLE001 -- no exception text out: class name to the log only
             self.log("plan_internal_error", error_class=type(e).__name__,
-                     **self._client_fields(client or clients_mod.ClientStore.LEGACY_VIEW))
+                     **self._client_fields(client))
             raise PlanRefused(500, {"error": "plan error"}) from None
 
     def _plan_call_inner(self, names, spec, source, peer, client):
         """An http request that names a plan: match it deterministically, release it without a
         prompt, or refuse it. Never a prompt, never a model."""
         from .broker import Request
-        client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
         cid = client["id"]
         plan_id = spec.pop("plan")
         if spec.get("session") is not None or spec.get("capture") is not None:

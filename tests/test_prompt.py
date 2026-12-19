@@ -60,9 +60,9 @@ class Lines(unittest.TestCase):
         self.assertEqual(prompt.machine_of(R("http", {}, peer_name="devbox")), "sheridan-dev-box (devbox)")
         self.assertEqual(prompt.machine_of(R("http", {}, peer_name="Sheridan-Dev-Box")), "sheridan-dev-box")
         self.assertEqual(prompt.machine_of(R("http", {}, peer_name="dev-box")), "sheridan-dev-box")    # contained
-        legacy = {"id": "legacy", "name": "shared key (legacy)"}
-        self.assertEqual(prompt.machine_of(R("http", {}, client=legacy, peer_name="devbox")), "devbox")
-        self.assertEqual(prompt.machine_of(R("http", {}, client=legacy)), "10.0.0.20")
+        nameless = {"id": "c-0a0b0c0d", "name": ""}    # no client name: the machine list's name, else the address
+        self.assertEqual(prompt.machine_of(R("http", {}, client=nameless, peer_name="devbox")), "devbox")
+        self.assertEqual(prompt.machine_of(R("http", {}, client=nameless)), "10.0.0.20")
 
     def test_clipping(self):
         self.assertEqual(prompt.clip_middle("openrouter-nightstand-voice", 18), "openrout…and-voice")
@@ -90,7 +90,6 @@ class Prefs(unittest.TestCase):
 
 
 class Notified(t.Dashboard):
-    enrolled_agent = True           # timed grants are never offered to the shared key
 
     def setUp(self):
         super().setUp()
@@ -174,8 +173,8 @@ class Notified(t.Dashboard):
         self.assertEqual(self.broker.grant_prefs.minutes("alice", self.broker.grant_durations()), 60)
 
 
-class Shared(t.Dashboard):
-    def test_the_shared_key_gets_no_grant_button(self):
+class Enrolled(t.Dashboard):
+    def test_an_enrolled_client_gets_the_grant_button(self):
         sender = Sender()
         store = make_store(sender)
         self.broker.push = store
@@ -184,12 +183,11 @@ class Shared(t.Dashboard):
         self.ask()
         _fast.wait_until(lambda: sender.calls, 5, "the push")
         d = json.loads(sender.calls[0]["data"])
-        self.assertEqual(d["actions"], ["deny", "approve"])
-        self.assertNotIn("grant_label", d)
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])
+        self.assertIn("grant_label", d)
 
 
 class App(ApproverBase):
-    enrolled_agent = True
 
     def test_level_3_carries_the_prompt(self):
         self.broker.grant_prefs.remember("alice", 15)
@@ -206,7 +204,7 @@ class App(ApproverBase):
         self.assertNotIn("prompt", next(r for r in got["requests"] if r["id"] == rid))
 
 
-for _cls in (Notified, Shared):        # reuse the Dashboard harness, not its tests
+for _cls in (Notified, Enrolled):      # reuse the Dashboard harness, not its tests
     for _n in dir(t.Dashboard):
         if _n.startswith("test") and _n not in vars(_cls):
             setattr(_cls, _n, None)

@@ -148,8 +148,7 @@ def machine_of(req):
     """The machine asking: the verified client name, plus the machine list's name for its address when different."""
     client = (getattr(req, "client", None) or {}).get("name") or ""
     peer_name = getattr(req, "peer_name", None)
-    legacy = (getattr(req, "client", None) or {}).get("id") == "legacy"
-    if legacy or not client:
+    if not client:
         return peer_name or getattr(req, "peer", None) or client or "an unknown machine"
     if peer_name and peer_name.lower() not in client.lower():     # "nas-agent" already says "nas"
         return f"{client} ({peer_name})"

@@ -809,7 +809,7 @@ class Ending(WsBase):
         a, _ = self.two()
         sid = self.wopen(key=a["secret"])
         self.broker.clients.revoke(a["id"], "alice")
-        client = {"id": a["id"], "name": "alice-box", "legacy": False}
+        client = {"id": a["id"], "name": "alice-box"}
         with self.assertRaises(S.SessionError) as cm:
             self.broker.ws_send(sid, "x", client)
         self.assertEqual(cm.exception.code, "session_unknown")
@@ -886,7 +886,7 @@ class Isolation(WsBase):
         self.assertEqual(self.wsend(sid, "mine", key=a["secret"])[0], 200)           # and it still works for the owner
         self.assertEqual(len(self.broker._sess), 1)
 
-    def test_the_legacy_shared_key_cannot_reach_an_enrolled_clients_session(self):
+    def test_another_enrolled_client_cannot_reach_a_clients_session(self):
         a, _ = self.two()
         sid = self.wopen(key=a["secret"])
         code, text = self.wsend(sid, "x", key=KEY)
@@ -1723,7 +1723,6 @@ HA_READS = ["get_states", "get_config", "get_services", "config/entity_registry/
 
 
 class AllowSend(WsBase):
-    enrolled_agent = True       # it makes timed grants: never offered to the shared key
     """`ws.allow_send`: a listed message type is sent at once; any other plain type is HELD and becomes its own
     approval (mode `ws_message`: Send once, Always = add the type to the stored list, or Deny) while the session stays
     open; a frame that is not one strict-JSON object with a plain `type` is refused, fail closed; the deny list is a
@@ -1836,7 +1835,7 @@ class AllowSend(WsBase):
         rule = autorules.parse([{"name": "ha reads", "mode": "ws_session", "secret": "haread", "host": "127.0.0.1",
                                  "scheme": "ws", "port": self.stub.port, "path_prefix": "/api/websocket",
                                  "max_ttl_s": 600, "max_frames": 100, "allow_send": HA_READS}])
-        client = {"id": "c-0a0b0c0d", "name": "box", "legacy": False}
+        client = {"id": "c-0a0b0c0d", "name": "box"}
         first = self.wask(cred="haread")["id"]
         before = self.broker._by_id[first].spec
         self.assertIsNotNone(autorules.find(rule, "ws_session", ["haread"], before, client))      # control
@@ -2442,7 +2441,7 @@ class Round2(SignIn):
         a = self.new_client("alice-box")
         sid = self.wopen(key=a["secret"])
         self.broker.clients.revoke(a["id"], "alice")
-        client = {"id": a["id"], "name": "alice-box", "legacy": False}
+        client = {"id": a["id"], "name": "alice-box"}
         with self.assertRaises(S.SessionError):
             self.broker.ws_recv(sid, client, 0)
 

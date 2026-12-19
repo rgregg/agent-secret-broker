@@ -255,7 +255,7 @@ class Sudo(SudoBase):
     def test_creating_one_directly_with_credential_names_is_refused(self):
         with self.assertRaises(ValueError):
             self.broker.create("sudo", ["svc"], {"argv": ARGV}, "ryan@box", client={
-                "id": self.helper.id, "name": "root-helper", "legacy": False})
+                "id": self.helper.id, "name": "root-helper"})
 
     def test_config_is_validated(self):
         for bad in ({"enabled": "yes"}, {"clients": ["legacy"]}, {"clients": "c-1a2b3c4d"},
@@ -367,14 +367,16 @@ class SudoTickets(SudoBase):
         self.assertIn("may not make sudo requests", rej[0]["reason"])
         self.assertEqual(rej[0]["mode"], "sudo")
 
-    def test_tickets_need_sudo_on_and_an_enrolled_client(self):
+    def test_tickets_need_sudo_on(self):
         self.broker.sudo_cfg = sudomode.parse_config(None)
-        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=self.agent.secret)
-        self.assertEqual(code, 403, b)
-        self.enable()
-        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=t.KEY)
-        self.assertEqual(code, 403, b)
+        for key in (self.agent.secret, t.KEY):
+            code, b = self.api("POST", "/v1/sudo/ticket", {}, key=key)
+            self.assertEqual(code, 403, b)
         self.assertEqual(self.broker._sudo_tickets, {})
+        self.enable()
+        code, b = self.api("POST", "/v1/sudo/ticket", {}, key=t.KEY)           # any enrolled client
+        self.assertEqual(code, 200, b)
+        self.assertEqual([v["client"]["name"] for v in self.broker._sudo_tickets.values()], ["test-agent"])
 
     def test_the_ticket_store_is_capped(self):
         for _ in range(sudomode.MAX_TICKETS + 5):

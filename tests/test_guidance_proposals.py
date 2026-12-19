@@ -861,7 +861,8 @@ class Surfaces(Base):
         self.assertEqual(names, ["requested"])
         e = evs[0]
         self.assertEqual((e["mode"], e["names"]), ("guidance", ["alpha"]))
-        self.assertEqual(set(e) - {"seq", "ts", "event", "request", "source", "peer", "mode", "names"}, set())
+        self.assertEqual(set(e) - {"seq", "ts", "event", "request", "source", "peer", "mode", "names", "client"}, set())
+        self.assertEqual(e.get("client"), "test-agent")                 # its own client's name, nothing more
         for hidden in ("guidance_proposed", "guidance_proposal_result", "guidance_changed", "assessed"):
             self.assertIn(hidden, audit_api.HIDDEN | {"assessed"})
         self.assertIsNone(audit_api.redact({"event": "guidance_proposed", "id": rid, "entry_names": ["a"],

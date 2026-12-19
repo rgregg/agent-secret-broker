@@ -2,7 +2,7 @@
 
 The properties: one parser for config rules and stored rules; caps are required; a manifest matches only when it is
 a SUBSET of the rule (hosts and ports, methods, scheme, plain path under the prefix, query only if allowed); the
-effective limits are the minimum of the request and the rule; the legacy key, an unlisted client, an expired rule
+effective limits are the minimum of the request and the rule; no client, an unlisted client, an expired rule
 and an uncovered credential never match; anything unreadable fails closed.
 """
 import os
@@ -15,7 +15,7 @@ from secret_broker import autorules, sessionrules  # noqa: E402
 
 BOX = "c-0a0b0c0d"
 OTHER = "c-0e0f0a0b"
-CLIENT = {"id": BOX, "name": "box", "legacy": False}
+CLIENT = {"id": BOX, "name": "box"}
 
 
 def hs(**kw):
@@ -259,9 +259,7 @@ class Standing(unittest.TestCase):
     def test_clients_credentials_and_expiry(self):
         rule = hs(clients=[BOX])
         self.assertIsNotNone(find(rule, "http_session", hmanifest()))
-        self.assertIsNone(find(rule, "http_session", hmanifest(), client={"id": OTHER, "name": "o", "legacy": False}))
-        self.assertIsNone(find(rule, "http_session", hmanifest(), client={"id": "legacy", "name": "l", "legacy": True}))
-        self.assertIsNone(find(hs(), "http_session", hmanifest(), client={"id": "legacy", "name": "l", "legacy": True}))
+        self.assertIsNone(find(rule, "http_session", hmanifest(), client={"id": OTHER, "name": "o"}))
         self.assertIsNone(find(hs(), "http_session", hmanifest(), names=("other",)))
         self.assertIsNone(find(hs(), "http_session", hmanifest(), names=("unifi", "other")))
         stored = autorules.parse_stored([{"id": "r0001", "by": "a", "at": "2026-11-18T00:00:00Z",

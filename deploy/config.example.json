@@ -8,7 +8,6 @@
      "ha_token_file": "/run/secrets/ha_token", "category": "general"},
     {"type": "telegram", "bot_token_file": "/run/secrets/telegram_bot_token", "chat_id": "123456789"}
   ],
-  "client_key_file": "/run/secrets/client_key",
   "approve_base_url": "https://secrets.example.com",
   "allowed_user": "alice",
   "identity_header": "X-authentik-username",

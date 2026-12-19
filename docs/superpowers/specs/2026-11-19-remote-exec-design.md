@@ -1,5 +1,7 @@
 # Remote exec: the broker runs a command over SSH and returns the output
 
+> **Update, 2026-12-18:** the shared client key (`client_key_file`, `legacy_client_key`, the `legacy` pseudo-client) has since been removed; every request comes from an enrolled client. What this document says about the legacy shared key is history. See "The removed shared key" in docs/reference.md.
+
 Status: draft for approval, 2026-11-19
 
 ## Intent and why

@@ -37,6 +37,21 @@ CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
 KEY = "client-key"
 
 
+def enroll_key(broker, name, secret, source="127.0.0.1"):
+    """Enroll and approve a client whose secret is `secret` directly on the broker -> its id. Every test broker
+    gets one (named test-agent, secret KEY) so that requests made with KEY authenticate as an enrolled client."""
+    from unittest import mock
+    from secret_broker import clients as clients_mod
+    with mock.patch.object(clients_mod, "SUBMIT_HOUR", (999, 999)), \
+            mock.patch.object(clients_mod, "SUBMIT_MIN", (999, 999)):
+        code, out, _ = broker.clients.submit(name, clients_mod.hash_secret(secret), "u@h", source)
+    assert code == 202, (code, out)
+    status, _ = broker.decide_enrollment(out["id"], "approve", name, "alice")
+    assert status == "approved", status
+    broker.clients._rates.clear()           # the harness's own enrollment charges no test's rate budget
+    return next(c["id"] for c in broker.clients.rows() if c["name"] == name and c["state"] == "active")
+
+
 class Echo(BaseHTTPRequestHandler):
     """Upstream API: echoes the Authorization header back in the body."""
 
@@ -97,6 +112,7 @@ class Harness(unittest.TestCase):
                                 "allowed_hosts": ["127.0.0.1"]}},
         }
         self.tweak(cfg)
+        self.seed_dir(d)
         # The vault is the catalog: each configured secret becomes broker
         # metadata on the vault item that holds its value.
         vault_path = os.path.join(d, "vault.json")
@@ -113,34 +129,26 @@ class Harness(unittest.TestCase):
         self.notifier = FakeNotifier(on_send=self._phone)
         self.audit = os.path.join(d, "audit.jsonl")
         self.broker = Broker(cfg, FileBackend(vault_path), self.notifier, self.audit)
-        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), KEY)
+        self.c, self.a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
         self.abase = f"http://127.0.0.1:{self.a.server_address[1]}"
         # name resolution must not depend on the machine running the tests (CI resolves `localhost` to ::1 first,
         # and the stubs listen on 127.0.0.1 only): `localhost` is 127.0.0.1 here
         real_resolver = self.broker.dest_guard._resolver
         self.broker.dest_guard._resolver = lambda h, p: ["127.0.0.1"] if h.lower() == "localhost" else real_resolver(h, p)
-        self.agent_key = KEY
-        if self.enrolled_agent:
-            self.agent_key, self.agent_id = self.enroll_agent("test-agent")
-
-    # A class that sets this makes its requests (api() without a key) as an enrolled client instead of the legacy
-    # shared key. Timed grants are never offered to the shared key (it may be on several machines), so every
-    # harness that makes or uses one needs this.
-    enrolled_agent = False
+        # every request (api() without a key) is made as this enrolled client, whose secret is KEY
+        self.agent_key, self.agent_id = KEY, enroll_key(self.broker, "test-agent", KEY)
+        self.agent = {"id": self.agent_id, "name": "test-agent"}   # its client view, for direct broker calls
 
     def enroll_agent(self, name):
         """Enroll and approve a client directly on the broker -> (its secret, its id)."""
         import secrets as pysecrets
-        from unittest import mock
-        from secret_broker import clients as clients_mod
         secret = "asbc1_" + pysecrets.token_urlsafe(32)
-        with mock.patch.object(clients_mod, "SUBMIT_HOUR", (999, 999)):
-            code, out, _ = self.broker.clients.submit(name, clients_mod.hash_secret(secret), "u@h", "127.0.0.1")
-        assert code == 202, (code, out)
-        status, _ = self.broker.decide_enrollment(out["id"], "approve", name, "alice")
-        assert status == "approved", status
-        return secret, next(c["id"] for c in self.broker.clients.rows() if c["name"] == name)
+        return secret, enroll_key(self.broker, name, secret)
+
+    def seed_dir(self, d):
+        """Subclass hook to put files (an older build's clients.json, grants.json...) in the broker's data
+        directory before it starts."""
 
     def tweak(self, cfg):
         """Subclass hook to adjust the broker config before it starts."""
@@ -597,9 +605,10 @@ class CatalogFromVault(unittest.TestCase):
     def test_request_for_secrets_sharing_a_variable_is_rejected(self):
         meta = {"vars": {"SAME_TOKEN": {"field": "notes"}}, "allowed_hosts": ["a.example.com"]}
         b = self.adopt([], [{"item": "One", "meta": meta}, {"item": "Two", "meta": meta}])
+        box = {"id": enroll_key(b, "box", "box-key"), "name": "box"}
         with self.assertRaises(ValueError):
-            b.create("env", ["one", "two"], {}, "test")
-        b.create("env", ["one"], {}, "test")                # each alone is fine
+            b.create("env", ["one", "two"], {}, "test", client=box)
+        b.create("env", ["one"], {}, "test", client=box)    # each alone is fine
 
     def test_disabled_metadata_hides_an_item(self):
         meta = {"vars": {"V_TOKEN": {"field": "notes"}}, "allowed_hosts": ["h.example"]}
@@ -660,7 +669,7 @@ class CatalogFromVault(unittest.TestCase):
         self.assertEqual(b.cfg["secrets"]["wifi"]["allowed_hosts"], [])
         with self.assertRaises(PermissionError):
             b.create("http", ["wifi"], {"method": "GET", "url": "https://x.example/", "headers": {},
-                                       "body": None}, "t")
+                                       "body": None}, "t", client={"id": "c-00000000", "name": "t"})
 
     def test_duplicate_names_drop_every_claimant(self):
         # first-wins would let a look-alike item shadow a real secret
@@ -2949,7 +2958,7 @@ class StatusEndpoint(Harness):
         self.assertEqual(st["features"], {"ha_hook": True, "ssh": False, "webpush_actions": False,
                                          "auto_approve_max": "low", "timed_grants": True,
                                          "guidance_proposals": True, "credential_requests": True,
-                                         "sudo": False, "exec": False, "plans": True, "client_enrollment": True, "legacy_client_key": "allow",
+                                         "sudo": False, "exec": False, "plans": True, "client_enrollment": True,
                                          "client_list": "ok",
                                          "http_sessions": {"enabled": True, "default_ttl_s": 900,
                                                            "max_ttl_s": 3600, "max_calls": 200,

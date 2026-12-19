@@ -223,9 +223,11 @@ class Request:
 
     def __init__(self, mode, names, spec, source, ttl, peer=None, client=None):
         self.id = secrets.token_urlsafe(16)
-        # who authenticated this request: {"id", "name", "legacy"}. Verified (it comes from the
+        # who authenticated this request: {"id", "name"}. Verified (it comes from the
         # credential presented), unlike `source`, which is the client's own user@host claim.
-        self.client = client or dict(clients_mod.ClientStore.LEGACY_VIEW)
+        if not client:
+            raise ValueError("a request needs the client that authenticated it")
+        self.client = client
         self.nonce = secrets.token_urlsafe(24)
         self.mode = mode          # "env" | "http" | "store" | "ssh_sign" | "guidance" | "rules" | "credential" | "plan" | "session" | "sudo" | "exec" | "ws_message"
         self.plan_id = None       # mode "plan": the plan this card would start
@@ -1082,7 +1084,6 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                          "exec": bool(self.exec_cfg["enabled"]),
                          "plans": bool(self.plans_cfg["enabled"]),
                          "client_enrollment": bool(self.clients_cfg["enrollment"]["enabled"]),
-                         "legacy_client_key": self.clients_cfg["legacy"],
                          "http_sessions": {k: self.sessions_cfg[k] for k in (
                              "enabled", "default_ttl_s", "max_ttl_s", "max_calls", "max_per_client")},
                      "ws_sessions": {k: self.ws_cfg[k] for k in (
@@ -1221,9 +1222,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     # -- policy -----------------------------------------------------------
     def _client_fields(self, client):
-        """client_id / client_name audit fields for a client view (the legacy client when none)."""
-        c = client or clients_mod.ClientStore.LEGACY_VIEW
-        return {"client_id": c["id"], "client_name": c["name"]}
+        """client_id / client_name audit fields for a client view. Every agent request is made by an
+        authenticated client, so a missing one is a bug, not an anonymous caller."""
+        assert client, "audit fields need the client that authenticated the request"
+        return {"client_id": client["id"], "client_name": client["name"]}
 
     def _effective_auto_modes(self, sc, cid=None):
         """The credential's own `auto_modes`, else the client's `auto_modes` override, else
@@ -2272,12 +2274,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def sudo_ticket(self, client):
         """A single-use ticket for `client` (the agent's own) to hand to the root helper, so the helper's sudo
         request is also shown in this client's audit view. It grants nothing else: it cannot make, see or decide
-        a request by itself. PermissionError when sudo requests are off or for the shared legacy key."""
+        a request by itself. PermissionError when sudo requests are off."""
         if not self.sudo_cfg["enabled"]:
             raise PermissionError("sudo requests are disabled")
-        c = client or clients_mod.ClientStore.LEGACY_VIEW
-        if c.get("legacy") or c["id"] == clients_mod.LEGACY_ID:
-            raise PermissionError("the shared key cannot follow sudo requests: enroll this machine")
+        c = client
         ticket, now = secrets.token_urlsafe(24), time.time()
         with self._lock:
             for t in [t for t, v in self._sudo_tickets.items() if v["expires"] <= now]:
@@ -2392,8 +2392,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             err = None
             # Revocation sets the client's state before it sweeps the pending requests under this
             # same lock, so a request is either refused here or already pending when swept.
-            if not self.clients.is_active((client or clients_mod.ClientStore.LEGACY_VIEW)["id"]):
-                err = ("this client is disabled" if (self.clients.get((client or clients_mod.ClientStore.LEGACY_VIEW)["id"])
+            if not self.clients.is_active(client["id"]):
+                err = ("this client is disabled" if (self.clients.get(client["id"])
                                                       or {}).get("state") == "disabled" else "this client has been revoked")
             elif self._is_cred_busy(names):
                 err = "this credential is being modified; try again"
@@ -2405,7 +2405,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     err = "too many pending guidance proposals"
                 ttl = self.proposals_cfg["ttl_s"]
             elif mode == "rules":
-                cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
+                cid_ = client["id"]
                 if sum(r.status == "pending" and r.mode == "rules"
                        for r in self._by_id.values()) >= rulesprop_mod.MAX_PENDING:
                     err = "too many pending rule proposals"
@@ -2417,7 +2417,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                        for r in self._by_id.values()) >= MAX_PENDING:
                     err = "too many pending requests"
                 if mode == "session":
-                    cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
+                    cid_ = client["id"]
                     kind = spec.get("kind") or "http"
                     mine, total = self.session_counts(cid_, kind)       # each kind against its own cap
                     pend = [r for r in self._by_id.values()
@@ -2429,12 +2429,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     elif mine + waiting >= cap or total >= sessions_mod.MAX_TOTAL:
                         err = "too many open sessions"
                 if mode == "sudo":
-                    cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
+                    cid_ = client["id"]
                     if sum(r.status == "pending" and r.mode == "sudo" and r.client["id"] == cid_
                            for r in self._by_id.values()) >= self.sudo_cfg["max_pending_per_client"]:
                         err = "too many pending sudo requests"
                 if mode == "exec":
-                    cid_ = (client or clients_mod.ClientStore.LEGACY_VIEW)["id"]
+                    cid_ = client["id"]
                     # a rule-approved request is never `pending`: count it until it has finished running
                     if sum(r.status in ("pending", "deciding") and r.mode == "exec" and r.client["id"] == cid_
                            for r in self._by_id.values()) >= self.exec_cfg["max_pending_per_client"]:
@@ -2490,9 +2490,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         `_push` exposes it)."""
         with self._lock:
             self._expire_locked()
-            cl = client or clients_mod.ClientStore.LEGACY_VIEW
             err = None
-            if not self.clients.is_active(cl["id"]):
+            if not self.clients.is_active(client["id"]):
                 err = "this client has been revoked"
             elif self._is_cred_busy(names):
                 err = "this credential is being modified; try again"
@@ -5629,9 +5628,6 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         else "this kind of request is approved once")
         if self.client_never_auto(req.client["id"]):
             return [], "this client is set to never auto-approve"
-        if req.client["id"] == clients_mod.LEGACY_ID:
-            # the shared key may be on several machines, so "this client" means nothing (design 7.3)
-            return [], "the shared key may be on several machines: enroll this machine to keep approving"
         if req.mode == "exec":
             why = self._exec_grant_problem(req)
             if why:
@@ -8392,7 +8388,7 @@ def _facts_html(req):
         if req.summary_pending:
             desc += " <small class=muted>(model description pending)</small>"
     c = getattr(req, "client", None) or {}
-    who = c.get("name") if c.get("id") != "legacy" else None
+    who = c.get("name")
     peer = getattr(req, "peer", None)
     where = machines_mod.peer_html(peer, getattr(req, "peer_name", None)) if peer else ""
     if where.startswith("Connected from "):
@@ -9260,7 +9256,7 @@ def _detail_html(r, evs, retained=""):
             add(k if sep else "Server", v if sep else line)
     if r.get("client_name"):
         add("Client", f"{e(r['client_name'])} <small class=muted>({e(str(r.get('client_id') or ''))}"
-            + (", authenticated with the legacy shared key" if r.get("client_id") == "legacy" else "")
+            + (", the shared key, since removed" if r.get("client_id") == clients_mod.REMOVED_SHARED_ID else "")
             + ")</small>", True)
     add("Source (claimed by the client, unverified)", r["source"])
     add("Peer", r["peer"])
@@ -9357,7 +9353,7 @@ def _refuse_egress_marker(handler, broker, listener):
 
 
 
-def client_handler(broker, client_key):
+def client_handler(broker):
     audit_view = audit_api.AuditApi(broker._audit._path, Broker.rate_map_make_room)
 
     class H(BaseHTTPRequestHandler):
@@ -9386,17 +9382,16 @@ def client_handler(broker, client_key):
                 return False
             return True
 
-        client = None           # who this request authenticated as: {"id", "name", "legacy"}
+        client = None           # who this request authenticated as: {"id", "name"}
 
         _AUTH_MSG = {"revoked": "this client has been revoked; run `asb enroll` to enroll it again",
-                     "legacy_denied": "the shared client key is no longer accepted; run `asb enroll`",
                      "bad_key": "bad client key",
                      "disabled": "this client is disabled",
                      "clients_unavailable": "per-client credentials are unavailable: the broker's client "
                                             "list could not be read (ask the operator)"}
 
         def _authed(self):
-            view, why = broker.client_auth(self.headers.get("X-Client-Key", ""), client_key,
+            view, why = broker.client_auth(self.headers.get("X-Client-Key", ""),
                                            self._ip, self.command, self.path.split("?")[0],
                                            self.headers.get("User-Agent", ""))
             if view is None:
@@ -9440,8 +9435,8 @@ def client_handler(broker, client_key):
 
         def _ha_decide(self):
             """POST /v1/hooks/ha/decide, authenticated by the dedicated hook key
-            only (the agent client key is refused here, the hook key everywhere
-            else). Responses never carry request details."""
+            only (no client key is accepted here, and the hook key is accepted
+            nowhere else). Responses never carry request details."""
             hook = broker.ha_hook
             peer = self._ip
             if hook is None:
@@ -9713,7 +9708,7 @@ def client_handler(broker, client_key):
                 return
             if u.path in ("/v1/audit", "/v1/audit/verify"):
                 code, body, hdrs = audit_view.handle(
-                    u.path, u.query, self.client["id"], None if self.client["legacy"] else self.client["id"])
+                    u.path, u.query, self.client["id"], self.client["id"])
                 return _json(self, code, body, hdrs)
             if u.path.startswith("/v1/sessions/"):
                 state, info = broker.session_status(u.path[len("/v1/sessions/"):][:64], self.client)
@@ -11407,11 +11402,8 @@ def approval_handler(broker):
     return H
 
 
-def serve(broker, client_addr, approval_addr, client_key):
-    if broker.ha_hook is not None and secrets.compare_digest(
-            broker.ha_hook["key"].encode(), client_key.encode()):
-        raise ValueError("ha_hook key must differ from the agent client key")
-    c = ThreadingHTTPServer(client_addr, client_handler(broker, client_key))
+def serve(broker, client_addr, approval_addr):
+    c = ThreadingHTTPServer(client_addr, client_handler(broker))
     a = ThreadingHTTPServer(approval_addr, approval_handler(broker))
     broker.dest_guard.register_ports(c.server_address[1], a.server_address[1])   # what is really bound
     for s in (c, a):

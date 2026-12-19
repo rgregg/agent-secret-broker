@@ -457,7 +457,7 @@ class BrokerTaps(t.Harness):
     def test_serve_starts_poller_only_when_enabled(self):
         started = []
         self.tg.start_polling = lambda on_tap, log, **kw: started.append((on_tap, log))
-        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), t.KEY)
+        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
         for s in (c, a):
             s.shutdown()
             s.server_close()
@@ -468,7 +468,7 @@ class BrokerTaps(t.Harness):
         plain = notify.TelegramNotifier(TOKEN, CHAT, api_base="http://127.0.0.1:9")
         plain.start_polling = lambda *a, **kw: started.append(a)
         self.broker.notifier = notify.MultiNotifier([plain, self.tg])
-        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), t.KEY)
+        c, a = serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
         for s in (c, a):
             s.shutdown()
             s.server_close()

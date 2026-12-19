@@ -137,7 +137,8 @@ class Layout(tc.CBase):
     def test_one_compact_row_per_client_and_the_rest_is_in_dialogs(self):
         page = self.page()
         rows = rows_of(page)
-        self.assertEqual(sorted(rows), ["alpha", "bravo", "shared key (legacy)"])        # premise: all three rows found
+        self.assertEqual(sorted(rows), ["alpha", "bravo", "test-agent"])                  # premise: all three rows found
+        self.assertNotIn("shared key", page)                                              # no shared-key row any more
         for name, row in rows.items():
             for detail in ("unverified", "approved by", "Enrolled", "Effective ceiling", "type=text", "host-01"):
                 self.assertNotIn(detail, row, (name, detail))
@@ -183,7 +184,7 @@ class Layout(tc.CBase):
         self.assertIn("aria-label='Disabled", rows["alpha"])
         self.assertIn("st-disabled", rows["alpha"])
         self.assertIn("aria-label='Revoked'", rows["bravo"])
-        self.assertIn("aria-label='Allowed (shared key)'", rows["shared key (legacy)"])
+        self.assertIn("aria-label='Active'", rows["test-agent"])
         # a disabled row offers enable, an active one disable, a revoked one only removal
         self.assertIn("action='/clients/enable'", rows["alpha"])
         self.assertNotIn("action='/clients/disable'", rows["alpha"])
@@ -193,11 +194,13 @@ class Layout(tc.CBase):
         self.assertIsNone(dialog(page, "cn-" + self.cb["id"]))
         self.assertIsNone(dialog(page, "cv-" + self.cb["id"]))
 
-    def test_legacy_row_has_no_state_controls(self):
-        row = rows_of(self.page())["shared key (legacy)"]
-        for gone in ("/clients/", "href='#cn-", "href='#cv-"):
-            self.assertNotIn(gone, row)
-        self.assertIn("href='#cr-legacy'", row)
+    def test_no_clients_says_so(self):
+        for c in self.broker.clients.rows():
+            self.broker.revoke_client(c["id"], "alice")
+            self.broker.clients.remove(c["id"])
+        page = self.page()
+        self.assertEqual(rows_of(page), {})
+        self.assertIn("No clients are enrolled yet.", page)
 
     def test_rename_is_a_dialog_not_an_always_visible_box(self):
         page = self.page()
@@ -250,8 +253,8 @@ class Layout(tc.CBase):
         self.assertNotIn("Upgrade recommended", rows["alpha"])
         self.assertIn("asb 1.0", rows["bravo"])
         self.assertIn("aria-label='Upgrade recommended", rows["bravo"])
-        self.assertIn("version unknown", rows["shared key (legacy)"])
-        self.assertNotIn("Upgrade recommended", rows["shared key (legacy)"])               # unknown is never flagged
+        self.assertIn("version unknown", rows["test-agent"])
+        self.assertNotIn("Upgrade recommended", rows["test-agent"])                        # unknown is never flagged
 
     def test_min_version_config_moves_the_threshold(self):
         self.raw("GET", "/v1/status", headers={"X-Client-Key": self.ca["secret"], "User-Agent": f"asb/{clientver.LATEST_CLIENT_VERSION}"})

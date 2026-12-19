@@ -675,7 +675,8 @@ class UnlockableStoreAtStartup(Base):
         self.broker.backend.on_event = self.broker.log
         with self.broker._refreshing:                                   # waits for the first load
             pass
-        self.c, self.a = e2e.serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0), e2e.KEY)
+        self.c, self.a = e2e.serve(self.broker, ("127.0.0.1", 0), ("127.0.0.1", 0))
+        e2e.enroll_key(self.broker, "test-agent", e2e.KEY)
         self.addCleanup(lambda: [s.shutdown() or s.server_close() for s in (self.c, self.a)])
         self.base = f"http://127.0.0.1:{self.c.server_address[1]}"
 

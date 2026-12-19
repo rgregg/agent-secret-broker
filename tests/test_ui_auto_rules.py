@@ -232,13 +232,13 @@ class Match(Enrolled, t.Harness):
         self.assertTrue(self.prompted(rid))
         self.assertFalse(self.prompted(self.call(method="POST", body="x")))            # control: a plain body does
 
-    def test_the_legacy_key_never_matches_even_a_rule_pinned_to_a_client(self):
+    def test_a_rule_pinned_to_a_client_never_matches_another(self):
         self.set_stored(svc_rule(clients=[self.client.id]))
-        self.assertTrue(self.prompted(self.call(key=t.KEY)))
+        self.assertTrue(self.prompted(self.call(key=t.KEY)))                           # the harness's test-agent
         self.assertFalse(self.prompted(self.call()))                                   # control: the pinned client does
 
-    def test_empty_clients_means_an_enrolled_client_and_never_the_legacy_key(self):
-        self.assertTrue(self.prompted(self.call(key=t.KEY)))
+    def test_empty_clients_means_any_enrolled_client(self):
+        self.assertFalse(self.prompted(self.call(key=t.KEY)))                          # the harness's test-agent
         self.assertFalse(self.prompted(self.call()))
         self.assertEqual(self.broker.cfg["secrets"]["svc"]["auto_rules"][0]["clients"], frozenset())
 
@@ -445,7 +445,7 @@ class Manage(ManageBase):
         self.refuse("not_confirmed", confirm=False)
         self.refuse("invalid", expiry="7")
         self.refuse("invalid", client="c-deadbeef")                                   # not enrolled
-        self.refuse("invalid", client="legacy")                                       # the legacy key never matches a rule
+        self.refuse("invalid", client="legacy")                                       # the removed shared key's id
         self.refuse("invalid", client="bogus")
         for mode in ("ssh_sign", "sudo", "plan", "bogus", ""):
             self.refuse("invalid", mode=mode)
@@ -804,7 +804,7 @@ class PoliciesTab(ManageBase):
         self.assertIn("Could not save the rule", body)
         self.assertEqual(self.live(), [])
 
-    def test_the_legacy_client_is_not_offered_but_an_enrolled_one_is(self):
+    def test_the_removed_shared_key_is_not_offered_but_an_enrolled_client_is(self):
         sec = self.section()
         self.assertIn(f"value='{self.client.id}'", sec)                                # control
         self.assertNotIn("value='legacy'", sec)
