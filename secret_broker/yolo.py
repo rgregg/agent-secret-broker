@@ -1,4 +1,4 @@
-"""YOLO mode: for a short, human-chosen time, almost every request is approved without asking.
+"""YOLO mode: for a human-chosen time (at most 8 hours), almost every request is approved without asking.
 
 While it is on, a request that would have gone to the human (an approval prompt) is approved at once, whatever
 its risk level, mode or policy (a client set to never auto-approve and an SSH key set to ask every time included).
@@ -20,7 +20,7 @@ Not covered (they still wait for the human, see EXCLUDED; audited as `yolo_skipp
   credential  the human types the value on the approval page; there is nothing to approve without it.
   rules       an agent's proposal to change the broker's own approval rules: it would outlive the window.
   guidance    an agent's proposal to change the notes the risk model reads: the same.
-  plan        a plan pre-approves calls for up to hours: longer than the window.
+  plan        a plan pre-approves calls for up to hours: it can outlast the window.
 
 The agent cannot tell: a YOLO approval looks like a policy approval in its audit view (no channel, no approver),
 and every `yolo_*` event is hidden from it.
@@ -35,15 +35,23 @@ import threading
 
 from . import clock
 
-MAX_MINUTES = 60
-CHOICES = (5, 15, 30, 60)       # what the dashboard offers
+MAX_MINUTES = 8 * 60
+CHOICES = (5, 15, 30, 60, 120, 240, 480)       # what the dashboard offers
 EXCLUDED = {
     "store": "storing or changing a credential (its value, hosts or a new one) is permanent",
     "credential": "the value is typed by the human on the approval page",
     "rules": "a change to the broker's own approval rules outlives YOLO mode",
     "guidance": "a change to the notes the risk model reads outlives YOLO mode",
-    "plan": "a plan pre-approves calls for longer than YOLO mode lasts",
+    "plan": "a plan pre-approves calls that can outlast YOLO mode",
 }
+
+
+def duration_text(minutes):
+    """'15 minutes', '1 hour', '8 hours': whole hours read as hours."""
+    if minutes >= 60 and minutes % 60 == 0:
+        h = minutes // 60
+        return f"{h} hour{'' if h == 1 else 's'}"
+    return f"{minutes} minute{'' if minutes == 1 else 's'}"
 
 
 def minutes_ok(minutes):
@@ -217,7 +225,7 @@ class YoloMixin:
             also += (f" {later} more waiting request{' is' if later == 1 else 's are'} approved once {'its' if later == 1 else 'their'} "
                      "risk rating arrives, if YOLO mode is still on.")
         self._yolo_notify("yolo-on", "YOLO mode is ON",
-                          f"Almost every request is approved without asking until {_hm(st['until'], getattr(self, 'display_tz', None))} ({minutes} min), "
+                          f"Almost every request is approved without asking until {_hm(st['until'], getattr(self, 'display_tz', None))} ({duration_text(minutes)}), "
                           f"whatever its risk.{also} Turn it off on the approval site or in the Approver app.",
                           st["until"])
         self._yolo_bump()
@@ -452,7 +460,8 @@ JS = r'''
     var now=Date.now()/1000,done=false;
     els.forEach(function(el){
       var left=Math.max(0,Math.round(+el.getAttribute('data-yolo-until')-now));
-      el.textContent=Math.floor(left/60)+':'+('0'+left%60).slice(-2);
+      var h=Math.floor(left/3600),m=Math.floor(left%3600/60),s=('0'+left%60).slice(-2);
+      el.textContent=h?h+':'+('0'+m).slice(-2)+':'+s:m+':'+s;
       if(left<=0)done=true;
     });
     if(done){setTimeout(function(){location.reload();},1500);return;}
@@ -469,8 +478,10 @@ def _esc(s):
 
 
 def _left(st, now):
+    """Time left as m:ss, or h:mm:ss from an hour up (the JS countdown formats it the same way)."""
     left = max(0, int(st["remaining"]))
-    return f"{left // 60}:{left % 60:02d}"
+    h, m, sec = left // 3600, left % 3600 // 60, left % 60
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
 def _until_attr(st, now):
@@ -518,9 +529,9 @@ _OUTLIVES = ("<ul>"
 def settings_card_html(st, csrf, now):
     """The Settings tab's YOLO mode card: the duration picker (it leads to the red confirmation) or the Off button."""
     head = ("<section class='card yolo-card' id=yolo><h2>YOLO mode</h2>"
-            "<p class=muted>For a short time, approve almost every request without asking: any existing "
+            "<p class=muted>For a time you choose, approve almost every request without asking: any existing "
             "credential, any risk, any agent, root and remote commands included. Each one is still rated and "
-            f"recorded in the audit log. At most {MAX_MINUTES} minutes; it ends by itself and on a broker restart."
+            f"recorded in the audit log. At most {duration_text(MAX_MINUTES)}; it ends by itself and on a broker restart."
             "</p><p class=muted>Still asked while it is on:</p><ul class=muted>" + _still_asks_html() + "</ul>")
     if st is not None:
         return (head + "<div class=yolo-row><b>On.</b> Ends in "
@@ -529,7 +540,7 @@ def settings_card_html(st, csrf, now):
                 "<form method=post action=/yolo/off>"
                 f"<input type=hidden name=csrf value='{_esc(csrf)}'>"
                 "<button class='btn deny' type=submit>Turn YOLO mode off</button></form></div></section>")
-    opts = "".join(f"<option value={m}{' selected' if m == 15 else ''}>{m} minutes</option>" for m in CHOICES)
+    opts = "".join(f"<option value={m}{' selected' if m == 15 else ''}>{duration_text(m)}</option>" for m in CHOICES)
     return (head + "<form method=get action=/yolo class=yolo-row>"
             f"<select name=minutes aria-label='How long'>{opts}</select>"
             "<button class='btn deny' type=submit>Turn on YOLO mode&hellip;</button></form></section>")
@@ -556,9 +567,9 @@ def confirm_html(minutes, csrf, st, now, waiting=None):
     """The red confirmation step. Nothing is turned on until this form is posted with the box ticked. `waiting`
     is (requests already waiting it would approve, waiting ones it would leave to the human)."""
     again = (f"<p><b>It is already on</b> (ends in {_left(st, now)}). Turning it on again starts a new "
-             f"{minutes}-minute window from now.</p>") if st is not None else ""
+             f"window of {duration_text(minutes)} from now.</p>") if st is not None else ""
     return ("<div class=yolo-confirm>"
-            f"<h1>&#9888; Turn on YOLO mode for {minutes} minutes?</h1>"
+            f"<h1>&#9888; Turn on YOLO mode for {duration_text(minutes)}?</h1>"
             "<p><b>Almost every request any agent makes will be approved automatically, without asking you.</b> "
             "That means:</p><ul>"
             "<li>any existing credential can be used, sent to any of its allowed hosts, with any method;</li>"
@@ -570,7 +581,7 @@ def confirm_html(minutes, csrf, st, now, waiting=None):
             "<h2>Still asked</h2><p>These still come to you as approval prompts:</p>"
             f"<ul>{_still_asks_html()}</ul>"
             "<h2>What outlives it</h2>" + _OUTLIVES +
-            f"<p>It ends by itself after {minutes} minutes, when you turn it off, or when the broker restarts. "
+            f"<p>It ends by itself after {duration_text(minutes)}, when you turn it off, or when the broker restarts. "
             "Every approval is recorded in the audit log, tagged yolo with its risk. "
             "You get one notification now and one when it ends.</p>" + again +
             "<form method=post action=/yolo/on>"

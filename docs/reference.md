@@ -3309,15 +3309,15 @@ min, any method) (auto-approved), 12 min left when used".
 
 ## YOLO mode: approve everything for a while
 
-**YOLO mode** approves almost every request without asking, for a time you choose, at most **60 minutes**. It is for a
+**YOLO mode** approves almost every request without asking, for a time you choose, at most **8 hours**. It is for a
 supervised burst of agent work where approval prompts would only be tapped through. It is deliberately loud.
 
-**Turning it on.** Only on the approval site, signed in (SSO): **Settings > YOLO mode**, pick 5, 15, 30 or 60
-minutes, then the red confirmation page, which says plainly what it does; tick the box and press **Turn on YOLO
-mode**. The broker checks the CSRF token and origin like every form and refuses any duration outside 1-60 minutes
+**Turning it on.** Only on the approval site, signed in (SSO): **Settings > YOLO mode**, pick 5, 15 or 30
+minutes or 1, 2, 4 or 8 hours, then the red confirmation page, which says plainly what it does; tick the box and press **Turn on YOLO
+mode**. The broker checks the CSRF token and origin like every form and refuses any duration outside 1-480 minutes
 (`yolo_refused`). Nothing else can turn it on: not the client API, not `asb` with a client key, not a notification
 button and not the approver apps (they can only turn it off). Turning it on while it is on starts a fresh window from
-that moment, never more than 60 minutes from then: to go past 60 minutes you turn it on again. The window is
+that moment, never more than 8 hours from then: to go past 8 hours you turn it on again. The window is
 measured on the monotonic clock, so setting the host's clock back or forward neither extends nor shortens it (the
 wall-clock `until` is for display and the audit only).
 
@@ -3359,7 +3359,7 @@ restart turns it off: it is kept in memory only, never written anywhere.
 | `credential` (`asb request-credential`, replacements, WebSocket setup changes) | You type the value on the approval page; there is nothing to approve without it |
 | `rules` (an agent's policy proposal) | A change to the broker's own approval rules would outlive YOLO mode |
 | `guidance` (an agent's guidance proposal) | A change to the notes the risk model reads would outlive YOLO mode |
-| `plan` (`asb plan`) | A plan pre-approves calls for up to hours, longer than YOLO mode lasts |
+| `plan` (`asb plan`) | A plan pre-approves calls for up to hours, which can outlast YOLO mode |
 
 **Requests already waiting** when you turn it on are approved at that moment, by the same rules as a new request:
 the kinds above keep waiting for you (each audited as `yolo_skipped`), the rest are approved on the `yolo` channel

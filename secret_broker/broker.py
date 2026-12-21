@@ -10437,7 +10437,7 @@ def approval_handler(broker):
                                        "risk rating arrives." if later else "."),
                      "yolooff": "YOLO mode is off. Requests ask for approval again.",
                      "yolowasoff": "YOLO mode was already off.",
-                     "yolobad": f"YOLO mode was not turned on: choose 1 to {yolo_mod.MAX_MINUTES} minutes "
+                     "yolobad": f"YOLO mode was not turned on: choose 1 minute to {yolo_mod.duration_text(yolo_mod.MAX_MINUTES)} "
                                 "and tick the confirmation."}
             msg = notes.get(note, "")
             auto = _AUTO_LABEL[broker.auto_approve_max()]

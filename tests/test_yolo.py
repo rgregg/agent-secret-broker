@@ -1,7 +1,7 @@
-"""YOLO mode: for at most 60 minutes, every request is approved without asking.
+"""YOLO mode: for at most 8 hours, every request is approved without asking.
 
 The properties: only the signed-in approver turns it on, on the approval site, through the red confirmation (never
-the agent API, a client key or the approver apps, which may only turn it off); the duration is capped at 60 minutes
+the agent API, a client key or the approver apps, which may only turn it off); the duration is capped at 8 hours (480 minutes)
 server-side, and turning it on again starts a fresh window from that moment; it ends by itself at the deadline and
 on a restart; while it is on, every request (high risk and root commands included) is rated, approved on the `yolo`
 channel and audited with its risk; on, off and expired are audited and notified once each; the agent's audit view
@@ -82,12 +82,12 @@ class YoloBase(ts.SudoBase):
 
 
 class Cap(YoloBase):
-    def test_minutes_are_capped_at_60_server_side(self):
-        for bad in (0, 61, 120, -5, "15", None, True, 1.5):
+    def test_minutes_are_capped_at_8_hours_server_side(self):
+        for bad in (0, 481, 600, -5, "15", None, True, 1.5):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.broker.yolo_enable(bad, "alice", "dashboard")
         self.assertIsNone(self.broker.yolo_state())
-        code, loc, _ = self.site("/yolo/on", {"minutes": "61", "confirm": "yes"})
+        code, loc, _ = self.site("/yolo/on", {"minutes": "481", "confirm": "yes"})
         self.assertEqual((code, loc), (303, "/settings?note=yolobad#yolo"))
         for odd in ("\u00b2", "1e1", " 5", "-1", ""):        # never a 500: refused like any bad duration
             code, loc, _ = self.site("/yolo/on", {"minutes": odd, "confirm": "yes"})
@@ -96,19 +96,27 @@ class Cap(YoloBase):
                                headers={"X-authentik-username": "alice"})
             self.assertIn(code, (200, 303), odd)
         self.assertIsNone(self.broker.yolo_state())
-        self.assertEqual(len(self.events("yolo_refused")), 2 + len((0, 61, 120, -5, "15", None, True, 1.5)) - 1)
+        self.assertEqual(len(self.events("yolo_refused")), 2 + len((0, 481, 600, -5, "15", None, True, 1.5)) - 1)
 
-    def test_60_is_allowed_and_ends_60_minutes_later(self):
-        st = self.broker.yolo_enable(60, "alice", "dashboard")
-        self.assertAlmostEqual(st["until"] - st["since"], 3600, delta=1)
+    def test_8_hours_is_allowed_and_ends_8_hours_later(self):
+        st = self.broker.yolo_enable(480, "alice", "dashboard")
+        self.assertAlmostEqual(st["until"] - st["since"], 8 * 3600, delta=1)
+        self.broker.flush_notifications(10)
+        on = [x for x in self.notifier.sent if x["title"] == "YOLO mode is ON"][-1]
+        self.assertIn("(8 hours)", on["message"])
+        self.offset += 8 * 3600 - 60
+        self.assertIsNotNone(self.broker.yolo_state())               # still on a minute before the end
+        self.offset += 61
+        self.assertIsNone(self.broker.yolo_state())
+        self.assertEqual(self.events("yolo_expired")[-1]["minutes"], 480)
 
-    def test_turning_it_on_again_starts_a_fresh_window_never_longer_than_60(self):
-        self.broker.yolo_enable(60, "alice", "dashboard")
-        self.offset += 50 * 60
-        st = self.broker.yolo_enable(60, "alice", "dashboard")
+    def test_turning_it_on_again_starts_a_fresh_window_never_longer_than_8_hours(self):
+        self.broker.yolo_enable(480, "alice", "dashboard")
+        self.offset += 7 * 3600
+        st = self.broker.yolo_enable(480, "alice", "dashboard")
         import time
-        self.assertLessEqual(st["until"] - time.time(), 3600 + 1)    # 60 min from now, not 70 from the start
-        self.assertEqual(self.events("yolo_on")[-1]["minutes"], 60)
+        self.assertLessEqual(st["until"] - time.time(), 8 * 3600 + 1)    # 8 h from now, not 15 from the start
+        self.assertEqual(self.events("yolo_on")[-1]["minutes"], 480)
         self.assertIn("replaced_until", self.events("yolo_on")[-1])
 
     def test_confirmation_box_is_required(self):
@@ -130,8 +138,25 @@ class Cap(YoloBase):
         self.assertIn("Values already released stay with the agent", body)
         self.assertIn("ended when YOLO mode ends", body)
         self.assertIsNone(self.broker.yolo_state())          # a GET changes nothing
-        code, body = ts.t.req(self.abase + "/yolo?minutes=90", headers={"X-authentik-username": "alice"})
+        code, body = ts.t.req(self.abase + "/yolo?minutes=480", headers={"X-authentik-username": "alice"})
+        self.assertIn("Turn on YOLO mode for 8 hours?", body)
+        self.assertIn("It ends by itself after 8 hours", body)
+        code, body = ts.t.req(self.abase + "/yolo?minutes=481", headers={"X-authentik-username": "alice"})
         self.assertNotIn("Turn on YOLO mode for", body)
+
+    def test_settings_offers_the_short_choices_and_up_to_8_hours(self):
+        code, body = ts.t.req(self.abase + "/settings", headers={"X-authentik-username": "alice"})
+        self.assertEqual(code, 200)
+        for value, label in ((5, "5 minutes"), (15, "15 minutes"), (30, "30 minutes"), (60, "1 hour"),
+                             (120, "2 hours"), (240, "4 hours"), (480, "8 hours")):
+            self.assertRegex(body, rf"<option value={value}( selected)?>{label}</option>")
+        self.assertIn("At most 8 hours", body)
+
+    def test_countdown_shows_hours_from_an_hour_up(self):
+        self.assertEqual(yolo_mod._left({"remaining": 8 * 3600}, 0), "8:00:00")
+        self.assertEqual(yolo_mod._left({"remaining": 3600 + 125}, 0), "1:02:05")
+        self.assertEqual(yolo_mod._left({"remaining": 3599}, 0), "59:59")
+        self.assertEqual(yolo_mod._left({"remaining": 5}, 0), "0:05")
 
 
 class Expiry(YoloBase):

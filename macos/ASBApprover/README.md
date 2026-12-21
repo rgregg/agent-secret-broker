@@ -79,7 +79,7 @@ than this, signed in at the client URL), the button is off and its tooltip says 
 the approval site's address.
 
 **YOLO mode.** While the broker's [YOLO mode](../../docs/reference.md#yolo-mode-approve-everything-for-a-while)
-is on (almost every request approved without asking, for up to 60 minutes), the menu bar item says YOLO, the
+is on (almost every request approved without asking, for up to 8 hours), the menu bar item says YOLO, the
 popover shows a red "YOLO mode is ON until HH:MM" bar with **Turn YOLO mode off**, and the right-click
 menu starts with the same line and **Turn YOLO mode off**. The app can only turn it off; it is turned on
 on the approval site.

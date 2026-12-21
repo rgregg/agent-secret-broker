@@ -5,6 +5,12 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ## Unreleased
 
+### Changed
+
+- **YOLO mode lasts up to 8 hours** (was 60 minutes). Settings offers 5, 15 and 30 minutes and 1, 2, 4 and 8
+  hours; the broker refuses anything over 480 minutes. Its countdown shows hours (h:mm:ss) from an hour up. The
+  approver apps need no update: they only show when it ends and can turn it off.
+
 ### Removed
 
 - **The shared client key.** The broker no longer accepts one key shared by every machine. Every request must
