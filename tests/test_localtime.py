@@ -116,7 +116,7 @@ class OnTheSite(ty.YoloBase):
         self.broker._yolo_notify = lambda tag, title, text, exp: sent.append(text)
         self.broker.display_tz = localtime.parse_config("UTC")
         st = self.broker.yolo_enable(5, "alice", "dashboard")
-        self.assertIn(f"until {localtime.text(st['until'], self.broker.display_tz)} (5 min)", sent[0])
+        self.assertIn(f"until {localtime.text(st['until'], self.broker.display_tz)} (5 minutes)", sent[0])
         self.assertRegex(sent[0], r"until \d{1,2}:\d\d [AP]M UTC ")
 
 
