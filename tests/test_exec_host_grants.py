@@ -121,6 +121,18 @@ class Coverage(HostBase):
             self.assertEqual(used["command_chars"], len(command))
         self.assertEqual(len(self.notifier.sent), sent)                 # nobody was asked
 
+    def test_a_secret_in_a_covered_command_is_redacted_and_not_hashed(self):
+        import hashlib
+        self.host_grant()
+        command = "curl -H 'Authorization: Bearer S3CR3TVALUE' http://localhost/x"
+        self.assertEqual(self.later("high", command).status, "approved")
+        used = self.events("grant_used")[-1]
+        self.assertNotIn("S3CR3TVALUE", json.dumps(used))
+        self.assertIn("<redacted>", used["command"])
+        self.assertNotEqual(used["command_sha256"], hashlib.sha256(command.encode()).hexdigest())
+        self.assertEqual(used["command_sha256"], hashlib.sha256(used["command"].encode()).hexdigest())
+        self.assertEqual(used["command_chars"], len(used["command"]))
+
     def test_a_script_is_covered_and_audited_by_its_hash(self):
         self.host_grant()
         req = self.later("high", command=teg.ti._OMIT,

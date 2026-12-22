@@ -3108,7 +3108,8 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
   - It covers a command whatever its risk rating, a high one or one with no rating included; the operator cap
     `timed_grants.max_risk` still applies to each use.
   - Every command it approves is audited `grant_used` with `grant_kind: host`, `grant_target`, and the command
-    (`command`, scrubbed of obvious secrets, with `command_chars` and `command_sha256` of the text as sent) or, for a
+    (`command`, scrubbed of obvious secrets, with `command_chars` and `command_sha256` of that scrubbed text, never
+    of the text as sent) or, for a
     script, `script_len`, `script_digest` and `interpreter` (the script's text is in the request's details). History
     shows it as "standing approval (60 min, every remote command on this host)". `grant_created` carries
     `grant_covers` (the scope, the host key, the client id and the deadline).

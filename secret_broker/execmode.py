@@ -543,15 +543,16 @@ def audit_fields(spec):
 
 def audit_command(spec):
     """What a remote command approved by a timed grant runs, for its `grant_used` audit record: the whole command
-    (at most MAX_COMMAND_CHARS; scrubbed of obvious secrets, newlines and non-ASCII made visible) with its length and
-    the SHA-256 of the text as sent; or a script's size, SHA-256 and interpreter (the request's details keep its
-    text). Where and as whom are in the record's own fields."""
+    (at most MAX_COMMAND_CHARS; scrubbed of obvious secrets, newlines and non-ASCII made visible) with the length and
+    SHA-256 of that scrubbed text (never of the text as sent: a hash or length of the unredacted command beside its
+    redacted form would let a short redacted value be guessed); or a script's size, SHA-256 and interpreter (the
+    request's details keep its text). Where and as whom are in the record's own fields."""
     if "script" in spec:
         return {"script_len": len(spec["script"]["text"].encode("utf-8")), "script_digest": script_sha256(spec),
                 "interpreter": spec["script"]["interpreter"]}
-    text = spec["command"]
-    return {"command": scrub(_shown(text)), "command_chars": len(text),
-            "command_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    shown = scrub(_shown(spec["command"]))
+    return {"command": shown, "command_chars": len(shown),
+            "command_sha256": hashlib.sha256(shown.encode("utf-8")).hexdigest()}
 
 
 _SECRETISH = re.compile(r"(?i)(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|authorization|bearer|credential)"
