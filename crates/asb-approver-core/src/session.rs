@@ -140,6 +140,8 @@ pub struct Session {
     /// YOLO mode's deadline (Unix seconds) while the broker reports it on: every request is approved without
     /// asking. The window and the tray show it, with "Turn YOLO mode off".
     pub yolo_until: Option<i64>,
+    /// Active timed approvals the broker reports (soonest to end first), each revocable from the window.
+    pub grants: Vec<crate::models::ActiveGrant>,
     /// Whether the app has decided at launch if there is a session.
     launched: bool,
     /// A feed exists (signed in, or a stored session is loading).
@@ -173,6 +175,7 @@ impl Session {
             focused: None,
             busy: HashSet::new(),
             yolo_until: None,
+            grants: Vec::new(),
             launched: false,
             has_feed: false,
             received_first_page: false,
@@ -213,6 +216,7 @@ impl Session {
         self.expanded.clear();
         self.busy.clear();
         self.yolo_until = None;
+        self.grants.clear();
         self.focused = None;
         self.posted.clear();
         fx.push(Effect::StopFeed);
@@ -238,6 +242,7 @@ impl Session {
                 }
                 let ids: HashSet<String> = page.requests.iter().map(|r| r.id.clone()).collect();
                 self.yolo_until = page.yolo.map(|y| y.until);
+                self.grants = page.grants;
                 // Banners for rows that left, or posted for rows that vanished meanwhile. One this app is deciding
                 // is withdrawn; any other says how its request ended instead of vanishing.
                 let mut stale: Vec<String> = self
@@ -513,6 +518,7 @@ mod tests {
             version: 2,
             requests: vec![],
             settled: vec![],
+            grants: vec![],
             retry_after: None,
             yolo: Some(crate::models::Yolo {
                 until: 1_900_000_000,
@@ -526,6 +532,7 @@ mod tests {
             version: 3,
             requests: vec![],
             settled: vec![],
+            grants: vec![],
             retry_after: None,
             yolo: Some(crate::models::Yolo {
                 until: 5,
@@ -536,11 +543,50 @@ mod tests {
         assert_eq!(s.yolo_until, None);
     }
 
+    #[test]
+    fn grants_follow_the_page_and_end_with_the_session() {
+        let mut s = Session::new();
+        s.signed_in();
+        s.installed();
+        let g: crate::models::ActiveGrant = serde_json::from_value(serde_json::json!({
+            "id": "ab12cd34", "kind": "host", "covers": "every remote command on ryan@nas",
+            "until": 1_900_000_000
+        }))
+        .unwrap();
+        s.handle(FeedEvent::Page(PendingPage {
+            version: 2,
+            requests: vec![],
+            settled: vec![],
+            grants: vec![g.clone()],
+            retry_after: None,
+            yolo: None,
+        }));
+        assert_eq!(s.grants, vec![g]);
+        s.handle(page(&[]));
+        assert!(s.grants.is_empty());
+        s.handle(FeedEvent::Page(PendingPage {
+            version: 3,
+            requests: vec![],
+            settled: vec![],
+            grants: vec![s_grant()],
+            retry_after: None,
+            yolo: None,
+        }));
+        assert_eq!(s.grants.len(), 1);
+        s.sign_out();
+        assert!(s.grants.is_empty());
+    }
+
+    fn s_grant() -> crate::models::ActiveGrant {
+        serde_json::from_value(serde_json::json!({"id": "1", "covers": "x", "until": 5})).unwrap()
+    }
+
     fn page(ids: &[&str]) -> FeedEvent {
         FeedEvent::Page(PendingPage {
             version: 1,
             requests: ids.iter().map(|i| PendingRequest::sample(i)).collect(),
             settled: vec![],
+            grants: vec![],
             retry_after: None,
             yolo: None,
         })
@@ -710,6 +756,7 @@ mod tests {
                     status: st.to_string(),
                 })
                 .collect(),
+            grants: vec![],
             retry_after: None,
             yolo: None,
         })
@@ -852,6 +899,7 @@ mod tests {
             version: 1,
             requests: vec![r],
             settled: vec![],
+            grants: vec![],
             retry_after: None,
             yolo: None,
         })

@@ -34,6 +34,11 @@
 `/history` and `/history/request` are the approval site's History list and detail pop-over as JSON
 (approver_history).
 
+Timed grants (API version 5): the pending page carries `grants`, every active timed approval (an "Allow for N min" of
+any kind, a root grant, a host grant) with what it covers in the Policies page's words, its credentials, its client and
+when it ends; `POST /grants/revoke` `{"id"}` ends one early, as the Policies page's Revoke does (audited
+`grant_revoked`, `revoked_by: app:<user>`). An Always or an SSH rule is not listed and cannot be revoked here.
+
 `handle` answers the `/v1/approver/*` routes on the client listener (dispatched before the client
 key check). Every route but `config` needs the approver's OIDC bearer token; the agent's client key
 is refused there, and a JWT authenticates nothing else.
@@ -80,7 +85,7 @@ SETTLED_KEEP_S = 900        # settled requests the app was notified of are repor
 MAX_SETTLED = 50
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 4               # 2: reviews; 3: approval options; 4: device features (see the module docstring)
+API_VERSION = 5               # 2: reviews; 3: approval options; 4: device features; 5: timed grants (docstring)
 API_LEVELS = (1, 2, 3)
 _PRESENCE_KEYS = frozenset({"active", "device"})
 _DEVICE_KEYS = frozenset({"token", "environment", "name", "features"})
@@ -564,7 +569,8 @@ def fingerprint(broker):
     return tuple([(r.id, feed is not None and feed.notified(r.id) is not None,
                   r.risk.get("level") if r.risk else None, r.summary is not None,
                   r.spec.get("probe"), r.spec.get("host_state"), getattr(r, "ws_shown", None) is None)
-                  for r in broker.pending()] + [("yolo", st["gen"] if st else None)])
+                  for r in broker.pending()] + [("yolo", st["gen"] if st else None),
+                                                ("grants", tuple(g["id"] for g in broker.active_grants()))])
 
 
 def token_id(claims, token):
@@ -671,7 +677,7 @@ _ROUTES = {PREFIX + "/config": "GET", PREFIX + "/pending": "GET",
            PREFIX + "/yolo/off": "POST", PREFIX + "/history": "GET", PREFIX + "/history/request": "GET",
            PREFIX + "/devices": ("GET", "POST"), PREFIX + "/devices/remove": "POST", PREFIX + "/receipt": "POST",
            PREFIX + "/machines": ("GET", "POST"), PREFIX + "/machines/remove": "POST",
-           PREFIX + "/machines/import": "POST"}
+           PREFIX + "/machines/import": "POST", PREFIX + "/grants/revoke": "POST"}
 MACHINES_IMPORT_MAX = 512 * 1024     # a whole network's names in one import
 _APNS_ROUTES = (PREFIX + "/devices", PREFIX + "/devices/remove", PREFIX + "/receipt")     # 404 without `apns`
 _BAD = object()             # a body or query read that already answered / was invalid
@@ -810,7 +816,7 @@ def _pending(h, broker, app, query):
     # `settled`: requests the app was notified of that settled lately, with how they ended, so the app can turn
     # their banner into "Expired: ..." (and keep it in its missed list) instead of removing it silently
     _reply(h, 200, {"version": version, "requests": rows, "settled": app.feed.recent_settled(),
-                    "yolo": yolo_view(broker)}, headers)
+                    "yolo": yolo_view(broker), "grants": grants_view(broker)}, headers)
 
 
 def _history(h, broker, p, query):
@@ -842,6 +848,40 @@ def yolo_view(broker):
     if st is None:
         return None
     return {"until": int(time.time() + st["remaining"]), "remaining_s": int(st["remaining"])}
+
+
+def grants_view(broker):
+    """Every active timed grant as the apps list it, soonest to end first: `id`, `kind` (exact, ceiling, any, root,
+    host, ...), `covers` (the Policies page's words), `credentials`, `client` and `client_name` (`*`: any client),
+    `minutes`, `until` (epoch seconds) and `remaining_s`. Plain text, cleaned."""
+    out = []
+    for r in broker.standing_rows():        # also ends a root or host grant whose client lost the right
+        if r["kind"] != "timed":
+            continue
+        cid = r["client"]
+        c = broker.clients.get(cid) if cid and cid != "*" else None
+        out.append({"id": r["id"], "kind": r.get("grant_kind") or "any", "covers": clean(r["covers"], TEXT_MAX),
+                    "credentials": [clean(n, 120) for n in r["names"]], "client": cid,
+                    "client_name": clean((c or {}).get("name") or ("any client" if cid == "*" else ""), 120),
+                    "minutes": r["minutes"], "until": int(r["expires_at"]), "remaining_s": int(r["left_s"])})
+    out.sort(key=lambda g: (g["until"], g["id"]))
+    return out
+
+
+def _revoke_grant(h, broker, body, user):
+    """`POST /grants/revoke` `{"id"}`: end one active timed grant early. 404 when it is not one (expired, revoked,
+    or an Always or SSH rule, which only the approval site revokes)."""
+    gid = body.get("id") if isinstance(body, dict) else None
+    if not isinstance(body, dict) or set(body) != {"id"} or not isinstance(gid, str) or not re.fullmatch(
+            r"[0-9a-f]{1,16}", gid):
+        return _reply(h, 400, {"ok": False})
+    if gid not in {g["id"] for g in broker.active_grants()}:
+        return _reply(h, 404, {"ok": False})
+    if not broker.revoke_grant(gid, f"app:{user}", peer=h._ip, client_ip=h.client_address[0]):
+        return _reply(h, 404, {"ok": False})
+    if broker.approver is not None:
+        broker.approver.feed.bump()         # the apps' long polls see it gone at once
+    return _reply(h, 200, {"ok": True})
 
 
 def _presence(h, broker, body):
@@ -1028,6 +1068,9 @@ def handle(h, broker, method, path):
         return True
     if p == PREFIX + "/presence":
         _presence(h, broker, body)
+        return True
+    if p == PREFIX + "/grants/revoke":
+        _revoke_grant(h, broker, body, user)
         return True
     if p == PREFIX + "/devices":
         _devices(h, broker, method, body, user)

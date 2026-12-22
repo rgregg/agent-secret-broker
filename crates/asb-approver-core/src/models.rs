@@ -403,7 +403,41 @@ pub struct Yolo {
     pub remaining_s: i64,
 }
 
-/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null}`, oldest first.
+/// An active timed approval (`"grants"` on the pending page, API version 5): an "Allow for N min" of any kind, a root
+/// grant or a host grant. The app lists it with what it covers and when it ends, and can revoke it
+/// (`Api::revoke_grant`). Every string is the broker's plain text.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ActiveGrant {
+    pub id: String,
+    /// `exact`, `ceiling`, `any`, `root`, `host`, or a kind a newer broker adds.
+    #[serde(default)]
+    pub kind: String,
+    /// What it approves without asking, in the Policies page's words.
+    pub covers: String,
+    #[serde(default)]
+    pub credentials: Vec<String>,
+    /// The client it is for (`*`: any client), and its name.
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub client_name: String,
+    #[serde(default)]
+    pub minutes: i64,
+    /// When it ends (Unix seconds).
+    pub until: i64,
+}
+
+fn lossy_grants<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ActiveGrant>, D::Error> {
+    // A malformed entry (or a null list from a broker that has none) is skipped, not a decoding failure.
+    let v: Option<Vec<Value>> = Option::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .filter_map(|g| serde_json::from_value(g).ok())
+        .collect())
+}
+
+/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null, "grants": [...]}`, oldest
+/// first.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PendingPage {
     pub version: i64,
@@ -415,6 +449,9 @@ pub struct PendingPage {
     /// YOLO mode, when it is on (an older broker never sends it).
     #[serde(default)]
     pub yolo: Option<Yolo>,
+    /// Every active timed approval, soonest to end first (API version 5; an older broker never sends it).
+    #[serde(default, deserialize_with = "lossy_grants")]
+    pub grants: Vec<ActiveGrant>,
     /// The response's `Retry-After` (seconds), when the broker asked the app to pause before polling again
     /// (the long-poll waiter cap). Not part of the JSON body.
     #[serde(skip)]
@@ -592,6 +629,31 @@ mod tests {
         );
         assert_eq!(r.grant_labels["exact"], "this exact request again");
         assert!(r.grant_confirm["any"].starts_with("Approve anything"));
+    }
+
+    #[test]
+    fn grants_are_read_lossily_and_empty_from_an_older_broker() {
+        let page: PendingPage = serde_json::from_str(
+            r#"{"version": 1, "requests": [], "grants": [
+                {"id": "ab12cd34", "kind": "host", "covers": "every remote command on ryan@nas", "credentials": ["k"],
+                 "client": "c-1", "client_name": "laptop", "minutes": 240, "until": 1900000000, "remaining_s": 5},
+                {"id": 7}, "junk"]}"#,
+        )
+        .unwrap();
+        assert_eq!(page.grants.len(), 1);
+        assert_eq!(
+            (
+                page.grants[0].id.as_str(),
+                page.grants[0].kind.as_str(),
+                page.grants[0].until
+            ),
+            ("ab12cd34", "host", 1_900_000_000)
+        );
+        let old: PendingPage = serde_json::from_str(r#"{"version": 1, "requests": []}"#).unwrap();
+        assert!(old.grants.is_empty());
+        let null: PendingPage =
+            serde_json::from_str(r#"{"version": 1, "requests": [], "grants": null}"#).unwrap();
+        assert!(null.grants.is_empty());
     }
 
     #[test]

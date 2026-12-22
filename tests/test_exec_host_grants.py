@@ -200,6 +200,8 @@ class Ending(HostBase):
         self.assertIn("in 60 min", page)                                  # its expiry
         self.assertIn(g["id"], page)                                      # its revoke form
         self.assertTrue(self.broker.revoke_grant(g["id"], "alice"))
+        (ev,) = self.events("grant_revoked")                              # it names the host it covered
+        self.assertEqual((ev["revoked_by"], ev["grant_target"]), ("alice", g["target"]))
         self.assert_ended()
 
     def test_revoking_the_client_ends_it(self):

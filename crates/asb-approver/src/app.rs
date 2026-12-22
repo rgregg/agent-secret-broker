@@ -70,6 +70,11 @@ pub enum Msg {
         gen: u64,
         result: Result<bool, Error>,
     },
+    /// "Revoke" on a timed approval finished (`Ok(ended)`), from the session `gen`.
+    GrantRevoked {
+        gen: u64,
+        result: Result<bool, Error>,
+    },
     /// The broker's config, fetched again at launch for its `web_url` (a broker updated since sign-in).
     WebUrl {
         broker_url: String,
@@ -806,6 +811,16 @@ impl App {
                     self.refresh();
                 }
             }
+            Msg::GrantRevoked { gen, result } => {
+                if gen == self.gen.get() {
+                    // gone already (expired, or revoked elsewhere) is not an error: the list follows the broker
+                    self.session.borrow_mut().decide_error = match result {
+                        Ok(_) => None,
+                        Err(_) => Some(text::GRANT_REVOKE_FAILED.into()),
+                    };
+                    self.refresh();
+                }
+            }
             Msg::WebUrl {
                 broker_url,
                 web_url,
@@ -1213,6 +1228,18 @@ impl App {
         spawn_worker(move || {
             let result = feed.yolo_off();
             let _ = tx.send_blocking(Msg::YoloOff { gen, result });
+        });
+    }
+
+    /// "Revoke" on a timed approval: asks the broker to end it now (audited as revoked by this app's user).
+    pub fn revoke_grant(&self, id: &str) {
+        let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
+            return;
+        };
+        let (gen, tx, id) = (self.gen.get(), self.tx.clone(), id.to_string());
+        spawn_worker(move || {
+            let result = feed.revoke_grant(&id);
+            let _ = tx.send_blocking(Msg::GrantRevoked { gen, result });
         });
     }
 

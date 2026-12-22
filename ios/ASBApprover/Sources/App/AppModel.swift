@@ -36,6 +36,8 @@ final class AppModel {
 
     var state: State = .signedOut
     var requests: [PendingRequest] = []
+    /// Active timed approvals the broker reports, soonest to end first; each can be revoked from the list.
+    var grants: [ActiveGrant] = []
     var brokerURLText: String = ""
     var isSigningIn = false
     var signInError: String?
@@ -252,6 +254,7 @@ final class AppModel {
         api = nil
         oidc = nil
         requests = []
+        grants = []
         busyIDs = []
         devices = []
         path = []
@@ -360,6 +363,7 @@ final class AppModel {
             let ids = Set(page.requests.map(\.id))
             let settled = !Set(requests.map(\.id)).isSubset(of: ids)
             requests = page.requests
+            grants = page.grants
             if settled || !historyLoaded {
                 loadHistory()           // a request left the list: it is in the history now
             }
@@ -376,6 +380,7 @@ final class AppModel {
             needsSignInAgain = true
             state = .signedOut
             requests = []
+            grants = []
             busyIDs = []
             path = []
             history = []
@@ -407,6 +412,24 @@ final class AppModel {
         }
         Task { [weak self] in
             await self?.send(id: request.id, decision, reviewed: reviewed)
+        }
+    }
+
+    /// "Revoke" on a timed approval: asks the broker to end it now (audited as revoked by this app's user). One
+    /// already gone (expired, or revoked elsewhere) just leaves the list.
+    func revokeGrant(_ id: String) {
+        guard let feed else { return }
+        decideError = nil
+        Task { [weak self] in
+            do {
+                try await feed.revokeGrant(id: id)
+            } catch {
+                if (error as? OIDCError) == .signInRequired {
+                    self?.handle(.signInRequired)
+                } else {
+                    self?.decideError = "Couldn't revoke that timed approval: " + Self.describe(error)
+                }
+            }
         }
     }
 

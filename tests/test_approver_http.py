@@ -144,7 +144,7 @@ class Routes(Base):
         code, hdrs, got = self.app("GET", P + "/config", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(got, {"issuer": self.issuer.url, "client_id": CLIENT,
-                               "scopes": ["openid", "profile", "offline_access"], "api_version": 4,
+                               "scopes": ["openid", "profile", "offline_access"], "api_version": 5,
                                "web_url": "https://secrets.example"})
         self.assertEqual(hdrs.get("Content-Type"), "application/json")
 
@@ -401,6 +401,68 @@ class Pending(Base):
         code, hdrs, _ = self.app("GET", f"{P}/pending?since={v + 100}&wait=5")
         self.assertEqual(code, 200)
         self.assertIsNone(hdrs.get("Retry-After"))
+
+
+class Grants(Base):
+    """API version 5: the pending page lists every active timed grant, and the app can end one early."""
+
+    def grant(self, kind="any", minutes=15):
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        code, _, got = self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "grant_minutes": minutes,
+                                                         "grant_kind": kind})
+        self.assertEqual((code, got), (200, {"ok": True}))
+        self.assertEqual(self.result(rid)["status"], "approved")
+        (g,) = self.broker.active_grants()
+        return g
+
+    def test_the_page_lists_it_with_its_words_client_and_end(self):
+        _, _, got = self.app("GET", P + "/pending")
+        self.assertEqual(got["grants"], [])
+        g = self.grant()
+        _, _, got = self.app("GET", P + "/pending")
+        (row,) = got["grants"]
+        self.assertEqual((row["id"], row["kind"], row["credentials"], row["minutes"]), (g["id"], "any", ["svc"], 15))
+        self.assertEqual(row["until"], int(g["expires_at"]))
+        self.assertTrue(0 < row["remaining_s"] <= 900)
+        self.assertTrue(row["covers"].startswith("anything with this credential"), row["covers"])
+        self.assertEqual(row["client"], g["client"])
+        self.assertTrue(row["client_name"])
+        self.assertEqual(self.app("GET", P + "/config", token=None)[2]["api_version"], 5)
+
+    def test_the_app_revokes_it_and_the_next_request_asks(self):
+        g = self.grant()
+        self.assertEqual(self.result(self.ask("/again"))["status"], "approved")       # covered while it lasts
+        v = self.app("GET", P + "/pending")[2]["version"]
+        code, _, got = self.app("POST", P + "/grants/revoke", {"id": g["id"]})
+        self.assertEqual((code, got), (200, {"ok": True}))
+        self.assertEqual(self.broker.active_grants(), [])
+        page = self.app("GET", P + "/pending")[2]
+        self.assertEqual(page["grants"], [])
+        self.assertGreater(page["version"], v)                  # the long poll is woken
+        (ev,) = self.events("grant_revoked")
+        self.assertEqual((ev["grant_id"], ev["revoked_by"]), (g["id"], "app:alice"))
+        rid = self.ask("/later")
+        self.assertEqual(self.broker._by_id[rid].status, "pending")
+        self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": g["id"]})[0], 404)   # already gone
+
+    def test_bad_bodies_and_unknown_ids(self):
+        self.grant()
+        for body in ({}, {"id": 5}, {"id": "../x"}, {"id": "abc", "all": True}, ["x"], {"id": "A" * 17}):
+            self.assertEqual(self.app("POST", P + "/grants/revoke", body)[0], 400, body)
+        self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": "00000000"})[0], 404)
+        self.assertEqual(len(self.broker.active_grants()), 1)
+        self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": "00000000"}, token=None)[0], 401)
+        self.assertEqual(self.app("GET", P + "/grants/revoke")[0], 405)
+
+    def test_an_always_is_neither_listed_nor_revoked_here(self):
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "always": True})[0], 200)
+        (row,) = [r for r in self.broker.standing_rows() if r["kind"] == "always"]
+        self.assertEqual(self.app("GET", P + "/pending")[2]["grants"], [])
+        self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": row["id"]})[0], 404)
+        self.assertEqual(len([r for r in self.broker.standing_rows() if r["kind"] == "always"]), 1)
 
 
 class Decide(Base):

@@ -7,7 +7,7 @@ use crate::app::App;
 use crate::desktop;
 use adw::prelude::*;
 use asb_approver_core::session::{Phase, Settled};
-use asb_approver_core::{text, update, Decision, PendingRequest};
+use asb_approver_core::{text, update, ActiveGrant, Decision, PendingRequest};
 use gtk::{glib, pango};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -65,6 +65,9 @@ pub struct Ui {
     /// Requests that expired with nobody answering (`Session::missed`), under the list.
     missed: gtk::Box,
     missed_key: RefCell<Vec<(String, i64)>>,
+    /// Active timed approvals (`Session::grants`), each with Revoke, under the list.
+    grants: gtk::Box,
+    grants_key: RefCell<Vec<(String, i64, String)>>,
     // footer
     autostart: gtk::CheckButton,
     open_broker: gtk::Button,
@@ -283,6 +286,15 @@ impl Ui {
             .margin_end(12)
             .visible(false)
             .build();
+        let grants = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(12)
+            .margin_end(12)
+            .visible(false)
+            .build();
         let yolo = adw::Banner::builder()
             .button_label(text::YOLO_OFF)
             .revealed(false)
@@ -296,6 +308,7 @@ impl Ui {
         content.append(&yolo);
         content.append(&notices);
         content.append(&stack);
+        content.append(&grants);
         content.append(&missed);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&footer);
@@ -329,6 +342,8 @@ impl Ui {
             empty_open_broker,
             missed,
             missed_key: RefCell::new(Vec::new()),
+            grants,
+            grants_key: RefCell::new(Vec::new()),
             autostart,
             open_broker,
             sign_out,
@@ -484,6 +499,8 @@ impl Ui {
         if signed_out {
             *self.rendered.borrow_mut() = None;
         }
+        let no_grants: &[ActiveGrant] = &[];
+        self.update_grants(app, if signed_out { no_grants } else { &s.grants });
         // shown signed out too: a session that lapsed keeps it (`Session::missed`)
         self.update_missed(app, Some(&s.missed));
 
@@ -506,6 +523,57 @@ impl Ui {
         self.version
             .set_label(&format!("Version {}", update::current_version()));
         self.updating.set(false);
+    }
+
+    /// Active timed approvals: what each covers (the broker's words), its credentials, client and end, and a Revoke
+    /// button. Rebuilt only when the list changes, so an unrelated refresh does not move the buttons.
+    fn update_grants(&self, app: &App, grants: &[ActiveGrant]) {
+        let key: Vec<(String, i64, String)> = grants
+            .iter()
+            .map(|g| (g.id.clone(), g.until, g.covers.clone()))
+            .collect();
+        if *self.grants_key.borrow() == key {
+            return;
+        }
+        clear(&self.grants);
+        self.grants.set_visible(!grants.is_empty());
+        if !grants.is_empty() {
+            let title = label(text::GRANTS_HEADING);
+            title.add_css_class("heading");
+            self.grants.append(&title);
+            for g in grants {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let lines = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                lines.set_hexpand(true);
+                let covers = label(&g.covers);
+                covers.set_wrap(true);
+                covers.set_max_width_chars(60);
+                lines.append(&covers);
+                let until = glib::DateTime::from_unix_local(g.until)
+                    .and_then(|d| d.format("%H:%M"))
+                    .map(|t| t.to_string())
+                    .unwrap_or_default();
+                lines.append(&caption(&text::grant_detail(
+                    &g.credentials,
+                    &g.client_name,
+                    &until,
+                )));
+                row.append(&lines);
+                let revoke = gtk::Button::with_label(text::GRANT_REVOKE);
+                revoke.add_css_class("destructive-action");
+                revoke.set_valign(gtk::Align::Center);
+                {
+                    let (a, id) = (app.clone(), g.id.clone());
+                    revoke.connect_clicked(move |b| {
+                        b.set_sensitive(false);
+                        a.revoke_grant(&id);
+                    });
+                }
+                row.append(&revoke);
+                self.grants.append(&row);
+            }
+        }
+        *self.grants_key.borrow_mut() = key;
     }
 
     /// The missed list: "Expired: <credentials>" and when, newest first, with a Clear button. Rebuilt only when

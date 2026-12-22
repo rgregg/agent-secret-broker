@@ -118,6 +118,28 @@ struct PendingListView: View {
             } header: {
                 Text("Waiting for you")
             }
+            if !model.grants.isEmpty {
+                Section {
+                    ForEach(model.grants) { grant in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: grant.covers)
+                            Text(verbatim: grant.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .swipeActions {
+                            Button("Revoke", role: .destructive) { model.revokeGrant(grant.id) }
+                        }
+                        .contextMenu {
+                            Button("Revoke", role: .destructive) { model.revokeGrant(grant.id) }
+                        }
+                    }
+                } header: {
+                    Text("Timed approvals")
+                } footer: {
+                    Text("Swipe a timed approval to revoke it.")
+                }
+            }
             RecentHistorySection(model: model)
         }
         .navigationTitle("Approvals")
