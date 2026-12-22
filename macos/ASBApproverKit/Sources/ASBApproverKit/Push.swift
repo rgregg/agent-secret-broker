@@ -70,12 +70,23 @@ public struct PushPrompt: Equatable, Sendable {
     public var deviceID: String
     public var receipt: String
     public var risk: String?
+    /// Requests pushed earlier that have settled since (`gone`, newest first): the extension removes their
+    /// notifications before this one is shown, in case iOS dropped the background push that should have.
+    public var gone: [String] = []
+
+    /// The request ids whose delivered notifications are stale.
+    public var staleRequestIDs: Set<String> { Set(gone).subtracting([requestID]) }
 }
 
 /// A request that settled after its prompt was pushed (a silent background push): remove its notification.
 public struct PushResolved: Equatable, Sendable {
     public var requestID: String
     public var status: String
+    /// Other requests that settled recently (`gone`): their notifications go too, in case iOS dropped their pushes.
+    public var gone: [String] = []
+
+    /// This request and every other one listed.
+    public var staleRequestIDs: Set<String> { Set(gone).union([requestID]) }
 }
 
 public enum PushPayload: Equatable, Sendable {
@@ -91,9 +102,10 @@ public enum PushPayload: Equatable, Sendable {
             self = .other
             return
         }
+        let gone = Self.requestIDs(asb["gone"])
         if let status = asb["resolved"] as? String {
             self = ["approved", "denied", "expired", "failed"].contains(status)
-                ? .resolved(PushResolved(requestID: id, status: status)) : .other
+                ? .resolved(PushResolved(requestID: id, status: status, gone: gone)) : .other
             return
         }
         guard let dev = asb["dev"] as? String, Self.matches(dev, min: 8, max: 32),
@@ -103,7 +115,16 @@ public enum PushPayload: Equatable, Sendable {
         }
         let risk = asb["risk"] as? String
         self = .prompt(PushPrompt(requestID: id, deviceID: dev, receipt: rc,
-                                  risk: ["low", "medium", "high"].contains(risk ?? "") ? risk : nil))
+                                  risk: ["low", "medium", "high"].contains(risk ?? "") ? risk : nil, gone: gone))
+    }
+
+    /// The most a `gone` list is read (the broker sends at most 40).
+    static let goneMax = 64
+
+    /// A `gone` list: request ids only; anything else in it is skipped, and a list that is not one is empty.
+    static func requestIDs(_ value: Any?) -> [String] {
+        guard let list = value as? [Any] else { return [] }
+        return Array(list.prefix(goneMax).compactMap { $0 as? String }.filter(isRequestID))
     }
 
     static func isRequestID(_ s: String) -> Bool { matches(s, min: 1, max: 64) }

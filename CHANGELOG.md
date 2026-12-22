@@ -31,6 +31,13 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Approval notifications you already handled elsewhere no longer pile up on the iPhone.** Approving or denying
+  a request on the Mac, in Linux or on the web page, or letting it expire, already sent the iPhone a silent push to
+  remove its prompt, but iOS throttles those and drops them for an app swiped away. Now every new prompt also lists
+  the requests settled since, and the app removes their notifications before the new one is shown, so a new
+  request is never buried under old ones. Needs a new iPhone app build (TestFlight); older builds ignore the list
+  and behave as before.
+
 - **Remote commands wait 15 minutes for your approval** (was `ttl_seconds`, 5 minutes in the example config). New
   setting `exec.ttl_s` (60-3600 seconds, default 900). `asb exec` follows the broker's deadline, so it waits as
   long. Other requests keep `ttl_seconds`; root commands keep `sudo.ttl_s`.

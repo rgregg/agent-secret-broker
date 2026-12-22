@@ -18,6 +18,13 @@ that misses DISARM_AFTER prompts in a row is no longer followed (`apns_watch_sto
 iPhone that cannot reach the broker (Tailscale off) is not sent every prompt twice. A notice that is not an approval
 prompt (YOLO mode, a client enrollment: `Notification.prompt` False) carries no nonce and is never resent.
 
+Stale prompts. When a request settles, each iPhone that got it is sent a background push (`content-available`) so
+the app removes the prompt. iOS treats those as a hint: it throttles them, may hold them for hours, and never
+delivers them to an app the user swiped away. So every prompt also carries `gone`, the ids of the requests this
+transport pushed that settled recently (newest GONE_MAX, at most GONE_KEEP_S old), and the app's Notification Service
+Extension, which runs for every prompt whatever the app's state, removes their notifications before the new one is
+shown. The background push carries the same list, so the one iOS lets through clears the ones it dropped.
+
 Devices live in a small JSON file next to the audit log (`apns_devices.json`, mode 0600); a device token is not a
 secret, but it is all anyone needs to push to that phone with the team's key, so it is never shown or logged.
 """
@@ -51,6 +58,8 @@ RECEIPT_S_RANGE = (5, 300)
 MAX_OUTSTANDING = 2000          # pushes waiting for a receipt (oldest dropped)
 MAX_CONFIRMED = 2000            # receipts remembered, so a duplicate (after a resend) is not audited twice
 RECEIPT_KEEP_S = 900            # a late receipt still confirms (and arms) its device this long after the push
+GONE_MAX = 40                   # settled request ids each prompt carries (22 characters each: about 1 KB of the 4 KB)
+GONE_KEEP_S = 24 * 3600         # ... settled at most this long ago
 DISARM_AFTER = 3                # prompts in a row without a receipt: stop following (and resending to) the device
 TOKEN_RENEW_MIN_S = 20 * 60     # Apple refuses provider tokens renewed more often (TooManyProviderTokenUpdates)
 RECEIPT_MISS_LIMIT_PER_MIN = 60  # unknown receipts per peer before 429 (a real receipt is never counted)
@@ -457,6 +466,7 @@ class ApnsNotifier:
         self._waiting = collections.OrderedDict()
         self._confirmed = collections.OrderedDict()  # (rid, device id) -> nonce
         self._sent = collections.OrderedDict()       # rid -> [device ids], until resolved
+        self._gone = collections.OrderedDict()       # rid -> when it settled: pushed requests that settled (GONE_MAX)
         self._misses = collections.OrderedDict()     # peer -> {"t", "n"}: unknown receipts this minute
         self._thread = None
 
@@ -508,7 +518,17 @@ class ApnsNotifier:
                         "interruption-level": "time-sensitive", "mutable-content": 1, "thread-id": "asb",
                         "sound": "default"},
                 "asb": {"v": 1, "id": n.rid, "dev": device_id, "rc": nonce,
-                        "risk": n.risk if n.risk in notify.RISK_LEVELS else None}}
+                        "risk": n.risk if n.risk in notify.RISK_LEVELS else None, **self._gone_field(n.rid)}}
+
+    def gone(self, now=None):
+        """The ids of pushed requests that settled in the last GONE_KEEP_S, newest first."""
+        now = self._clock() if now is None else now
+        with self._lock:
+            return [rid for rid, t in reversed(self._gone.items()) if now - t <= GONE_KEEP_S]
+
+    def _gone_field(self, rid=None):
+        ids = [g for g in self.gone() if g != rid]
+        return {"gone": ids} if ids else {}
 
     @staticmethod
     def notice_payload(n):
@@ -612,12 +632,18 @@ class ApnsNotifier:
 
     def resolved(self, n, status):
         """The request settled: its prompts are never sent again (a receipt still counts), and each device that got
-        it is told (a background push, so the app removes the stale prompt; it alerts nothing). Never raises."""
+        it is told (a background push, so the app removes the stale prompt; it alerts nothing). Never raises.
+        iOS may throttle or drop that push, so the request also joins `gone`, which later prompts carry."""
         with self._lock:
             for k, w in self._waiting.items():
                 if k[0] == n.rid:
                     w.update(open=False, status=status)
             dids = self._sent.pop(n.rid, None)
+            if dids and status in RESOLVED_TITLES:
+                self._gone[n.rid] = self._clock()
+                self._gone.move_to_end(n.rid)
+                while len(self._gone) > GONE_MAX:
+                    self._gone.popitem(last=False)
         if not dids or status not in RESOLVED_TITLES:
             return
         for d in self.store.all():
@@ -627,7 +653,8 @@ class ApnsNotifier:
     def _cleanup(self, device, n, status):
         try:
             self._post(device, {"aps": {"content-available": 1},
-                                "asb": {"v": 1, "id": n.rid, "tag": n.tag, "resolved": status}},
+                                "asb": {"v": 1, "id": n.rid, "tag": n.tag, "resolved": status,
+                                        **self._gone_field(n.rid)}},
                        "background", 5, self._clock() + 120)
         except Exception:   # noqa: BLE001
             pass

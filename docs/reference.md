@@ -1404,7 +1404,14 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
 - A notice that is not an approval prompt (YOLO mode on or off, a client enrollment) is sent with its own text, no
   buttons, no request id and no receipt nonce, and is never resent.
 - When a request settles, each iPhone that got it is sent a silent background push so the app removes the prompt
-  (again after a resend that crossed the settling).
+  (again after a resend that crossed the settling). iOS treats a background push as a hint: it throttles them,
+  can hold them for a long time, and never delivers them to an app swiped away in the app switcher. So every prompt
+  also lists the requests settled in the last 24 hours (`gone`, the newest 40 ids), and the app's Notification
+  Service Extension, which runs for every prompt whatever state the app is in, removes their notifications before
+  the new prompt is shown. The background push carries the same list, and opening the app removes every prompt
+  that is no longer pending. Between prompts, with the app closed, a stale prompt can stay until one of these
+  happens; tapping its button then just says it was already decided. The list lives in memory, so it starts
+  empty after a broker restart.
 - A device Apple reports gone (410 `Unregistered`) is dropped, unless it registered again after Apple's timestamp.
   Other refusals (`BadDeviceToken`, `DeviceTokenNotForTopic`: a wrong environment or `topic`) are audited
   (`apns_send_failed`) and keep the device, so a config typo does not wipe the registrations.

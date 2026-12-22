@@ -36,14 +36,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         AppModel.shared.pushProblem = "This iPhone could not register for notifications (\(error.localizedDescription))."
     }
 
-    /// A silent push: a prompt this iPhone got was decided elsewhere or expired. Its notification is removed.
+    /// A silent push: a prompt this iPhone got was decided elsewhere or expired. Its notification is removed, with
+    /// those of the other requests it lists as settled (`gone`: iOS may have dropped their own silent pushes).
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
                      fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
         guard case .resolved(let resolved) = PushPayload(userInfo: userInfo) else {
             completionHandler(.noData)
             return
         }
-        PromptNotifications.removeDelivered(requestIDs: [resolved.requestID]) {
+        PromptNotifications.removeDelivered(requestIDs: resolved.staleRequestIDs) {
             completionHandler(.newData)
         }
         AppModel.shared.forget(requestID: resolved.requestID)
