@@ -8,6 +8,7 @@ import dataclasses
 import datetime
 import json
 import os
+import secrets
 import socket
 import ssl
 import stat
@@ -437,6 +438,38 @@ class Transport(unittest.TestCase):
         self.t.resolved(n, "approved")          # once only
         self.t.resolved(note("Rid_never"), "denied")    # never sent: nothing
         self.assertEqual(len(self.apple.calls), count)
+
+    def test_later_prompts_and_cleanups_carry_the_settled_ids(self):
+        """iOS may drop the background push: the next prompt (read by the Notification Service Extension) and the
+        next cleanup carry every recently settled id, newest first."""
+        a, b, c = note("Rid_00000000a"), note("Rid_00000000b"), note("Rid_00000000c")
+        self.t.send(a)
+        self.assertNotIn("gone", self.apple.alerts()[-1]["body"]["asb"])
+        self.t.send(b)
+        self.t.resolved(a, "approved")
+        self.assertNotIn("gone", self.apple.calls[-1]["body"]["asb"])   # its own id is the cleanup's `id`
+        self.t.resolved(b, "expired")
+        self.assertEqual(self.apple.calls[-1]["body"]["asb"]["gone"], ["Rid_00000000a"])
+        self.t.resolved(note("Rid_never"), "denied")    # never pushed: not listed
+        self.t.send(c)
+        prompt = self.apple.alerts()[-1]["body"]
+        self.assertEqual(prompt["asb"]["gone"], ["Rid_00000000b", "Rid_00000000a"])
+        self.assertLess(len(json.dumps(prompt)), 4096)
+        self.clock.t += apns.GONE_KEEP_S + 1            # a day later nothing is listed
+        self.t.send(note("Rid_00000000d"))
+        self.assertNotIn("gone", self.apple.alerts()[-1]["body"]["asb"])
+
+    def test_the_settled_list_is_bounded_and_fits_a_push(self):
+        for i in range(apns.GONE_MAX + 5):
+            n = note(secrets.token_urlsafe(16))         # a real request id: 22 characters
+            self.t.send(n)
+            self.t.resolved(n, "denied")
+        self.assertEqual(len(self.t.gone()), apns.GONE_MAX)
+        long = dataclasses.replace(note(secrets.token_urlsafe(16), names=("x" * 64,) * 20), title="T" * 300)
+        self.t.send(long)
+        body = self.apple.alerts()[-1]["body"]
+        self.assertEqual(len(body["asb"]["gone"]), apns.GONE_MAX)
+        self.assertLess(len(json.dumps(body, separators=(",", ":")).encode()), 4096)
 
     # -- notices (S1) --
     def test_a_notice_is_not_a_prompt(self):

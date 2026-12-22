@@ -2,7 +2,10 @@ import Foundation
 import UserNotifications
 import ASBApproverKit
 
-/// Runs when an approval prompt arrives (the push has `mutable-content`), before iOS shows it. It posts the delivery
+/// Runs when an approval prompt arrives (the push has `mutable-content`), before iOS shows it. First it removes the
+/// notifications of requests that settled since they were pushed (the prompt's `gone` list): the background push that
+/// should have removed each one is only a hint to iOS (throttled, held, never delivered to an app swiped away), but
+/// this extension runs for every prompt, so a new prompt never lands on a pile of stale ones. Then it posts the delivery
 /// receipt (`POST /v1/approver/receipt`, the nonce from the push, no token), best effort. It never changes the content
 /// and never holds the prompt back for long: the banner is shown as soon as the receipt is posted, or after
 /// `bannerWait` whatever happens to it (the broker is reachable only on the tailnet; without it the post just fails
@@ -28,11 +31,16 @@ final class NotificationService: UNNotificationServiceExtension {
         self.contentHandler = contentHandler
         self.content = request.content
         lock.unlock()
+        let stale = prompt.staleRequestIDs
         guard let base = settings?.brokerURL, settings?.deviceID == nil || settings?.deviceID == prompt.deviceID else {
-            finish()
+            task = Task { [weak self] in
+                await Self.removeDelivered(requestIDs: stale)
+                self?.finish()
+            }
             return
         }
         task = Task { [weak self] in
+            await Self.removeDelivered(requestIDs: stale)
             let s = await UNUserNotificationCenter.current().notificationSettings()
             let authorized = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional
             let alerts = s.alertSetting == .enabled || s.lockScreenSetting == .enabled
@@ -47,6 +55,20 @@ final class NotificationService: UNNotificationServiceExtension {
         timer = Task { [weak self] in
             try? await Task.sleep(for: Self.bannerWait)
             self?.finish()
+        }
+    }
+
+    /// Removes the delivered prompts of these requests (a prompt carries its request id in `asb.id`).
+    static func removeDelivered(requestIDs: Set<String>) async {
+        guard !requestIDs.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let ids = await center.deliveredNotifications().compactMap { note -> String? in
+            guard case .prompt(let p) = PushPayload(userInfo: note.request.content.userInfo),
+                  requestIDs.contains(p.requestID) else { return nil }
+            return note.request.identifier
+        }
+        if !ids.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: ids)
         }
     }
 

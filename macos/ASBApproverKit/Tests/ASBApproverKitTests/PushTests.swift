@@ -53,6 +53,31 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(prompt(["v": 1, "notice": true]), .other)        // YOLO mode, an enrollment: no request
     }
 
+    /// Requests settled since (`gone`): the extension and the app remove their notifications too.
+    func testParsesGone() {
+        let rc = String(repeating: "a", count: 22)
+        guard case .prompt(let p) = prompt(["v": 1, "id": "r3", "dev": "dev12345", "rc": rc,
+                                            "gone": ["r1", "../x", 7, "r2", "r3"]]) else {
+            return XCTFail("should parse")
+        }
+        XCTAssertEqual(p.gone, ["r1", "r2", "r3"])                  // odd entries are skipped
+        XCTAssertEqual(p.staleRequestIDs, ["r1", "r2"])             // never the prompt itself
+        guard case .prompt(let q) = prompt(["v": 1, "id": "r3", "dev": "dev12345", "rc": rc, "gone": "r1"]) else {
+            return XCTFail("a malformed list must not drop the prompt")
+        }
+        XCTAssertEqual(q.gone, [])
+        guard case .resolved(let r) = prompt(["v": 1, "id": "r1", "resolved": "denied", "gone": ["r0"]]) else {
+            return XCTFail("should parse")
+        }
+        XCTAssertEqual(r.staleRequestIDs, ["r0", "r1"])
+        let many = (0..<100).map { "r\($0)" }
+        if case .resolved(let big) = prompt(["v": 1, "id": "r1", "resolved": "denied", "gone": many]) {
+            XCTAssertEqual(big.gone.count, 64)
+        } else {
+            XCTFail("should parse")
+        }
+    }
+
     // MARK: - Categories
 
     func testCategories() {
