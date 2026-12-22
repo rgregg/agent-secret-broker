@@ -170,6 +170,27 @@ pub const YOLO_OFF_MENU: &str = "Turn YOLO Mode Off";
 pub const YOLO_OFF_FAILED: &str =
     "Couldn't turn YOLO mode off. Turn it off on the broker's approval site (Settings).";
 
+/// The heading of the list of active timed approvals (the broker's `grants`), each with a Revoke button.
+pub const GRANTS_HEADING: &str = "Timed approvals";
+/// The button that ends one early.
+pub const GRANT_REVOKE: &str = "Revoke";
+/// The window's notice when a revoke failed.
+pub const GRANT_REVOKE_FAILED: &str =
+    "Couldn't revoke that timed approval. Revoke it on the broker's approval site (the credential's Policies page).";
+
+/// One timed approval's second line: its credentials, its client and when it ends (`until`: local time, "14:05").
+pub fn grant_detail(credentials: &[String], client_name: &str, until: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !credentials.is_empty() {
+        parts.push(credentials.join(", "));
+    }
+    if !client_name.is_empty() {
+        parts.push(format!("client {client_name}"));
+    }
+    parts.push(format!("ends {until}"));
+    parts.join(" · ")
+}
+
 /// Why "Open broker" is off: no broker yet, or one that doesn't say where its web page is (an older broker, signed
 /// in at its client URL).
 pub fn open_broker_hint(has_broker: bool) -> &'static str {
@@ -711,6 +732,15 @@ mod tests {
             Some("Approve every command there? Really.")
         );
         assert_eq!(short_duration(240), "4 hr");
+    }
+
+    #[test]
+    fn a_grant_detail_names_credentials_client_and_end() {
+        assert_eq!(
+            grant_detail(&["agent-ssh".into()], "laptop", "14:05"),
+            "agent-ssh · client laptop · ends 14:05"
+        );
+        assert_eq!(grant_detail(&[], "", "14:05"), "ends 14:05");
     }
 
     #[test]

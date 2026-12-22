@@ -189,6 +189,13 @@ impl PendingFeed {
         Ok(was_on)
     }
 
+    /// Revokes an active timed approval through the API (blocking), then fetches the list at once so it goes.
+    pub fn revoke_grant(&self, id: &str) -> Result<bool, Error> {
+        let ended = self.shared.api.revoke_grant(id)?;
+        self.refresh_now();
+        Ok(ended)
+    }
+
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered first) is dropped.
     pub fn refresh_now(&self) {

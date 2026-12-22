@@ -541,7 +541,80 @@ public struct YoloMode: Codable, Equatable, Sendable {
     public var untilDate: Date { Date(timeIntervalSince1970: TimeInterval(until)) }
 }
 
-/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null}`, oldest first.
+/// An active timed approval (`"grants"` on the pending page, API version 5): an "Allow for N min" of any kind, a
+/// root grant or a host grant. The app lists it with what it covers and when it ends, and can revoke it
+/// (`APIClient.revokeGrant`). Every string is the broker's plain text: show it with `Text(verbatim:)`.
+public struct ActiveGrant: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    /// `exact`, `ceiling`, `any`, `root`, `host`, or a kind a newer broker adds.
+    public var kind: String
+    /// What it approves without asking, in the Policies page's words.
+    public var covers: String
+    public var credentials: [String]
+    /// The client it is for (`*`: any client), and its name.
+    public var client: String
+    public var clientName: String
+    public var minutes: Int
+    /// When it ends (Unix seconds).
+    public var until: Int
+
+    // `client_name` arrives as `clientName`: `JSONDecoder.approverAPI()` converts from snake case.
+    enum CodingKeys: String, CodingKey {
+        case id, kind, covers, credentials, client, clientName, minutes, until
+    }
+
+    public init(id: String, kind: String, covers: String, credentials: [String] = [], client: String = "",
+                clientName: String = "", minutes: Int = 0, until: Int) {
+        self.id = id
+        self.kind = kind
+        self.covers = covers
+        self.credentials = credentials
+        self.client = client
+        self.clientName = clientName
+        self.minutes = minutes
+        self.until = until
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        covers = try c.decode(String.self, forKey: .covers)
+        until = try c.decode(Int.self, forKey: .until)
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? ""
+        credentials = (try? c.decodeIfPresent([String].self, forKey: .credentials)) ?? []
+        client = (try? c.decodeIfPresent(String.self, forKey: .client)) ?? ""
+        clientName = (try? c.decodeIfPresent(String.self, forKey: .clientName)) ?? ""
+        minutes = (try? c.decodeIfPresent(Int.self, forKey: .minutes)) ?? 0
+    }
+
+    public var untilDate: Date { Date(timeIntervalSince1970: TimeInterval(until)) }
+
+    /// The second line under what it covers: its credentials, its client and when it ends (local time).
+    public var detail: String {
+        var parts: [String] = []
+        if !credentials.isEmpty {
+            parts.append(credentials.joined(separator: ", "))
+        }
+        if !clientName.isEmpty {
+            parts.append("client \(clientName)")
+        }
+        parts.append("ends " + untilDate.formatted(date: .omitted, time: .shortened))
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Decodes one element of a list, or nil when it is malformed (an entry a newer broker shapes differently is
+/// skipped, not a failure of the whole page).
+private struct Lossy<T: Decodable>: Decodable {
+    let value: T?
+
+    init(from decoder: Decoder) throws {
+        value = try? T(from: decoder)
+    }
+}
+
+/// `GET /v1/approver/pending`: `{"version": n, "requests": [...], "yolo": {...}|null, "grants": [...]}`, oldest
+/// first.
 public struct PendingPage: Codable, Equatable, Sendable {
     public var version: Int
     public var requests: [PendingRequest]
@@ -550,20 +623,23 @@ public struct PendingPage: Codable, Equatable, Sendable {
     public var settled: [SettledRequest]
     /// YOLO mode, when it is on (an older broker never sends it).
     public var yolo: YoloMode?
+    /// Every active timed approval, soonest to end first (API version 5; an older broker never sends it).
+    public var grants: [ActiveGrant]
     /// The response's `Retry-After` (seconds), when the broker asked the app to back off before
     /// polling again (the long-poll waiter cap). Not part of the JSON body.
     public var retryAfter: TimeInterval?
 
     enum CodingKeys: String, CodingKey {
-        case version, requests, settled, yolo
+        case version, requests, settled, yolo, grants
     }
 
     public init(version: Int, requests: [PendingRequest], settled: [SettledRequest] = [], yolo: YoloMode? = nil,
-                retryAfter: TimeInterval? = nil) {
+                grants: [ActiveGrant] = [], retryAfter: TimeInterval? = nil) {
         self.version = version
         self.requests = requests
         self.settled = settled
         self.yolo = yolo
+        self.grants = grants
         self.retryAfter = retryAfter
     }
 
@@ -573,6 +649,8 @@ public struct PendingPage: Codable, Equatable, Sendable {
         requests = try c.decode([PendingRequest].self, forKey: .requests)
         settled = try c.decodeIfPresent([SettledRequest].self, forKey: .settled) ?? []
         yolo = try c.decodeIfPresent(YoloMode.self, forKey: .yolo)
+        let lossy = try? c.decodeIfPresent([Lossy<ActiveGrant>].self, forKey: .grants)
+        grants = (lossy ?? []).compactMap(\.value)
         retryAfter = nil
     }
 }

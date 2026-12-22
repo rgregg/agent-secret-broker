@@ -176,6 +176,22 @@ public actor APIClient {
         return (obj?["was_on"] as? Bool) ?? false
     }
 
+    /// `POST /v1/approver/grants/revoke` with `{"id"}`: ends an active timed approval early. True when it ended,
+    /// false when it was no longer active (expired, or revoked elsewhere).
+    public func revokeGrant(id: String) async throws -> Bool {
+        let body = try JSONSerialization.data(withJSONObject: ["id": id])
+        let base = baseURL
+        let (_, resp) = try await authorized { token in
+            Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/grants/revoke", token: token,
+                             body: body)
+        }
+        switch resp.statusCode {
+        case 200..<300: return true
+        case 404: return false
+        default: throw Self.failure(resp)
+        }
+    }
+
     /// `POST /v1/approver/presence` with `{"active", "device"?}`. 429 throws `.rateLimited`.
     public func presence(active: Bool, device: String) async throws {
         var obj: [String: Any] = ["active": active]

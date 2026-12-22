@@ -55,6 +55,8 @@ final class AppModel {
     @ObservationIgnored private var settledBannerIDs: [String] = []
     /// When YOLO mode ends, while the broker reports it on: every request is approved without asking.
     var yoloUntil: Date?
+    /// Active timed approvals the broker reports, soonest to end first; each can be revoked from the popover.
+    var grants: [ActiveGrant] = []
 
     @ObservationIgnored private(set) var api: APIClient?
     @ObservationIgnored private(set) var oidc: OIDCClient?
@@ -266,6 +268,7 @@ final class AppModel {
         dropQueuedBannerActions()
         requests = []
         yoloUntil = nil
+        grants = []
         expandedIDs = []
         busyIDs = []
         settledBannerIDs = []           // `missed` stays across a new sign-in; only signOut() clears it
@@ -320,6 +323,7 @@ final class AppModel {
             let gone = requests.map(\.id).filter { !ids.contains($0) && !settledIDs.contains($0) }
             requests = page.requests
             yoloUntil = page.yolo?.untilDate
+            grants = page.grants
             expandedIDs.formIntersection(ids)
             busyIDs.formIntersection(ids)
             state = .ready
@@ -374,6 +378,7 @@ final class AppModel {
             state = .signedOut
             requests = []
             yoloUntil = nil
+            grants = []
             expandedIDs = []
             busyIDs = []
             dropQueuedBannerActions()
@@ -538,6 +543,21 @@ final class AppModel {
                 self?.decideError = nil
             } catch {
                 self?.decideError = "Couldn't turn YOLO mode off. Turn it off on the broker's approval site (Settings)."
+            }
+        }
+    }
+
+    /// "Revoke" on a timed approval: asks the broker to end it now (audited as revoked by this app's user). One
+    /// already gone (expired, or revoked elsewhere) just leaves the list.
+    func revokeGrant(_ id: String) {
+        guard let feed else { return }
+        Task { [weak self] in
+            do {
+                try await feed.revokeGrant(id: id)
+                self?.decideError = nil
+            } catch {
+                self?.decideError = "Couldn't revoke that timed approval. Revoke it on the broker's approval site "
+                    + "(the credential's Policies page)."
             }
         }
     }

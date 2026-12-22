@@ -436,10 +436,10 @@ class Wait(Base):
     def test_fingerprint(self):
         req = self.pushed()
         self.assertEqual(approver_api.fingerprint(self.broker),
-                         ((req.id, True, "low", True, None, None, True), ("yolo", None)))
+                         ((req.id, True, "low", True, None, None, True), ("yolo", None), ("grants", ())))
         st = self.broker.yolo_enable(5, "alice", "dashboard")    # YOLO mode wakes the app's poll too
         self.addCleanup(self.broker.yolo.stop)
-        self.assertEqual(approver_api.fingerprint(self.broker)[-1], ("yolo", st["gen"]))
+        self.assertEqual(approver_api.fingerprint(self.broker)[-2], ("yolo", st["gen"]))
 
     def test_finish_bumps(self):
         req = self.pushed()

@@ -32,6 +32,10 @@ struct MenuContent: View {
                     notice(error, systemImage: "exclamationmark.triangle")
                 }
                 requestList
+                if !model.grants.isEmpty {
+                    Divider()
+                    grantList
+                }
             }
             // shown signed out too: a session that lapsed keeps the list
             if !model.missed.items.isEmpty {
@@ -155,6 +159,33 @@ struct MenuContent: View {
                 }
             }
         }
+    }
+
+    /// Active timed approvals: what each covers (the broker's words), its credentials, client and end, and Revoke.
+    private var grantList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Timed approvals")
+                .font(.subheadline.weight(.semibold))
+            ForEach(model.grants) { grant in
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: grant.covers)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: grant.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Revoke", role: .destructive) {
+                        model.revokeGrant(grant.id)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     /// Requests that expired with a banner up and nobody answering, newest first.

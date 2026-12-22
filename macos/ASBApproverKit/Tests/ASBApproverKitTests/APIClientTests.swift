@@ -149,6 +149,28 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(bodies[1]["device"])
     }
 
+    func testRevokeGrantPostsTheIdAndMaps404ToNotActive() async throws {
+        for (status, want) in [(200, true), (404, false)] {
+            let s = server { rec in
+                rec.path == "/v1/approver/grants/revoke" ? .json(status, ["ok": status == 200])
+                    : .json(500, ["error": "wrong path"])
+            }
+            let got = try await client(s).revokeGrant(id: "ab12cd34")
+            XCTAssertEqual(got, want, "\(status)")
+            let bodies = s.recorded(path: "/v1/approver/grants/revoke").map { $0.json }
+            XCTAssertEqual(bodies.count, 1)
+            XCTAssertEqual(bodies[0]["id"] as? String, "ab12cd34")
+            XCTAssertEqual(Set(bodies[0].keys), ["id"])
+        }
+        let s = server { _ in .json(500, ["error": "boom"]) }
+        do {
+            _ = try await client(s).revokeGrant(id: "ab12cd34")
+            XCTFail("500 should throw")
+        } catch {
+            XCTAssertEqual(error as? APIError, .http(status: 500))
+        }
+    }
+
     func testPendingNamesTheDevice() async throws {
         let body = try Fixtures.data("pending")
         let s = server { _ in .raw(200, body) }

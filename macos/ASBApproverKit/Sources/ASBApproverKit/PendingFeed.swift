@@ -107,6 +107,14 @@ public actor PendingFeed {
         return wasOn
     }
 
+    /// Revokes an active timed approval through the API, then fetches the list at once so it goes.
+    @discardableResult
+    public func revokeGrant(id: String) async throws -> Bool {
+        let ended = try await api.revokeGrant(id: id)
+        await refreshNow()
+        return ended
+    }
+
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
     public func refreshNow() async {

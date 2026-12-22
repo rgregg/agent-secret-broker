@@ -23,6 +23,12 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   - Apps: the iPhone, Mac and Linux approver apps show it once updated (the iPhone app needs a new TestFlight
     build). Older apps ignore it and keep their other choices.
 
+- **Revoke timed approvals from the apps.** The iPhone app, the Mac menu bar app and the Linux approver list the
+  active timed approvals (what each covers, its credentials, client and when it ends) under **Timed approvals**,
+  with a Revoke button (on iPhone, swipe the row). `GET /v1/approver/pending` now carries `grants`, and
+  `POST /v1/approver/grants/revoke` ends one (approver API version 5). The apps need this release to show the
+  list; older apps ignore it.
+
 ### Changed
 
 - **Remote commands wait 15 minutes for your approval** (was `ttl_seconds`, 5 minutes in the example config). New

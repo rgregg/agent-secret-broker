@@ -166,6 +166,23 @@ impl ApiClient {
         Ok(v.get("was_on").and_then(|w| w.as_bool()).unwrap_or(false))
     }
 
+    /// `POST /v1/approver/grants/revoke` with `{"id"}`: ends an active timed approval early. `Ok(true)` when it
+    /// ended, `Ok(false)` when it was no longer active (expired or revoked elsewhere).
+    pub fn revoke_grant(&self, id: &str) -> Result<bool, Error> {
+        let url = endpoint(&self.base_url, "/v1/approver/grants/revoke", &[]);
+        let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap_or_default();
+        let resp = self.authorized(|token| {
+            Request::new("POST", url.clone())
+                .header("Authorization", &format!("Bearer {token}"))
+                .body("application/json", body.clone())
+        })?;
+        match resp.status {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            _ => Err(failure(&resp)),
+        }
+    }
+
     /// `POST /v1/approver/presence` with `{"active", "device"?}`.
     pub fn presence(&self, active: bool, device: &str) -> Result<(), Error> {
         let mut obj = serde_json::Map::new();
@@ -445,6 +462,25 @@ mod tests {
             ApiClient::new("https://b", tok(false), t).pending(None, 0),
             Err(Error::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn revoke_grant_posts_the_id_and_maps_404_to_not_active() {
+        for (status, want) in [
+            (200, Ok(true)),
+            (404, Ok(false)),
+            (500, Err(Error::Http(500))),
+        ] {
+            let t = FakeTransport::new(move |_| json(status, "{}"));
+            let api = ApiClient::new("https://b", tok(false), t.clone());
+            assert_eq!(api.revoke_grant("ab12cd34"), want);
+            let req = &t.requests()[0];
+            assert_eq!(req.url, "https://b/v1/approver/grants/revoke");
+            assert_eq!(req.method, "POST");
+            let body: serde_json::Value =
+                serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body, serde_json::json!({"id": "ab12cd34"}));
+        }
     }
 
     #[test]

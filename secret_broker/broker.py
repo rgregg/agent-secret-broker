@@ -6311,7 +6311,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if g is not None:
             self.log("grant_revoked", kind="timed", grant_id=g["id"], secrets=g["secrets"], scope=g.get("kind"),
                      grant_kind=g.get("kind"), mode=g["mode"], created_by=g["created_by"], revoked_by=user,
-                     left_s=max(0, int(g["expires_at"] - time.time())), peer=peer, client_ip=client_ip)
+                     left_s=max(0, int(g["expires_at"] - time.time())), peer=peer, client_ip=client_ip,
+                     **({"grant_target": g["target"]} if g.get("target") else {}))
             return True
         with self._cfg_lock:
             for name, sc in self.cfg["secrets"].items():

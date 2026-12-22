@@ -203,6 +203,28 @@ final class ModelsTests: XCTestCase {
                        "not a url")
     }
 
+    func testGrantsAreReadLossilyAndEmptyFromAnOlderBroker() throws {
+        let json = #"""
+        {"version": 5, "requests": [], "grants": [
+          {"id": "ab12cd34", "kind": "host", "covers": "every remote command on ryan@nas", "credentials": ["k"],
+           "client": "c-1", "client_name": "laptop", "minutes": 240, "until": 1900000000, "remaining_s": 5},
+          {"id": 7}, "junk"]}
+        """#
+        let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(json.utf8))
+        XCTAssertEqual(page.grants.count, 1)
+        let g = page.grants[0]
+        XCTAssertEqual(g.id, "ab12cd34")
+        XCTAssertEqual(g.kind, "host")
+        XCTAssertEqual(g.clientName, "laptop")
+        XCTAssertEqual(g.minutes, 240)
+        XCTAssertEqual(g.untilDate, Date(timeIntervalSince1970: 1_900_000_000))
+        XCTAssertTrue(g.detail.hasPrefix("k · client laptop · ends "))
+        let older = #"{"version": 4, "requests": []}"#
+        XCTAssertEqual(try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(older.utf8)).grants, [])
+        let null = #"{"version": 5, "requests": [], "grants": null}"#
+        XCTAssertEqual(try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(null.utf8)).grants, [])
+    }
+
     func testYoloModeIsReadWhenOnAndNilOtherwise() throws {
         let on = #"{"version": 4, "requests": [], "yolo": {"until": 1900000000, "remaining_s": 120}}"#
         let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: Data(on.utf8))
