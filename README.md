@@ -46,6 +46,11 @@ push notification or the dashboard.
   per-credential handshake set by the operator), so the token never reaches the agent; one always-high approval,
   fixed deadline, frame and byte caps ([docs](docs/reference.md#websocket-sessions-the-broker-holds-the-connection)).
   A `ws_session` rule can approve a session for one server and path with capped time and frames.
+- **Remote commands without handing over the key.** `asb exec` asks the broker to run one command or script over
+  SSH; you see the exact command first and have 15 minutes to answer. On a busy server, **Every command here**
+  approves every command that machine sends there as that account for 15 minutes, 1 hour or 4 hours, whatever
+  its risk, with each one still audited with its full command; there is no Always for remote commands
+  ([docs](docs/reference.md#remote-commands-request-mode-exec)).
 - **Approve from a Mac or a Linux desktop.** Optional approver apps sign in through your OpenID Connect provider,
   show pending requests and post banners with Approve and Deny: a menu bar app (macOS 14+) and a GNOME tray app
   (Ubuntu 24.04+, updated through apt) ([docs](docs/reference.md#approver-app-api-approver_api)).

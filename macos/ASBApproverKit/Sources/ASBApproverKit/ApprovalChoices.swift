@@ -96,6 +96,7 @@ public struct ApprovalChoices: Equatable, Sendable {
             switch cover?.kind {
             case .some(.any): return "Approve anything for \(Self.long(m))"
             case .some(.root): return "Approve every root command for \(Self.long(m))"
+            case .some(.host): return "Approve every command on this host for \(Self.long(m))"
             case .some(.exact): return "Approve this request for \(Self.long(m))"
             default: return "Allow for \(Self.long(m))"
             }

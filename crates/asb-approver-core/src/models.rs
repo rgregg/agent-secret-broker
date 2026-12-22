@@ -18,20 +18,24 @@ pub struct ApproverConfig {
 }
 
 /// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, or anything with the credential; on a root
-/// command only `Root`: every root command from that machine.
+/// again, anything of this kind of use up to this request's rating, every remote command (or SSH login) on this
+/// server as this account (`Host`, on a remote command or an SSH login, with its own longer durations), or anything
+/// with the credential; on a root command only `Root`: every root command from that machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GrantKind {
     Exact,
     Ceiling,
+    Host,
     Any,
     Root,
 }
 
 impl GrantKind {
-    pub const ALL: [GrantKind; 4] = [
+    /// Narrowest first.
+    pub const ALL: [GrantKind; 5] = [
         GrantKind::Exact,
         GrantKind::Ceiling,
+        GrantKind::Host,
         GrantKind::Any,
         GrantKind::Root,
     ];
@@ -40,9 +44,16 @@ impl GrantKind {
         match self {
             GrantKind::Exact => "exact",
             GrantKind::Ceiling => "ceiling",
+            GrantKind::Host => "host",
             GrantKind::Any => "any",
             GrantKind::Root => "root",
         }
+    }
+
+    /// A kind whose grant covers more than one kind of request at any risk rating: never the default "Allow N min"
+    /// grant, and always asked about first.
+    pub fn asks_first(&self) -> bool {
+        matches!(self, GrantKind::Any | GrantKind::Host | GrantKind::Root)
     }
 
     pub fn parse(s: &str) -> Option<GrantKind> {
@@ -310,8 +321,7 @@ impl<'de> Deserialize<'de> for PendingRequest {
             .and_then(Value::as_str)
             .and_then(Decision::from_action_id)
             .filter(|g| {
-                matches!(g, Decision::Grant(Some(k), _) if *k != GrantKind::Any)
-                    && actions.contains(g)
+                matches!(g, Decision::Grant(Some(k), _) if !k.asks_first()) && actions.contains(g)
             });
         Ok(PendingRequest {
             id: r.id,
@@ -453,7 +463,8 @@ mod tests {
         let row = |prompt: Value, grant: Value, minutes: Value| {
             serde_json::from_value::<PendingRequest>(serde_json::json!({
                 "id": "r", "mode": "http", "created": 0.0, "expires": 1.0,
-                "actions": ["deny", "approve", "grant:exact:15", "grant:ceiling:30", "grant:any:30"],
+                "actions": ["deny", "approve", "grant:exact:15", "grant:ceiling:30", "grant:any:30",
+                            "grant:host:240"],
                 "prompt": prompt, "default_grant": grant, "default_minutes": minutes,
             }))
             .unwrap()
@@ -474,7 +485,13 @@ mod tests {
             r.default_grant,
             Some(Decision::Grant(Some(GrantKind::Ceiling), 30))
         );
-        for bad in ["grant:any:30", "grant:ceiling:60", "approve", "grant:30"] {
+        for bad in [
+            "grant:any:30",
+            "grant:host:240",
+            "grant:ceiling:60",
+            "approve",
+            "grant:30",
+        ] {
             assert_eq!(
                 row(Value::Null, bad.into(), Value::Null).default_grant,
                 None,

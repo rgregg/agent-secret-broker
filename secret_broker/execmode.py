@@ -34,7 +34,9 @@ from . import sudomode
 MODE = "exec"
 DEFAULTS = {"enabled": False, "clients": [], "max_concurrent": 4, "max_output_bytes": 262144,
             "max_seconds": 600, "max_pending_per_client": 3, "readonly": [], "ssh_path": None,
-            "probe_per_client": 30, "probe_overall": 120, "probe_allow_cidrs": None, "auth_precheck": True}
+            "probe_per_client": 30, "probe_overall": 120, "probe_allow_cidrs": None, "auth_precheck": True,
+            "ttl_s": 900}
+TTL_MIN, TTL_MAX = 60, 3600        # how long a remote command waits for the human (exec.ttl_s)
 MAX_COMMAND_CHARS = 4096
 MAX_SCRIPT_BYTES = 32 * 1024
 DEFAULT_TIMEOUT_S = 60
@@ -110,7 +112,7 @@ def parse_config(raw, field="exec"):
     out["clients"] = sorted(set(out["clients"]))
     for key, lo, hi in (("max_concurrent", 1, 32), ("max_output_bytes", 1024, 16 * 1024 * 1024),
                         ("max_seconds", 1, 600), ("max_pending_per_client", 1, 20),
-                        ("probe_per_client", 1, 1000), ("probe_overall", 1, 5000)):
+                        ("probe_per_client", 1, 1000), ("probe_overall", 1, 5000), ("ttl_s", TTL_MIN, TTL_MAX)):
         if not _int(out[key]) or not lo <= out[key] <= hi:
             raise ValueError(f"{field}.{key} must be a whole number from {lo} to {hi}")
     ro = out["readonly"]
@@ -537,6 +539,19 @@ def audit_fields(spec):
         # scrubbed (the log is append-only) and with newlines and non-ASCII visible, so one line and two differ
         out["argv"] = [w[:AUDIT_WORD_CHARS] for w in scrub(_shown(spec["command"])).split()[:AUDIT_WORDS]]
     return out
+
+
+def audit_command(spec):
+    """What a remote command approved by a timed grant runs, for its `grant_used` audit record: the whole command
+    (at most MAX_COMMAND_CHARS; scrubbed of obvious secrets, newlines and non-ASCII made visible) with its length and
+    the SHA-256 of the text as sent; or a script's size, SHA-256 and interpreter (the request's details keep its
+    text). Where and as whom are in the record's own fields."""
+    if "script" in spec:
+        return {"script_len": len(spec["script"]["text"].encode("utf-8")), "script_digest": script_sha256(spec),
+                "interpreter": spec["script"]["interpreter"]}
+    text = spec["command"]
+    return {"command": scrub(_shown(text)), "command_chars": len(text),
+            "command_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
 
 
 _SECRETISH = re.compile(r"(?i)(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|authorization|bearer|credential)"

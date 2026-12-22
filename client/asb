@@ -229,7 +229,7 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   cannot be opened with the shell form. Do not retry a denied or revoked session.
 
 Approval
-  The command blocks, printing "waiting for approval", for up to about 5 minutes.
+  The command blocks, printing "waiting for approval", for up to about 5 minutes (asb exec: about 15).
   Do not retry or work around a denial or timeout: the human said no or was away.
   Stop and tell them what you needed and why.
 
@@ -584,6 +584,8 @@ failure is still printed). Output cut at the broker's cap prints `asb: output wa
 Exit 10: the broker could not reach the server (no answer, not allowed, the account does not accept the key,
 ...): nothing ran and, before approval, nobody was asked; stderr says why and how (`asb ssh-agent -- ssh
 USER@HOST` if your machine can reach it). Do not retry it unchanged.
+It waits for the human up to about 15 minutes (the broker's exec.ttl_s), so give it a long timeout or run it in
+the background.
 Other exits: 2 usage, 3 refused (exec not enabled for this client) or broker error, 4 denied, 5 expired unanswered. A remote exit code can equal one of these; stderr tells them apart. A denial or timeout is
 final: stop and tell the human what you needed.
 example: asb exec agent-ssh nas --user ryan -- systemctl status nginx

@@ -378,7 +378,7 @@ class Config(unittest.TestCase):
         self.assertEqual(c, {"enabled": False, "clients": [], "max_concurrent": 4, "max_output_bytes": 262144,
                              "max_seconds": 600, "max_pending_per_client": 3, "readonly": [], "ssh_path": None,
                              "probe_per_client": 30, "probe_overall": 120, "probe_allow_cidrs": None,
-                             "auth_precheck": True})
+                             "auth_precheck": True, "ttl_s": 900})
         self.assertEqual(execmode.parse_config({}), c)
         self.assertFalse(execmode.parse_config({"auth_precheck": False})["auth_precheck"])
         with self.assertRaises(ValueError):

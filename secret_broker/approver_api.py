@@ -16,10 +16,11 @@
   `reviewed`. Level 1 (an older app, which cannot show it) still sees them as deny-only. A credential request
   whose value is typed on the page gets `entry_url` and stays deny-only: only that page can take a value.
 - API level 3 (`/pending?api=3`): the approval options of docs/proposals/approval-options.md. Timed grants are offered
-  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`; on a root command only `root`: every root command
-  from that machine) with `grant_labels` ({kind: what it covers}) and `grant_confirm` ({kind: the second-tap question},
-  for `any` and `root`), the same words as the card, so the app composes no policy text. An app that does not know a
-  kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
+  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`; on a remote command or an SSH login also `host`:
+  every command, or login, on that server as that account from that machine, with its own longer durations; on a
+  root command only `root`: every root command from that machine) with `grant_labels` ({kind: what it covers}) and
+  `grant_confirm` ({kind: the second-tap question}, for `any`, `host` and `root`), the same words as the card, so the
+  app composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
@@ -64,7 +65,9 @@ MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forg
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "grant_kind", "always", "rule_scope", "device", "reviewed",
                    "confirmed"})
-GRANT_KINDS = ("exact", "ceiling", "any", "root")     # root: a root command's grant (every root command, this machine)
+# root: a root command's grant (every root command, this machine); host: every remote command (or SSH login) on one
+# pinned server as one account from this client, with its own durations (timed_grants.host_durations)
+GRANT_KINDS = ("exact", "ceiling", "host", "any", "root")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
@@ -415,10 +418,9 @@ def _exec_hidden_at_level_1(req):
 def _grant_actions(broker, req, api):
     """The timed-grant action ids for `req` at API level `api` (see the module docstring)."""
     kinds = broker.grant_kinds(req)[0]
-    mins = broker.grant_durations()
     if api >= 3:
-        return [f"grant:{k}:{m}" for k in GRANT_KINDS if k in kinds for m in mins]
-    return [f"grant:{m}" for m in mins] if "ceiling" in kinds else []
+        return [f"grant:{k}:{m}" for k in GRANT_KINDS if k in kinds for m in broker.grant_kind_durations(k)]
+    return [f"grant:{m}" for m in broker.grant_durations()] if "ceiling" in kinds else []
 
 
 def offered_actions(broker, req, api=1, rv=None, reviewed=True):
