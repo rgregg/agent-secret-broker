@@ -54,6 +54,24 @@ final class ApprovalChoicesTests: XCTestCase {
         XCTAssertEqual(Decision(actionID: "grant:root:15"), .grant(kind: .root, minutes: 15))
     }
 
+    /// A remote command's host grant (every command on that server, this client) has its own longer durations, sits
+    /// between option 3 and option 4, always asks first and is offered only at its own durations.
+    func testHostGrant() {
+        let r = request(["deny", "approve", "grant:exact:15", "grant:exact:60", "grant:host:15", "grant:host:60",
+                         "grant:host:240", "grant:any:15"],
+                        labels: ["host": "every remote command on ryan@nas with this credential"])
+        let c = ApprovalChoices(request: r)
+        XCTAssertEqual(c.durations, [.once, .minutes(15), .minutes(60), .minutes(240)])
+        XCTAssertEqual(c.covers(for: .minutes(15)).map(\.kind), [.exact, .host, .any])
+        XCTAssertEqual(c.covers(for: .minutes(240)).map(\.kind), [.host])
+        let host = c.covers(for: .minutes(240))[0]
+        XCTAssertEqual(c.decision(.minutes(240), cover: host), .grant(kind: .host, minutes: 240))
+        XCTAssertEqual(c.buttonTitle(.minutes(240), cover: host), "Approve every command on this host for 4 hours")
+        XCTAssertTrue(host.confirm?.contains("whatever its risk rating") ?? false)
+        XCTAssertEqual(ApprovalChoices.Duration.minutes(240).label, "4 hr")
+        XCTAssertEqual(Decision(actionID: "grant:host:60"), .grant(kind: .host, minutes: 60))
+    }
+
     /// Design v2: the card opens on "Allow for N min" (the broker's default grant), else Once.
     func testInitialSelection() {
         var r = request(["deny", "approve", "grant:exact:15", "grant:exact:30", "grant:ceiling:30", "grant:any:30"])

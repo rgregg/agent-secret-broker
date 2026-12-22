@@ -164,7 +164,7 @@ class Coverage(ExecGrantBase):
     def test_option_3_is_not_offered_for_a_high_command(self):
         self.model.risk = "high"
         rid = self.pending(command="rm -rf /tmp/x")
-        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["exact", "any"])
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["exact", "host", "any"])
 
     def test_the_operator_ceiling_caps_every_kind(self):
         self.broker.grants_cfg = {**self.broker.grants_cfg, "max_risk": "low"}

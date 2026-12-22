@@ -122,7 +122,7 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   cannot be opened with the shell form. Do not retry a denied or revoked session.
 
 Approval
-  The command blocks, printing "waiting for approval", for up to about 5 minutes.
+  The command blocks, printing "waiting for approval", for up to about 5 minutes (asb exec: about 15).
   Do not retry or work around a denial or timeout: the human said no or was away.
   Stop and tell them what you needed and why.
 

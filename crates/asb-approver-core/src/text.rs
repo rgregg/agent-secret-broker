@@ -204,7 +204,8 @@ pub fn approve_label(r: &PendingRequest) -> String {
 }
 
 /// One way to keep approving that a request offers: its kind (`None`: a level 1-2 "up to this rating"), what it
-/// covers in the broker's words, the minutes offered and, for `any` and `root`, the question to ask first.
+/// covers in the broker's words, the minutes offered (each kind its own: a host grant has longer ones) and, for
+/// `any`, `host` and `root`, the question to ask first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantOption {
     pub kind: Option<GrantKind>,
@@ -214,8 +215,8 @@ pub struct GrantOption {
 }
 
 /// The grant options of `r`, narrowest first, from its `actions` (and the level-3 `grant_labels` /
-/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any` and `root` always ask
-/// first.
+/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any`, `host` and `root` always
+/// ask first.
 pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
     let mut kinds: Vec<Option<GrantKind>> = vec![None];
     kinds.extend(GrantKind::ALL.into_iter().map(Some));
@@ -244,6 +245,7 @@ pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
                         Some(GrantKind::Exact) => "this exact request again",
                         Some(GrantKind::Any) => "anything with this credential",
                         Some(GrantKind::Root) => "every root command from this machine",
+                        Some(GrantKind::Host) => "every remote command on this server as this account",
                         _ => "requests like this, up to this risk rating",
                     }
                     .into()
@@ -253,6 +255,12 @@ pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
                     format!(
                         "Approve {label} for the chosen time? Every matching request from this machine is \
                          approved without asking until then, whatever its risk rating."
+                    )
+                })),
+                Some(GrantKind::Host) => Some(r.grant_confirm.get("host").cloned().unwrap_or_else(|| {
+                    format!(
+                        "Approve {label} for the chosen time? Every one this machine asks for is approved \
+                         without asking until then, whatever its risk rating."
                     )
                 })),
                 Some(GrantKind::Root) => Some(r.grant_confirm.get("root").cloned().unwrap_or_else(|| {
@@ -658,6 +666,51 @@ mod tests {
         );
         assert_eq!(o[1].kind, Some(GrantKind::Any));
         assert_eq!(o[1].confirm.as_deref(), Some("Approve anything? Really."));
+    }
+
+    #[test]
+    fn a_host_grant_has_its_own_minutes_comes_before_any_and_always_asks() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![
+            Decision::Deny,
+            Decision::Approve,
+            Decision::from_action_id("grant:exact:15").unwrap(),
+            Decision::from_action_id("grant:exact:60").unwrap(),
+            Decision::from_action_id("grant:host:15").unwrap(),
+            Decision::from_action_id("grant:host:60").unwrap(),
+            Decision::from_action_id("grant:host:240").unwrap(),
+            Decision::from_action_id("grant:any:15").unwrap(),
+        ];
+        r.grant_labels.insert(
+            "host".into(),
+            "every remote command on ryan@nas with this credential, whatever the command or its risk rating"
+                .into(),
+        );
+        let o = grant_options(&r);
+        assert_eq!(
+            o.iter().map(|g| g.kind).collect::<Vec<_>>(),
+            vec![
+                Some(GrantKind::Exact),
+                Some(GrantKind::Host),
+                Some(GrantKind::Any)
+            ]
+        );
+        assert_eq!(o[0].minutes, vec![15, 60]);
+        assert_eq!(o[1].minutes, vec![15, 60, 240]);
+        assert!(o[1].label.starts_with("every remote command on ryan@nas"));
+        assert!(o[1]
+            .confirm
+            .as_deref()
+            .unwrap()
+            .contains("whatever its risk rating"));
+        assert_eq!(o[0].confirm, None);
+        r.grant_confirm
+            .insert("host".into(), "Approve every command there? Really.".into());
+        assert_eq!(
+            grant_options(&r)[1].confirm.as_deref(),
+            Some("Approve every command there? Really.")
+        );
+        assert_eq!(short_duration(240), "4 hr");
     }
 
     #[test]

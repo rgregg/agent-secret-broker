@@ -676,7 +676,7 @@ class TimedCeilingConfig(Base):
 
     def test_describe(self):
         self.assertEqual(grants_mod.describe(grants_mod.parse_config(None), "low"),
-                         "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root); "
+                         "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants 15/60/240 min; "
                          "Always up to low risk, or the level of the request it was chosen on")
         self.assertIn("(up to medium risk)",
                       grants_mod.describe(grants_mod.parse_config({"max_risk": "medium"}), "low"))
@@ -780,7 +780,7 @@ class Pages(Base):
 
     def test_settings_line(self):
         s = req_text(self, "/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root); "
+        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants 15/60/240 min; "
                       "Always up to low risk", s)
         self.assertNotIn("Time-boxed grants", s)
 

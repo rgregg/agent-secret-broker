@@ -5,7 +5,10 @@ N minutes (at most 60), one of (docs/proposals/approval-options.md):
 
 - `exact`: this exact request again (a fingerprint of what the card showed; a session: within its bounds);
 - `ceiling`: any request of this kind of use (mode family) rated at or below this request's rating;
-- `any`: anything with this credential set, every kind of use (a separate, confirmed choice on the card).
+- `any`: anything with this credential set, every kind of use (a separate, confirmed choice on the card);
+- `host`: on a remote command (or an SSH login), every remote command (or login) from this client to the same
+  verified host key as the same account, whatever its risk rating, for one of `timed_grants.host_durations`
+  (up to 8 hours; a separate, confirmed choice on the card).
 
 Every kind is for exactly the same SET of secret names. Options 3 and 4 are for the requesting client only;
 option 2 may be for any client when the approver chooses that. A remote command (`exec`) or an SSH signature
@@ -93,7 +96,7 @@ def covers(grant, mode, spec):
         return True
     return mode == "http" and str((spec or {}).get("method", "")).upper() in READ_METHODS
 DEFAULTS = {"enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
-            "kinds": ["exact", "ceiling", "any", "root"]}
+            "kinds": ["exact", "ceiling", "any", "root", "host"], "host_durations": [15, 60, 240]}
 MAX_DURATIONS = 6
 HARD_MAX_MINUTES = 60                       # the approval options' hard cap (decided: Q5)
 LEGACY_MAX_MINUTES = 24 * 60                # still accepted in the config, clipped to HARD_MAX_MINUTES
@@ -105,7 +108,16 @@ GRANT_KINDS = ("exact", "ceiling", "any")
 ROOT_KIND = "root"
 ROOT_MODE = "sudo"
 ROOT_TARGET = ["root-helper", "root"]     # through the root helper, as root (sudomode.TARGET_USERS)
-STORE_KINDS = GRANT_KINDS + (ROOT_KIND,)
+# A host grant (kind `host`): every remote command (`exec`), or every SSH login (`ssh_sign`), to one server's verified
+# host key as one account, with this credential set, from one client, whatever the command or its risk rating, for
+# up to HOST_HARD_MAX_MINUTES. Its durations are `timed_grants.host_durations` (the other kinds stay capped at 60
+# minutes). It covers only its own mode family on its own target (approvalopts.covers).
+HOST_KIND = "host"
+HOST_MODES = ("exec", "ssh_sign")
+HOST_HARD_MAX_MINUTES = 8 * 60
+STORE_KINDS = GRANT_KINDS + (ROOT_KIND, HOST_KIND)
+# the order grants are tried in (narrowest first): a host grant is narrower than option 4
+CLAIM_ORDER = ("exact", "ceiling", HOST_KIND, "any", ROOT_KIND)
 MAX_PER_SET = 20                            # active grants per credential set
 MAX_PER_CLIENT = 50                         # active grants per client
 
@@ -147,8 +159,16 @@ def parse_config(raw, field="timed_grants"):
     k = out["kinds"]
     if (not isinstance(k, list) or not k or any(x not in STORE_KINDS for x in k) or len(set(k)) != len(k)):
         raise ValueError(f"{field}.kinds must be a non-empty list of {', '.join(STORE_KINDS)}")
-    # `root` (a root command's grant, see sudomode) is listed like the others: a list without it offers none
+    # `root` (a root command's grant, see sudomode) and `host` are listed like the others: a list without one offers none
     out["kinds"] = [x for x in STORE_KINDS if x in k]
+    hd = out["host_durations"]
+    if not isinstance(hd, list) or not 1 <= len(hd) <= MAX_DURATIONS:
+        raise ValueError(f"{field}.host_durations must be a list of 1-{MAX_DURATIONS} minute values")
+    if not all(whole(x) and 0 < x <= HOST_HARD_MAX_MINUTES for x in hd):
+        raise ValueError(f"{field}.host_durations must be whole numbers of minutes from 1 to {HOST_HARD_MAX_MINUTES}")
+    if len(set(hd)) != len(hd):
+        raise ValueError(f"{field}.host_durations must not repeat a value")
+    out["host_durations"] = sorted(hd)
     return out
 
 
@@ -162,6 +182,8 @@ def describe(cfg, auto_max="low"):
                else f"(up to {ceil} risk)")
         timed = (f"timed grants {lim} " + "/".join(str(m) for m in cfg["durations"]) + " min ("
                  + ", ".join(cfg.get("kinds", GRANT_KINDS)) + ")")
+        if HOST_KIND in cfg.get("kinds", ()) and cfg.get("host_durations"):
+            timed += "; host grants " + "/".join(str(m) for m in cfg["host_durations"]) + " min"
     always = ("Always off (risk.auto_approve_max none)" if auto_max == "none"
               else f"Always up to {auto_max} risk, or the level of the request it was chosen on")
     return f"Standing approvals: {timed}; {always}"
@@ -192,11 +214,13 @@ class GrantStore:
     `on_event(name, **fields)` receives audit records; it must not call back in.
     """
 
-    def __init__(self, path, on_event, clock=time.time, max_minutes=60, resolve_exec=None):
+    def __init__(self, path, on_event, clock=time.time, max_minutes=60, resolve_exec=None,
+                 host_max_minutes=HOST_HARD_MAX_MINUTES):
         self._path = path
         self._log = on_event
         self._clock = clock
         self._max_s = min(max_minutes, HARD_MAX_MINUTES) * 60
+        self._host_max_s = min(host_max_minutes, HOST_HARD_MAX_MINUTES) * 60
         self._lock = threading.Lock()
         self._by_key = {}
         # (secret names, host, port, account) -> pinned host key fingerprint or None: converts a saved exec grant
@@ -245,6 +269,21 @@ class GrantStore:
                                   or list(target or ()) != ROOT_TARGET):
             raise ValueError("a root grant names no credential and is for one enrolled client")
 
+    def _cap_s(self, kind):
+        """The longest a grant of `kind` may last, in seconds."""
+        return self._host_max_s if kind == HOST_KIND else self._max_s
+
+    @staticmethod
+    def _check_host(names, kind, mode, client, target):
+        """A host grant is exactly: a credential set, mode exec or ssh_sign, one concrete client, a [host key, account]
+        target. Raises ValueError otherwise."""
+        if kind != HOST_KIND:
+            return
+        if (not names or mode not in HOST_MODES or client in (clients_mod.ANY, None)
+                or not isinstance(target, (list, tuple)) or len(target) != 2
+                or not all(isinstance(x, str) and x for x in target)):
+            raise ValueError("a host grant is for one credential set, one client and one pinned server and account")
+
     @staticmethod
     def _parse_new(raw_g):
         names = sorted({str(n)[:80] for n in raw_g["secrets"]})
@@ -252,6 +291,7 @@ class GrantStore:
         if (not names and kind != ROOT_KIND) or kind not in STORE_KINDS or mode not in FAMILIES:
             raise ValueError("bad entry")
         GrantStore._check_root(names, kind, mode, clients_mod.parse_scope(raw_g.get("client")), raw_g.get("target"))
+        GrantStore._check_host(names, kind, mode, clients_mod.parse_scope(raw_g.get("client")), raw_g.get("target"))
         g = {"id": str(raw_g["id"])[:16], "secrets": names, "kind": kind, "mode": mode,
              "client": clients_mod.parse_scope(raw_g.get("client")), "minutes": int(raw_g["minutes"]),
              "created_at": float(raw_g["created_at"]), "expires_at": float(raw_g["expires_at"]),
@@ -326,17 +366,18 @@ class GrantStore:
                                   expires_at=g["expires_at"], created_by=g["created_by"],
                                   note="expired while the broker was down")
                         continue
-                    longest = min(self._max_s, max(0, g["minutes"]) * 60)
-                    if g["expires_at"] - g["created_at"] > longest + 60 or g["expires_at"] - now > self._max_s + 60:
+                    cap_s = self._cap_s(g["kind"])
+                    longest = min(cap_s, max(0, g["minutes"]) * 60)
+                    if g["expires_at"] - g["created_at"] > longest + 60 or g["expires_at"] - now > cap_s + 60:
                         # clipped to its own length and the hard cap, from its creation (an old grant may have been
                         # made for longer; a deadline past its own length was not written by this broker)
                         g["expires_at"] = min(g["expires_at"], g["created_at"] + longest)
-                        g["minutes"] = min(g["minutes"], self._max_s // 60)
+                        g["minutes"] = min(g["minutes"], cap_s // 60)
                         if g["expires_at"] <= now:
                             self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
                                       reason="deadline is further out than max_minutes allows")
                             continue
-                    if g["created_at"] > now + 60 or g["expires_at"] > now + self._max_s + 60:
+                    if g["created_at"] > now + 60 or g["expires_at"] > now + cap_s + 60:
                         # made "in the future" (a clock that went back, or an edited file): clipping from its own
                         # creation would still leave it longer than the cap from now, so it is not kept at all
                         self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
@@ -391,6 +432,7 @@ class GrantStore:
         if mode not in FAMILIES:
             raise ValueError("unknown grant mode")
         self._check_root(sorted(frozenset(names)), kind, mode, client, target)
+        self._check_host(sorted(frozenset(names)), kind, mode, client, target)
         if kind == "exact" and match is None and bounds is None:
             raise ValueError("an exact grant needs a fingerprint or bounds")
         if kind == "ceiling" and max_risk not in RISK_LEVELS:
@@ -398,7 +440,7 @@ class GrantStore:
         if mode == "exec" and not target:
             raise ValueError("an exec grant needs a target")
         now = self._clock()
-        minutes = min(int(minutes), self._max_s // 60)
+        minutes = min(int(minutes), self._cap_s(kind) // 60)
         g = {"id": secrets.token_hex(4), "kind": kind, "secrets": sorted(frozenset(names)), "mode": mode,
              "client": client, "minutes": minutes, "created_at": now, "expires_at": now + minutes * 60,
              "created_by": created_by, "channel": channel, "request_id": request_id or "",
@@ -428,7 +470,7 @@ class GrantStore:
     def candidates(self, names, client):
         """Active grants for exactly this set of names that apply to `client` (its own, then any-client ones; never
         another client's), narrowest kind first. With no client, only any-client grants."""
-        order = {k: i for i, k in enumerate(STORE_KINDS)}
+        order = {k: i for i, k in enumerate(CLAIM_ORDER)}
         want = frozenset(names)
         with self._lock:
             self._expire_locked()

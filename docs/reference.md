@@ -3085,6 +3085,7 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 | --- | --- | --- | --- |
 | 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
 | 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
+| Host grant: every command (or login) here | `host` | every remote command (`exec`) this client sends with this credential set to this server's verified host key as this account, whatever the command or its risk rating; made on an SSH login, every SSH login to that server as that account. Never another client, server, account or kind of use | `exec` on a pinned host with a risk rating, or `ssh_sign` with a verified server; its own durations (`timed_grants.host_durations`, default 15 min, 1 h, 4 h); never the default pick: a confirmation and a warning first |
 | 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (its warning says so) | always, never the default pick: its chip, then a button whose text names everything it covers |
 
 - **Every kind** is for exactly the same set of secret names and is pinned for `exec` and `ssh_sign` to the server's
@@ -3095,6 +3096,28 @@ The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
 - **Revoke all.** The Policies tab has **Revoke all N timed grants**, and a client's rules dialog on the Clients tab
   **Revoke all N timed approvals for <client>** (`POST /grants/revoke_all`, CSRF and sign-in guarded; audited
   `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`).
+- **Host grants** (kind `host`) are the timed allow for remote commands and SSH logins. The card shows them as the
+  **Every command here** (or **Every login here**) chip, for each of `timed_grants.host_durations` (1-6 distinct whole
+  minutes, at most 480; default `[15, 60, 240]`): a duration only a host grant has hides the other chips, since the
+  other kinds stay at 60 minutes at most. The button says "Approve every command on this host for 4 hr, this client
+  only" and a warning names the server and account. The apps get `grant:host:<minutes>` with its words and question
+  (API level 3); it is never the default "Allow N min".
+  - It is pinned to the requesting client (never any client), the credential set, the host key fingerprint and the
+    account. A command on another server or account, a changed host key, another client or an SSH login (for one
+    made on a remote command) asks.
+  - It covers a command whatever its risk rating, a high one or one with no rating included; the operator cap
+    `timed_grants.max_risk` still applies to each use.
+  - Every command it approves is audited `grant_used` with `grant_kind: host`, `grant_target`, and the command
+    (`command`, scrubbed of obvious secrets, with `command_chars` and `command_sha256` of that scrubbed text, never
+    of the text as sent) or, for a
+    script, `script_len`, `script_digest` and `interpreter` (the script's text is in the request's details). History
+    shows it as "standing approval (60 min, every remote command on this host)". `grant_created` carries
+    `grant_covers` (the scope, the host key, the client id and the deadline).
+  - It ends at its deadline; when revoked on the Policies page (one, or all) or the Clients tab; and, for good
+    (`grant_revoked` with `revoked_by: broker` and the reason), when its client is revoked, set to never auto-approve
+    or taken off `exec.clients`, when `exec.enabled` or `timed_grants.enabled` is turned off, or when `host` is
+    dropped from `timed_grants.kinds`. Turning a setting back on never revives one.
+  - There is still no Always for remote commands.
 - **Never covered by any kind:** storing a credential (`store`, `http` with `store_as`), root commands, plans, policy
   and guidance proposals, enrollment.
 - **The operator cap** `timed_grants.max_risk` (default `high` = none) applies to every kind: a request rated above
@@ -3189,7 +3212,7 @@ configuration rules (next section):
 2. An Always standing approval (mode, exact set and scope; effective `auto_modes`;
    `auto_approve_max` ceiling or its own higher `max_risk`; script safeguard for env). One that does not apply is audited
    `grant_skipped` and evaluation continues.
-3. A timed grant, narrowest first (exact, then ceiling, then any; this client's own before any-client ones):
+3. A timed grant, narrowest first (exact, then ceiling, then host, then any; this client's own before any-client ones):
    exact set, client, kind rules above, server pin, `timed_grants.max_risk`. One that does not apply is audited
    `grant_skipped` with its `grant_kind` and `reason` (`fingerprint`, `bounds`, `target`, `mode`, `method`,
    `script_not_visible`, `risk`). Sessions and held WebSocket messages are checked here too (after a session rule).
@@ -3260,11 +3283,14 @@ approval never both act. A request released by a standing approval ends
   (default `true`), `durations` (minutes offered; 1-6 distinct whole numbers > 0
   and <= `max_minutes`; default `[5, 15, 30, 60]`), `max_minutes` (cap, default and at most 60; an older config's
   larger value, up to 1440, still loads and is cut to 60, as are its longer durations), `kinds` (which options the
-  card offers, default `["exact", "ceiling", "any", "root"]`; `root` is a root command's grant, see Root commands)
-  and `max_risk` (`none|low|medium|high`, default `high` = no ceiling). `enabled: false` hides the timed block,
-  rejects timed choices and ignores persisted timed grants (and ends every root grant); Always is unaffected.
-  Settings shows "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root); Always
-  up to low risk, or the level of the request it was chosen on" ("(up to medium risk)" when `max_risk` is lowered).
+  card offers, default `["exact", "ceiling", "any", "root", "host"]`; `root` is a root command's grant, see Root
+  commands; `host` a remote command's or SSH login's host grant), `host_durations` (a host grant's minutes; 1-6
+  distinct whole numbers from 1 to 480, default `[15, 60, 240]`; not capped by `max_minutes`) and `max_risk`
+  (`none|low|medium|high`, default `high` = no ceiling). `enabled: false` hides the timed block, rejects timed
+  choices and ignores persisted timed grants (and ends every root and host grant); Always is unaffected. Settings
+  shows "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants
+  15/60/240 min; Always up to low risk, or the level of the request it was chosen on" ("(up to medium risk)" when
+  `max_risk` is lowered).
 
 ### Legacy `approval: allow`
 
@@ -4074,8 +4100,13 @@ comma-separated lists. A listed host that the key does not pin still goes to a h
 
 - Off by default. `"exec": {"enabled": true, "clients": ["c-1a2b3c4d"], "max_concurrent": 4, "max_output_bytes": 262144,
   "max_seconds": 600, "max_pending_per_client": 3, "readonly": [...], "ssh_path": null, "probe_per_client": 30,
-  "probe_overall": 120, "probe_allow_cidrs": null, "auth_precheck": true}` (validated at startup). Only the
+  "probe_overall": 120, "probe_allow_cidrs": null, "auth_precheck": true, "ttl_s": 900}` (validated at startup). Only the
   listed client ids may ask (others get 403). `GET /v1/status` shows `features.exec`.
+  `ttl_s` (60 to 3600, default 900) is how long a remote command waits for the human, instead of the top-level
+  `ttl_seconds` every other kind of request uses (root commands have `sudo.ttl_s`). The request's `expires_in` says it
+  and `asb exec` waits that long (plus 15 s), so it does not give up earlier. Only remote commands wait longer: an SSH
+  login (`ssh_sign`) cannot use more time, because the SSH server drops a login that is not finished within its own
+  `LoginGraceTime` (2 minutes by default), and other kinds keep the operator's `ttl_seconds`.
   `max_concurrent` bounds how many ssh runs go at once (the rest wait for a slot). `ssh_path` is a directory holding
   `ssh`, `ssh-agent`, `ssh-add` and `ssh-keyscan` (default: the `PATH`; the container image installs `openssh-client`); tests point it at stubs.
 
@@ -4123,7 +4154,11 @@ and covers nothing after a rekey, even under the same name, until a new grant is
 refused with 400 and claims nothing). Option 2 covers exactly this command (or this script, by hash and interpreter)
 again; option 3 covers commands on that server rated at or below this one (no model verdict counts as high); option 4
 covers any command on that server and SSH logins to it, at any rating, so a grant made there covers anything on that
-host for its duration: choose it only for a server you would approve anything on anyway. Token channels (push, Home
+host for its duration: choose it only for a server you would approve anything on anyway. The **host grant**
+(**Every command here**, kind `host`, 15 min, 1 h or 4 h by default: `timed_grants.host_durations`) covers every
+command this client sends with this key to that server as that account, whatever the command or its rating, and
+nothing else (not SSH logins); each one is still audited with its full command (`grant_used.command`, or a script's
+hash). See "Host grants" under Standing approvals. Token channels (push, Home
 Assistant, Telegram) cannot create grants. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
 and `grant_max_risk`; grants are listed and revoked on the key's Policies page and the Clients tab ("remote commands with
 this credential on ryan@nas rated medium or lower").

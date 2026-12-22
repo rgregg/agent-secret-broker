@@ -5,7 +5,29 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ## Unreleased
 
+### Added
+
+- **A timed allow for remote commands and SSH logins ("Every command here").** On an `asb exec` approval you can
+  approve every later command from the same machine, with the same key, to the same server (by its verified host
+  key) as the same account, for 15 minutes, 1 hour or 4 hours, whatever the command or its risk rating. On an SSH
+  login (`asb ssh-agent`) to a verified server the same choice ("Every login here") covers later logins there.
+  It is a new grant kind, `host`, with its own durations (`timed_grants.host_durations`, default `[15, 60, 240]`,
+  at most 480 minutes; the other timed approvals stay at 60 minutes at most). It asks you to confirm first, is
+  never the default, and the operator cap `timed_grants.max_risk` still applies.
+  - Every command it approves is audited (`grant_used`) with the full command, or a script's hash, and History
+    shows it as approved by the grant.
+  - The Policies page and the Clients tab list it with its expiry; you can revoke it there. It also ends when its
+    client is revoked, set to never auto-approve or taken off `exec.clients`, or when `exec.enabled`, timed grants
+    or the `host` kind are turned off.
+  - There is still no Always for remote commands.
+  - Apps: the iPhone, Mac and Linux approver apps show it once updated (the iPhone app needs a new TestFlight
+    build). Older apps ignore it and keep their other choices.
+
 ### Changed
+
+- **Remote commands wait 15 minutes for your approval** (was `ttl_seconds`, 5 minutes in the example config). New
+  setting `exec.ttl_s` (60-3600 seconds, default 900). `asb exec` follows the broker's deadline, so it waits as
+  long. Other requests keep `ttl_seconds`; root commands keep `sudo.ttl_s`.
 
 - **YOLO mode lasts up to 8 hours** (was 60 minutes). Settings offers 5, 15 and 30 minutes and 1, 2, 4 and 8
   hours; the broker refuses anything over 480 minutes. Its countdown shows hours (h:mm:ss) from an hour up. The

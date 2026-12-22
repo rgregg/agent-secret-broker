@@ -420,7 +420,11 @@ class WebPushNotifier:
                 payload["grant_label"] = n.grant_label[:24]
         # only an approval prompt carries a receipt (and so may be followed up and resent); a notice never does
         prompt = getattr(n, "prompt", True)
-        ok, errors = self.store.send_all(payload, receipts={"rid": n.rid, "tag": n.tag} if prompt else None)
+        # the push service keeps a prompt until the request expires (a remote command waits 15 minutes), never less
+        # than the old fixed 5 minutes and at most an hour
+        left = (getattr(n, "expires_at", 0) or 0) - time.time()
+        ttl = max(300, min(3600, int(left))) if prompt else 300
+        ok, errors = self.store.send_all(payload, ttl=ttl, receipts={"rid": n.rid, "tag": n.tag} if prompt else None)
         if not ok:
             raise NotifyError("; ".join(errors[:3]) or "push delivery failed")
         if n.tag:

@@ -663,7 +663,7 @@ class Config(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(grants_mod.parse_config(None), {
             "enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
-            "kinds": ["exact", "ceiling", "any", "root"]})
+            "kinds": ["exact", "ceiling", "any", "root", "host"], "host_durations": [15, 60, 240]})
 
     def test_validation_names_fields(self):
         self.bad("x", "timed_grants must")
@@ -851,9 +851,9 @@ class CardLayout(Base):
         self.assertNotRegex(card, r"value=any checked")
         self.assertRegex(card, r"name=g_cov id=[\w-]+-k-ceiling value=ceiling checked")
         self.assertIn(">Anything on this credential</label>", card)
-        warn = re.search(r"<p class=gwarn>(.*?)</p>", card, re.S).group(1)
+        warn = re.search(r"<p class=.gwarn gwarn-any.>(.*?)</p>", card, re.S).group(1)
         self.assertIn("whatever its risk rating", warn)
-        self.assertRegex(card, r"\.gd-t:checked~\.gk-any:checked~\.gwarn\{display:block\}")
+        self.assertRegex(card, r"\.gd-t:checked~\.gk-any:checked~\.gwarn-any\{display:block\}")
         for value, title, sub in self.buttons(card):
             if value.startswith("approve_grant_any_"):
                 self.assertTrue(title.startswith("Approve anything for "), title)
@@ -865,7 +865,7 @@ class CardLayout(Base):
     def test_option_4_always_says_it_covers_scripts_the_broker_cannot_read(self):
         # review S2: an option 4 grant made from a web call also covers env scripts the broker cannot read
         self.http()
-        warn = re.search(r"<p class=gwarn>(.*?)</p>", self.card(self.get("/")[1]), re.S).group(1)
+        warn = re.search(r"<p class=.gwarn gwarn-any.>(.*?)</p>", self.card(self.get("/")[1]), re.S).group(1)
         self.assertIn("commands whose script the broker cannot read", warn)
         self.grant_it()
         self.assertTrue(self.events("grant_created")[-1]["grant_covers_hidden_scripts"])
@@ -874,7 +874,7 @@ class CardLayout(Base):
         self.sign()
         card = self.card(self.get("/")[1])
         self.assertIn("gk-any", card)
-        self.assertIn("class=gwarn", card)
+        self.assertIn("gwarn-any", card)
         self.assertNotIn("cannot read", card)
 
     def test_high_risk_card_offers_no_ceiling(self):
@@ -1118,7 +1118,7 @@ class Pages(Base):
 
     def test_settings_line_and_card_durations(self):
         _, s = self.get("/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60 min (exact, ceiling, any, root); "
+        self.assertIn("Standing approvals: timed grants (no ceiling) 10/60 min (exact, ceiling, any, root, host); host grants 15/60/240 min; "
                       "Always up to low risk", s)
         self.http()
         _, page = self.get("/")

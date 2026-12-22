@@ -38,11 +38,13 @@ public struct ApproverConfig: Codable, Equatable, Sendable {
 }
 
 /// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, or anything with the credential; on a root
-/// command only `root`: every root command from that machine.
+/// again, anything of this kind of use up to this request's rating, every remote command (or SSH login) on this
+/// server as this account (`host`, on a remote command or an SSH login, with its own longer durations), or anything
+/// with the credential; on a root command only `root`: every root command from that machine. Narrowest first.
 public enum GrantKind: String, Hashable, Sendable, Codable, CaseIterable {
     case exact
     case ceiling
+    case host
     case `any`
     case root
 }
@@ -443,7 +445,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// The ways to keep approving this request offers, narrowest first: its kind (nil: a level 1-2 "up to this
-    /// rating"), what it covers in the broker's words, the minutes and, for `any`, the question to ask first.
+    /// rating"), what it covers in the broker's words, the minutes (each kind its own: a host grant has longer ones)
+    /// and, for `any`, `host` and `root`, the question to ask first.
     public var grantOptions: [GrantOption] {
         let kinds: [GrantKind?] = [nil] + GrantKind.allCases.map { Optional($0) }
         return kinds.compactMap { kind -> GrantOption? in
@@ -460,12 +463,17 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
             case .some(.exact): fallback = "this exact request again"
             case .some(.any): fallback = "anything with this credential"
             case .some(.root): fallback = "every root command from this machine"
+            case .some(.host): fallback = "every remote command on this server as this account"
             default: fallback = "requests like this, up to this risk rating"
             }
             let label = (grantLabels[key]?.isEmpty == false ? grantLabels[key] : nil) ?? fallback
             var confirm = grantConfirm[key]
             if kind == GrantKind.any && confirm == nil {
                 confirm = "Approve \(label) for the chosen time? Every matching request from this machine is approved "
+                    + "without asking until then, whatever its risk rating."
+            }
+            if kind == GrantKind.host && confirm == nil {
+                confirm = "Approve \(label) for the chosen time? Every one this machine asks for is approved "
                     + "without asking until then, whatever its risk rating."
             }
             if kind == GrantKind.root && confirm == nil {

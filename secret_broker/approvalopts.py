@@ -2,7 +2,9 @@
 
 The card offers: approve once; approve THIS request again for N minutes (kind `exact`); approve any request in this
 mode family rated at or below this one's rating for N minutes (kind `ceiling`); approve anything with this credential,
-every kind of use, for N minutes (kind `any`). The grant record and its store are in grants.py; the decision hooks are
+every kind of use, for N minutes (kind `any`); and on a remote command or an SSH login, every remote command (or login)
+on this server as this account from this client, whatever the command or its rating (kind `host`, its own longer
+durations). The grant record and its store are in grants.py; the decision hooks are
 in broker.py (`Broker._standing_claim`, `Broker._grant_create`). This module is pure: it reads validated request specs
 and grant dicts, never the catalog, the clock or the network.
 
@@ -19,6 +21,7 @@ from . import scripts as scripts_mod
 from . import sessionrules
 
 KINDS = ("exact", "ceiling", "any")
+HOST = "host"               # every remote command (or SSH login) on one pinned server as one account (grants.HOST_KIND)
 ANY_FAMILY = "*"
 SSH_FAMILIES = ("exec", "ssh_sign")
 LABEL = {"exact": "this exact request", "ceiling": "up to this rating", "any": "anything with this credential"}
@@ -206,6 +209,16 @@ def covers(grant, v):
         return False, "mode"
     kind, gmode = grant.get("kind", "any"), grant["mode"]
     tgt = tuple(grant["target"]) if grant.get("target") else None
+    if kind == HOST:
+        # its own mode family only (remote commands, or SSH logins), on its own server and account, from its own
+        # client; whatever the command or its risk rating (the operator's timed_grants.max_risk still caps it)
+        if gmode not in SSH_FAMILIES or gmode != v["family"]:
+            return False, "mode"
+        if tgt is None or tgt != v["target"]:
+            return False, "target"
+        if not v["client"] or grant.get("client") != v["client"]:
+            return False, "client"
+        return True, None
     if kind == "exact":
         if gmode != v["family"]:
             return False, "mode"
@@ -277,6 +290,10 @@ def covers_label(kind, family_name, names, level=None, where=None, is_ssh_key=Fa
     all show this text. It never repeats the credential names (every page links a name where it shows one)."""
     cred = "this credential" if len(names) == 1 else "these credentials"   # the card and the row already name them
     at = f" on {where}" if where else ""
+    if kind == HOST:
+        if family_name == "ssh_sign":
+            return f"every SSH login{' to ' + where if where else ''} with {cred}"
+        return f"every remote command{at} with {cred}, whatever the command or its risk rating"
     if kind == "exact":
         return f"this exact request again{at}"
     if kind == "ceiling":
@@ -287,12 +304,20 @@ def covers_label(kind, family_name, names, level=None, where=None, is_ssh_key=Fa
     return f"anything with {cred}{at}: {kinds}"
 
 
-def confirm_text(kind, label, minutes, hidden_scripts=False):
-    """The second tap's question for kinds that need one (`any`), else None."""
+def confirm_text(kind, label, minutes, hidden_scripts=False, family_name=None):
+    """The second tap's question for kinds that need one (`any`, `host`), else None."""
+    when = f"{minutes} minutes" if isinstance(minutes, int) else str(minutes)
+    if kind == HOST:
+        if family_name == "ssh_sign":
+            return (f"Approve {label} for {when}? Every login this machine asks for there is signed without asking "
+                    "until then. Each is still recorded in the audit log, and what a login does stays after the "
+                    "grant ends.")
+        return (f"Approve {label} for {when}? Every command this machine sends there runs without asking until "
+                "then, even one rated high. Each is still recorded in the audit log with its full command, and "
+                "what it changes stays after the grant ends.")
     if kind != "any":
         return None
     extra = " This includes commands whose script the broker cannot read." if hidden_scripts else ""
-    when = f"{minutes} minutes" if isinstance(minutes, int) else str(minutes)
     return (f"Approve {label} for {when}? Every matching request from this machine is approved without "
             f"asking until then, whatever its risk rating. What it changes stays after the grant ends.{extra}")
 
