@@ -10,7 +10,15 @@ struct ASBApproverApp: App {
 
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            if let expanded = Demo.expandedState() {
+                ExpandedDemoView(state: expanded)       // screenshots of the expanded notification
+            } else {
+                RootView(model: AppModel.shared)
+            }
+            #else
             RootView(model: AppModel.shared)
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             AppModel.shared.scenePhaseChanged(phase)

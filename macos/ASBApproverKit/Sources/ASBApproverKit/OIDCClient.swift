@@ -47,14 +47,24 @@ public final class OIDCClient: TokenProvider, Sendable {
     private let state: TokenState
     private let now: @Sendable () -> Date
 
+    /// `refreshLock`: the session is shared with another process (the iOS app and its notification extension):
+    /// each refresh holds the lock and first reads the store, where the other may have left fresher tokens.
+    /// `signOutOnRefusal` false (an extension): a refused refresh throws `signInRequired` but leaves the stored
+    /// session for the app to deal with.
     public init(config: ApproverConfig, endpoints: OIDCEndpoints, store: any TokenStore,
                 redirectURI: URL = OIDCClient.defaultRedirectURI, session: URLSession = .shared,
-                now: @escaping @Sendable () -> Date = { Date() }) {
+                now: @escaping @Sendable () -> Date = { Date() }, refreshLock: (any RefreshLock)? = nil,
+                signOutOnRefusal: Bool = true) {
         self.config = config
         self.endpoints = endpoints
         self.redirectURI = redirectURI
         self.session = session
-        self.state = TokenState(store: store)
+        let clock = now
+        self.state = TokenState(store: store, lock: refreshLock, signOutOnRefusal: signOutOnRefusal,
+                                usable: { t in
+                                    guard let exp = t.expiresAt else { return true }
+                                    return clock() < exp.addingTimeInterval(-OIDCClient.refreshLeeway)
+                                })
         self.now = now
     }
 
@@ -245,12 +255,20 @@ struct DiscoveryDocument: Decodable, Sendable {
 /// that finishes after a sign-out (or a new sign-in) can never bring the old session back.
 actor TokenState {
     private let store: any TokenStore
+    private let lock: (any RefreshLock)?
+    private let signOutOnRefusal: Bool
+    /// Tokens another process stored that need no refresh yet.
+    private let usable: @Sendable (Tokens) -> Bool
     private var tokens: Tokens?
     private var epoch = 0
     private var inFlight: (epoch: Int, task: Task<Tokens, Error>)?
 
-    init(store: any TokenStore) {
+    init(store: any TokenStore, lock: (any RefreshLock)? = nil, signOutOnRefusal: Bool = true,
+         usable: @escaping @Sendable (Tokens) -> Bool = { _ in false }) {
         self.store = store
+        self.lock = lock
+        self.signOutOnRefusal = signOutOnRefusal
+        self.usable = usable
         self.tokens = store.load()
     }
 
@@ -284,11 +302,22 @@ actor TokenState {
             task = running.task
         } else {
             guard let refreshToken = tokens?.refreshToken else {
-                signOut()
+                if signOutOnRefusal {
+                    signOut()
+                }
                 throw OIDCError.signInRequired
             }
             started = epoch
-            task = Task<Tokens, Error> { try await perform(refreshToken) }
+            if let lock {
+                task = Task<Tokens, Error> { [store, usable, tokens] in
+                    try await lock.withLock {
+                        try await Self.sharedRefresh(store: store, known: tokens, refreshToken: refreshToken,
+                                                     usable: usable, perform: perform)
+                    }
+                }
+            } else {
+                task = Task<Tokens, Error> { try await perform(refreshToken) }
+            }
             inFlight = (started, task)
         }
         do {
@@ -308,7 +337,7 @@ actor TokenState {
             }
             if inFlight?.task == task {
                 inFlight = nil
-                if (error as? OIDCError) == .signInRequired {
+                if (error as? OIDCError) == .signInRequired && signOutOnRefusal {
                     signOut()
                 }
             }
@@ -316,9 +345,38 @@ actor TokenState {
         }
     }
 
+    /// A refresh under the cross-process lock. The store is read first: another process may have refreshed since
+    /// this one loaded its tokens (its fresh access token is used as is, or its new refresh token is the one to
+    /// send), or signed out (then so is this session). The result is stored before the lock is released.
+    static func sharedRefresh(store: any TokenStore, known: Tokens?, refreshToken: String,
+                              usable: @Sendable (Tokens) -> Bool,
+                              perform: @Sendable (String) async throws -> Tokens) async throws -> Tokens {
+        guard let latest = store.load() else { throw OIDCError.signInRequired }
+        var token = refreshToken
+        if latest != known {
+            if usable(latest) {
+                return latest
+            }
+            if let other = latest.refreshToken {
+                token = other
+            }
+        }
+        let fresh = try await perform(token)
+        store.save(fresh)
+        return fresh
+    }
+
     /// The session changed while a refresh ran: its result is discarded. The waiter gets the new
     /// session's tokens if there is one, else "sign in again".
     private func afterSessionChange() throws -> Tokens {
+        if lock != nil {
+            // A shared refresh stores its result itself: put back what this session holds now.
+            if let t = tokens {
+                store.save(t)
+            } else {
+                store.clear()
+            }
+        }
         if let t = tokens {
             return t
         }

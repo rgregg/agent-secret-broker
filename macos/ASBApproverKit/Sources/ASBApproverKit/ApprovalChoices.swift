@@ -130,13 +130,17 @@ public struct ApprovalChoices: Equatable, Sendable {
     }
 }
 
-/// Settings the iOS app shares with its Notification Service Extension through their app group: where the broker
-/// is, and which registered device this is. No secrets (the tokens stay in the app's Keychain).
+/// Settings the iOS app shares with its notification extensions through their app group: where the broker is,
+/// which registered device this is, and (for the expanded notification) the sign-in settings and the `device` label
+/// decisions carry. No secrets: the tokens are in the app group's Keychain item (`sharedTokenStore`).
 public struct SharedSettings {
     public let defaults: UserDefaults
+    /// The app group's identifier, when known (it also names the shared Keychain access group).
+    public let group: String?
 
-    public init(defaults: UserDefaults) {
+    public init(defaults: UserDefaults, group: String? = nil) {
         self.defaults = defaults
+        self.group = group
     }
 
     /// The app group named by the bundle's `ASBAppGroup` Info.plist key; nil when it is missing or unusable.
@@ -144,6 +148,7 @@ public struct SharedSettings {
         guard let group = bundle.object(forInfoDictionaryKey: "ASBAppGroup") as? String, !group.isEmpty,
               !group.hasPrefix("$("), let d = UserDefaults(suiteName: group) else { return nil }
         defaults = d
+        self.group = group
     }
 
     /// The broker's client API URL (the one the app signed in at); receipts are posted there.
@@ -157,4 +162,51 @@ public struct SharedSettings {
         get { defaults.string(forKey: "deviceID") }
         nonmutating set { defaults.set(newValue, forKey: "deviceID") }
     }
+
+    /// The `device` label the app's decisions carry (`iphone:<name>` or `ipad:<name>`), so the extension's say the
+    /// same.
+    public var decisionDevice: String? {
+        get { defaults.string(forKey: "decisionDevice") }
+        nonmutating set { defaults.set(newValue, forKey: "decisionDevice") }
+    }
+
+    /// The signed-in broker's settings (no tokens), for the extension's own `OIDCClient` and `APIClient`.
+    public var session: SharedSession? {
+        get { defaults.data(forKey: "session").flatMap { try? JSONDecoder().decode(SharedSession.self, from: $0) } }
+        nonmutating set { defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "session") }
+    }
 }
+
+/// What the expanded notification needs to call the broker as the app does: its client URL and the identity
+/// provider's settings. The tokens are separate (the shared Keychain item).
+public struct SharedSession: Codable, Equatable, Sendable {
+    public var brokerURL: URL
+    public var config: ApproverConfig
+    public var endpoints: OIDCEndpoints
+
+    public init(brokerURL: URL, config: ApproverConfig, endpoints: OIDCEndpoints) {
+        self.brokerURL = brokerURL
+        self.config = config
+        self.endpoints = endpoints
+    }
+}
+
+#if canImport(Security)
+extension SharedSettings {
+    /// The session's token store, shared by the app and its extensions: the app group's Keychain item, which takes
+    /// over the session the app kept in its own group before (`MigratingTokenStore`). Without a group, the app's own.
+    public func sharedTokenStore() -> any TokenStore {
+        guard let group else { return KeychainTokenStore() }
+        return MigratingTokenStore(shared: KeychainTokenStore(accessGroup: group), legacy: KeychainTokenStore())
+    }
+
+    /// The lock every refresh of the shared session holds (nil without an app group container).
+    public func refreshLock() -> (any RefreshLock)? {
+        #if canImport(Darwin)
+        return group.flatMap { FileRefreshLock.inAppGroup($0) }
+        #else
+        return nil
+        #endif
+    }
+}
+#endif

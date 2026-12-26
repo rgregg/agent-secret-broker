@@ -164,7 +164,8 @@ jobs:
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
           # iPhone and iPad for the app and its extension (a mismatch is refused, ITMS-90361); the iPhone stays
           # portrait, and the iPad lists all four orientations (90474).
-          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"; do
+          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" \
+            "$APP/PlugIns/ASBApproverContent.appex/Info.plist"; do
             test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1,2]" \
               || { echo "UIDeviceFamily is not [1,2] (iPhone and iPad) in $P"; exit 1; }
           done
@@ -182,6 +183,15 @@ jobs:
           GTA="$(plutil -extract get-task-allow raw -o - "$RUNNER_TEMP/appex.ent" 2>/dev/null || echo false)"
           test "$GTA" = false || { echo "the extension has get-task-allow: a development signature"; exit 1; }
           test "$(get com.apple.security.application-groups:0 "$RUNNER_TEMP/appex.ent")" = group.com.ryangregg.asb-approver
+          # The expanded notification (Content extension): its own id, the build, a distribution signature, the group
+          # (its Keychain access group holds the session it uses).
+          CONTENT="$APP/PlugIns/ASBApproverContent.appex"
+          test "$(get CFBundleIdentifier "$CONTENT/Info.plist")" = com.ryangregg.asb-approver.ios.content
+          test "$(get CFBundleVersion "$CONTENT/Info.plist")" = "$BUILD"
+          codesign -d --entitlements "$RUNNER_TEMP/content.ent" --xml "$CONTENT" 2>/dev/null
+          GTA="$(plutil -extract get-task-allow raw -o - "$RUNNER_TEMP/content.ent" 2>/dev/null || echo false)"
+          test "$GTA" = false || { echo "the content extension has get-task-allow: a development signature"; exit 1; }
+          test "$(get com.apple.security.application-groups:0 "$RUNNER_TEMP/content.ent")" = group.com.ryangregg.asb-approver
           test "$(get com.apple.security.application-groups:0 "$RUNNER_TEMP/app.ent")" = group.com.ryangregg.asb-approver
           codesign --verify --deep --strict "$APP"
           echo "ok: $VERSION ($BUILD), aps-environment production"
@@ -202,4 +212,4 @@ jobs:
         run: |
           if [ -n "${ASC_KEY_DIR:-}" ]; then rm -rf "$ASC_KEY_DIR"; fi
           rm -rf "$RUNNER_TEMP/ipa-check" "$RUNNER_TEMP/upload"
-          rm -f "$RUNNER_TEMP/app.ent" "$RUNNER_TEMP/appex.ent" "$RUNNER_TEMP"/ExportOptions-*.plist
+          rm -f "$RUNNER_TEMP/app.ent" "$RUNNER_TEMP/appex.ent" "$RUNNER_TEMP/content.ent" "$RUNNER_TEMP"/ExportOptions-*.plist

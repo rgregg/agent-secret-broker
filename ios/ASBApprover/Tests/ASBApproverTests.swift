@@ -11,6 +11,27 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(ids, Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))))
     }
 
+    /// The expanded notification (the Content extension) takes every prompt category but ASB_NONE (notices), and
+    /// leaves taps to the app.
+    func testContentExtensionCoversEveryPromptCategory() throws {
+        let url = try XCTUnwrap(Bundle.main.builtInPlugInsURL?
+            .appendingPathComponent("ASBApproverContent.appex/Info.plist"))
+        let plist = try XCTUnwrap(NSDictionary(contentsOf: url) as? [String: Any])
+        let ext = try XCTUnwrap(plist["NSExtension"] as? [String: Any])
+        XCTAssertEqual(ext["NSExtensionPointIdentifier"] as? String, "com.apple.usernotifications.content-extension")
+        let attrs = try XCTUnwrap(ext["NSExtensionAttributes"] as? [String: Any])
+        let cats = Set(try XCTUnwrap(attrs["UNNotificationExtensionCategory"] as? [String]))
+        let prompts = Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:)))
+        XCTAssertEqual(cats, prompts.subtracting([PromptCategory.none]))
+        XCTAssertEqual(attrs["UNNotificationExtensionUserInteractionEnabled"] as? Bool, false)
+        XCTAssertEqual(attrs["UNNotificationExtensionDefaultContentHidden"] as? Bool, true)
+    }
+
+    /// Its Review button is the banner's: the app opens the request for it.
+    func testExpandedOpenIsTheBannersReview() {
+        XCTAssertEqual(ExpandedPrompt.openAction, PromptNotifications.reviewAction)
+    }
+
     @MainActor
     func testButtons() throws {
         let cats = Dictionary(uniqueKeysWithValues: PromptNotifications.categories().map { ($0.identifier, $0) })
