@@ -24,6 +24,23 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   holding the locked iPhone can deny a pending request (a plain deny, never Always or a rule); that is accepted.
 - On the Lock Screen, iOS's default **Show Previews: When Unlocked** hides the credential names ("Approval needed").
   With **Always**, the names show there.
+- **Expanded notification.** Long-press a prompt (or pull it down) and it opens in place: the app's Notification
+  Content Extension fetches the request from the broker (a spinner until it has it) and shows all of it: what kind
+  of request it is (HTTP, remote command over SSH, root command, session, ...), the credential, the client and the
+  machine, the host, the method and URL or the exact command, the risk and the time left. For a remote command it
+  shows the review an approval is of, whole. The buttons become the decisions the request offers now: Approve
+  once, Deny, the default "Allow N min", "Allow this host 15 min / 1 hr / 4 hr" on a remote command, and Always only
+  where the broker offers it, each with a line saying what it covers. Everything but Deny needs Face ID, Touch ID or
+  the passcode first when the device is locked. A request whose review asks a question first (a root command, a
+  changed host key), or is too long to show whole, gets **Review in app…** instead of Approve. The extension sends
+  the decision itself, the way the app does (same session, same `device` label, the review's digest), then removes
+  the notification. A request decided elsewhere or expired says so, with no buttons; when the broker cannot be
+  reached it says that instead, and the banner's own buttons stay (they go to the app, which posts "Not sent" if it
+  cannot reach the broker either). Tapping the notification's body opens the app on the request, as before.
+- The extension uses the app's session: the tokens live in the app group's Keychain item (the app moves them there
+  the first time it runs after this update, so open the app once after updating), and a token refresh from either
+  side holds a lock file in the group's container and reads the store first, so a rotated refresh token is never
+  spent twice. Signing out removes it for both.
 - YOLO mode and client enrollments arrive as plain notices: no buttons, no receipt, never resent.
 - The app's Notification Service Extension posts a delivery receipt for each prompt, so the broker's audit shows
   `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more). The banner waits at
@@ -56,8 +73,8 @@ CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's
 builds the app for a device without signing. `.github/workflows/testflight.yml` signs and uploads it (see Install).
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
-`ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extension
-`$(ASB_IOS_ID_PREFIX).ios.receipt` and the app group `group.$(ASB_IOS_ID_PREFIX)`. The Mac app keeps its own bundle id,
+`ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extensions
+`$(ASB_IOS_ID_PREFIX).ios.receipt` and `$(ASB_IOS_ID_PREFIX).ios.content` and the app group `group.$(ASB_IOS_ID_PREFIX)`. The Mac app keeps its own bundle id,
 `io.github.rgregg.asb-approver` (`ASB_BUNDLE_ID`): changing it would break its updates and notification settings,
 so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_ID_PREFIX` in
 `macos/Signing.local.xcconfig` (gitignored) or pass them to `xcodebuild`.
@@ -65,7 +82,8 @@ so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_I
 ### Screenshots
 
 A Debug build has a demo mode with fixed requests and history and no broker: launch it with `-ASBDemo list`
-(`request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
+(`request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`, and the
+expanded notification's view: `expanded`, `expandedExec`, `expandedLoading`, `expandedSettled`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
 newest Pro Max, light and dark, at the default and a large text size, plus the largest accessibility size for the
 request screens, and on the newest 13-inch iPad Pro (portrait); CI does that on every pull request
 (job `ios-screens`, artifacts `ios-screenshots` and `ios-screenshots-ipad`). Release builds leave the demo out.
@@ -81,13 +99,15 @@ come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **
 | App Group | `group.com.ryangregg.asb-approver` | n/a |
 | App ID (App) | `com.ryangregg.asb-approver.ios` | Push Notifications, Time Sensitive Notifications, App Groups (the group above) |
 | App ID (App) | `com.ryangregg.asb-approver.ios.receipt` | App Groups (the group above) |
+| App ID (App) | `com.ryangregg.asb-approver.ios.content` | App Groups (the group above) |
 | Key | `ASB APNs` | Apple Push Notification service: Sandbox & Production, Team Scoped |
 | Device | your iPhone's UDID | n/a |
 
 1. **Identifiers, +, App Groups.** Description `ASB Approver`, identifier from the table. Register.
 2. **Identifiers, +, App IDs, App.** Explicit bundle id `com.ryangregg.asb-approver.ios`, tick the three
    capabilities. Register, open it again, **App Groups, Configure**, tick the group, Save.
-3. The same for `com.ryangregg.asb-approver.ios.receipt` with **App Groups** only (configure the same group).
+3. The same for `com.ryangregg.asb-approver.ios.receipt` and for `com.ryangregg.asb-approver.ios.content` (the
+   expanded notification), each with **App Groups** only (configure the same group).
 4. **Keys, +.** Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**: Sandbox &
    Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**. A key
    of its own, rather than one TaskTask already uses, means revoking either never breaks the other.
@@ -176,5 +196,13 @@ a TestFlight install can both be registered.
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
 - Decide on the dashboard: the iPhone's notification disappears.
+- Long-press a prompt: a spinner, then the whole request and its buttons. Locked, Approve (or Allow) asks for Face
+  ID first; Deny does not. Approve from there: it says Approved and the notification goes; the dashboard shows the
+  decision from `iphone:<name>` (or `ipad:<name>`).
+- A remote command: the expanded view shows the command and offers Allow this host 15 min / 1 hr / 4 hr. A root
+  command offers Review in app… and Deny only.
+- Decide a request elsewhere, then long-press its (still delivered) notification: "Already approved" (or denied,
+  expired) and no buttons. Tailscale off: "Can't reach the broker" and the banner's buttons.
+- Tap the expanded notification's text: the app opens on the request.
 - With an iPhone and an iPad both signed in: a request reaches both; decide on one and the other's notification
   disappears. Settings on each lists both, marking "This iPhone" or "This iPad".
