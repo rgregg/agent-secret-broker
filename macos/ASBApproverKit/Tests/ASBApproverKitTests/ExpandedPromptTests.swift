@@ -73,12 +73,12 @@ final class ExpandedPromptTests: XCTestCase {
         let many = Array(repeating: "ls", count: ExpandedPrompt.reviewMaxLines + 1).joined(separator: "\n")
         XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: many, digest: "d"))))
         XCTAssertTrue(ExpandedPrompt.approvable(exec()))
-        // A command line the broker may have cut (env: 200 characters of the argv) is read in the app.
+        // A command line the broker may cut (env: 200 characters of the argv) is always read in the app.
         func env(_ target: String) -> PendingRequest {
             PendingRequest(id: "e1", mode: "env", created: 0, expires: 60, credentials: ["openai"],
                            client: .init(name: "laptop", id: "c1"), target: target, actions: [.deny, .approve])
         }
-        XCTAssertTrue(ExpandedPrompt.approvable(env("run: python3 job.py")))
+        XCTAssertFalse(ExpandedPrompt.approvable(env("run: python3 job.py")))
         XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200))))
         XCTAssertEqual(ExpandedPrompt.actions(for: env("run: " + String(repeating: "a", count: 200))).map(\.title),
                        ["Review in app…", "Deny"])

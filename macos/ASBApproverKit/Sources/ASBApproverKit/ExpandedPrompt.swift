@@ -123,7 +123,10 @@ public enum ExpandedPrompt {
     public static func approvable(_ r: PendingRequest) -> Bool {
         guard r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
         // The view shows the target (method and URL, the command line) whole when it may approve.
-        if let target = r.target, !fits(target) || clipped(r.mode, target) {
+        if clippedKinds.contains(r.mode) {
+            return false
+        }
+        if let target = r.target, !fits(target) {
             return false
         }
         guard let review = r.review else { return true }
@@ -134,14 +137,11 @@ public enum ExpandedPrompt {
     public static let reviewMaxCharacters = 1200
     public static let reviewMaxLines = 24
 
-    /// The broker cuts a command line it has no review for (`env`: "run: " and 200 characters of the argv,
-    /// `Broker._what`): one that long may be cut, so it is read in the app. (Every target is also cut at 2000
-    /// characters, beyond `reviewMaxCharacters`.)
-    static let envTargetMax = 205
-
-    static func clipped(_ mode: String, _ target: String) -> Bool {
-        mode == "env" && target.count >= envTargetMax
-    }
+    /// Kinds whose `target` the broker may cut with no review to show instead (`env`: 200 characters of the argv,
+    /// `Broker._what`), and no flag saying it did: the length that arrives cannot tell (characters are stripped
+    /// after the cut), so they are always read in the app. (Every target is also cut at 2000 characters, beyond
+    /// `reviewMaxCharacters`.)
+    static let clippedKinds: Set<String> = ["env"]
 
     static func fits(_ text: String) -> Bool {
         text.count <= reviewMaxCharacters
