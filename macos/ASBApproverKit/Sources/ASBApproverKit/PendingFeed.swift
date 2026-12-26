@@ -118,11 +118,20 @@ public actor PendingFeed {
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
     public func refreshNow() async {
-        guard let page = try? await api.pending(since: nil, wait: 0) else { return }
+        _ = try? await fetchNow()
+    }
+
+    /// `refreshNow`, for a caller that waits on the answer: the page now current (the one fetched, or a newer one
+    /// the long poll brought meanwhile), or the fetch's error. A request screen opened from a notification shows
+    /// "expired or already handled" only after this answers.
+    @discardableResult
+    public func fetchNow() async throws -> PendingPage {
+        let page = try await api.pending(since: nil, wait: 0)
         if let last = lastPage, page.version < last.version {
-            return
+            return last
         }
-        accept(page)
+        accept(page, force: !reachable)     // after an outage the app hears it is reachable again at once
+        return lastPage ?? page
     }
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).

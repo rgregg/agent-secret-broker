@@ -193,4 +193,16 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertTrue(bar(denyOnly).hasButtons)
         XCTAssertFalse(bar(nothing).hasButtons)
     }
+
+    /// A request screen's fetch that timed out says so (with Try again), not "expired or already handled".
+    func testFetchFailureMessages() {
+        XCTAssertTrue(AppModel.describeFetch(URLError(.timedOut)).hasPrefix("The broker took too long to answer."))
+        XCTAssertEqual(AppModel.describeFetch(URLError(.notConnectedToInternet)), AppModel.unreachableAdvice)
+        XCTAssertEqual(AppModel.describeFetch(APIError.http(status: 502)), "The broker answered HTTP 502.")
+    }
+
+    func testNotificationPreview() {
+        XCTAssertTrue(NotificationPreview(title: "", subtitle: "", body: "").isEmpty)
+        XCTAssertFalse(NotificationPreview(title: "svc", subtitle: "", body: "").isEmpty)
+    }
 }

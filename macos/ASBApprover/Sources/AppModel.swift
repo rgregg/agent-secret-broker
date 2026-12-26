@@ -75,6 +75,11 @@ final class AppModel {
     /// then (the app relaunched by a banner button, or any launch race) wait in
     /// `queuedBannerActions` and are checked against that page.
     @ObservationIgnored private var receivedFirstPage = false
+    /// The popover's copy of `receivedFirstPage`: until the first page it says "Loading requests…", not "Nothing is
+    /// waiting for you".
+    var listLoaded = false
+    /// A banner clicked before the first page: its row is focused when that page has it (else its banner goes).
+    @ObservationIgnored private var pendingFocusID: String?
     @ObservationIgnored private var queuedBannerActions: [(id: String, pick: BannerPick)] = []
 
     let notifications: Notifications
@@ -305,6 +310,8 @@ final class AppModel {
         api = nil
         oidc = nil
         dropQueuedBannerActions()
+        listLoaded = false
+        pendingFocusID = nil
         requests = []
         yoloUntil = nil
         grants = []
@@ -330,6 +337,8 @@ final class AppModel {
         self.api = api
         self.feed = feed
         receivedFirstPage = false
+        listLoaded = false
+        pendingFocusID = nil
         feedTask?.cancel()
         feedTask = Task { [weak self] in
             for await event in feed.updates {
@@ -390,7 +399,12 @@ final class AppModel {
             notifications.removeDelivered(notIn: ids.union(settledBannerIDs))
             if !receivedFirstPage {
                 receivedFirstPage = true
+                listLoaded = true
                 applyQueuedBannerActions()
+                if let id = pendingFocusID {
+                    pendingFocusID = nil
+                    focusRow(id)
+                }
             }
         case .newlyNotified(let notified):
             guard state != .signedOut else { return }
@@ -548,15 +562,25 @@ final class AppModel {
         }
     }
 
-    /// A banner was tapped: open the popover on that request.
+    /// A banner was tapped: open the popover on that request. Before the first page (the app just launched, a slow
+    /// network) the popover says "Loading requests…" and the row is focused when the page comes; only a page
+    /// without it means it is gone.
     func focus(_ id: String) {
+        if !receivedFirstPage && feed != nil {
+            pendingFocusID = id
+        } else {
+            focusRow(id)
+        }
+        StatusBarController.shared.open()
+    }
+
+    private func focusRow(_ id: String) {
         if requests.contains(where: { $0.id == id }) {
             expandedIDs.insert(id)
             focusedRequestID = id
         } else {
             notifications.removeDelivered([id])
         }
-        StatusBarController.shared.open()
     }
 
     /// Opens the approval page where a credential request's value is typed.

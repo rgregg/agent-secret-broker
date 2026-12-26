@@ -17,8 +17,9 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let reviewAction = "asb.review"
     static let enterValueAction = "asb.enter_value"
 
-    /// A button or the notification itself was tapped: (request id, action identifier).
-    var onResponse: ((String, String) async -> Void)?
+    /// A button or the notification itself was tapped: (request id, action identifier, what a prompt's notification
+    /// said).
+    var onResponse: ((String, String, NotificationPreview?) async -> Void)?
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
@@ -114,8 +115,11 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let action = response.actionIdentifier
         var requestID: String?
-        if case .prompt(let p) = PushPayload(userInfo: response.notification.request.content.userInfo) {
+        var preview: NotificationPreview?
+        let content = response.notification.request.content
+        if case .prompt(let p) = PushPayload(userInfo: content.userInfo) {
             requestID = p.requestID
+            preview = NotificationPreview(title: content.title, subtitle: content.subtitle, body: content.body)
         } else if let failed = response.notification.request.content.userInfo["asb-failed"] as? String {
             requestID = failed
         }
@@ -124,10 +128,22 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             completionHandler()
             return
         }
+        let shown = preview
         // iOS keeps a background launch alive until the handler is called: decide first, then call it.
         Task { @MainActor [weak self] in
-            await self?.onResponse?(id, action)
+            await self?.onResponse?(id, action, shown)
             completionHandler()
         }
     }
+}
+
+/// What a prompt's notification said (the broker's APNs alert: the credential, risk and machine, and what the agent
+/// is trying to do), shown on the request's screen while the request itself loads. The agent can influence the text:
+/// it is shown with `Text(verbatim:)`, labelled as the notification's, and nothing can be decided from it.
+struct NotificationPreview: Equatable, Sendable {
+    var title: String
+    var subtitle: String
+    var body: String
+
+    var isEmpty: Bool { title.isEmpty && subtitle.isEmpty && body.isEmpty }
 }

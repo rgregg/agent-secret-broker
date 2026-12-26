@@ -105,7 +105,24 @@ struct PendingListView: View {
                 }
             }
             Section {
-                if model.requests.isEmpty {
+                switch ListPlaceholder.of(rowCount: model.requests.count, loaded: model.listVersion != nil,
+                                          reachable: model.state != .unreachable) {
+                case .none:
+                    ForEach(model.requests) { request in
+                        NavigationLink(value: Route.request(request.id)) {
+                            RequestSummary(request: request)
+                        }
+                    }
+                case .loading:
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading requests…").foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                case .unreachable:
+                    Text("Couldn't load the requests yet. The app keeps trying.")
+                        .foregroundStyle(.secondary)
+                case .empty:
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Nothing is waiting for you.")
                             .foregroundStyle(.secondary)
@@ -113,15 +130,19 @@ struct PendingListView: View {
                             Button("Open broker") { model.openBroker() }
                         }
                     }
-                } else {
-                    ForEach(model.requests) { request in
-                        NavigationLink(value: Route.request(request.id)) {
-                            RequestSummary(request: request)
-                        }
-                    }
                 }
             } header: {
-                Text("Waiting for you")
+                HStack(spacing: 6) {
+                    Text("Waiting for you")
+                    // Back on screen the list may be old: say it is being fetched (pull to refresh has its own).
+                    if model.isRefreshing && model.listVersion != nil {
+                        Spacer()
+                        ProgressView().controlSize(.mini)
+                        Text("Refreshing…")
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
             }
             if !model.grants.isEmpty {
                 Section {

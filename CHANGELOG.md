@@ -37,6 +37,15 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Approver apps: a request opened from a notification says it is loading, not that it expired.** On a slow
+  network (or before Tailscale reconnects) the iPhone and iPad app showed "Decided or expired" while it was still
+  fetching the request. It now shows **Loading request…** with what the notification said, says when the broker is
+  slow to answer, and shows "Expired or already handled" only once the broker's list has come back without the
+  request. A fetch that fails or times out says why, with **Try again**. Back on screen the list says
+  **Refreshing…** while it fetches, and before the first answer it says **Loading requests…** instead of "Nothing
+  is waiting for you"; the Mac app's popover does the same, and a banner clicked before its list has loaded opens
+  on that request once it does.
+
 - **The first sign-in in the iPhone and Mac approver apps connects without a second try.** The client API is
   usually a home LAN address, and the first time an app connects to its local network iOS (and macOS 15) shows
   the Local Network prompt and fails that connection at once. That connection was the sign-in's config fetch, so a

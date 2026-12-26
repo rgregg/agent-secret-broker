@@ -27,15 +27,38 @@ struct RequestDetailView: View {
         let digest: String?
     }
 
-    private var request: PendingRequest? { model.requests.first { $0.id == requestID } }
+    private var screen: RequestScreen { model.requestScreen(requestID) }
+
+    private var request: PendingRequest? {
+        if case .loaded(let request) = screen { return request }
+        return nil
+    }
 
     var body: some View {
         Group {
-            if let request {
+            switch screen {
+            case .loaded(let request):
                 content(request)
-            } else {
-                ContentUnavailableView("Decided or expired", systemImage: "checkmark.circle",
-                                       description: Text("This request is no longer waiting. It is in the history."))
+            case .loading(let slow):
+                RequestLoadingView(slow: slow, preview: model.notificationPreviews[requestID])
+            case .gone:
+                ContentUnavailableView {
+                    Label("Expired or already handled", systemImage: "checkmark.circle")
+                } description: {
+                    Text("The broker no longer lists this request: it was decided elsewhere, or it expired. "
+                         + "It is in the history.")
+                } actions: {
+                    Button("Check again") { retry() }
+                }
+            case .failed(let message):
+                ContentUnavailableView {
+                    Label("Couldn't load this request", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text(verbatim: message)
+                } actions: {
+                    Button("Try again") { retry() }
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
         .navigationTitle("Request")
@@ -127,6 +150,10 @@ struct RequestDetailView: View {
                 picked = true
             }
         }
+    }
+
+    private func retry() {
+        Task { await model.lookUp(requestID) }
     }
 
     /// What is not one of the four facts: the request itself, the rating's reasons, its details, the site link.
@@ -226,6 +253,58 @@ struct RequestDetailView: View {
             ? " This request is rated high risk: later matching requests will be approved without asking even "
                 + "when they are rated high too." : ""
         return "Approve \(what) for \(who) now, and every later matching request, without asking?" + warn
+    }
+}
+
+/// A request screen waiting for the broker's list (opened from a notification, often before the app has it): a
+/// spinner and "Loading request…", what the notification said, and after a few seconds that the broker is slow
+/// to answer. Never "expired": that waits for the broker's answer.
+struct RequestLoadingView: View {
+    let slow: Bool
+    let preview: NotificationPreview?
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Loading request…")
+                            .font(.headline)
+                        Text(slow ? "The broker is slow to answer. Still trying…"
+                             : "Getting it from the broker.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+            } footer: {
+                if slow {
+                    Text("Away from home, the app reaches the broker through Tailscale.")
+                }
+            }
+            if let preview, !preview.isEmpty {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !preview.title.isEmpty {
+                            Text(verbatim: preview.title).font(.headline)
+                        }
+                        if !preview.subtitle.isEmpty {
+                            Text(verbatim: preview.subtitle).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        if !preview.body.isEmpty {
+                            Text(verbatim: preview.body)
+                        }
+                    }
+                } header: {
+                    Text("From the notification")
+                } footer: {
+                    Text("You can decide once the request has loaded.")
+                }
+            }
+        }
+        .readableWidth()
     }
 }
 

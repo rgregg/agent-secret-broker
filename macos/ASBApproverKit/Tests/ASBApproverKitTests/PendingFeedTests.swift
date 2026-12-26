@@ -160,6 +160,50 @@ final class PendingFeedTests: XCTestCase {
         XCTAssertFalse(events.snapshot.contains { $0.page?.version == 8 })
     }
 
+    /// `fetchNow` (a request screen opened from a notification waits on it): the fetched page, emitted; the
+    /// error when the broker can't be reached (the screen offers a retry); never an older page than the one shown.
+    func testFetchNowAnswersOrThrows() async throws {
+        let page = Self.json(Fixtures.page(5, [Fixtures.row("A", notified: true)]))
+        let failing = Box(false)
+        let s = server { _ in
+            failing.get ? .json(500, ["error": "boom"]) : .raw(200, page)
+        }
+        let (f, events) = feed(s)
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 5)
+        XCTAssertEqual(got.requests.map(\.id), ["A"])
+        await fulfillment(of: [events.expectation(count: 1)], timeout: 10)
+        XCTAssertEqual(events.snapshot.first?.page?.version, 5)
+        XCTAssertEqual(s.recorded(path: "/v1/approver/pending").first?.query["wait"], "0")
+
+        failing.update { $0 = true }
+        do {
+            _ = try await f.fetchNow()
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? APIError, .http(status: 500))
+        }
+        let current = await f.currentPage
+        XCTAssertEqual(current?.version, 5)
+    }
+
+    func testFetchNowReturnsTheNewerPageShown() async throws {
+        let newer = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
+        let older = Self.json(Fixtures.page(8, [Fixtures.row("A", notified: true)]))
+        let s = server { rec in
+            if rec.query["wait"] == "0" {
+                return .raw(200, older)
+            }
+            return .raw(200, newer).after(rec.query["since"] != nil ? 2 : 0)
+        }
+        let (f, events) = feed(s)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v9 + newlyNotified
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 9)
+        XCTAssertEqual(got.requests.count, 2)
+    }
+
     func testBackoffSequenceCapsAt30() async throws {
         XCTAssertEqual((0..<8).map { PendingFeed.backoff(attempt: $0) }, [1, 2, 4, 8, 16, 30, 30, 30])
         XCTAssertEqual(PendingFeed.backoff(attempt: 1_000), 30)
