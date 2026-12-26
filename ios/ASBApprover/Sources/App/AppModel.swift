@@ -171,7 +171,12 @@ final class AppModel {
             connectCancel = nil
             canCancelSignIn = false
         }
-        return try await task.value
+        let value = try await task.value
+        // Cancel pressed after the wait had already succeeded: stop here all the same.
+        if connectCancelled {
+            throw CancellationError()
+        }
+        return value
     }
 
     private func signIn() async {

@@ -194,8 +194,15 @@ final class FirstConnectTests: XCTestCase {
             XCTAssertEqual(pauses.get, [0], "\(interval)")
         }
         // and the real sleep takes a zero pause
-        let n = try await FirstConnect.retrying(interval: -5) { () async throws -> Int in 7 }
+        let calls = Box(0)
+        let n = try await FirstConnect.retrying(interval: -5) { () async throws -> Int in
+            if calls.update({ c -> Int in c += 1; return c }) == 1 {
+                throw URLError(.notConnectedToInternet)
+            }
+            return 7
+        }
         XCTAssertEqual(n, 7)
+        XCTAssertEqual(calls.get, 2)
     }
 
     private struct PathDescription: CustomStringConvertible {
