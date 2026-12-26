@@ -25,6 +25,9 @@ struct RootView: View {
                         }
                     }
             }
+            #if DEBUG
+            .onAppear { Demo.applyOrientation() }
+            #endif
         }
     }
 }
@@ -66,9 +69,10 @@ struct SignInView: View {
                     }
                     .disabled(model.isSigningIn || model.brokerURLText.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: {
-                    Text("Anyone who can unlock this iPhone can approve your agents' requests from it.")
+                    Text("Anyone who can unlock this \(AppModel.deviceKind) can approve your agents' requests from it.")
                 }
             }
+            .readableWidth()
             .navigationTitle(model.needsSignInAgain ? "Sign in again" : "ASB Approver")
         }
     }
@@ -142,6 +146,7 @@ struct PendingListView: View {
             }
             RecentHistorySection(model: model)
         }
+        .readableWidth()
         .navigationTitle("Approvals")
         .refreshable { await model.refresh() }
         .toolbar {
@@ -157,6 +162,14 @@ struct PendingListView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(model: model)
         }
+        #if DEBUG
+        .onAppear {
+            if Demo.openSettings {
+                Demo.openSettings = false
+                showSettings = true
+            }
+        }
+        #endif
     }
 }
 
@@ -254,7 +267,7 @@ struct SettingsView: View {
                 }
                 Section {
                     if !model.brokerSendsPush {
-                        Text("This broker does not send approval prompts to iPhones yet (no apns transport). "
+                        Text("This broker does not send approval prompts to iPhones or iPads yet (no apns transport). "
                              + "The list here still works while the app is open.")
                     } else if model.deviceID == nil {
                         Text("Not registered for approval prompts yet.")
@@ -264,7 +277,7 @@ struct SettingsView: View {
                             HStack {
                                 Text(verbatim: device.name)
                                 if device.id == model.deviceID {
-                                    Text("This iPhone").font(.caption).foregroundStyle(.secondary)
+                                    Text("This \(AppModel.deviceKind)").font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Text(verbatim: Self.status(device)).font(.caption).foregroundStyle(.secondary)
@@ -286,9 +299,10 @@ struct SettingsView: View {
                         dismiss()
                     }
                 } footer: {
-                    Text("Signing out also stops approval prompts to this iPhone.")
+                    Text("Signing out also stops approval prompts to this \(AppModel.deviceKind).")
                 }
             }
+            .readableWidth()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -319,6 +333,36 @@ struct SettingsView: View {
     static func ago(_ unix: Double) -> String {
         RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: unix), relativeTo: Date())
     }
+}
+
+/// On a wide screen (an iPad, full screen or in a large window) a list or form keeps a readable width: its content
+/// gets side margins so it is at most `maxWidth` wide, centred, while the scroll view itself (its indicator, pull to
+/// refresh, the background) stays full width. The iPhone keeps the system's margins: the modifier does nothing there.
+struct ReadableWidth: ViewModifier {
+    static let maxWidth: CGFloat = 700
+    /// The system's side margin for an inset grouped list at regular width.
+    static let minMargin: CGFloat = 20
+
+    @State private var width: CGFloat = 0
+
+    static func margin(width: CGFloat) -> CGFloat {
+        max(minMargin, ((width - maxWidth) / 2).rounded(.down))
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            content
+                .contentMargins(.horizontal, Self.margin(width: width), for: .scrollContent)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func readableWidth() -> some View { modifier(ReadableWidth()) }
 }
 
 struct RiskBadge: View {

@@ -1,6 +1,6 @@
 name: testflight
 
-# The iPhone approver app (ios/ASBApprover) to TestFlight, on every v[0-9]* tag and on demand
+# The iOS approver app for iPhone and iPad (ios/ASBApprover) to TestFlight, on every v[0-9]* tag and on demand
 # (`gh workflow run testflight.yml`). It archives for App Store distribution with Xcode's automatic, cloud-managed
 # signing, authenticated by an App Store Connect API key, and uploads the build. The build number is
 # run_number * 100 + run_attempt, so it always increases, a re-run included.
@@ -162,8 +162,13 @@ jobs:
           test "$(get CFBundleShortVersionString "$APP/Info.plist")" = "$VERSION"
           test "$(get CFBundleVersion "$APP/Info.plist")" = "$BUILD"
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
-          test "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" = "[1]" \
-            || { echo "not iPhone-only: App Store Connect wants all four orientations for iPad (90474)"; exit 1; }
+          test "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" = "[1,2]" \
+            || { echo "not iPhone and iPad (UIDeviceFamily [1,2])"; exit 1; }
+          for O in Portrait PortraitUpsideDown LandscapeLeft LandscapeRight; do
+            plutil -extract 'UISupportedInterfaceOrientations~ipad' json -o - "$APP/Info.plist" \
+              | grep -q "\"UIInterfaceOrientation$O\"" \
+              || { echo "iPad orientation $O missing: App Store Connect refuses the build (90474)"; exit 1; }
+          done
           APPEX="$APP/PlugIns/ASBApproverReceipt.appex"
           test "$(get CFBundleIdentifier "$APPEX/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get CFBundleVersion "$APPEX/Info.plist")" = "$BUILD"

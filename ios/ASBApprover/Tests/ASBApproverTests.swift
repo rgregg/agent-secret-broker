@@ -61,6 +61,23 @@ final class ASBApproverTests: XCTestCase {
     }
 
     @MainActor
+    func testDeviceLabelPrefixIsTheDeviceKind() {
+        XCTAssertTrue(["iPhone", "iPad"].contains(AppModel.deviceKind))
+        XCTAssertTrue(AppModel.shared.device.hasPrefix(AppModel.deviceKind.lowercased() + ":"))
+        XCTAssertTrue(APIClient.isValidDevice("ipad:" + AppModel.deviceLabel(String(repeating: "x", count: 200))))
+    }
+
+    /// A wide screen keeps lists and forms at a readable width; a narrow one keeps the system margin.
+    func testReadableWidthMargins() {
+        XCTAssertEqual(ReadableWidth.margin(width: 0), ReadableWidth.minMargin)
+        XCTAssertEqual(ReadableWidth.margin(width: 375), ReadableWidth.minMargin)
+        XCTAssertEqual(ReadableWidth.margin(width: ReadableWidth.maxWidth + 2 * ReadableWidth.minMargin),
+                       ReadableWidth.minMargin)
+        XCTAssertEqual(ReadableWidth.margin(width: 1366), 333)
+        XCTAssertEqual(ReadableWidth.margin(width: 1024), 162)
+    }
+
+    @MainActor
     func testUnreachableSaysTailscale() {
         XCTAssertTrue(AppModel.describe(URLError(.cannotConnectToHost)).contains("Tailscale"))
     }
