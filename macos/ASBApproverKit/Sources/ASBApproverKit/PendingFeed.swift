@@ -33,6 +33,9 @@ public actor PendingFeed {
     private var lastPage: PendingPage?
     private var notifiedIDs: Set<String> = []
     private var reachable = true
+    /// Counts the pages accepted (`lastPage` set by `accept`). A fetch notes it when it starts, to tell whether
+    /// another fetch accepted a page while it was in flight (`isStale`).
+    private var accepted = 0
 
     /// `wait` is the long-poll seconds (the broker caps it at 25); `sleep` is injectable for tests.
     public init(api: APIClient, wait: Int = 25, sleep: @escaping Sleeper = PendingFeed.defaultSleep) {
@@ -118,11 +121,32 @@ public actor PendingFeed {
     /// Fetches the pending list at once (no wait) and emits it if it changed. Errors are left to the loop; a
     /// page older than the one shown (the long poll answered while this one was in flight) is dropped.
     public func refreshNow() async {
-        guard let page = try? await api.pending(since: nil, wait: 0) else { return }
-        if let last = lastPage, page.version < last.version {
-            return
+        _ = try? await fetchNow()
+    }
+
+    /// `refreshNow`, for a caller that waits on the answer: the page now current (the one fetched, or a newer one
+    /// the long poll brought meanwhile), or the fetch's error. A request screen opened from a notification shows
+    /// "expired or already handled" only after this answers.
+    @discardableResult
+    public func fetchNow() async throws -> PendingPage {
+        let started = accepted
+        let page = try await api.pending(since: nil, wait: 0)
+        if let last = lastPage, isStale(page, startedAt: started) {
+            return last
         }
-        accept(page)
+        // After an outage the app hears it is reachable again at once, and the loop reports the next outage.
+        let recovering = !reachable
+        reachable = true
+        accept(page, force: recovering)
+        return lastPage ?? page
+    }
+
+    /// A page is stale when it is older than the one shown and that one was accepted while its fetch was in flight
+    /// (a long poll and `fetchNow` overlapping). A lower version with nothing accepted meanwhile is a broker
+    /// restart (it starts counting again at 0), and is taken.
+    private func isStale(_ page: PendingPage, startedAt: Int) -> Bool {
+        guard let last = lastPage else { return false }
+        return page.version < last.version && accepted != startedAt
     }
 
     /// Drops a row locally and emits the page without it (no-op if it is not shown).
@@ -147,11 +171,16 @@ public actor PendingFeed {
             do {
                 // After an error, ask for an immediate answer so recovery shows at once.
                 let recovering = !reachable
+                let started = accepted
                 let page = try await api.pending(since: lastPage?.version, wait: recovering ? 0 : waitSeconds)
                 if Task.isCancelled || generation != gen { return }
                 attempt = 0
+                let wasReachable = reachable        // `fetchNow` may have reported the recovery meanwhile
                 reachable = true
-                accept(page, force: recovering)     // "reachable again" even if nothing changed
+                if isStale(page, startedAt: started) {
+                    continue        // `fetchNow` showed a newer page while this poll waited: poll again from it
+                }
+                accept(page, force: !wasReachable)  // "reachable again" even if nothing changed
                 if let pause = page.retryAfter, pause > 0 {
                     try await sleeper(pause)          // waiter cap: the broker asked for a pause
                 }
@@ -187,6 +216,7 @@ public actor PendingFeed {
             return
         }
         lastPage = page
+        accepted += 1
         continuation.yield(.page(page))
         let newly = page.requests.filter { $0.notified && !notifiedIDs.contains($0.id) }
         notifiedIDs = Set(page.requests.filter { $0.notified }.map { $0.id })

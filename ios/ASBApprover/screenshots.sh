@@ -7,8 +7,9 @@
 #
 #   ios/ASBApprover/screenshots.sh path/to/Debug-iphonesimulator/ASBApprover.app OUT_DIR [screen ...]
 #
-# Screens: list request requestExpanded requestAdvanced requestError history historyDetail settings (the default: all
-# of them). Files are named <device>-<light|dark>-<size>-<screen>.png; device is small, large or ipad; size is default, xxxl, or ax5 (the largest accessibility size, request screens only, where the
+# Screens: list request requestExpanded requestAdvanced requestError history historyDetail settings, and the states of
+# a request opened from a notification on a slow network: listLoading requestLoading requestSlow requestFailed
+# requestGone (the default: all of them). Files are named <device>-<light|dark>-<size>-<screen>.png; device is small, large or ipad; size is default, xxxl, or ax5 (the largest accessibility size, request screens only, where the
 # decision bar stacks its buttons). The simulators it creates are deleted at the end. ASB_SCREEN_DEVICES picks the
 # devices (default "small large ipad"; CI runs the iPhones and the iPad as two jobs).
 set -euo pipefail
@@ -16,7 +17,8 @@ APP="$1"
 OUT="$2"
 shift 2
 SCREENS=("$@")
-[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request requestExpanded requestAdvanced requestError history historyDetail settings)
+[ ${#SCREENS[@]} -gt 0 ] || SCREENS=(list request requestExpanded requestAdvanced requestError history historyDetail settings
+    listLoading requestLoading requestSlow requestFailed requestGone)
 mkdir -p "$OUT"
 BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
 
