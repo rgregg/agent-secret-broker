@@ -63,9 +63,7 @@ public enum FirstConnect {
     public static func retrying<T>(attempts: Int = attempts, interval: TimeInterval = interval,
                                    budget: TimeInterval = budget,
                                    now: () -> ContinuousClock.Instant = { ContinuousClock.now },
-                                   sleep: (TimeInterval) async throws -> Void = { s in
-                                       try await Task.sleep(for: .seconds(s))
-                                   },
+                                   sleep: (@Sendable (TimeInterval) async throws -> Void)? = nil,
                                    _ attempt: () async throws -> T) async throws -> T {
         let pause = interval.isFinite ? max(0, interval) : 0
         let limit = budget.isFinite ? max(0, budget) : 0
@@ -78,7 +76,13 @@ public enum FirstConnect {
                 return try await attempt()
             } catch let error where tried < attempts && isWorthRetrying(error)
                         && now() + .seconds(pause) < deadline {
-                try await sleep(pause)
+                // Not a default closure argument: calling an async default argument closure crashes the
+                // task allocator ("freed pointer was not the last allocation").
+                if let sleep {
+                    try await sleep(pause)
+                } else {
+                    try await Task.sleep(for: .seconds(pause))
+                }
             }
         }
     }
