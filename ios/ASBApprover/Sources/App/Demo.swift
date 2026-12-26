@@ -1,12 +1,11 @@
 #if DEBUG
 import Foundation
-import UIKit
 import ASBApproverKit
 
 /// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
-/// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`), and `-ASBLandscape`
-/// for an iPad in landscape, and the app shows that screen with these requests, without a broker or a sign-in.
-/// Release builds (TestFlight) do not contain it.
+/// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`) and the
+/// app shows that screen with these requests, without a broker or a sign-in. Release builds (TestFlight) do not
+/// contain it.
 @MainActor
 enum Demo {
     static var isOn = false
@@ -51,22 +50,6 @@ enum Demo {
         default: model.path = []
         }
         return true
-    }
-
-    /// `-ASBLandscape` (with `-ASBDemo`): turns the window to landscape, for the iPad screenshots (simctl cannot
-    /// rotate a simulator). Called once the window exists.
-    static func applyOrientation() {
-        guard isOn, ProcessInfo.processInfo.arguments.contains("-ASBLandscape") else { return }
-        // After the scene is active: a request made while the first frame is still being drawn is ignored.
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1))
-            guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
-            else { return }
-            scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { error in
-                print("ASBDemo: landscape refused: \(error)")
-            }
-        }
     }
 
     static let now = Date().timeIntervalSince1970

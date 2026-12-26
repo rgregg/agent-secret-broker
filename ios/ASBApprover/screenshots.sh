@@ -1,13 +1,14 @@
 #!/bin/bash
 # Screenshots of the iOS app in its Debug demo mode (Sources/App/Demo.swift: fixed requests and history, no
 # broker), for checking the layout on a small and a large iPhone, light and dark, at the default text size and a
-# large Dynamic Type size, and on the largest iPad in portrait and landscape (light and dark, default text size). CI runs it on pull requests (macos.yml, job ios-screens) and uploads the PNGs.
+# large Dynamic Type size, and on the largest iPad (light and dark, default text size; portrait only: a headless
+# simulator cannot be turned, and landscape only widens the same side margins). CI runs it on pull requests
+# (macos.yml, job ios-screens) and uploads the PNGs.
 #
 #   ios/ASBApprover/screenshots.sh path/to/Debug-iphonesimulator/ASBApprover.app OUT_DIR [screen ...]
 #
 # Screens: list request requestExpanded requestAdvanced requestError history historyDetail settings (the default: all
-# of them). Files are named <device>-<light|dark>-<size>-<screen>.png; device is small, large, ipad (portrait) or
-# ipad-landscape; size is default, xxxl, or ax5 (the largest accessibility size, request screens only, where the
+# of them). Files are named <device>-<light|dark>-<size>-<screen>.png; device is small, large or ipad; size is default, xxxl, or ax5 (the largest accessibility size, request screens only, where the
 # decision bar stacks its buttons). The simulators it creates are deleted at the end. ASB_SCREEN_DEVICES picks the
 # devices (default "small large ipad"; CI runs the iPhones and the iPad as two jobs).
 set -euo pipefail
@@ -57,35 +58,23 @@ for spec in "small:$SMALL" "large:$LARGE" "ipad:$IPAD"; do
     xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 \
         --cellularBars 4 --wifiBars 3 || true
     xcrun simctl install "$UDID" "$APP"
-    # The iPad at the default text size only, in portrait and (-ASBLandscape: the app turns its window) landscape.
+    # The iPad at the default text size only.
     SIZES=(large extra-extra-extra-large accessibility-extra-extra-extra-large)
-    ORIENTATIONS=(portrait)
-    if [ "$NAME" = ipad ]; then
-        SIZES=(large)
-        ORIENTATIONS=(portrait landscape)
-    fi
+    [ "$NAME" = ipad ] && SIZES=(large)
     for appearance in light dark; do
         xcrun simctl ui "$UDID" appearance "$appearance"
         for size in "${SIZES[@]}"; do
             xcrun simctl ui "$UDID" content_size "$size"
-            for orientation in "${ORIENTATIONS[@]}"; do
-                device="$NAME"
-                extra=()
-                if [ "$orientation" = landscape ]; then
-                    device="$NAME-landscape"
-                    extra=(-ASBLandscape)
-                fi
-                for screen in "${SCREENS[@]}"; do
-                    case "$size:$screen" in accessibility-*:request*) ;; accessibility-*:*) continue ;; esac
-                    xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
-                    xcrun simctl launch "$UDID" "$BUNDLE" -ASBDemo "$screen" ${extra[@]+"${extra[@]}"} >/dev/null
-                    sleep 4
-                    label="$size"
-                    [ "$size" = large ] && label=default
-                    [ "$size" = extra-extra-extra-large ] && label=xxxl
-                    [ "$size" = accessibility-extra-extra-extra-large ] && label=ax5
-                    xcrun simctl io "$UDID" screenshot "$OUT/$device-$appearance-$label-$screen.png" >/dev/null
-                done
+            for screen in "${SCREENS[@]}"; do
+                case "$size:$screen" in accessibility-*:request*) ;; accessibility-*:*) continue ;; esac
+                xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
+                xcrun simctl launch "$UDID" "$BUNDLE" -ASBDemo "$screen" >/dev/null
+                sleep 4
+                label="$size"
+                [ "$size" = large ] && label=default
+                [ "$size" = extra-extra-extra-large ] && label=xxxl
+                [ "$size" = accessibility-extra-extra-extra-large ] && label=ax5
+                xcrun simctl io "$UDID" screenshot "$OUT/$NAME-$appearance-$label-$screen.png" >/dev/null
             done
         done
     done

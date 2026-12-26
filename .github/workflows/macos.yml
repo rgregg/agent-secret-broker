@@ -120,7 +120,7 @@ jobs:
             -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 
   # Pull requests only: screenshots of the iOS app's Debug demo mode (fixed data, no broker) on a small and a large
-  # iPhone, light and dark, default and large Dynamic Type, and an iPad in portrait and landscape, uploaded as the
+  # iPhone, light and dark, default and large Dynamic Type, and a 13-inch iPad, uploaded as the
   # ios-screenshots and ios-screenshots-ipad artifacts for review.
   # The iPhones and the iPad run as two jobs, in parallel (together they take longer than one job's timeout).
   ios-screens:

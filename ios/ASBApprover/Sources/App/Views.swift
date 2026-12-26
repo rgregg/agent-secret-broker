@@ -25,9 +25,6 @@ struct RootView: View {
                         }
                     }
             }
-            #if DEBUG
-            .onAppear { Demo.applyOrientation() }
-            #endif
         }
     }
 }
