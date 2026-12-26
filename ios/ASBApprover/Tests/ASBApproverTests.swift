@@ -288,4 +288,33 @@ final class ASBApproverTests: XCTestCase {
         model.handle(.page(PendingPage(version: 2, requests: [])))
         XCTAssertEqual(model.listVersion, 2)
     }
+
+    /// "Open to enter value" on the happy path: the feed applies the fetched page before the lookup's fetch resumes
+    /// (that page answers the lookup, so the fetch returns nothing), and the request is still found in the list.
+    func testEnterValueFindsTheRequestWhenThePageAnsweredTheLookupFirst() async {
+        let model = readyModel()
+        let lookup = model.open("a")
+        // The feed's page arrives first (as `fetchNow` yields it before returning).
+        model.handle(.page(PendingPage(version: 4, requests: [pending("a")])))
+        XCTAssertEqual(model.lookups["a"], .done(version: 4))
+        let page = await lookup.value
+        XCTAssertNil(page)
+        XCTAssertEqual(model.entryRequest("a", lookedUp: page)?.id, "a")
+        // Not once its screen is no longer the one shown.
+        model.path = []
+        XCTAssertNil(model.entryRequest("a", lookedUp: page))
+        model.path = [.request("a")]
+        XCTAssertEqual(model.entryRequest("a", lookedUp: PendingPage(version: 4, requests: [pending("a")]))?.id, "a")
+    }
+
+    /// After a broker restart the list's version follows the feed down, so a lookup answered by the restarted
+    /// broker still waits for its page before it can say "gone".
+    func testListVersionFollowsABrokerRestart() {
+        let model = readyModel(version: 9)
+        model.handle(.page(PendingPage(version: 1, requests: [])))
+        XCTAssertEqual(model.listVersion, 1)
+        model.path = [.request("a")]
+        model.lookups["a"] = .done(version: 2)
+        XCTAssertEqual(model.requestScreen("a"), .loading(slow: false))
+    }
 }

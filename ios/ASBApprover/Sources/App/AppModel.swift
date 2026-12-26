@@ -423,7 +423,8 @@ final class AppModel {
             let settled = !Set(requests.map(\.id)).isSubset(of: ids)
             requests = page.requests
             grants = page.grants
-            listVersion = max(listVersion ?? page.version, page.version)
+            // The feed orders its pages (and drops stale ones); a lower version is a broker restart, taken as is.
+            listVersion = page.version
             for (id, fetch) in lookups {
                 if ids.contains(id) {
                     // The list has it: that answers the screen's lookup. One still running or failed is dropped,
@@ -561,12 +562,20 @@ final class AppModel {
             let lookup = open(id, preview: preview)
             if action == PromptNotifications.enterValueAction {
                 // Only if its screen is still the one shown (not backed out of, signed out, or another opened).
-                if let page = await lookup.value, state != .signedOut, path.last == .request(id),
-                   let request = page.requests.first(where: { $0.id == id }) {
+                let page = await lookup.value
+                if let request = entryRequest(id, lookedUp: page) {
                     openEntry(request)
                 }
             }
         }
+    }
+
+    /// The request "Open to enter value" opens, once its lookup answered: only while its screen is still the one
+    /// shown (not backed out of, signed out, or another opened). From the lookup's page, else the list: the feed
+    /// often applies that page first, which answers the lookup and leaves the fetch itself nothing to return.
+    func entryRequest(_ id: String, lookedUp page: PendingPage?) -> PendingRequest? {
+        guard state != .signedOut, path.last == .request(id) else { return nil }
+        return (page?.requests ?? requests).first { $0.id == id }
     }
 
     /// Opens a request's screen from a notification and fetches the list for it; the task answers with that list.

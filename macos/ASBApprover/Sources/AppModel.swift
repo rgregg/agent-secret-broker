@@ -139,6 +139,12 @@ final class AppModel {
         if let saved = SavedBroker.load() {
             let client = install(saved)
             refreshWebURL(saved)
+            // A banner click relaunched the app: open the popover now ("Loading requests…"), not when the first
+            // page comes (which a slow or unreachable broker can hold up); the row is focused then.
+            if pendingFocus?.open == true {
+                pendingFocus?.open = false
+                StatusBarController.shared.open()
+            }
             Task { [weak self] in
                 guard let self else { return }
                 if await client.isSignedIn() {
