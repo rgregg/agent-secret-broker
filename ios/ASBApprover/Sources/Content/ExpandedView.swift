@@ -161,7 +161,8 @@ struct RequestCard: View {
                 }
             }
             if let target = r.target, !target.isEmpty {
-                CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
+                // Whole when it may be approved from here (`ExpandedPrompt.approvable` checks it fits).
+                CodeBox(label: Self.targetLabel(r), text: target, lines: ExpandedPrompt.approvable(r) ? nil : 6)
             }
             if let review = r.review, ExpandedPrompt.approvable(r) {
                 // What an approval from here is of: shown whole (a longer one is decided in the app).

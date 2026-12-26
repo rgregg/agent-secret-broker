@@ -122,6 +122,10 @@ public enum ExpandedPrompt {
     /// answered by one tap here; a review too long to show in a notification is read there too.
     public static func approvable(_ r: PendingRequest) -> Bool {
         guard r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
+        // The view shows the target (method and URL, the command line) whole when it may approve.
+        if let target = r.target, !fits(target) {
+            return false
+        }
         guard let review = r.review else { return true }
         return review.confirm == nil && fits(review.text)
     }
@@ -196,8 +200,9 @@ public enum ExpandedPrompt {
         }
         if ds.contains(where: { if case .grant(.host, _) = $0 { return true } else { return false } }),
            let cover = r.grantOptions.first(where: { $0.kind == .host }) {
-            out.append("Allow this host: approves this request, and for the time chosen also \(cover.label), "
-                + "without asking, whatever its risk rating.")
+            // The broker's own question for it (the app asks it in a dialog): here it stands above the buttons.
+            out.append("Allow this host: " + (cover.confirm ?? "approves this request, and for the time chosen also "
+                + "\(cover.label), without asking, whatever its risk rating."))
         }
         if r.actions.contains(.always) {
             if r.mode == "session" {

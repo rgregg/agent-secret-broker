@@ -328,7 +328,9 @@ actor TokenState {
             if inFlight?.task == task {         // the first waiter to resume applies it
                 inFlight = nil
                 tokens = fresh
-                store.save(fresh)
+                if lock == nil {
+                    store.save(fresh)           // a shared refresh stored it under the lock
+                }
             }
             return fresh
         } catch {
@@ -362,6 +364,14 @@ actor TokenState {
             }
         }
         let fresh = try await perform(token)
+        // Signed out (or in again) elsewhere while the token request ran: its result must not bring the old
+        // session back.
+        guard let now = store.load(), now.refreshToken == token || now == latest else {
+            if let other = store.load() {
+                return other
+            }
+            throw OIDCError.signInRequired
+        }
         store.save(fresh)
         return fresh
     }

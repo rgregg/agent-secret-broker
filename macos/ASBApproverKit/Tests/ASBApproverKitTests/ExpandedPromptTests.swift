@@ -235,6 +235,22 @@ final class SharedSessionTests: XCTestCase {
         XCTAssertNil(store.load())      // and nothing brought back
     }
 
+    func testSharedRefreshThatEndsAfterASignOutElsewhereIsDropped() async {
+        let t = Tokens(accessToken: "a", refreshToken: "r")
+        let store = MemoryTokenStore(t)
+        do {
+            _ = try await TokenState.sharedRefresh(store: store, known: t, refreshToken: "r", usable: { _ in false },
+                                                   perform: { _ in
+                                                       store.clear()       // the app signs out meanwhile
+                                                       return Tokens(accessToken: "x", refreshToken: "y")
+                                                   })
+            XCTFail("the session ended: the refresh's result is dropped")
+        } catch {
+            XCTAssertEqual(error as? OIDCError, .signInRequired)
+        }
+        XCTAssertNil(store.load())
+    }
+
     #if canImport(Darwin)
     func testFileLockSerializes() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("asb-lock-\(UUID().uuidString)")
