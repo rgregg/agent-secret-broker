@@ -33,10 +33,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        AppModel.shared.pushProblem = "This iPhone could not register for notifications (\(error.localizedDescription))."
+        AppModel.shared.pushProblem = "This \(AppModel.deviceKind) could not register for notifications "
+            + "(\(error.localizedDescription))."
     }
 
-    /// A silent push: a prompt this iPhone got was decided elsewhere or expired. Its notification is removed, with
+    /// A silent push: a prompt this device got was decided elsewhere or expired. Its notification is removed, with
     /// those of the other requests it lists as settled (`gone`: iOS may have dropped their own silent pushes).
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
                      fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {

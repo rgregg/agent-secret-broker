@@ -3,8 +3,9 @@ import Foundation
 import ASBApproverKit
 
 /// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
-/// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`) and the app shows that screen with these requests, without a broker or a
-/// sign-in. Release builds (TestFlight) do not contain it.
+/// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`) and the
+/// app shows that screen with these requests, without a broker or a sign-in. Release builds (TestFlight) do not
+/// contain it.
 @MainActor
 enum Demo {
     static var isOn = false
@@ -12,6 +13,8 @@ enum Demo {
     static var expandText = false
     /// The request screen's Advanced starts open (screen `requestAdvanced`).
     static var expandAdvanced = false
+    /// The list opens its Settings sheet (screen `settings`).
+    static var openSettings = false
 
     /// Starts demo mode when the launch arguments ask for it. True when it did.
     static func start(_ model: AppModel) -> Bool {
@@ -22,6 +25,10 @@ enum Demo {
         model.brokerURLText = "https://broker.example"
         model.state = .ready
         model.requests = pending
+        model.grants = grants
+        model.brokerSendsPush = true
+        model.deviceID = devices[0].id
+        model.devices = devices
         model.loadHistory()
         switch screen {
         case "request": model.path = [.request(pending[0].id)]
@@ -37,6 +44,9 @@ enum Demo {
             model.path = [.request(pending[0].id)]
         case "history": model.path = [.allHistory]
         case "historyDetail": model.path = [.history(history[0].id)]
+        case "settings":
+            openSettings = true
+            model.path = []
         default: model.path = []
         }
         return true
@@ -92,6 +102,23 @@ enum Demo {
                           short: "Restarts the nginx service on the NAS.", ai: true, risk: "high",
                           machine: "codex (laptop)"),
             defaultMinutes: 15),
+    ]
+
+    static let grants: [ActiveGrant] = [
+        ActiveGrant(id: "demo-g1", kind: "ceiling", covers: "web requests with github-pat rated medium or lower",
+                    credentials: ["github-pat"], client: "c-7f3a", clientName: "claude on build-server-01",
+                    minutes: 15, until: Int(now) + 11 * 60),
+        ActiveGrant(id: "demo-g2", kind: "exact", covers: "this exact request: GET https://ha.example/api/states",
+                    credentials: ["home-assistant"], client: "c-5e10", clientName: "voice", minutes: 60,
+                    until: Int(now) + 52 * 60),
+    ]
+
+    static let devices: [RegisteredDevice] = [
+        RegisteredDevice(id: "demo-dev-1", name: AppModel.deviceKind + " 3F2A", environment: "sandbox",
+                         created: now - 86_400, lastOk: now - 40, lastReceipt: now - 39),
+        RegisteredDevice(id: "demo-dev-2", name: AppModel.deviceKind == "iPad" ? "iPhone 91BD" : "iPad 91BD",
+                         environment: "production", created: now - 400_000, lastOk: now - 3_900,
+                         lastReceipt: now - 3_899),
     ]
 
     static let history: [HistoryEntry] = [

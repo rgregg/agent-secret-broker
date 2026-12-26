@@ -98,6 +98,7 @@ struct RequestDetailView: View {
                 advancedSections(request)
             }
         }
+        .readableWidth()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             DecisionBar(request: request, busy: model.busyIDs.contains(request.id), error: model.decideError,
                         approveTitle: choices.durations.isEmpty ? nil : choices.buttonTitle(duration, cover: selectedCover(choices)),
@@ -260,6 +261,16 @@ struct DecisionBar: View {
     private var bar: some View {
         VStack(spacing: 0) {
             Divider()
+            barContent
+                // As wide as the form's content on a wide screen (iPad), not stretched across it.
+                .frame(maxWidth: ReadableWidth.maxWidth)
+                .frame(maxWidth: .infinity)
+        }
+        .background(.bar)
+    }
+
+    private var barContent: some View {
+        VStack(spacing: 0) {
             if let error {
                 Label {
                     Text(verbatim: error)
@@ -286,7 +297,6 @@ struct DecisionBar: View {
                 }
             }
         }
-        .background(.bar)
     }
 
     @ViewBuilder

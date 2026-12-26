@@ -1,12 +1,18 @@
-# ASB Approver for iPhone
+# ASB Approver for iPhone and iPad
 
-An iPhone app (iOS 17 or later) that gets the broker's approval prompts through Apple's push service (APNs), lets you
+An iPhone and iPad app (iOS and iPadOS 17 or later) that gets the broker's approval prompts through Apple's push service (APNs), lets you
 approve or deny them from the notification, and shows the pending list with the approval card's choices (how long,
 what it covers). It signs in with the same OpenID Connect client as the Mac app and shares its code
 (`macos/ASBApproverKit`). The design, and why it replaces the Home Screen web app, is in
 `docs/proposals/ios-approver.md`.
 
-**Anyone who can unlock this iPhone can approve your agents' requests from it.**
+**Anyone who can unlock this iPhone or iPad can approve your agents' requests from it.**
+
+On an iPad it works the same way: each iPad registers its own APNs token with the broker and gets its own prompts,
+notification buttons and cleanup (a prompt decided elsewhere disappears there too), and Settings lists it as
+"This iPad". It runs in any orientation and in Split View, Slide Over and Stage Manager; on a wide screen the lists
+and forms keep a readable width instead of stretching across the display. The broker's audit log labels its
+decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
 
 ## How it works
 
@@ -59,9 +65,10 @@ so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_I
 ### Screenshots
 
 A Debug build has a demo mode with fixed requests and history and no broker: launch it with `-ASBDemo list`
-(`request`, `requestExpanded`, `requestError`, `history`, `historyDetail`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
-newest Pro Max, light and dark, at the default and a large text size; CI does that on every pull request (job
-`ios-screens`, artifact `ios-screenshots`), plus the largest accessibility size for the request screens. Release builds leave the demo out.
+(`request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
+newest Pro Max, light and dark, at the default and a large text size, plus the largest accessibility size for the
+request screens, and on the newest 13-inch iPad Pro (portrait); CI does that on every pull request
+(job `ios-screens`, artifacts `ios-screenshots` and `ios-screenshots-ipad`). Release builds leave the demo out.
 
 ## Apple developer portal (once)
 
@@ -137,7 +144,7 @@ sends them to `api.push.apple.com`. Once, about 15 minutes:
 5. **Internal tester.** App Store Connect, the app, **TestFlight**, **Internal Testing**, **+** next to the heading:
    group `Me`, tick **Enable automatic distribution**, add yourself (your account must have a role in the team).
    Internal builds need no review and expire after 90 days, so a release at least every 90 days keeps it installed.
-6. **iPhone.** Install **TestFlight** from the App Store, sign in with the same Apple Account, open the
+6. **iPhone and iPad.** On each, install **TestFlight** from the App Store, sign in with the same Apple Account, open the
    invitation (email, or it shows in TestFlight), **Install**. Later builds arrive there; turn on automatic updates
    in TestFlight to get them without asking.
 
@@ -169,3 +176,5 @@ a TestFlight install can both be registered.
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
 - Decide on the dashboard: the iPhone's notification disappears.
+- With an iPhone and an iPad both signed in: a request reaches both; decide on one and the other's notification
+  disappears. Settings on each lists both, marking "This iPhone" or "This iPad".

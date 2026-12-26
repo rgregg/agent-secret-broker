@@ -59,6 +59,7 @@ struct HistoryListView: View {
                 }
             }
         }
+        .readableWidth()
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { model.loadHistory() }
@@ -243,6 +244,7 @@ struct HistoryDetailView: View {
                 }
             }
         }
+        .readableWidth()
     }
 }
 

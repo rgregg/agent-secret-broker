@@ -1,3 +1,4 @@
+import UIKit
 import UserNotifications
 import XCTest
 import ASBApproverKit
@@ -52,12 +53,37 @@ final class ASBApproverTests: XCTestCase {
     @MainActor
     func testDeviceLabel() {
         XCTAssertEqual(AppModel.deviceLabel("Ryan’s iPhone"), "Ryan-s-iPhone")
-        XCTAssertEqual(AppModel.deviceLabel(""), "iphone")
+        XCTAssertEqual(AppModel.deviceLabel("", fallback: "iphone"), "iphone")
+        XCTAssertEqual(AppModel.deviceLabel("", fallback: "ipad"), "ipad")
+        XCTAssertEqual(AppModel.deviceLabel("📱", fallback: "ipad"), "ipad")
+        XCTAssertEqual(AppModel.deviceLabel(""), AppModel.deviceKind.lowercased())
         let vendor = UUID(uuidString: "ABCD1234-0000-0000-0000-000000000000")
         XCTAssertEqual(AppModel.deviceName(name: "iPhone", model: "iPhone", vendorID: vendor), "iPhone ABCD")
         XCTAssertEqual(AppModel.deviceName(name: "Ryan’s iPhone", model: "iPhone", vendorID: vendor), "Ryan’s iPhone")
         XCTAssertEqual(AppModel.deviceName(name: "iPhone", model: "iPhone", vendorID: nil), "iPhone")
         XCTAssertTrue(APIClient.isValidDevice("iphone:" + AppModel.deviceLabel(String(repeating: "x", count: 200))))
+    }
+
+    @MainActor
+    func testDeviceLabelPrefixIsTheDeviceKind() {
+        XCTAssertEqual(AppModel.deviceKind(for: .phone), "iPhone")
+        XCTAssertEqual(AppModel.deviceKind(for: .pad), "iPad")
+        XCTAssertEqual(AppModel.deviceKind, AppModel.deviceKind(for: UIDevice.current.userInterfaceIdiom))
+        XCTAssertTrue(AppModel.shared.device.hasPrefix(AppModel.deviceKind.lowercased() + ":"))
+        XCTAssertTrue(APIClient.isValidDevice("ipad:" + AppModel.deviceLabel(String(repeating: "x", count: 200))))
+    }
+
+    /// A wide screen keeps lists and forms at a readable width; a narrow one (Slide Over, a form sheet) keeps the
+    /// system's margin (nil).
+    func testReadableWidthMargins() {
+        XCTAssertNil(ReadableWidth.margin(width: 0))
+        XCTAssertNil(ReadableWidth.margin(width: 320))
+        XCTAssertNil(ReadableWidth.margin(width: 540))
+        XCTAssertNil(ReadableWidth.margin(width: ReadableWidth.maxWidth + 2 * ReadableWidth.minMargin))
+        XCTAssertEqual(ReadableWidth.margin(width: ReadableWidth.maxWidth + 2 * ReadableWidth.minMargin + 2),
+                       ReadableWidth.minMargin + 1)
+        XCTAssertEqual(ReadableWidth.margin(width: 1366), 333)
+        XCTAssertEqual(ReadableWidth.margin(width: 1024), 162)
     }
 
     @MainActor

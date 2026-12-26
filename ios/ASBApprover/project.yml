@@ -1,4 +1,4 @@
-# XcodeGen spec for the ASB Approver iPhone app. The .xcodeproj, Info.plists and entitlements are generated, never
+# XcodeGen spec for the ASB Approver iOS app (iPhone and iPad). The .xcodeproj, Info.plists and entitlements are generated, never
 # checked in:
 #   brew install xcodegen
 #   xcodegen --spec ios/ASBApprover/project.yml
@@ -24,10 +24,10 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    # iPhone only. XcodeGen's per-target iOS preset is "1,2" (iPhone and iPad), which overrides this, so each
-    # target sets it again; a universal build with portrait-only orientations is refused by App Store Connect
-    # (error 90474, iPad multitasking).
-    TARGETED_DEVICE_FAMILY: "1"
+    # iPhone and iPad. Each target sets it too (XcodeGen's per-target preset would win otherwise). A universal
+    # build must list all four iPad orientations (UISupportedInterfaceOrientations~ipad) or App Store Connect
+    # refuses it (error 90474, iPad multitasking); the iPhone stays portrait.
+    TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "0.0.0-dev"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: $(ASB_TEAM_ID)
@@ -54,7 +54,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID)
         PRODUCT_NAME: ASBApprover
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # the brand blue (#3B6FE0, the web's --accent) for buttons, links and selection, not system blue
@@ -86,6 +86,12 @@ targets:
         NSLocalNetworkUsageDescription: ASB Approver connects to your secret broker on your local network to show and decide approval requests.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        # All four on iPad, so it keeps Split View, Slide Over and Stage Manager (and App Store Connect takes it).
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UIApplicationSupportsIndirectInputEvents: true
         # A silent push tells the app a prompt was decided elsewhere, so it removes the stale notification.
         UIBackgroundModes:
@@ -112,7 +118,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_RECEIPT_BUNDLE_ID)
         PRODUCT_NAME: ASBApproverReceipt
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
     entitlements:
@@ -145,7 +151,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID).tests
         GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/ASBApprover.app/ASBApprover
         BUNDLE_LOADER: $(TEST_HOST)
 

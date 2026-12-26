@@ -90,7 +90,7 @@ final class AppModel {
     let device: String
 
     private init() {
-        device = "iphone:" + Self.deviceLabel(Self.deviceName())
+        device = Self.deviceKind.lowercased() + ":" + Self.deviceLabel(Self.deviceName())
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         deviceID = shared?.deviceID
         notifications.onResponse = { [weak self] id, action in
@@ -345,7 +345,7 @@ final class AppModel {
                 self.pushProblem = nil
                 self.refreshDevices()
             } catch {
-                self?.pushProblem = "This iPhone is not registered with the broker yet: " + Self.describe(error)
+                self?.pushProblem = "This \(Self.deviceKind) is not registered with the broker yet: " + Self.describe(error)
             }
         }
     }
@@ -679,8 +679,15 @@ final class AppModel {
         return .success(clean)
     }
 
-    /// `notify.DEVICE_RE` (1-64 of `A-Za-z0-9_.:-`, with the `iphone:` prefix): other characters become `-`.
-    /// This iPhone's name for the broker's device list and the `device` label of its decisions. iOS 16 and later
+    /// "iPhone" or "iPad", for the app's wording and the `iphone:` / `ipad:` prefix of the `device` label.
+    static let deviceKind = deviceKind(for: UIDevice.current.userInterfaceIdiom)
+
+    static func deviceKind(for idiom: UIUserInterfaceIdiom) -> String {
+        idiom == .pad ? "iPad" : "iPhone"
+    }
+
+    /// `notify.DEVICE_RE` (1-64 of `A-Za-z0-9_.:-`, with the `iphone:` or `ipad:` prefix): other characters become
+    /// `-`. This device's name for the broker's device list and the `device` label of its decisions. iOS 16 and later
     /// give apps only the model ("iPhone") without a special entitlement, so a short id from this install's
     /// vendor identifier tells several apart.
     static func deviceName(name: String = UIDevice.current.name, model: String = UIDevice.current.model,
@@ -689,7 +696,8 @@ final class AppModel {
         return "\(model) \(vendorID.uuidString.prefix(4))"
     }
 
-    static func deviceLabel(_ name: String?) -> String {
+    /// `fallback` (the device kind, lowercased) when nothing of the name survives.
+    static func deviceLabel(_ name: String?, fallback: String = deviceKind.lowercased()) -> String {
         let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
         var out = String((name ?? "").map { allowed.contains($0) ? $0 : "-" })
         while out.contains("--") {
@@ -699,7 +707,7 @@ final class AppModel {
         if out.count > 57 {
             out = String(out.prefix(57))
         }
-        return out.isEmpty ? "iphone" : out
+        return out.isEmpty ? fallback : out
     }
 
     /// A fixed, short message. Unreachable gets the Tailscale advice: the client API is LAN-only today.

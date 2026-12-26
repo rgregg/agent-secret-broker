@@ -7,6 +7,12 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **The iOS approver app runs on iPad.** ASB Approver is now a universal app: install it on an iPad from the same
+  TestFlight build. Each iPad registers its own push token, so it gets its own prompts, notification buttons and
+  cleanup; Settings lists it as "This iPad", and its decisions are audited as `ipad:<name>`. It runs in any
+  orientation and in Split View, Slide Over and Stage Manager, and on a wide screen the lists and forms keep a
+  readable width.
+
 - **A timed allow for remote commands and SSH logins ("Every command here").** On an `asb exec` approval you can
   approve every later command from the same machine, with the same key, to the same server (by its verified host
   key) as the same account, for 15 minutes, 1 hour or 4 hours, whatever the command or its risk rating. On an SSH

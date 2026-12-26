@@ -35,8 +35,8 @@ jobs:
       - run: swift --version
       - run: swift test --package-path macos/ASBApproverKit
 
-  # The iPhone app (ios/ASBApprover, generated with XcodeGen; it shares ASBApproverKit). On an iOS simulator: the
-  # Kit's tests, the app's unit tests, and builds of the app with its Notification Service Extension for the
+  # The iOS app for iPhone and iPad (ios/ASBApprover, generated with XcodeGen; it shares ASBApproverKit). On an
+  # iOS simulator: the Kit's tests, the app's unit tests, and builds of the app with its Notification Service Extension for the
   # simulator and (unsigned) for a device. Signing and the TestFlight upload are testflight.yml's (v* tags and
   # manual runs).
   ios:
@@ -104,26 +104,40 @@ jobs:
           test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
           test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
           test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
-          # iPhone only (UIDeviceFamily [1]) for the app and the extension: a build that also targets iPad must
-          # support all four orientations, and App Store Connect refuses it (error 90474).
+          # iPhone and iPad (UIDeviceFamily [1,2]) for the app and the extension. A universal app must list all four
+          # iPad orientations, or App Store Connect refuses it (error 90474); the iPhone stays portrait.
           for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"; do
-            test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1]" || { echo "UIDeviceFamily is not [1] in $P"; exit 1; }
+            test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1,2]" || { echo "UIDeviceFamily is not [1,2] in $P"; exit 1; }
           done
-          if /usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations~ipad' "$APP/Info.plist" >/dev/null 2>&1; then
-            echo "iPad orientations present in an iPhone-only app"; exit 1
-          fi
+          for O in Portrait PortraitUpsideDown LandscapeLeft LandscapeRight; do
+            plutil -extract 'UISupportedInterfaceOrientations~ipad' json -o - "$APP/Info.plist" \
+              | grep -q "\"UIInterfaceOrientation$O\"" || { echo "iPad orientation $O missing (90474)"; exit 1; }
+          done
+          test "$(plutil -extract UISupportedInterfaceOrientations json -o - "$APP/Info.plist")" = '["UIInterfaceOrientationPortrait"]'
           # Export compliance: declared, so TestFlight builds are not held for the question.
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
           xcodebuild -project ios/ASBApprover/ASBApprover.xcodeproj -target ASBApprover -configuration Release \
             -showBuildSettings 2>/dev/null | grep -E '^ +DEVELOPMENT_TEAM = 2J65944APQ$'
 
-  # Pull requests only: screenshots of the iPhone app's Debug demo mode (fixed data, no broker) on a small and a large
-  # iPhone, light and dark, default and large Dynamic Type, uploaded as the ios-screenshots artifact for review.
+  # Pull requests only: screenshots of the iOS app's Debug demo mode (fixed data, no broker) on a small and a large
+  # iPhone, light and dark, default and large Dynamic Type, and a 13-inch iPad, uploaded as the
+  # ios-screenshots and ios-screenshots-ipad artifacts for review.
+  # The iPhones and the iPad run as two jobs, in parallel (together they take longer than one job's timeout).
   ios-screens:
-    name: ASBApprover iOS screenshots
+    name: ASBApprover iOS screenshots (${{ matrix.name }})
     if: github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iPhone
+            devices: small large
+            artifact: ios-screenshots
+          - name: iPad
+            devices: ipad
+            artifact: ios-screenshots-ipad
     steps:
       - uses: actions/checkout@v7
       - name: install XcodeGen
@@ -135,12 +149,14 @@ jobs:
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
       - name: screenshots
+        env:
+          ASB_SCREEN_DEVICES: ${{ matrix.devices }}
         run: |
           ios/ASBApprover/screenshots.sh ios/ASBApprover/build/Build/Products/Debug-iphonesimulator/ASBApprover.app \
             "$RUNNER_TEMP/screens"
       - uses: actions/upload-artifact@v7
         with:
-          name: ios-screenshots
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/screens
           retention-days: 14
 
