@@ -84,7 +84,11 @@ enum Demo {
             model.lookups[id] = .failed(AppModel.describeFetch(URLError(.timedOut)))
             return nil
         case "requestDelayed":
-            try? await Task.sleep(nanoseconds: delayedSeconds * 1_000_000_000)
+            // Loading, then slow after `ListFetch.slowAfter` (as a real fetch), then the request.
+            let slowAfter = UInt64(ListFetch.slowAfter * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: slowAfter)
+            model.lookups[id] = .running(slow: true)
+            try? await Task.sleep(nanoseconds: delayedSeconds * 1_000_000_000 - slowAfter)
             let page = PendingPage(version: (model.listVersion ?? 0) + 1, requests: pending + [arriving],
                                    grants: grants)
             model.requests = page.requests

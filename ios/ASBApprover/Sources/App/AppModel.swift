@@ -126,6 +126,11 @@ final class AppModel {
             guard let self else { return }
             if await client.isSignedIn() {
                 self.state = .ready
+                // A notification tap during this check fetched the list already (`lookUp`), and `handle` ignored
+                // that page while signed out; the feed won't send it again until the list changes.
+                if let page = await self.feed?.currentPage {
+                    self.handle(.page(page))
+                }
                 self.registerForPush()
                 if self.foreground {
                     await self.feed?.start()
@@ -409,7 +414,8 @@ final class AppModel {
 
     // MARK: - Feed
 
-    private func handle(_ event: FeedEvent) {
+    /// Internal, not private, for the unit tests.
+    func handle(_ event: FeedEvent) {
         switch event {
         case .page(let page):
             guard state != .signedOut else { return }
@@ -418,10 +424,15 @@ final class AppModel {
             requests = page.requests
             grants = page.grants
             listVersion = max(listVersion ?? page.version, page.version)
-            // The broker answers again: a request screen whose fetch failed tries again by itself.
             for (id, fetch) in lookups {
-                if case .failed = fetch, !ids.contains(id) {
-                    Task { [weak self] in _ = await self?.lookUp(id) }
+                if ids.contains(id) {
+                    // The list has it: that answers the screen's lookup. One still running or failed is dropped,
+                    // so a late failure can't show "Couldn't load" once the request leaves the list.
+                    lookupTokens[id] = nil
+                    lookups[id] = .done(version: page.version)
+                } else if case .failed = fetch, path.last == .request(id) {
+                    // The broker answers again: the open request screen whose fetch failed tries again by itself.
+                    startLookUp(id)
                 }
             }
             if settled || !historyLoaded {
@@ -451,6 +462,7 @@ final class AppModel {
 
     private func resetListState() {
         listVersion = nil
+        refreshesRunning = 0
         lookups = [:]
         lookupTokens = [:]
         notificationPreviews = [:]
@@ -548,7 +560,9 @@ final class AppModel {
             // Its screen says "Loading request…" until a list fetched now has come back (`lookUp`).
             let lookup = open(id, preview: preview)
             if action == PromptNotifications.enterValueAction {
-                if let page = await lookup.value, let request = page.requests.first(where: { $0.id == id }) {
+                // Only if its screen is still the one shown (not backed out of, signed out, or another opened).
+                if let page = await lookup.value, state != .signedOut, path.last == .request(id),
+                   let request = page.requests.first(where: { $0.id == id }) {
                     openEntry(request)
                 }
             }
@@ -559,13 +573,30 @@ final class AppModel {
     @discardableResult
     func open(_ id: String, preview: NotificationPreview? = nil) -> Task<PendingPage?, Never> {
         path = [.request(id)]
-        // One screen at a time: an earlier one's lookup is no longer wanted.
+        // One screen at a time: an earlier one's lookup is no longer wanted (nor its answer, when it comes).
         lookups = lookups.filter { $0.key == id }
+        lookupTokens = lookupTokens.filter { $0.key == id }
         notificationPreviews = notificationPreviews.filter { $0.key == id }
         if let preview {
             notificationPreviews[id] = preview
         }
-        return Task { [weak self] in await self?.lookUp(id) }
+        // "Loading request…" from now on, not once the task runs (until then an old list would say "gone").
+        return startLookUp(id)
+    }
+
+    /// Marks request `id`'s screen loading now and fetches the list for it in a task.
+    @discardableResult
+    private func startLookUp(_ id: String) -> Task<PendingPage?, Never> {
+        let token = beginLookUp(id)
+        return Task { [weak self] in await self?.fetchLookUp(id, token: token) }
+    }
+
+    /// Request `id`'s screen says "Loading request…" from now on; the token marks the fetch that may answer it.
+    private func beginLookUp(_ id: String) -> UUID {
+        let token = UUID()
+        lookupTokens[id] = token
+        lookups[id] = .running(slow: false)
+        return token
     }
 
     /// What request `id`'s screen shows: the request, "Loading request…", gone (expired or handled), or failed.
@@ -579,16 +610,20 @@ final class AppModel {
     /// replaces this one.
     @discardableResult
     func lookUp(_ id: String) async -> PendingPage? {
-        let token = UUID()
-        lookupTokens[id] = token
-        lookups[id] = .running(slow: false)
+        await fetchLookUp(id, token: beginLookUp(id))
+    }
+
+    /// The fetch of a lookup: it answers the screen only while `token` is still the request's (nil otherwise).
+    private func fetchLookUp(_ id: String, token: UUID) async -> PendingPage? {
         #if DEBUG
         if Demo.isOn {
             return await Demo.lookUp(self, id)
         }
         #endif
         guard let feed else {
-            lookups[id] = .failed("Sign in to ASB Approver to see this request.")
+            if lookupTokens[id] == token {
+                lookups[id] = .failed("Sign in to ASB Approver to see this request.")
+            }
             return nil
         }
         let slowTimer = Task { [weak self] in
@@ -600,7 +635,7 @@ final class AppModel {
         defer { slowTimer.cancel() }
         do {
             let page = try await feed.fetchNow()
-            guard lookupTokens[id] == token else { return page }
+            guard lookupTokens[id] == token else { return nil }
             lookups[id] = .done(version: page.version)
             return page
         } catch {
@@ -630,14 +665,16 @@ final class AppModel {
             refreshesRunning += 1
         }
         defer {
-            if showProgress {
+            // Only for the session it started in: signing out resets the count.
+            if showProgress, self.feed === feed {
                 refreshesRunning = max(refreshesRunning - 1, 0)
             }
         }
         do {
             try await feed.fetchNow()
         } catch {
-            if (error as? OIDCError) == .signInRequired {
+            // A session that ended meanwhile (signed out, or signed in again) says nothing about this one.
+            if (error as? OIDCError) == .signInRequired, self.feed === feed {
                 handle(.signInRequired)
             }
             // Otherwise the long poll reports the outage (`.unreachable`) and keeps retrying.

@@ -58,4 +58,13 @@ final class RequestLookupTests: XCTestCase {
         XCTAssertEqual(ListPlaceholder.of(rowCount: 0, loaded: true, reachable: true), .empty)
         XCTAssertEqual(ListPlaceholder.of(rowCount: 2, loaded: false, reachable: true), .none)
     }
+
+    /// A Mac banner clicked before the list's first page (or before launch: it relaunched the app) waits for that
+    /// page; once launched without a session, or after the first page, it is handled at once.
+    func testBannerFocus() {
+        XCTAssertEqual(BannerFocus.when(launched: false, hasFeed: false, receivedFirstPage: false), .afterFirstPage)
+        XCTAssertEqual(BannerFocus.when(launched: true, hasFeed: true, receivedFirstPage: false), .afterFirstPage)
+        XCTAssertEqual(BannerFocus.when(launched: true, hasFeed: true, receivedFirstPage: true), .now)
+        XCTAssertEqual(BannerFocus.when(launched: true, hasFeed: false, receivedFirstPage: false), .now)
+    }
 }

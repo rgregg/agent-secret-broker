@@ -205,4 +205,87 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertTrue(NotificationPreview(title: "", subtitle: "", body: "").isEmpty)
         XCTAssertFalse(NotificationPreview(title: "svc", subtitle: "", body: "").isEmpty)
     }
+
+    // MARK: - A request opened from a notification (AppModel's lookups)
+
+    private func pending(_ id: String) -> PendingRequest {
+        PendingRequest(id: id, mode: "http", created: 0, expires: 60, credentials: ["svc"],
+                       client: .init(name: "bot", id: nil), notified: true)
+    }
+
+    /// The shared model, signed in with a list shown (the test host has no broker: no feed).
+    private func readyModel(requests: [PendingRequest] = [], version: Int? = 3) -> AppModel {
+        let model = AppModel.shared
+        model.handle(.signInRequired)       // clears the list state
+        model.needsSignInAgain = false
+        model.state = .ready
+        model.requests = requests
+        model.listVersion = version
+        return model
+    }
+
+    override func tearDown() async throws {
+        AppModel.shared.handle(.signInRequired)
+        AppModel.shared.needsSignInAgain = false
+        try await super.tearDown()
+    }
+
+    /// Tapping a notification with an old list shown (back from the background) says "Loading request…" at once,
+    /// never "expired" until the fetch answers.
+    func testOpenSaysLoadingAtOnce() async {
+        let model = readyModel(requests: [pending("old")])
+        XCTAssertEqual(model.requestScreen("new"), .gone)       // a screen opened from the list goes by the list
+        let lookup = model.open("new", preview: NotificationPreview(title: "svc", subtitle: "", body: ""))
+        XCTAssertEqual(model.path, [.request("new")])
+        XCTAssertEqual(model.requestScreen("new"), .loading(slow: false))
+        XCTAssertEqual(model.notificationPreviews["new"]?.title, "svc")
+        // No broker here: the fetch fails, with a retry, never "expired".
+        _ = await lookup.value
+        XCTAssertEqual(model.requestScreen("new"), .failed("Sign in to ASB Approver to see this request."))
+    }
+
+    /// Opening another request mid-fetch drops the first one's lookup, and its late answer is not written back.
+    func testOpeningAnotherRequestDropsTheEarlierLookup() async {
+        let model = readyModel()
+        let first = model.open("a")
+        let second = model.open("b")
+        XCTAssertEqual(Set(model.lookups.keys), ["b"])
+        _ = await first.value
+        _ = await second.value
+        XCTAssertNil(model.lookups["a"])
+        XCTAssertEqual(model.path, [.request("b")])
+    }
+
+    /// A page with the request answers a failed lookup: when the request later leaves the list it is "gone", not
+    /// "Couldn't load this request" again.
+    func testAPageWithTheRequestAnswersAFailedLookup() {
+        let model = readyModel()
+        model.path = [.request("a")]
+        model.lookups["a"] = .failed("timed out")
+        model.handle(.page(PendingPage(version: 5, requests: [pending("a")])))
+        XCTAssertEqual(model.lookups["a"], .done(version: 5))
+        XCTAssertEqual(model.requestScreen("a"), .loaded(pending("a")))
+        model.handle(.page(PendingPage(version: 6, requests: [])))
+        XCTAssertEqual(model.requestScreen("a"), .gone)
+    }
+
+    /// When the broker answers again, only the request screen still shown retries its failed lookup.
+    func testOnlyTheOpenScreenRetriesAFailedLookup() {
+        let model = readyModel()
+        model.path = [.request("a")]
+        model.lookups["a"] = .failed("timed out")
+        model.lookups["b"] = .failed("timed out")       // its screen was closed
+        model.handle(.page(PendingPage(version: 7, requests: [])))
+        XCTAssertEqual(model.lookups["a"], .running(slow: false))
+        XCTAssertEqual(model.lookups["b"], .failed("timed out"))
+    }
+
+    /// Before the first page the list says loading, not "Nothing is waiting"; a page answers it.
+    func testListIsLoadingUntilTheFirstPage() {
+        let model = readyModel(version: nil)
+        XCTAssertNil(model.listVersion)
+        XCTAssertFalse(model.isRefreshing)
+        model.handle(.page(PendingPage(version: 2, requests: [])))
+        XCTAssertEqual(model.listVersion, 2)
+    }
 }

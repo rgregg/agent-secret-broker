@@ -78,8 +78,10 @@ final class AppModel {
     /// The popover's copy of `receivedFirstPage`: until the first page it says "Loading requests…", not "Nothing is
     /// waiting for you".
     var listLoaded = false
-    /// A banner clicked before the first page: its row is focused when that page has it (else its banner goes).
-    @ObservationIgnored private var pendingFocusID: String?
+    /// A banner clicked before the first page (or before launch: it relaunched the app): its row is focused when
+    /// that page has it, else its banner goes. `open`: the popover could not open yet (no status item before launch),
+    /// so it opens then.
+    @ObservationIgnored private var pendingFocus: (id: String, open: Bool)?
     @ObservationIgnored private var queuedBannerActions: [(id: String, pick: BannerPick)] = []
 
     let notifications: Notifications
@@ -311,7 +313,6 @@ final class AppModel {
         oidc = nil
         dropQueuedBannerActions()
         listLoaded = false
-        pendingFocusID = nil
         requests = []
         yoloUntil = nil
         grants = []
@@ -338,7 +339,7 @@ final class AppModel {
         self.feed = feed
         receivedFirstPage = false
         listLoaded = false
-        pendingFocusID = nil
+        // `pendingFocus` stays: a banner click that relaunched the app arrives before this, and waits for the page.
         feedTask?.cancel()
         feedTask = Task { [weak self] in
             for await event in feed.updates {
@@ -401,9 +402,12 @@ final class AppModel {
                 receivedFirstPage = true
                 listLoaded = true
                 applyQueuedBannerActions()
-                if let id = pendingFocusID {
-                    pendingFocusID = nil
-                    focusRow(id)
+                if let pending = pendingFocus {
+                    pendingFocus = nil
+                    focusRow(pending.id)
+                    if pending.open {
+                        StatusBarController.shared.open()
+                    }
                 }
             }
         case .newlyNotified(let notified):
@@ -509,8 +513,12 @@ final class AppModel {
 
     /// No session will deliver a page: forget queued actions and remove their banners.
     private func dropQueuedBannerActions() {
-        let ids = queuedBannerActions.map { $0.id }
+        var ids = queuedBannerActions.map { $0.id }
         queuedBannerActions = []
+        if let pending = pendingFocus {
+            ids.append(pending.id)
+            pendingFocus = nil
+        }
         notifications.removeDelivered(ids)
     }
 
@@ -566,12 +574,13 @@ final class AppModel {
     /// network) the popover says "Loading requests…" and the row is focused when the page comes; only a page
     /// without it means it is gone.
     func focus(_ id: String) {
-        if !receivedFirstPage && feed != nil {
-            pendingFocusID = id
-        } else {
+        switch BannerFocus.when(launched: launched, hasFeed: feed != nil, receivedFirstPage: receivedFirstPage) {
+        case .afterFirstPage:
+            pendingFocus = (id: id, open: !launched)
+        case .now:
             focusRow(id)
         }
-        StatusBarController.shared.open()
+        StatusBarController.shared.open()       // before launch a no-op: the queued focus opens it
     }
 
     private func focusRow(_ id: String) {

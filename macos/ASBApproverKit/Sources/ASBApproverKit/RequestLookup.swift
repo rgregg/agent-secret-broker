@@ -72,3 +72,20 @@ public enum ListPlaceholder: Equatable, Sendable {
         return reachable ? .loading : .unreachable
     }
 }
+
+/// When a clicked banner focuses its row in the Mac popover. The click can arrive before the app has launched (it
+/// relaunched the app) or before the list's first page: the row is focused once that page comes, and only a page
+/// without it means the request is gone.
+public enum BannerFocus: Equatable, Sendable {
+    /// Focus the row now, or drop the banner when the list does not have it.
+    case now
+    /// Wait for the first page.
+    case afterFirstPage
+
+    /// `launched`: the model has launched. `hasFeed`: a session is installed (launched without one: signed out, no
+    /// page will come). `receivedFirstPage`: the current feed has delivered a page.
+    public static func when(launched: Bool, hasFeed: Bool, receivedFirstPage: Bool) -> BannerFocus {
+        if launched && !hasFeed { return .now }
+        return receivedFirstPage ? .now : .afterFirstPage
+    }
+}
