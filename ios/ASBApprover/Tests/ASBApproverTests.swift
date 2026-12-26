@@ -82,6 +82,14 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertTrue(AppModel.describe(URLError(.cannotConnectToHost)).contains("Tailscale"))
     }
 
+    @MainActor
+    func testLocalNetworkDenialSaysWhereToAllowIt() {
+        let denied = URLError(.notConnectedToInternet,
+                              userInfo: ["_NSURLErrorNWPathKey": "unsatisfied (Local network prohibited), interface: en0"])
+        XCTAssertEqual(AppModel.describe(denied), FirstConnect.localNetworkAdvice(for: denied))
+        XCTAssertTrue(AppModel.describe(denied).contains("Settings > Privacy & Security > Local Network"))
+    }
+
     func testChipsLayoutCompilesForAGrantCard() {
         let r = PendingRequest(id: "r1", mode: "http", created: 0, expires: 60, credentials: ["svc"],
                                client: .init(name: "laptop", id: "c1"), notified: true,

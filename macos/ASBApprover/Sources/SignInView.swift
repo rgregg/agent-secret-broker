@@ -33,6 +33,7 @@ struct SignInView: View {
                 TextField("https://broker.example", text: $model.brokerURLText)
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
+                    .disabled(model.isSigningIn)
                     .onSubmit {
                         model.beginSignIn()
                     }
@@ -50,6 +51,12 @@ struct SignInView: View {
                 if model.isSigningIn {
                     ProgressView()
                         .controlSize(.small)
+                }
+                if model.canCancelSignIn {
+                    Button("Cancel") {
+                        model.cancelSignIn()
+                    }
+                    .keyboardShortcut(.cancelAction)
                 }
                 Button(model.isSigningIn ? "Signing in…" : "Sign in") {
                     model.beginSignIn()

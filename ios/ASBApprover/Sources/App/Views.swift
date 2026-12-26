@@ -40,6 +40,7 @@ struct SignInView: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(model.isSigningIn)
                         .onSubmit { model.beginSignIn() }
                 } header: {
                     Text("Broker address")
@@ -65,6 +66,9 @@ struct SignInView: View {
                         }
                     }
                     .disabled(model.isSigningIn || model.brokerURLText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if model.canCancelSignIn {
+                        Button("Cancel", role: .cancel) { model.cancelSignIn() }
+                    }
                 } footer: {
                     Text("Anyone who can unlock this \(AppModel.deviceKind) can approve your agents' requests from it.")
                 }
