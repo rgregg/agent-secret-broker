@@ -21,6 +21,8 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// The category's buttons, put back when the expanded ones cannot be offered.
     private var bannerActions: [UNNotificationAction] = []
     private var api: APIClient?
+    /// The app's session the client was made for: a decision is sent only while it is still the app's.
+    private var session: SharedSession?
     private var device = ""
     private var loadTask: Task<Void, Never>?
     private var lastWidth: CGFloat = 0
@@ -84,7 +86,15 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         guard let shared = SharedSettings(bundle: .main), let session = shared.session else { return nil }
         let oidc = OIDCClient(config: session.config, endpoints: session.endpoints, store: shared.sharedTokenStore(),
                               refreshLock: shared.refreshLock(), signOutOnRefusal: false)
+        self.session = session
         return (APIClient(baseURL: session.brokerURL, tokens: oidc), shared.decisionDevice ?? "")
+    }
+
+    /// The app still holds the session this client was made for (it did not sign out, or in at another broker,
+    /// while the notification was open): only then may its tokens go to this broker.
+    private var sessionUnchanged: Bool {
+        guard let session else { return false }
+        return SharedSettings(bundle: .main)?.session == session
     }
 
     private func load() {
@@ -159,6 +169,11 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
               case .ready(let shown, let offered) = model.state,
               let action = offered.first(where: { $0.id == actionID }) else {
             completion(.dismissAndForwardAction)
+            return
+        }
+        guard sessionUnchanged else {
+            model.state = .signedOut
+            completion(.doNotDismiss)
             return
         }
         model.state = .sending(shown, action)

@@ -364,12 +364,9 @@ actor TokenState {
             }
         }
         let fresh = try await perform(token)
-        // Signed out (or in again) elsewhere while the token request ran: its result must not bring the old
-        // session back.
+        // Signed out (or in again, perhaps at another broker) elsewhere while the token request ran: its result
+        // must not bring the old session back, and the new session's tokens are not this client's to use.
         guard let now = store.load(), now.refreshToken == token || now == latest else {
-            if let other = store.load() {
-                return other
-            }
             throw OIDCError.signInRequired
         }
         store.save(fresh)

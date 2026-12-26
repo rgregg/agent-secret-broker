@@ -123,7 +123,7 @@ public enum ExpandedPrompt {
     public static func approvable(_ r: PendingRequest) -> Bool {
         guard r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
         // The view shows the target (method and URL, the command line) whole when it may approve.
-        if let target = r.target, !fits(target) {
+        if let target = r.target, !fits(target) || clipped(r.mode, target) {
             return false
         }
         guard let review = r.review else { return true }
@@ -133,6 +133,15 @@ public enum ExpandedPrompt {
     /// The longest review the expanded notification shows (and so may approve): it shows it whole, never clipped.
     public static let reviewMaxCharacters = 1200
     public static let reviewMaxLines = 24
+
+    /// The broker cuts a command line it has no review for (`env`: "run: " and 200 characters of the argv,
+    /// `Broker._what`): one that long may be cut, so it is read in the app. (Every target is also cut at 2000
+    /// characters, beyond `reviewMaxCharacters`.)
+    static let envTargetMax = 205
+
+    static func clipped(_ mode: String, _ target: String) -> Bool {
+        mode == "env" && target.count >= envTargetMax
+    }
 
     static func fits(_ text: String) -> Bool {
         text.count <= reviewMaxCharacters
