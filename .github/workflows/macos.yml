@@ -121,12 +121,23 @@ jobs:
 
   # Pull requests only: screenshots of the iOS app's Debug demo mode (fixed data, no broker) on a small and a large
   # iPhone, light and dark, default and large Dynamic Type, and an iPad in portrait and landscape, uploaded as the
-  # ios-screenshots artifact for review.
+  # ios-screenshots and ios-screenshots-ipad artifacts for review.
+  # The iPhones and the iPad run as two jobs, in parallel (together they take longer than one job's timeout).
   ios-screens:
-    name: ASBApprover iOS screenshots
+    name: ASBApprover iOS screenshots (${{ matrix.name }})
     if: github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iPhone
+            devices: small large
+            artifact: ios-screenshots
+          - name: iPad
+            devices: ipad
+            artifact: ios-screenshots-ipad
     steps:
       - uses: actions/checkout@v7
       - name: install XcodeGen
@@ -138,12 +149,14 @@ jobs:
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
       - name: screenshots
+        env:
+          ASB_SCREEN_DEVICES: ${{ matrix.devices }}
         run: |
           ios/ASBApprover/screenshots.sh ios/ASBApprover/build/Build/Products/Debug-iphonesimulator/ASBApprover.app \
             "$RUNNER_TEMP/screens"
       - uses: actions/upload-artifact@v7
         with:
-          name: ios-screenshots
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/screens
           retention-days: 14
 

@@ -8,7 +8,8 @@
 # Screens: list request requestExpanded requestAdvanced requestError history historyDetail settings (the default: all
 # of them). Files are named <device>-<light|dark>-<size>-<screen>.png; device is small, large, ipad (portrait) or
 # ipad-landscape; size is default, xxxl, or ax5 (the largest accessibility size, request screens only, where the
-# decision bar stacks its buttons). The simulators it creates are deleted at the end.
+# decision bar stacks its buttons). The simulators it creates are deleted at the end. ASB_SCREEN_DEVICES picks the
+# devices (default "small large ipad"; CI runs the iPhones and the iPad as two jobs).
 set -euo pipefail
 APP="$1"
 OUT="$2"
@@ -48,6 +49,7 @@ trap cleanup EXIT
 for spec in "small:$SMALL" "large:$LARGE" "ipad:$IPAD"; do
     NAME="${spec%%:*}"
     TYPE="${spec#*:}"
+    case " ${ASB_SCREEN_DEVICES:-small large ipad} " in *" $NAME "*) ;; *) continue ;; esac
     UDID="$(xcrun simctl create "ASB $NAME" "$TYPE" "$RUNTIME")"
     CREATED+=("$UDID")
     xcrun simctl boot "$UDID"

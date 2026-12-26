@@ -69,7 +69,7 @@ A Debug build has a demo mode with fixed requests and history and no broker: lau
 `-ASBLandscape` to turn an iPad to landscape). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
 newest Pro Max, light and dark, at the default and a large text size, plus the largest accessibility size for the
 request screens, and on the newest 13-inch iPad Pro in portrait and landscape; CI does that on every pull request
-(job `ios-screens`, artifact `ios-screenshots`). Release builds leave the demo out.
+(job `ios-screens`, artifacts `ios-screenshots` and `ios-screenshots-ipad`). Release builds leave the demo out.
 
 ## Apple developer portal (once)
 
