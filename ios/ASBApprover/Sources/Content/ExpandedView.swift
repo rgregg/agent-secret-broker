@@ -1,0 +1,313 @@
+import SwiftUI
+import ASBApproverKit
+
+/// The view's state, owned by the controller.
+@MainActor
+final class ExpandedModel: ObservableObject {
+    struct Header: Equatable {
+        var title = ""
+        var subtitle = ""
+        var body = ""
+    }
+
+    @Published var header = Header()
+    @Published var state: ExpandedState = .loading {
+        didSet {
+            if case .ready = state {} else { notice = nil }
+            onChange?()
+        }
+    }
+    /// A line above the buttons (the request changed since it was shown).
+    @Published var notice: String? {
+        didSet { onChange?() }
+    }
+    var onChange: (() -> Void)?
+
+    /// The request on screen, if one is.
+    var shownRequest: PendingRequest? {
+        switch state {
+        case .ready(let r, _), .sending(let r, _): return r
+        case .failed(let r, _): return r
+        default: return nil
+        }
+    }
+}
+
+/// The expanded notification's content: everything about the request a decision needs, in the order the approval
+/// card has it (what it is and how risky, who asks, what exactly it does, how long it waits), then what the buttons
+/// below will do. Every string from the broker is attacker-influenced plain text: shown with `Text(verbatim:)`
+/// only, never Markdown. Compiled into the extension and, for its demo screen, into the app's Debug build.
+struct ExpandedView: View {
+    @ObservedObject var model: ExpandedModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch model.state {
+            case .ready(let r, _), .sending(let r, _):
+                RequestCard(request: r)
+                explanations(r)
+            case .failed(let r?, _):
+                RequestCard(request: r)
+            default:
+                headerOnly
+            }
+            status
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: 680, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The push's own text, while the request is not shown (loading, settled, signed out).
+    @ViewBuilder private var headerOnly: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if !model.header.title.isEmpty {
+                Text(verbatim: model.header.title).font(.headline).lineLimit(3)
+            }
+            if !model.header.subtitle.isEmpty {
+                Text(verbatim: model.header.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if !model.header.body.isEmpty {
+                Text(verbatim: model.header.body).font(.body).lineLimit(6)
+            }
+        }
+    }
+
+    @ViewBuilder private func explanations(_ r: PendingRequest) -> some View {
+        let lines = ExpandedPrompt.explanations(for: r)
+        if !lines.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(lines, id: \.self) { line in
+                    Text(verbatim: line).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        if !ExpandedPrompt.approvable(r), r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
+            Text(verbatim: r.hold ?? (r.entryUrl != nil ? "A value has to be typed: open the app to enter it."
+                : "Approving this asks a question first, or needs more than fits here: open the app to decide."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch model.state {
+        case .loading:
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Loading the request…").font(.subheadline).foregroundStyle(.secondary)
+            }
+        case .ready:
+            if let notice = model.notice {
+                StatusLine(symbol: "exclamationmark.triangle.fill", tint: .orange, text: notice)
+            }
+        case .sending(_, let action):
+            HStack(spacing: 8) {
+                ProgressView()
+                Text(verbatim: action.decision == .deny ? "Denying…" : "Sending \(action.title)…")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        case .sent(let text):
+            StatusLine(symbol: "checkmark.circle.fill", tint: .green, text: text)
+        case .settled(let status):
+            StatusLine(symbol: status == "expired" ? "clock.badge.xmark" : "checkmark.seal",
+                       tint: .secondary, text: ExpandedPrompt.settledText(status) + " Nothing is left to decide.")
+        case .failed(_, let text):
+            if !text.isEmpty {
+                StatusLine(symbol: "wifi.exclamationmark", tint: .orange,
+                           text: text + " The buttons below go to the app, which tries again.")
+            }
+        case .signedOut:
+            StatusLine(symbol: "person.crop.circle.badge.exclamationmark", tint: .orange,
+                       text: "Open ASB Approver to show the request here (sign in, or open it once after an update).")
+        }
+    }
+}
+
+/// The request itself.
+struct RequestCard: View {
+    let request: PendingRequest
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let r = request
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                ExpandedChip(text: ExpandedPrompt.kindLabel(r.mode), tint: .brand)
+                if let level = r.prompt?.risk ?? r.risk?.level, !level.isEmpty {
+                    ExpandedChip(text: level.uppercased() + " RISK", tint: Self.riskColor(level), filled: true)
+                }
+                Spacer(minLength: 8)
+                Countdown(expires: r.expiresDate)
+            }
+            Text(verbatim: r.prompt?.credential.isEmpty == false ? r.prompt!.credential
+                 : (r.credentials.isEmpty ? ExpandedPrompt.kindLabel(r.mode) : r.credentials.joined(separator: ", ")))
+                .font(.title3.weight(.semibold))
+                .lineLimit(3)
+                .truncationMode(.middle)
+            facts(r)
+            if let text = Self.description(r), !text.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if r.prompt?.ai ?? (r.summarySource == "model") {
+                        Text("AI")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 4)
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.brand, lineWidth: 1))
+                            .foregroundStyle(Color.brand)
+                            .accessibilityLabel("Written by AI, not verified")
+                    }
+                    Text(verbatim: text).font(.subheadline).lineLimit(5)
+                }
+            }
+            if let target = r.target, !target.isEmpty {
+                // Whole when it may be approved from here (`ExpandedPrompt.approvable` checks it fits).
+                CodeBox(label: Self.targetLabel(r), text: target, lines: ExpandedPrompt.approvable(r) ? nil : 6)
+            }
+            if let review = r.review, ExpandedPrompt.approvable(r) {
+                // What an approval from here is of: shown whole (a longer one is decided in the app).
+                CodeBox(label: "What you approve", text: review.text, lines: nil)
+            }
+        }
+    }
+
+    @ViewBuilder private func facts(_ r: PendingRequest) -> some View {
+        let rows: [(String, String)] = [
+            ("Client", r.client.name ?? r.client.id ?? "unknown"),
+            ("Machine", r.prompt?.machine ?? ""),
+            ("Host", ExpandedPrompt.host(r) ?? ""),
+        ].filter { !$0.1.isEmpty && !($0.0 == "Machine" && $0.1 == (r.client.name ?? "")) }
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(rows, id: \.0) { row in
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: row.0).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: row.1).font(.subheadline).lineLimit(3)
+                    }
+                }
+            }
+        } else {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 3) {
+                ForEach(rows, id: \.0) { row in
+                    GridRow {
+                        Text(verbatim: row.0).font(.subheadline).foregroundStyle(.secondary)
+                        Text(verbatim: row.1).font(.subheadline).lineLimit(2).truncationMode(.middle)
+                    }
+                }
+            }
+        }
+    }
+
+    static func targetLabel(_ r: PendingRequest) -> String {
+        switch r.mode {
+        case "http": return "Method and URL"
+        case "exec", "sudo": return "Command"
+        default: return "Request"
+        }
+    }
+
+    static func description(_ r: PendingRequest) -> String? {
+        if let p = r.prompt, !p.description.isEmpty {
+            return p.description
+        }
+        return r.summary
+    }
+
+    static func riskColor(_ level: String) -> Color {
+        switch level.lowercased() {
+        case "low": return .green
+        case "medium": return .orange
+        case "high", "critical": return .red
+        default: return .gray
+        }
+    }
+}
+
+/// Time left before the broker gives up on the request, counting down.
+struct Countdown: View {
+    let expires: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = expires.timeIntervalSince(context.date)
+            HStack(spacing: 4) {
+                Image(systemName: "timer")
+                if left > 0 {
+                    Text(verbatim: Self.format(left)).monospacedDigit()
+                } else {
+                    Text("time up")
+                }
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(left > 0 && left < 60 ? Color.red : Color.secondary)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(left > 0 ? "Waits \(Self.format(left)) more" : "Its time is up")
+        }
+    }
+
+    static func format(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds.rounded(.down))
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+/// Monospaced text in a box, with a label (a command, a URL, a review).
+struct CodeBox: View {
+    let label: String
+    let text: String
+    /// nil: every line.
+    let lines: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(verbatim: text)
+                .font(.system(.footnote, design: .monospaced))
+                .lineLimit(lines)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
+        }
+    }
+}
+
+struct ExpandedChip: View {
+    let text: String
+    let tint: Color
+    var filled = false
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .foregroundStyle(filled ? Color.white : tint)
+            .background(Capsule().fill(filled ? tint : tint.opacity(0.15)))
+    }
+}
+
+struct StatusLine: View {
+    let symbol: String
+    let tint: Color
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(verbatim: text).font(.subheadline)
+        }
+    }
+}
+
+extension Color {
+    /// The brand blue (#3B6FE0, the app's accent colour; the extension has no asset catalog).
+    static let brand = Color(red: 0x3B / 255.0, green: 0x6F / 255.0, blue: 0xE0 / 255.0)
+}

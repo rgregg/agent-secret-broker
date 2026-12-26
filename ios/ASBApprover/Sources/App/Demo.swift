@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import SwiftUI
 import ASBApproverKit
 
 /// Fixed data for screenshots and layout checks, in Debug builds only: launch with `-ASBDemo <screen>` (`list`,
@@ -196,6 +197,104 @@ enum Demo {
         obj["timeline"] = timeline
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
         return try? JSONDecoder.approverAPI().decode(HistoryDetail.self, from: data)
+    }
+
+    // MARK: - The expanded notification (the Content extension's view)
+
+    /// `-ASBDemo expanded` (an HTTP request), `expandedExec` (a remote command with its review and host
+    /// approvals), `expandedLoading`, `expandedSettled`: the expanded notification's view with its buttons, drawn as
+    /// iOS draws them, for screenshots (a real one needs a push and a long press).
+    static func expandedState() -> ExpandedState? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-ASBDemo"), i + 1 < args.count else { return nil }
+        switch args[i + 1] {
+        case "expanded": return .ready(pending[0], ExpandedPrompt.actions(for: pending[0]))
+        case "expandedExec": return .ready(execRequest, ExpandedPrompt.actions(for: execRequest))
+        case "expandedLoading": return .loading
+        case "expandedSettled": return .settled(status: "approved")
+        default: return nil
+        }
+    }
+
+    static let execRequest = PendingRequest(
+        id: "demo-pending-3", mode: "exec", created: now - 8, expires: now + 292, credentials: ["agent-ssh"],
+        client: .init(name: "codex", id: "c-91bd"), summary: "Restarts the nginx service on the NAS.",
+        risk: .init(level: "medium", reasons: ["restarts a service"]),
+        target: "run on nas (nas.lan) as ryan: sudo systemctl restart nginx",
+        notified: true, bannerActions: [.deny],
+        actions: [.deny, .approve, .grant(kind: .host, minutes: 15), .grant(kind: .host, minutes: 60),
+                  .grant(kind: .host, minutes: 240)],
+        review: Review(text: "Run on nas (nas.lan:22) as ryan:\nsudo systemctl restart nginx",
+                       digest: String(repeating: "a", count: 64)),
+        grantLabels: ["host": "every remote command on nas.lan as ryan"],
+        prompt: .init(credential: "agent-ssh", description: "Restarts the nginx service on the NAS.",
+                      short: "Restarts the nginx service on the NAS.", ai: true, risk: "medium",
+                      machine: "codex (laptop)"),
+        defaultMinutes: 15)
+}
+
+/// The expanded notification as the demo shows it: the extension's view in a notification card, the push's text
+/// above it while loading, and the buttons below as iOS lists them.
+struct ExpandedDemoView: View {
+    @StateObject private var model: ExpandedModel
+
+    init(state: ExpandedState) {
+        let m = ExpandedModel()
+        m.header = .init(title: "github-pat", subtitle: "Medium risk · claude on build-server-01",
+                         body: "AI: Posts a review comment on pull request 1234 asking for the failing test to be fixed.")
+        m.state = state
+        _model = StateObject(wrappedValue: m)
+    }
+
+    private var actions: [ExpandedAction] {
+        if case .ready(_, let a) = model.state { return a }
+        if case .loading = model.state {
+            return [ExpandedAction(kind: .decide(.approve), title: "Allow 15 min"),
+                    ExpandedAction(kind: .decide(.deny), title: "Deny")]
+        }
+        return []
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.20, green: 0.28, blue: 0.45), Color(red: 0.45, green: 0.30, blue: 0.40)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.shield.fill").foregroundStyle(Color.accentColor)
+                            Text("ASB APPROVER").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("now").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        ExpandedView(model: model)
+                    }
+                    .background(RoundedRectangle(cornerRadius: 22).fill(.regularMaterial))
+                    if !actions.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(actions.enumerated()), id: \.offset) { i, a in
+                                if i > 0 { Divider() }
+                                Text(verbatim: a.title)
+                                    .font(.body)
+                                    .foregroundStyle(a.destructive ? Color.red : Color.primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 16).fill(.regularMaterial))
+                    }
+                }
+                .frame(maxWidth: 540)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
+            }
+        }
     }
 }
 #endif

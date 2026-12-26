@@ -93,6 +93,7 @@ final class AppModel {
         device = Self.deviceKind.lowercased() + ":" + Self.deviceLabel(Self.deviceName())
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         deviceID = shared?.deviceID
+        shared?.decisionDevice = device         // the expanded notification's decisions carry it too
         notifications.onResponse = { [weak self] id, action in
             await self?.handleNotification(requestID: id, action: action)
         }
@@ -285,6 +286,7 @@ final class AppModel {
             deviceID = nil
             shared?.deviceID = nil
             shared?.brokerURL = nil
+            shared?.session = nil
             UIApplication.shared.unregisterForRemoteNotifications()
         }
         feed = nil
@@ -305,12 +307,17 @@ final class AppModel {
 
     @discardableResult
     private func install(_ saved: SavedBroker) -> OIDCClient {
-        let client = OIDCClient(config: saved.config, endpoints: saved.endpoints, store: KeychainTokenStore())
+        // The session is shared with the expanded notification (the Content extension): the app group's Keychain
+        // item (moved there from the app's own on first use), refreshed under a lock both hold.
+        let client = OIDCClient(config: saved.config, endpoints: saved.endpoints,
+                                store: shared?.sharedTokenStore() ?? KeychainTokenStore(),
+                                refreshLock: shared?.refreshLock())
         let api = APIClient(baseURL: saved.brokerURL, tokens: client)
         let feed = PendingFeed(api: api)
         webURL = saved.webURL
         brokerSendsPush = saved.config.apnsTopic != nil
         shared?.brokerURL = saved.brokerURL
+        shared?.session = SharedSession(brokerURL: saved.brokerURL, config: saved.config, endpoints: saved.endpoints)
         oidc = client
         self.api = api
         self.feed = feed
@@ -508,6 +515,15 @@ final class AppModel {
         case PromptNotifications.approveAction:
             // Only on an unlocked iPhone: the button asks iOS for that.
             await decideFromNotification(id: id) { _ in .approve }
+        case _ where ExpandedPrompt.decision(fromAction: action) != nil:
+            // A button of the expanded notification that reached the app (the extension sends its own decisions;
+            // this is the fallback): only where it needs no review, since the app cannot know which one was shown.
+            let decision = ExpandedPrompt.decision(fromAction: action)
+            await decideFromNotification(id: id, expanded: true) { request in
+                guard let d = decision, d == .deny || request.review == nil,
+                      ExpandedPrompt.actions(for: request).contains(where: { $0.id == action }) else { return nil }
+                return d
+            }
         case _ where PromptCategory.grantMinutes(fromAction: action) != nil:
             // "Allow N min" (also unlocked only): the request's own offer of a timed approval for N minutes.
             let minutes = PromptCategory.grantMinutes(fromAction: action) ?? 0
@@ -594,7 +610,10 @@ final class AppModel {
 
     /// A banner decision: sent only if the request is still listed and offers it on its banner.
     /// `pick` names the decision from the request as the broker lists it now (nil: it no longer offers one).
-    private func decideFromNotification(id: String, _ pick: (PendingRequest) -> Decision?) async {
+    /// `expanded`: a button of the expanded notification, which offers what `ExpandedPrompt.actions` lists rather
+    /// than the banner's buttons (`pick` checks that).
+    private func decideFromNotification(id: String, expanded: Bool = false,
+                                        _ pick: (PendingRequest) -> Decision?) async {
         guard let api else {
             PromptNotifications.postFailure(requestID: id, "Sign in to ASB Approver to decide.")
             return
@@ -607,7 +626,7 @@ final class AppModel {
             }
             // A grant stands in for the banner's Approve: it needs the banner to have offered Approve.
             guard let decision = pick(request), request.actions.contains(decision),
-                  request.bannerActions.contains(decision.isGrant ? .approve : decision),
+                  expanded || request.bannerActions.contains(decision.isGrant ? .approve : decision),
                   decision == .deny || request.review == nil else {
                 PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
                 return

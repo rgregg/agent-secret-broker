@@ -6,7 +6,8 @@
 #     -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 #
 # The team, bundle ids and app group come from macos/Signing.xcconfig, shared with the Mac app: the app is
-# $(ASB_IOS_ID_PREFIX).ios, the extension $(ASB_IOS_ID_PREFIX).ios.receipt, the group group.$(ASB_IOS_ID_PREFIX).
+# $(ASB_IOS_ID_PREFIX).ios, its extensions $(ASB_IOS_ID_PREFIX).ios.receipt and $(ASB_IOS_ID_PREFIX).ios.content, the group
+# group.$(ASB_IOS_ID_PREFIX).
 # Override them there (Signing.local.xcconfig) or per build, e.g. `xcodebuild ... ASB_TEAM_ID=ABCDE12345
 # ASB_IOS_ID_PREFIX=com.example.asb-approver`. See README.md for the portal setup.
 name: ASBApprover
@@ -44,11 +45,15 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources/App
+      # The expanded notification's view, for its Debug demo screen (screenshots).
+      - path: Sources/Content/ExpandedView.swift
       - path: Resources
     dependencies:
       - package: ASBApproverKit
         product: ASBApproverKit
       - target: ASBApproverReceipt
+        embed: true
+      - target: ASBApproverContent
         embed: true
     settings:
       base:
@@ -67,7 +72,8 @@ targets:
         aps-environment: development
         # Breaks through Focus (a checkbox on the App ID; no request to Apple).
         com.apple.developer.usernotifications.time-sensitive: true
-        # Shared with the extension: the broker URL it posts receipts to.
+        # Shared with the extensions: the broker URL receipts go to, the sign-in settings and (as the Keychain
+        # access group) the session the expanded notification uses.
         com.apple.security.application-groups:
           - $(ASB_APP_GROUP)
     info:
@@ -137,6 +143,116 @@ targets:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
 
+  # The Notification Content Extension: the expanded prompt (long press or pull down). It reads the app's session
+  # from the app group's Keychain item, fetches the request and sends the decisions its buttons make.
+  ASBApproverContent:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/Content
+    dependencies:
+      - package: ASBApproverKit
+        product: ASBApproverKit
+      - sdk: UserNotificationsUI.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_CONTENT_BUNDLE_ID)
+        PRODUCT_NAME: ASBApproverContent
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+    entitlements:
+      path: Generated/ASBApproverContent.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(ASB_APP_GROUP)
+    info:
+      path: Generated/ASBApproverContent-Info.plist
+      properties:
+        CFBundleDisplayName: ASB Approver Details
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ASBAppGroup: $(ASB_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationViewController
+          NSExtensionAttributes:
+            # Every prompt category (PromptCategory, secret_broker/apns.py) but ASB_NONE, which notices use; the
+            # app's tests check this list.
+            UNNotificationExtensionCategory:
+              - ASB_APPROVE_DENY
+              - ASB_DENY
+              - ASB_REVIEW
+              - ASB_REVIEW_ONLY
+              - ASB_ENTER_VALUE
+              - ASB_ENTER_VALUE_ONLY
+              - ASB_GRANT_DENY_1
+              - ASB_GRANT_DENY_2
+              - ASB_GRANT_DENY_3
+              - ASB_GRANT_DENY_4
+              - ASB_GRANT_DENY_5
+              - ASB_GRANT_DENY_6
+              - ASB_GRANT_DENY_7
+              - ASB_GRANT_DENY_8
+              - ASB_GRANT_DENY_9
+              - ASB_GRANT_DENY_10
+              - ASB_GRANT_DENY_11
+              - ASB_GRANT_DENY_12
+              - ASB_GRANT_DENY_13
+              - ASB_GRANT_DENY_14
+              - ASB_GRANT_DENY_15
+              - ASB_GRANT_DENY_16
+              - ASB_GRANT_DENY_17
+              - ASB_GRANT_DENY_18
+              - ASB_GRANT_DENY_19
+              - ASB_GRANT_DENY_20
+              - ASB_GRANT_DENY_21
+              - ASB_GRANT_DENY_22
+              - ASB_GRANT_DENY_23
+              - ASB_GRANT_DENY_24
+              - ASB_GRANT_DENY_25
+              - ASB_GRANT_DENY_26
+              - ASB_GRANT_DENY_27
+              - ASB_GRANT_DENY_28
+              - ASB_GRANT_DENY_29
+              - ASB_GRANT_DENY_30
+              - ASB_GRANT_DENY_31
+              - ASB_GRANT_DENY_32
+              - ASB_GRANT_DENY_33
+              - ASB_GRANT_DENY_34
+              - ASB_GRANT_DENY_35
+              - ASB_GRANT_DENY_36
+              - ASB_GRANT_DENY_37
+              - ASB_GRANT_DENY_38
+              - ASB_GRANT_DENY_39
+              - ASB_GRANT_DENY_40
+              - ASB_GRANT_DENY_41
+              - ASB_GRANT_DENY_42
+              - ASB_GRANT_DENY_43
+              - ASB_GRANT_DENY_44
+              - ASB_GRANT_DENY_45
+              - ASB_GRANT_DENY_46
+              - ASB_GRANT_DENY_47
+              - ASB_GRANT_DENY_48
+              - ASB_GRANT_DENY_49
+              - ASB_GRANT_DENY_50
+              - ASB_GRANT_DENY_51
+              - ASB_GRANT_DENY_52
+              - ASB_GRANT_DENY_53
+              - ASB_GRANT_DENY_54
+              - ASB_GRANT_DENY_55
+              - ASB_GRANT_DENY_56
+              - ASB_GRANT_DENY_57
+              - ASB_GRANT_DENY_58
+              - ASB_GRANT_DENY_59
+              - ASB_GRANT_DENY_60
+            UNNotificationExtensionInitialContentSizeRatio: 0.5
+            # The view shows the request itself (the push's text only while it loads).
+            UNNotificationExtensionDefaultContentHidden: true
+            # Taps open the app on the request, as on the banner; the view has no buttons of its own.
+            UNNotificationExtensionUserInteractionEnabled: false
+
   ASBApproverTests:
     type: bundle.unit-test
     platform: iOS
@@ -161,6 +277,7 @@ schemes:
       targets:
         ASBApprover: all
         ASBApproverReceipt: all
+        ASBApproverContent: all
     test:
       config: Debug
       targets:
