@@ -31,6 +31,14 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **The first sign-in in the iPhone and Mac approver apps connects without a second try.** The client API is
+  usually a home LAN address, and the first time an app connects to its local network iOS (and macOS 15) shows
+  the Local Network prompt and fails that connection at once. That connection was the sign-in's config fetch, so a
+  fresh install's first sign-in always ended in "Can't reach the broker" and the second one worked. Sign-in now
+  keeps trying for about 45 seconds while the prompt is answered (a Cancel button stops the wait, and the address
+  can't be edited meanwhile), the prompt says why the app asks, and choosing Don't Allow says where to turn it
+  back on.
+
 - **Approval notifications you already handled elsewhere no longer pile up on the iPhone.** Approving or denying
   a request on the Mac, in Linux or on the web page, or letting it expire, already sent the iPhone a silent push to
   remove its prompt, but iOS throttles those and drops them for an app swiped away. Now every new prompt also lists
