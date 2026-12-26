@@ -81,6 +81,9 @@ targets:
         # Export compliance: only standard HTTPS (and hashing for PKCE), which is exempt, so TestFlight builds do not
         # wait on the encryption question.
         ITSAppUsesNonExemptEncryption: false
+        # The client API is usually a home LAN address: the first connection to it shows the Local Network prompt
+        # (sign-in retries until it is answered, FirstConnect).
+        NSLocalNetworkUsageDescription: ASB Approver connects to your secret broker on your local network to show and decide approval requests.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIApplicationSupportsIndirectInputEvents: true

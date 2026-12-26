@@ -32,6 +32,11 @@ final class AppModel {
     /// What the user typed as the broker's client URL (persisted in UserDefaults).
     var brokerURLText: String = ""
     var isSigningIn = false
+    /// Sign-in is waiting for the client API, and Cancel can stop it (`cancelSignIn`).
+    var canCancelSignIn = false
+    @ObservationIgnored private var connectCancel: (() -> Void)?
+    /// The user pressed Cancel during that wait: its error (cancelled) is not shown.
+    @ObservationIgnored private var connectCancelled = false
     var signInError: String?
     /// The session existed and could not be refreshed.
     var needsSignInAgain = false
@@ -158,8 +163,37 @@ final class AppModel {
         }
     }
 
+    /// Stops sign-in while it waits for the client API (the Local Network prompt, a network coming up).
+    /// Only that wait can be stopped: the browser sheets have their own Cancel, and the steps after them
+    /// end the old session, so they always run to the end.
+    func cancelSignIn() {
+        guard let cancel = connectCancel else { return }
+        connectCancelled = true
+        cancel()
+    }
+
+    /// One of sign-in's first connections, retried while the system holds it back (`FirstConnect`).
+    /// It runs as its own task so `cancelSignIn` stops just this wait.
+    private func connect<T: Sendable>(_ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        let task = Task { try await FirstConnect.retrying { try await op() } }
+        connectCancelled = false
+        connectCancel = { task.cancel() }
+        canCancelSignIn = true
+        defer {
+            connectCancel = nil
+            canCancelSignIn = false
+        }
+        let value = try await task.value
+        // Cancel pressed after the wait had already succeeded: stop here all the same.
+        if connectCancelled {
+            throw CancellationError()
+        }
+        return value
+    }
+
     private func signIn() async {
         signInError = nil
+        connectCancelled = false
         var url: URL
         switch Self.parseBrokerURL(brokerURLText) {
         case .success(let parsed):
@@ -183,7 +217,7 @@ final class AppModel {
         do {
             // The typed address is tried as the client API first; anything that answers like the
             // approval site instead (a sign-in proxy's login page) is asked where the client API is.
-            switch try await BrokerLink.probe(baseURL: url) {
+            switch try await connect({ [url] in try await BrokerLink.probe(baseURL: url) }) {
             case .api(let c):
                 config = c
             case .notAPI:
@@ -194,13 +228,18 @@ final class AppModel {
                                                             callbackScheme: Self.callbackScheme)
                 let apiURL = try BrokerLink.apiURL(from: answer, expectedState: linkState)
                 // It must answer as the client API itself: no second lookup.
-                config = try await APIClient.fetchConfig(baseURL: apiURL)
+                // The app's first connection to the client API (often a LAN address): iOS and macOS fail it
+                // while their Local Network prompt is up, so it is retried until the prompt is answered.
+                config = try await connect { try await APIClient.fetchConfig(baseURL: apiURL) }
                 site = url
                 url = apiURL
                 brokerURLText = apiURL.absoluteString
             }
         } catch {
             if let e = error as? ASWebAuthenticationSessionError, e.code == .canceledLogin {
+                return
+            }
+            if connectCancelled {
                 return
             }
             signInError = Self.describeConfigError(error)
@@ -795,6 +834,9 @@ final class AppModel {
                 return "The approval site did not give a usable client API URL. Enter the client URL "
                     + "(the one agents use) instead."
             }
+        }
+        if let advice = FirstConnect.localNetworkAdvice(for: error) {
+            return advice
         }
         if error is URLError {
             return "Can't reach the server."

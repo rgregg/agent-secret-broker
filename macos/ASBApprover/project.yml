@@ -78,6 +78,8 @@ targets:
         # A menu bar app: no Dock icon, no main menu.
         LSUIElement: true
         NSHumanReadableCopyright: MIT License
+        # macOS 15 asks before the app's first connection to a LAN address (the client API, usually).
+        NSLocalNetworkUsageDescription: ASB Approver connects to your secret broker on your local network to show and decide approval requests.
         # ATS permits plain http to local-network hosts; the app itself accepts http:// only for a
         # loopback broker (AppModel.parseBrokerURL), so anything else needs https.
         NSAppTransportSecurity:
