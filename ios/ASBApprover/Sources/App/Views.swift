@@ -341,13 +341,17 @@ struct SettingsView: View {
 /// refresh, the background) stays full width. The iPhone keeps the system's margins: the modifier does nothing there.
 struct ReadableWidth: ViewModifier {
     static let maxWidth: CGFloat = 700
-    /// The system's side margin for an inset grouped list at regular width.
+    /// The system's side margin for an inset grouped list at regular width: below `maxWidth` plus two of these, the
+    /// system's margins are kept.
     static let minMargin: CGFloat = 20
 
     @State private var width: CGFloat = 0
 
-    static func margin(width: CGFloat) -> CGFloat {
-        max(minMargin, ((width - maxWidth) / 2).rounded(.down))
+    /// The side margin for a list `width` wide, or nil (the system's own margin: compact width, Slide Over, a form
+    /// sheet) when the content fits within `maxWidth` anyway.
+    static func margin(width: CGFloat) -> CGFloat? {
+        guard width > maxWidth + 2 * minMargin else { return nil }
+        return ((width - maxWidth) / 2).rounded(.down)
     }
 
     @ViewBuilder

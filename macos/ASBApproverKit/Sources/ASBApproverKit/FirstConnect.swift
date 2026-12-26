@@ -51,7 +51,7 @@ public enum FirstConnect {
         return "macOS is not letting the app reach the broker on your local network. Turn on ASB Approver "
             + "in System Settings > Privacy & Security > Local Network, then try again."
         #else
-        return "iOS is not letting the app reach the broker on your local network. Turn on "
+        return "Your iPhone or iPad is not letting the app reach the broker on your local network. Turn on "
             + "Settings > Privacy & Security > Local Network > ASB Approver, then try again."
         #endif
     }

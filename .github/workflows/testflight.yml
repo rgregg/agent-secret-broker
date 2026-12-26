@@ -162,8 +162,14 @@ jobs:
           test "$(get CFBundleShortVersionString "$APP/Info.plist")" = "$VERSION"
           test "$(get CFBundleVersion "$APP/Info.plist")" = "$BUILD"
           test "$(get ITSAppUsesNonExemptEncryption "$APP/Info.plist")" = false
-          test "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" = "[1,2]" \
-            || { echo "not iPhone and iPad (UIDeviceFamily [1,2])"; exit 1; }
+          # iPhone and iPad for the app and its extension (a mismatch is refused, ITMS-90361); the iPhone stays
+          # portrait, and the iPad lists all four orientations (90474).
+          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"; do
+            test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1,2]" \
+              || { echo "UIDeviceFamily is not [1,2] (iPhone and iPad) in $P"; exit 1; }
+          done
+          test "$(plutil -extract UISupportedInterfaceOrientations json -o - "$APP/Info.plist")" = '["UIInterfaceOrientationPortrait"]' \
+            || { echo "the iPhone is not portrait-only"; exit 1; }
           for O in Portrait PortraitUpsideDown LandscapeLeft LandscapeRight; do
             plutil -extract 'UISupportedInterfaceOrientations~ipad' json -o - "$APP/Info.plist" \
               | grep -q "\"UIInterfaceOrientation$O\"" \

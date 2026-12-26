@@ -6,7 +6,7 @@ what it covers). It signs in with the same OpenID Connect client as the Mac app 
 (`macos/ASBApproverKit`). The design, and why it replaces the Home Screen web app, is in
 `docs/proposals/ios-approver.md`.
 
-**Anyone who can unlock this iPhone can approve your agents' requests from it.**
+**Anyone who can unlock this iPhone or iPad can approve your agents' requests from it.**
 
 On an iPad it works the same way: each iPad registers its own APNs token with the broker and gets its own prompts,
 notification buttons and cleanup (a prompt decided elsewhere disappears there too), and Settings lists it as
