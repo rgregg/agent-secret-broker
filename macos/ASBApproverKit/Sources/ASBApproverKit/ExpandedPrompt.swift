@@ -128,8 +128,9 @@ public enum ExpandedPrompt {
     /// in the app, never answered by one tap here.
     ///
     /// An expanded notification cannot scroll, so anything it cannot show whole is read in the app: the text an
-    /// approval is of (the review, else the target) must fit `textMaxLines` lines of `textColumns` characters, and
-    /// at the accessibility text sizes (`largeText`) nothing is approved from here.
+    /// approval is of (`approvalText`: the review, else the target and an http body) must fit `textMaxLines` lines
+    /// of `textColumns` characters, a body the broker cut or cannot show as text is read in the app, and at the
+    /// accessibility text sizes (`largeText`) nothing is approved from here.
     public static func approvable(_ r: PendingRequest, largeText: Bool = false) -> Bool {
         guard !largeText, r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
         if clippedKinds.contains(r.mode) {
@@ -138,13 +139,37 @@ public enum ExpandedPrompt {
         if let review = r.review {
             return review.confirm == nil && fits(review.text)
         }
-        return fits(r.target ?? "")
+        guard case .shown = body(r) else { return false }
+        return fits(approvalText(r) ?? "")
     }
 
     /// The text the view shows as what an approval is of: the review when there is one (it has the command and
-    /// where it runs), else the target.
+    /// where it runs), else the target, and under it an http request's body (masked by the broker).
     public static func approvalText(_ r: PendingRequest) -> String? {
-        r.review?.text ?? r.target
+        if let review = r.review {
+            return review.text
+        }
+        if case .shown(let b?) = body(r) {
+            return (r.target ?? "") + "\n\n" + b
+        }
+        return r.target
+    }
+
+    enum BodyCheck: Equatable {
+        /// No body (nil), or a text body the card shows whole.
+        case shown(String?)
+        /// Binary, or cut by the broker: the card cannot show it whole.
+        case notShown
+    }
+
+    /// An http request's body from its masked details (`request_details`): `{kind: "text", text, truncated}`, or
+    /// `{kind: "binary", total}`.
+    static func body(_ r: PendingRequest) -> BodyCheck {
+        guard let b = r.details?["body"], b != .null else { return .shown(nil) }
+        guard b["kind"] == .string("text"), case .string(let text)? = b["text"], b["truncated"] != .bool(true) else {
+            return .notShown
+        }
+        return .shown(text.isEmpty ? nil : text)
     }
 
     /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE, monospaced).
@@ -157,11 +182,28 @@ public enum ExpandedPrompt {
     /// beyond what fits.)
     static let clippedKinds: Set<String> = ["env"]
 
-    /// The lines `text` takes wrapped at `textColumns` (every character counted as one column; wide ones, rare in
-    /// commands and URLs, only make the estimate low by a little, so the limit keeps a margin).
+    /// The lines `text` takes wrapped at `textColumns`, counted high: word by word as Text breaks it (a word too
+    /// long for a line is cut across lines), and every scalar outside ASCII as two columns (wide characters,
+    /// emoji and combining marks never make the count low).
     static func wrappedLines(_ text: String) -> Int {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { $0 + max(1, ($1.unicodeScalars.count + textColumns - 1) / textColumns) }
+        text.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { total, line in
+            var lines = 1
+            var used = 0
+            for word in line.split(separator: " ", omittingEmptySubsequences: false) {
+                let w = word.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
+                let need = used == 0 ? w : used + 1 + w
+                if need <= textColumns {
+                    used = need
+                } else {
+                    if used > 0 {
+                        lines += 1
+                    }
+                    lines += max(0, (w - 1) / textColumns)
+                    used = w == 0 ? 0 : (w - 1) % textColumns + 1
+                }
+            }
+            return total + lines
+        }
     }
 
     static func fits(_ text: String) -> Bool {

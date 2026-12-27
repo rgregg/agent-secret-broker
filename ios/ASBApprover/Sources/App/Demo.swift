@@ -208,13 +208,28 @@ enum Demo {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-ASBDemo"), i + 1 < args.count else { return nil }
         switch args[i + 1] {
-        case "expanded": return .ready(pending[0], ExpandedPrompt.actions(for: pending[0]))
+        case "expanded": return .ready(expandedHTTP, ExpandedPrompt.actions(for: expandedHTTP))
         case "expandedExec": return .ready(execRequest, ExpandedPrompt.actions(for: execRequest))
         case "expandedLoading": return .loading
         case "expandedSettled": return .settled(status: "approved")
         default: return nil
         }
     }
+
+    /// The first pending request with a URL and body short enough to be shown whole (and so approved) in the
+    /// notification; the list's own is longer and is read in the app.
+    static let expandedHTTP: PendingRequest = {
+        var r = pending[0]
+        r.target = "POST https://api.github.com/repos/example-org/app/pulls/1234/reviews"
+        r.details = .object([
+            "headers": .array([.array([.string("Authorization"), .string("Bearer {{GITHUB_TOKEN}}")])]),
+            "headersTotal": .number(1), "headersTruncated": .bool(false), "ctype": .string("application/json"),
+            "body": .object(["kind": .string("text"), "total": .number(48), "formatted": .bool(true),
+                             "truncated": .bool(false),
+                             "text": .string("{\n  \"event\": \"REQUEST_CHANGES\"\n}")]),
+        ])
+        return r
+    }()
 
     static let execRequest = PendingRequest(
         id: "demo-pending-3", mode: "exec", created: now - 8, expires: now + 292, credentials: ["agent-ssh"],

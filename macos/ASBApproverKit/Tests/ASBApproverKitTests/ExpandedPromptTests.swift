@@ -96,6 +96,31 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200))))
         XCTAssertEqual(ExpandedPrompt.actions(for: env("run: " + String(repeating: "a", count: 200))).map(\.title),
                        ["Review in app…", "Deny"])
+        // Wrapping is counted word by word, and wide characters as two columns.
+        let word = String(repeating: "w", count: cols / 2 + 1)            // two of these never share a line
+        XCTAssertEqual(ExpandedPrompt.wrappedLines(Array(repeating: word, count: rows).joined(separator: " ")), rows)
+        XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(
+            text: Array(repeating: word, count: rows + 1).joined(separator: " "), digest: "d"))))
+        XCTAssertEqual(ExpandedPrompt.wrappedLines(String(repeating: "界", count: cols)), 2)
+        XCTAssertEqual(ExpandedPrompt.wrappedLines("a\n\nb"), 3)
+        // An http body is shown under the URL and counted; one the broker cut, or binary, is read in the app.
+        func http(_ body: JSONValue?) -> PendingRequest {
+            PendingRequest(id: "h", mode: "http", created: 0, expires: 60, credentials: ["k"],
+                           client: .init(name: nil, id: nil), target: "POST https://example.com/x",
+                           details: .object(["headers": .array([]), "body": body ?? .null]),
+                           actions: [.deny, .approve])
+        }
+        func text(_ t: String, cut: Bool = false) -> JSONValue {
+            .object(["kind": .string("text"), "text": .string(t), "truncated": .bool(cut)])
+        }
+        XCTAssertTrue(ExpandedPrompt.approvable(http(nil)))
+        XCTAssertEqual(ExpandedPrompt.approvalText(http(nil)), "POST https://example.com/x")
+        XCTAssertTrue(ExpandedPrompt.approvable(http(text("{\"a\": 1}"))))
+        XCTAssertEqual(ExpandedPrompt.approvalText(http(text("{\"a\": 1}"))), "POST https://example.com/x\n\n{\"a\": 1}")
+        XCTAssertFalse(ExpandedPrompt.approvable(http(text(String(repeating: "b", count: cols * rows)))))
+        XCTAssertFalse(ExpandedPrompt.approvable(http(text("{}", cut: true))))
+        XCTAssertFalse(ExpandedPrompt.approvable(http(.object(["kind": .string("binary"), "total": .number(9)]))))
+        XCTAssertFalse(ExpandedPrompt.approvable(http(.string("odd"))))
     }
 
     func testValueEntryAndHold() {
