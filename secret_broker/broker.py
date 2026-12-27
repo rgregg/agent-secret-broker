@@ -7002,7 +7002,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             for var, ref in (cat.get(n) or {}).get("vars", {}).items():
                 (secret if masking.var_is_secret(ref) else public).add(var)
         public -= secret                    # a name secret under any of the credentials stays masked
-        return [v for k, v in env.items() if k not in public] + list(self.dest_guard.mask_values)
+        return ([v for k, v in env.items() if k not in public] + list(self.dest_guard.mask_values)
+                + self.oauth2.hidden_values(names))     # an oauth2 credential's broker-only values
 
     def _read_env(self, req):
         """{VAR: value} for the request's secrets, read from the vault (audited as secret_read)."""
@@ -7025,7 +7026,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 opener = _opener_for(self._tls_policy([n]), self.dest_guard, self._dest_entries([n]))
                 self.oauth2.ensure(n, sc, env, self.backend, opener,
                                    lambda event, **f: self.audit(event, req, **f))
-                for var in oauth2_mod.internal_vars(sc):
+                hidden = oauth2_mod.internal_vars(sc)
+                self.oauth2.hide(n, [env[v] for v in hidden if v in env])     # still masked in every response
+                for var in hidden:
                     env.pop(var, None)      # broker-only: never filled into a request, never handed to env mode
         return env
 

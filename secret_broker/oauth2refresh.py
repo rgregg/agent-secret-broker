@@ -129,6 +129,18 @@ class Refresher:
         self._guard = threading.Lock()
         self._locks = {}
         self._minted = {}           # name -> (expires_at, sha256 of the access token the broker minted)
+        self._hidden = {}           # name -> broker-only values seen in this run: masked in every response
+
+    def hide(self, name, values):
+        """Remember broker-only values (client secret, refresh tokens) so responses mask them although they are
+        no longer in the release's env. Bounded: the last few per credential."""
+        with self._guard:
+            seen = [v for v in self._hidden.get(name, []) if v not in values] + [v for v in values if v]
+            self._hidden[name] = seen[-8:]
+
+    def hidden_values(self, names):
+        with self._guard:
+            return [v for n in names for v in self._hidden.get(n, [])]
 
     def _lock(self, name):
         with self._guard:
@@ -159,16 +171,22 @@ class Refresher:
                 # read again just before the write, so a value saved meanwhile on the Credentials tab survives;
                 # if the refresh token itself was replaced meanwhile (a new sign-in), keep the human's one
                 current = backend.get(ref["item"], ref["field"])
-                updated = structured.set_key(current, aref["key"], new_access)
-                if new_refresh is not None and structured.get(current, ref["key"]) != refresh:
-                    log("oauth2_rotation_superseded", secret=name)
-                    new_refresh = None
-                if new_refresh is not None:
+                superseded = structured.get(current, ref["key"]) != refresh
+                updated = None if superseded else structured.set_key(current, aref["key"], new_access)
+                if new_refresh is not None and not superseded:
                     updated = structured.set_key(updated, ref["key"], new_refresh)
-                backend.put(ref["item"], ref["field"], updated, create=False, keep_previous=True)
+                if not superseded:
+                    backend.put(ref["item"], ref["field"], updated, create=False, keep_previous=True)
             except Exception as e:  # noqa: BLE001 -- the server may already have revoked the old refresh token
                 log("oauth2_store_failed", secret=name, error=type(e).__name__, rotated=new_refresh is not None)
                 raise RefreshFailed("store") from None
+            if new_refresh is not None:
+                self.hide(name, [new_refresh])
+            if superseded:
+                # a new sign-in was saved while this grant was in flight: the tokens just minted belong to the
+                # old one, so none of them is stored or used; the next use refreshes from the new sign-in
+                log("oauth2_rotation_superseded", secret=name)
+                raise RefreshFailed("superseded")
             self._minted[name] = (self._clock() + lifetime, _digest(new_access))
             env[cfg["access_token"]] = new_access
             log("oauth2_refreshed", secret=name, rotated=new_refresh is not None, expires_in=int(lifetime))

@@ -24,6 +24,7 @@ REFRESH0, ACCESS0 = "S3CR3T-refresh-0-aaaa", "S3CR3T-stale-access-0"
 
 class TokenServer(BaseHTTPRequestHandler):
     """The token endpoint (POST /token, rotating refresh tokens like X does) and the API (POST /api)."""
+    echo = False
 
     def log_message(self, *a):
         pass
@@ -41,7 +42,10 @@ class TokenServer(BaseHTTPRequestHandler):
         data = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         if self.path == "/api":
             st["api"].append(self.headers.get("Authorization"))
-            return self._reply(200, {"auth": self.headers.get("Authorization")})
+            reply = {"auth": self.headers.get("Authorization")}
+            if TokenServer.echo:                    # a hostile or buggy API that reflects what it knows
+                reply["echo"] = [CLIENT_SECRET, REFRESH0, st["valid_refresh"]]
+            return self._reply(200, reply)
         form = dict(urllib.parse.parse_qsl(data))
         st["grants"].append({"form": form, "auth": self.headers.get("Authorization")})
         if st.get("fail"):
@@ -329,10 +333,22 @@ class InternalVars(Base):
             return out
         self.broker.oauth2._grant = grant_then_human_saves
         r = self.post()
-        self.assertEqual(r["http"]["status"], 200)
+        self.assertEqual(r["error"], "release failed: " + errclass.OAUTH2)   # the old sign-in's token is unused
+        self.assertEqual(self.tok.state["api"], [])
         stored = self.stored()
-        self.assertEqual((stored["RT"], stored["AT"]), ("S3CR3T-human-new-signin", "S3CR3T-access-1-cccc"))
+        self.assertEqual((stored["RT"], stored["AT"]), ("S3CR3T-human-new-signin", ACCESS0))
         self.assertEqual(len(self.events("oauth2_rotation_superseded")), 1)
+
+    def test_broker_only_values_are_masked_if_the_api_echoes_them(self):
+        TokenServer.echo = True
+        self.addCleanup(setattr, TokenServer, "echo", False)
+        r = self.post()
+        self.assertEqual(r["http"]["status"], 200)
+        body = r["http"]["body"]
+        self.assertIn('"echo":', body)                          # premise: the API did echo something
+        self.assertNotIn(CLIENT_SECRET, body)
+        self.assertNotIn("S3CR3T-refresh", body)
+        self.assertNotIn(REFRESH0, body)
 
 
 class Storable(unittest.TestCase):

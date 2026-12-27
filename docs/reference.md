@@ -873,9 +873,11 @@ indefinitely:
   request (http, download, session) that names either as a placeholder is refused before any approval, and
   they are left out of every release, env mode included. Otherwise an approved call could carry the refresh
   token to the token endpoint itself and get back a fresh token pair the masker has never seen. Agents use
-  the access token (and the client id, which is not secret).
-- If the refresh token was replaced on the Credentials tab while a refresh was in flight, the broker keeps
-  the replacement and stores only the new access token (`oauth2_rotation_superseded` in the audit log). Tokens
+  the access token (and the client id, which is not secret). Responses still mask both values (and every
+  refresh token this run has seen), in case an upstream echoes one.
+- If the refresh token was replaced on the Credentials tab while a refresh was in flight, the tokens just
+  minted belong to the old sign-in: nothing is stored, the release fails with `oauth2_refresh`
+  (`oauth2_rotation_superseded` in the audit log), and the next use refreshes from the new sign-in. Tokens
   must be printable ASCII (RFC 6749), or the reply is refused.
 - **Failures.** A refused or unreadable grant, or a vault write that fails after the grant, fails the release
   with the label `oauth2_refresh`; the upstream request is not sent. The audit log gets `oauth2_refreshed`
