@@ -869,6 +869,14 @@ indefinitely:
   back (the old field value is kept as `previous_value`), and fills the request with the new token. The
   refresh needs no approval of its own, because it only ever happens inside one. After a restart the first
   use refreshes once.
+- **Broker-only values.** The `client_secret` and `refresh_token` variables are used by the broker alone: a
+  request (http, download, session) that names either as a placeholder is refused before any approval, and
+  they are left out of every release, env mode included. Otherwise an approved call could carry the refresh
+  token to the token endpoint itself and get back a fresh token pair the masker has never seen. Agents use
+  the access token (and the client id, which is not secret).
+- If the refresh token was replaced on the Credentials tab while a refresh was in flight, the broker keeps
+  the replacement and stores only the new access token (`oauth2_rotation_superseded` in the audit log). Tokens
+  must be printable ASCII (RFC 6749), or the reply is refused.
 - **Failures.** A refused or unreadable grant, or a vault write that fails after the grant, fails the release
   with the label `oauth2_refresh`; the upstream request is not sent. The audit log gets `oauth2_refreshed`
   (`rotated`, `expires_in`), `oauth2_refresh_failed` (the status and the server's short `error` code, such as

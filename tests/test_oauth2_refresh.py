@@ -282,3 +282,62 @@ class Concurrency(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InternalVars(Base):
+    """The client secret and refresh token are the broker's alone: an approved request can never carry them."""
+
+    def request(self, header, mode="http"):
+        return self.api("POST", "/v1/requests", {
+            "mode": mode, "names": ["xacct"], "method": "POST", "url": f"http://127.0.0.1:{self.port}/token",
+            "headers": {"Authorization": header, "Content-Type": "application/x-www-form-urlencoded"},
+            "body": "grant_type=refresh_token&refresh_token={{X_REFRESH_TOKEN}}"})
+
+    def test_a_request_naming_the_refresh_token_or_secret_is_refused(self):
+        for header in ("Bearer {{X_ACCESS_TOKEN}}", "Basic {{X_CLIENT_SECRET}}"):
+            with self.subTest(header):
+                code, body = self.request(header)
+                self.assertEqual(code, 400, body)
+                self.assertIn("used only by the broker", body)
+        self.assertEqual(self.tok.state["grants"], [])          # nothing reached the token endpoint
+        self.assertEqual(self.notifier.sent, [])                # and nobody was asked to approve it
+
+    def test_the_access_token_alone_is_accepted(self):
+        r = self.post()                                         # positive control for the refusal above
+        self.assertEqual(r["http"]["status"], 200)
+
+    def test_env_mode_gets_neither_the_secret_nor_the_refresh_token(self):
+        code, body = self.api("POST", "/v1/requests", {"mode": "env", "names": ["xacct"], "argv": ["true"]})
+        self.assertEqual(code, 202, body)
+        _, b = self.api("GET", f"/v1/requests/{json.loads(body)['id']}?wait=5")
+        env = json.loads(b)["env"]
+        self.assertEqual(env["X_ACCESS_TOKEN"], "S3CR3T-access-1-cccc")     # refreshed for the run
+        self.assertEqual(env["X_CLIENT_ID"], CLIENT_ID)
+        self.assertNotIn("X_CLIENT_SECRET", env)
+        self.assertNotIn("X_REFRESH_TOKEN", env)
+        self.assertNotIn(CLIENT_SECRET, b)
+        self.assertNotIn("S3CR3T-refresh", b)
+
+    def test_a_refresh_token_saved_meanwhile_is_kept(self):
+        real = self.broker.oauth2._grant
+
+        def grant_then_human_saves(*a, **k):
+            out = real(*a, **k)
+            stored = self.stored()
+            stored["RT"] = "S3CR3T-human-new-signin"
+            self.broker.backend.put("X", "notes", json.dumps(stored), create=False)
+            return out
+        self.broker.oauth2._grant = grant_then_human_saves
+        r = self.post()
+        self.assertEqual(r["http"]["status"], 200)
+        stored = self.stored()
+        self.assertEqual((stored["RT"], stored["AT"]), ("S3CR3T-human-new-signin", "S3CR3T-access-1-cccc"))
+        self.assertEqual(len(self.events("oauth2_rotation_superseded")), 1)
+
+
+class Storable(unittest.TestCase):
+    def test_only_printable_ascii_tokens_are_stored(self):
+        self.assertTrue(oauth2._storable("S3CR3T-abc.DEF_123~+/="))
+        for bad in ("S3CR3T-line\nbreak", "S3CR3T-tab\there", "S3CR3T-nul\x00x", "S3CR3T-\u00e9t\u00e9", "", 5):
+            with self.subTest(repr(bad)):
+                self.assertFalse(oauth2._storable(bad))

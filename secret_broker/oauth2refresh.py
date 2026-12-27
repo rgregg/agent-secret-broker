@@ -45,6 +45,18 @@ MAX_LIFETIME_S = 86400      # and never longer than this, whatever the server sa
 MAX_REPLY = 64 * 1024
 TIMEOUT_S = 30
 _ERROR_CODE = re.compile(r"[a-z_]{1,40}\Z")
+_TOKEN = re.compile(r"[\x20-\x7e]+\Z")     # RFC 6749 VSCHAR: printable ASCII, nothing that breaks a field
+
+
+def internal_vars(sc):
+    """The variables of an oauth2 credential that only the broker may use: the client secret and the refresh
+    token. They are never filled into an agent's request, never handed to env mode, and a request that names
+    one is refused, so no approved call can carry them anywhere (for example to the token endpoint itself,
+    whose reply would hold a fresh token pair the masker does not know)."""
+    cfg = sc.get("_oauth2")
+    if not cfg:
+        return frozenset()
+    return frozenset(v for v in (cfg["client_secret"], cfg["refresh_token"]) if v)
 
 
 class RefreshFailed(errclass.ReleaseFailed):
@@ -104,8 +116,8 @@ def _digest(value):
 
 
 def _storable(value):
-    return (isinstance(value, str) and "\x00" not in value and "\n" not in value
-            and masking.MIN_LEN <= len(value.encode()) <= 64 * 1024)
+    return (isinstance(value, str) and _TOKEN.match(value) is not None
+            and masking.MIN_LEN <= len(value) <= 64 * 1024)
 
 
 class Refresher:
@@ -140,21 +152,25 @@ class Refresher:
             access = structured.get(raw, aref["key"])
             refresh = structured.get(raw, ref["key"])
             if self._fresh(name, access):
-                env[cfg["access_token"]], env[cfg["refresh_token"]] = access, refresh
+                env[cfg["access_token"]] = access
                 return False
             new_access, new_refresh, lifetime = self._grant(cfg, env, refresh, opener, log, name)
-            updated = structured.set_key(raw, aref["key"], new_access)
-            if new_refresh is not None:
-                updated = structured.set_key(updated, ref["key"], new_refresh)
             try:
+                # read again just before the write, so a value saved meanwhile on the Credentials tab survives;
+                # if the refresh token itself was replaced meanwhile (a new sign-in), keep the human's one
+                current = backend.get(ref["item"], ref["field"])
+                updated = structured.set_key(current, aref["key"], new_access)
+                if new_refresh is not None and structured.get(current, ref["key"]) != refresh:
+                    log("oauth2_rotation_superseded", secret=name)
+                    new_refresh = None
+                if new_refresh is not None:
+                    updated = structured.set_key(updated, ref["key"], new_refresh)
                 backend.put(ref["item"], ref["field"], updated, create=False, keep_previous=True)
             except Exception as e:  # noqa: BLE001 -- the server may already have revoked the old refresh token
                 log("oauth2_store_failed", secret=name, error=type(e).__name__, rotated=new_refresh is not None)
                 raise RefreshFailed("store") from None
             self._minted[name] = (self._clock() + lifetime, _digest(new_access))
             env[cfg["access_token"]] = new_access
-            if new_refresh is not None:
-                env[cfg["refresh_token"]] = new_refresh
             log("oauth2_refreshed", secret=name, rotated=new_refresh is not None, expires_in=int(lifetime))
             return True
 

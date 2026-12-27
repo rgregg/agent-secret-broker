@@ -4093,8 +4093,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if spec.get("body") is not None:
                 raise ValueError("send body or body_b64, not both")
         known = {v for n in names for v in self.cfg["secrets"][n]["vars"]}
+        internal = {v for n in names for v in oauth2_mod.internal_vars(self.cfg["secrets"][n])}
         for text in [spec["url"], spec.get("body") or ""] + list(spec["headers"].values()):
             for var in _placeholders(text):
+                if var in internal:
+                    raise ValueError(f"placeholder {var} is used only by the broker (an oauth2 credential's "
+                                     "client secret or refresh token)")
                 if var not in known:
                     raise ValueError(f"placeholder {httpcheck.clip(var, 60)} not provided by requested secrets")
 
@@ -7021,6 +7025,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 opener = _opener_for(self._tls_policy([n]), self.dest_guard, self._dest_entries([n]))
                 self.oauth2.ensure(n, sc, env, self.backend, opener,
                                    lambda event, **f: self.audit(event, req, **f))
+                for var in oauth2_mod.internal_vars(sc):
+                    env.pop(var, None)      # broker-only: never filled into a request, never handed to env mode
         return env
 
     def _ssh_sign(self, req):
