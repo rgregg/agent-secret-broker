@@ -421,15 +421,47 @@ border:1px solid var(--line);border-radius:.5rem;background:var(--bg);color:var(
 .cfold>summary::-webkit-details-marker{display:none}
 .cfold>summary::before{content:"\\25B8";color:var(--muted)}.cfold[open]>summary::before{content:"\\25BE"}
 .cfold .ft{font-size:1.05rem;font-weight:600}.cfold .fs{color:var(--muted);font-size:.9rem}
-.cfold[open]>summary{margin-bottom:.5rem}
+.cfold[open]>summary{margin-bottom:.5rem}.ced details.cfold{margin:0}
 .vbox{display:flex;flex:1 1 14rem;min-width:0}.vbox>input,.vbox>textarea{flex:1 1 auto;min-width:0}
 .abar2{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.8rem}
 .aliases ul{list-style:none;padding:0;margin:.3rem 0}.aliases li{display:flex;gap:.6rem;align-items:center;margin:.25rem 0}
 .aliases form{display:contents}
 .cdlg .dbody{padding-top:.8rem}.cdlg .err{margin:.2rem 0 .6rem}
-@media (max-width:42rem){.ctbl th.ic,.ctbl td.ic{text-align:left;width:100%}
- .ctbl td .vh{position:static;width:auto;height:auto;clip:auto;align-self:center;font-size:.85rem}
- .abar .btn,.abar button{flex:1 1 auto}}
+.cred-form .hint{margin:.1rem 0 .35rem}.cred-form label+.hint{margin-top:-.1rem}
+.nkind{border:0;padding:0;margin:1rem 0 .3rem;min-width:0}.nkind legend{font-weight:600;padding:0;margin:0 0 .4rem}
+.nkind .seg{grid-template-columns:repeat(auto-fit,minmax(12rem,1fr))}
+.cnew form:has(input[name=kind][value=token]:checked) .kf:not(.k-token),
+.cnew form:has(input[name=kind][value=login]:checked) .kf:not(.k-login),
+.cnew form:has(input[name=kind][value=keys]:checked) .kf:not(.k-keys){display:none}
+.kvrows{display:grid;gap:.5rem}
+.kvrow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:.5rem;align-items:center}
+.kvrow[hidden]{display:none}
+.cred-form .kvrow input[type=text]{font-family:ui-monospace,Menlo,monospace;font-size:.88rem}
+.ctbl .pl{display:none}
+/* the list: a compact table from 48rem up, cards below it */
+@media (max-width:64rem){.ctbl th,.ctbl td{padding-left:.55rem;padding-right:.55rem}
+ .ctbl th.ic,.ctbl td.ic{width:auto}.ctbl td[data-label=Name]{min-width:12rem}.hchip{max-width:16rem}}
+@media (max-width:48rem){
+ .tbl.ctbl thead{display:none}
+ .tbl.ctbl,.tbl.ctbl tbody{display:block;width:100%}
+ .tbl.ctbl tr.r{display:grid;grid-template-columns:minmax(0,1fr) repeat(4,auto);column-gap:0;row-gap:.35rem;
+  align-items:center;width:auto;padding:.65rem .8rem;border-bottom:1px solid var(--line)}
+ .tbl.ctbl tr.r:last-child{border-bottom:0}
+ .tbl.ctbl tr.r[hidden]{display:none}
+ .tbl.ctbl td{display:block;width:auto;min-width:0;padding:0;border:0}
+ .tbl.ctbl td::before{content:none}
+ .tbl.ctbl td[data-label=Name]{grid-column:1;grid-row:1;min-width:0}
+ .tbl.ctbl td.ic{grid-row:1;text-align:center;margin-left:.35rem}
+ .tbl.ctbl td[data-label=Hosts]{grid-column:1/-1;grid-row:2;padding-left:2.5rem}
+ .tbl.ctbl td.ic:has(>small.muted:only-child){display:none}
+ .tbl.ctbl td[data-label=Plans]{display:flex;gap:.35rem}
+ .ctbl .pl{display:inline}.tbl.ctbl td[data-label=Policies]{white-space:nowrap;font-size:.85rem}
+ .hchip{max-width:100%}
+}
+@media (max-width:42rem){.abar .btn,.abar button{flex:1 1 auto}
+ .vline .vbox{flex:1 1 100%}
+ .kvrow{grid-template-columns:1fr}.kvrow+.kvrow{border-top:1px solid var(--line);padding-top:.5rem}
+ .ctool .n{flex:1 0 100%;order:2}}
 """
 
 # Feather-style line icons (24x24, stroked by CSS). Static markup: nothing from the metadata goes in them.
@@ -444,6 +476,7 @@ _ICONS = {
     "pin": "<path d='M12 17v5M9 10.8V4h6v6.8l3 3.2v2H6v-2z'/>",
     "unlock": "<rect x=3 y=11 width=18 height=11 rx=2 /><path d='M7 11V7a5 5 0 0 1 9.9-1'/>",
     "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
+    "keys": "<path d='m12 2 10 5-10 5L2 7z'/><path d='m2 17 10 5 10-5M2 12l10 5 10-5'/>",
 }
 
 
@@ -455,16 +488,19 @@ def icon(name, tone, label):
 
 
 def kind_of(sc):
-    """'ssh', 'login' or 'token', from the parsed catalog entry (a login's variables name username/password)."""
+    """'ssh', 'login', 'keys' or 'token', from the parsed catalog entry (a login's variables name
+    username/password; 'keys' is several variables that are not a login)."""
     if sc.get("ssh"):
         return "ssh"
-    for ref in (sc.get("vars") or {}).values():
+    vars_ = sc.get("vars") or {}
+    for ref in vars_.values():
         if isinstance(ref, dict) and {ref.get("field"), ref.get("key")} & {"username", "password"}:
             return "login"
-    return "token"
+    return "keys" if len(vars_) > 1 else "token"
 
 
-KIND_ICON = {"ssh": ("term", "acc", "SSH key"), "login": ("user", "acc", "Login"), "token": ("key", "acc", "Token")}
+KIND_ICON = {"ssh": ("term", "acc", "SSH key"), "login": ("user", "acc", "Login"), "token": ("key", "acc", "Token"),
+             "keys": ("keys", "acc", "Several values")}
 
 
 def _approval_icon(sc):
@@ -522,6 +558,7 @@ def list_section(secrets, flash="", q="", counts=None):
             plans = (plans if sc.get("plans") else "") + icon("ws", "warn", "WebSocket sessions allowed")
         n_pol = counts.get(name, 0)
         pol = (f"<a class=clink href='/credentials/{e(name, quote=True)}?tab=policies'>{int(n_pol)}</a>"
+               f"<span class=pl> polic{'y' if n_pol == 1 else 'ies'}</span>"
                if n_pol else "<small class=muted>-</small>")
         rows.append(
             f"<tr class=r data-s='{e(s)}'{'' if hit else ' hidden'}>"
@@ -544,7 +581,8 @@ def list_section(secrets, flash="", q="", counts=None):
     table = ("<table class='tbl ctbl' id=ctbl><thead><tr><th>Name</th><th>Hosts</th><th class=ic>Approval</th>"
              "<th class=ic>TLS</th><th class=ic>Plans / WS</th><th class=ic>Policies</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
     key = ("<div class=ckey>" + "".join(f"<span>{icon(n, t, l)}{l}</span>" for n, t, l in (
-        ("key", "acc", "Token"), ("user", "acc", "Login"), ("term", "acc", "SSH key"),
+        ("key", "acc", "Token"), ("user", "acc", "Login"), ("keys", "acc", "Several values"),
+        ("term", "acc", "SSH key"),
         ("phone", "", "Asks on your phone"), ("zap", "warn", "Allowed without asking"),
         ("lock", "ok", "TLS verified"), ("pin", "ok", "TLS pinned"), ("unlock", "bad", "TLS not verified"),
         ("ws", "warn", "WebSocket sessions allowed"))) + "</div>")
@@ -571,6 +609,14 @@ JS_SRC = r"""
     q.form.addEventListener('submit',function(e){e.preventDefault();f();});
     document.addEventListener('keydown',function(e){var t=document.activeElement&&document.activeElement.tagName;
       if(e.key==='/'&&t!=='INPUT'&&t!=='TEXTAREA'&&t!=='SELECT'){e.preventDefault();q.focus();}});
+  }
+  // the new-credential form: "Add another pair" shows the next hidden name/value row
+  var more=document.getElementById('kvmore');
+  if(more){
+    var next=function(){return document.querySelector('#kvrows .kvrow[hidden]');};
+    more.hidden=!next();
+    more.addEventListener('click',function(){var r=next();if(!r)return;r.hidden=false;
+      var i=r.querySelector('input');if(i)i.focus();more.hidden=!next();});
   }
   var fm=document.getElementById('cedit');
   if(fm){
@@ -669,24 +715,65 @@ JS_SRC = r"""
 JS = JS_SRC.replace("__SENT__", SENTINEL)
 
 
-def new_section(token, name="", hosts="", error="", can_write=True):
-    """The create form. The value is a password box and is never filled back in."""
+MAX_PAIRS = 20              # the most named values a new credential takes (as `asb store --keys`)
+SHOWN_PAIRS = 3             # rows shown at first; the script reveals the rest one at a time
+NEW_KINDS = (("token", "Token", "One secret value, like an API token."),
+             ("login", "Username and password", "A login: two values, the username and the password."),
+             ("keys", "Several named values", "Two or more values, each with its own variable name."))
+
+
+def new_section(token, name="", hosts="", error="", can_write=True, kind="token", key_names=()):
+    """The create form: the name, the allowed hosts, and the value(s) of one of three kinds (a token, a login,
+    several named values). Every value box is a password box and is never filled back in; after a refusal only
+    the name, the hosts, the kind and the variable names come back. Without the script every kind's fields
+    show; the server reads only the chosen kind's."""
     e = html.escape
-    err = f"<p class=err>{e(error)}</p>" if error else ""
+    kind = kind if kind in {k for k, _, _ in NEW_KINDS} else "token"
+    err = f"<p class=err role=alert>{e(error)}</p>" if error else ""
     off = "" if can_write else "<p class=err>This vault backend cannot store metadata, so credentials cannot be created here.</p>"
     dis = "" if can_write else " disabled"
-    return (f"<div class=ced><h1>New credential</h1>{err}{off}<div class=card>"
+    seg = "".join(
+        f"<label><input type=radio name=kind value={k}{' checked' if k == kind else ''}{dis}><span><b>{t}</b>"
+        f"<small class=muted>{h}</small></span></label>" for k, t, h in NEW_KINDS)
+    names = list(key_names)[:MAX_PAIRS]
+    last = max([i for i, n in enumerate(names) if n.strip()] + [SHOWN_PAIRS - 1])
+    rows = "".join(
+        f"<div class=kvrow{' hidden' if i > last else ''}>"
+        f"<input type=text name=key_name_{i} value='{e(names[i] if i < len(names) else '')}' maxlength=64 "
+        f"spellcheck=false autocapitalize=characters placeholder='VARIABLE_NAME' "
+        f"aria-label='Variable name {i + 1}'{dis}>"
+        + peek.wrap(f"<input type=password name=key_value_{i} autocomplete=new-password "
+                    f"aria-label='Value {i + 1}'{dis}>")
+        + "</div>" for i in range(MAX_PAIRS))
+    return (f"<div class='ced cnew'><h1>New credential</h1>{err}{off}<div class=card>"
             f"<form class=cred-form method=post action='/credentials/new' autocomplete=off>"
             f"<input type=hidden name=csrf value='{e(token)}'>"
-            f"<label>Name (a-z, 0-9, _ and -, up to 41 characters)</label>"
-            f"<input type=text name=name value='{e(name)}' maxlength=41{dis}>"
-            f"<label>Allowed hosts (one per line, <code>host</code> or <code>host:port</code>)</label>"
-            f"<textarea name=allowed_hosts rows=3{dis}>{e(hosts)}</textarea>"
-            f"<label>Token (the value the broker will keep; it is never shown again)</label>"
-            + peek.wrap(f"<input type=password name=value autocomplete=new-password{dis}>") +
-            f"<p><small class=muted>Created like <code>asb store</code>: a vault item with this name, the token in "
-            f"its <code>notes</code> field and the variable <code>NAME_TOKEN</code>. Approval is "
-            f"<code>prompt</code>. You can change everything but the name afterwards.</small></p>"
+            f"<label for=cn-name>Name</label><p class=hint>a-z, 0-9, _ and -, up to 41 characters.</p>"
+            f"<input type=text id=cn-name name=name value='{e(name)}' maxlength=41 spellcheck=false "
+            f"autocapitalize=none{dis}>"
+            f"<label for=cn-hosts>Allowed hosts</label><p class=hint>One per line, <code>host</code> or "
+            f"<code>host:port</code>.</p>"
+            f"<textarea id=cn-hosts name=allowed_hosts rows=3 spellcheck=false{dis}>{e(hosts)}</textarea>"
+            f"<fieldset class=nkind><legend>What it holds</legend><div class=seg>{seg}</div></fieldset>"
+            f"<p class=hint>The broker keeps the values; none is ever shown again on this page.</p>"
+            f"<div class='kf k-token'><label for=cn-token>Token</label>"
+            + peek.wrap(f"<input type=password name=value id=cn-token autocomplete=new-password{dis}>") +
+            f"<p class=hint>Stored like <code>asb store</code>: the token in the item's <code>notes</code> field, "
+            f"as the variable <code>NAME_TOKEN</code>.</p></div>"
+            f"<div class='kf k-login'><label for=cn-user>Username</label>"
+            f"<input type=text id=cn-user name=username autocomplete=off spellcheck=false autocapitalize=none{dis}>"
+            f"<label for=cn-pass>Password</label>"
+            + peek.wrap(f"<input type=password name=password id=cn-pass autocomplete=new-password{dis}>") +
+            f"<p class=hint>The variables <code>NAME_USERNAME</code> and <code>NAME_PASSWORD</code>, like "
+            f"<code>asb request-credential --kind login</code>. The username is not treated as secret: an agent "
+            f"may see it in a response.</p></div>"
+            f"<div class='kf k-keys'><label>Variables and values</label>"
+            f"<p class=hint>2 to {MAX_PAIRS} pairs. Each name becomes a variable agents use as "
+            f"<code>{{{{NAME}}}}</code> (letters, digits and _, like <code>AWS_SECRET_ACCESS_KEY</code>). Stored "
+            f"like <code>asb store --keys</code>: one JSON note in the item's <code>notes</code> field.</p>"
+            f"<div class=kvrows id=kvrows>{rows}</div>"
+            f"<p><button type=button class='btn sm' id=kvmore hidden>Add another pair</button></p></div>"
+            f"<p class=hint>Approval is <code>prompt</code>. You can change everything but the name afterwards.</p>"
             f"<div class=abar><button type=submit class='btn approve'{dis}>Create</button><span class=sp></span>"
             f"<a class=btn href='/credentials'>Cancel</a></div></form></div></div>")
 

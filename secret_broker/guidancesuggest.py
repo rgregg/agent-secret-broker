@@ -6,7 +6,7 @@ guidance, and nothing here is reachable by an agent.
 
 What the prompt may contain is closed and structural (see `facts`, `digest`, `build_prompt`):
 
-* the credential's name, kind (token / login / SSH key), allowed hosts and variable NAMES;
+* the credential's name, kind (token / login / several values / SSH key), allowed hosts and variable NAMES;
 * the existing guidance (owner-written; trusted; delimited and defanged);
 * a small digest of the credential's recent HTTP requests: method, host, a path whose ids are collapsed, outcome,
   risk level and counts, taken from the history row's structural fields only.

@@ -2013,11 +2013,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 "sessions": sum(1 for x in self.active_sessions() if x["cred"] == name),
                 "pending": pending}
 
-    def create_credential(self, name, hosts_text, value, user, peer=None, client_ip=None):
-        """Create a credential from the Credentials tab: a token whose value the human typed. The same
-        validation as `asb store` (`_validate_store`: name, hosts and destinations, the vault item not
-        already used) and the same write (`_create_item`). The value is never logged, echoed or kept.
-        Returns {"status": created|refused|failed, "reason", "message"}."""
+    CREATE_KINDS = ("token", "login", "keys")
+
+    def create_credential(self, name, hosts_text, value, user, peer=None, client_ip=None, *, kind="token",
+                          username="", password="", pairs=()):
+        """Create a credential from the Credentials tab, whose value(s) the human typed. Three shapes, the same
+        ones the CLI and credential requests make:
+          * token: one value in the item's `notes`, variable NAME_TOKEN (like `asb store`);
+          * login: a username and a password, variables NAME_USERNAME and NAME_PASSWORD (like
+            `asb request-credential --kind login`): a real Login item where the backend can create one, else
+            one JSON note read by key;
+          * keys: several named values (`pairs`, [(VAR, value), ...]) in one JSON note, each key a variable of
+            the same name (like `asb store --keys`).
+        The same validation as `asb store` (`_validate_store`: name, hosts and destinations, the vault item not
+        already used, and for keys `_store_keys`) and one atomic vault write. No value is ever logged, echoed,
+        kept or put in a message. Returns {"status": created|refused|failed, "reason", "message"}."""
         who = dict(secret=name if isinstance(name, str) else "", user=user, peer=peer, client_ip=client_ip)
 
         def refused(reason, msg):
@@ -2027,20 +2037,69 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return refused("unsupported", "This vault backend cannot store metadata")
         if not isinstance(name, str) or name in self.RESERVED_NAMES:
             return refused("invalid", "secret name must be 1-41 chars of a-z 0-9 _ - ")
+        if kind not in self.CREATE_KINDS:
+            return refused("invalid", "choose a token, a login or several named values")
+        login = None
         try:
             hosts = crededitor_mod.host_lines(hosts_text)
-            spec = {"op": "create", "value": value, "allowed_hosts": hosts}
+            if kind == "login":
+                login = self._web_login(username, password)
+                value = json.dumps(login)
+            elif kind == "keys":
+                value = self._web_pairs(pairs)
+            spec = {"op": "create", "value": value, "allowed_hosts": hosts, "keys": kind == "keys"}
             self._deny_internal("store", [name], spec, "web", peer, None)
             self._validate_store([name], spec)
+            if login is not None:
+                spec["vars"] = {v: {"field": spec["field"], "key": role}
+                                for role, v in credreq_mod.default_vars(name, "login").items()}
+                for v in spec["vars"]:
+                    if not _VAR_RE.match(v) or _DANGEROUS_VAR_RE.match(v):
+                        raise ValueError("variable must look like MY_TOKEN")
         except ValueError as e:
             return refused("exists" if "already" in str(e) else "invalid", str(e)[:200])
         try:
-            self._create_item(name, spec, user)
+            if login is not None and backend_base.CAP_CREATE_LOGIN in self.backend.capabilities:
+                self._create_login_item(name, spec, login, user)
+            else:
+                self._create_item(name, spec, user)
         except (OSError, ValueError, KeyError, BackendError):
             self.log("credential_change_failed", reason="vault_write", **who)
             return {"status": "failed", "reason": "vault_write", "message": "Could not create the credential"}
-        self.log("credential_created", hosts=len(spec["allowed_hosts"]), value_bytes=spec["value_bytes"], **who)
+        self.log("credential_created", hosts=len(spec["allowed_hosts"]), value_bytes=spec["value_bytes"],
+                 kind=kind, vars=len(spec.get("vars") or {}) or 1, **who)
         return {"status": "created", "reason": "", "message": ""}
+
+    @staticmethod
+    def _web_login(username, password):
+        """The Credentials tab's username and password -> {"username", "password"}; the checks of a credential
+        request's login (`_credential_check`). Errors are fixed text and never carry either value."""
+        user = username.strip() if isinstance(username, str) else ""
+        pw = password.rstrip("\r\n") if isinstance(password, str) else ""
+        if not user or not pw:
+            raise ValueError("enter both the username and the password")
+        for k, v in (("username", user), ("password", pw)):
+            if "\x00" in v or len(v) > credreq_mod.MAX_SECRET_CHARS or (
+                    k != "password" and re.search(r"[\x00-\x1f\x7f]", v)):
+                raise ValueError(f"the {k} is too long or contains control characters")
+        return {"username": user, "password": pw}
+
+    @staticmethod
+    def _web_pairs(pairs):
+        """The Credentials tab's name/value rows -> the JSON object `asb store --keys` takes. Rows left wholly
+        blank are skipped; repeats are kept so `_store_keys` refuses them with its own (value-free) text."""
+        rows = []
+        for k, v in pairs:
+            k = k.strip() if isinstance(k, str) else ""
+            v = v if isinstance(v, str) else ""
+            if not k and not v:
+                continue
+            if not k:
+                raise ValueError("each value needs a variable name")
+            rows.append((k, v))
+        if len(rows) < 2:
+            raise ValueError("several named values need at least 2 pairs (for one value, choose Token)")
+        return "{" + ",".join(json.dumps(k) + ":" + json.dumps(v) for k, v in rows) + "}"
 
     def _manage_guard(self, name, who, internal):
         """Shared preconditions of rename and delete -> a refusal dict, or None to go on. Called OUTSIDE
@@ -6441,7 +6500,23 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if sp.get("ssh"):
             meta.update(ssh=True, ssh_public_key=sp["ssh_public_key"])   # stored as an ssh_key item
         self.backend.put(sp["item"], sp["field"], sp["value"], create=True, meta=meta)
-        _, entry = self._entry(sp["item"], meta)
+        self._install_created(name, sp["item"], meta)
+
+    def _create_login_item(self, name, sp, login, by):
+        """A login from the Credentials tab as a real Login item: ONE atomic create holding the username,
+        the password, the allowed hosts as its websites and the broker metadata (as `_credential_store` does
+        for a login credential request). Each variable is one of the item's own fields."""
+        stamp = {"by": by, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        meta = {"name": name, "vars": {v: {"field": ref["key"]} for v, ref in sp["vars"].items()},
+                "allowed_hosts": sp["allowed_hosts"], "approval": "prompt", "created": stamp}
+        self._entry(sp["item"], meta)       # refuse, before writing, what the catalog would not read back
+        self.backend.create_login(sp["item"], login["username"], login["password"],
+                                  uri=[f"https://{h}" for h in sp["allowed_hosts"]], meta=meta)
+        self._install_created(name, sp["item"], meta)
+
+    def _install_created(self, name, item, meta):
+        """The live catalog entry of an item just created with `meta`."""
+        _, entry = self._entry(item, meta)
         self._guard_entry_hosts(name, entry)
         with self._cfg_lock:
             self._cfg_gen += 1
@@ -10926,18 +11001,27 @@ def approval_handler(broker):
         def _credential_new(self, user, status=200, **kw):
             _page(self, status, crededitor_mod.new_section(
                 self._tok(user), can_write=backend_base.CAP_SET_META in broker.backend.capabilities, **kw),
-                tab="credentials", script=peek_mod.JS, badge=broker.attention(), user=user, wide=True)
+                tab="credentials", script=crededitor_mod.JS + peek_mod.JS, badge=broker.attention(), user=user,
+                wide=True)
 
         def _credentials_post(self, path, form, user):
             parts = path.split("/")          # ["", "credentials", name, action] or ["", "credentials", "new"]
             one = lambda k: form.get(k, [""])[0]  # noqa: E731
             if parts[2:] == ["new"]:
+                kind = one("kind") or "token"
+                # numbered rows (the form parser drops blank fields, so plain repeats could pair a name with
+                # the wrong value)
+                pairs = [(one(f"key_name_{i}"), one(f"key_value_{i}")) for i in range(crededitor_mod.MAX_PAIRS)]
+                names = [n for n, _ in pairs]
                 res = broker.create_credential(one("name"), one("allowed_hosts"), one("value"), user,
-                                               peer=self._ip, client_ip=self._fwd())
+                                               peer=self._ip, client_ip=self._fwd(), kind=kind,
+                                               username=one("username"), password=one("password"), pairs=pairs)
                 if res["status"] == "created":
                     return self._credentials_page(user, f"Created: {html.escape(one('name'))}")
+                # only the non-secret fields go back: the name, the hosts, the kind and the variable names
                 return self._credential_new(user, status=500 if res["status"] == "failed" else 400,
-                                            name=one("name"), hosts=one("allowed_hosts"), error=res["message"])
+                                            name=one("name"), hosts=one("allowed_hosts"), error=res["message"],
+                                            kind=kind, key_names=[n[:64] for n in names])
             name = parts[2] if len(parts) >= 4 else ""
             action = "/".join(parts[3:])
             if name not in cfg["secrets"] or action not in ("preview", "save", "rename", "delete", "fingerprint",
