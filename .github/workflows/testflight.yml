@@ -107,6 +107,20 @@ jobs:
           grep -q 'BEGIN PRIVATE KEY' "$KEY" || { echo "ASC_KEY_P8 is not a .p8 key (paste the whole file)"; exit 1; }
           echo "ASC_KEY_DIR=$DIR" >> "$GITHUB_ENV"
           echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
+      # The bundle IDs, through the App Store Connect API (asc-ids.swift): any missing one is registered and any
+      # missing capability turned on, so a new target needs no visit to the developer portal. Idempotent; it never
+      # removes anything. The API cannot assign the App Group itself (only turn App Groups on): the export's
+      # automatic signing adds the group the entitlements name, or fails saying the profile lacks it (then tick the
+      # group once in the portal, ios/ASBApprover/README.md). Prints identifiers and capabilities, never the key.
+      - name: register the bundle IDs and their capabilities
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          swift ios/ASBApprover/asc-ids.swift \
+            "com.ryangregg.asb-approver.ios=ASB Approver=APP_GROUPS,PUSH_NOTIFICATIONS" \
+            "com.ryangregg.asb-approver.ios.receipt=ASB Approver Receipt=APP_GROUPS" \
+            "com.ryangregg.asb-approver.ios.content=ASB Approver Content=APP_GROUPS"
       # Archived unsigned, then signed ad hoc with the entitlements (sign-archive.sh), so the runner needs no
       # Apple Development certificate: the runner VM is shared, and the account already holds a development
       # certificate "for this machine" whose private key the VM lacks, which automatic signing can only fix by

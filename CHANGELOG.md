@@ -46,6 +46,11 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **The TestFlight workflow registers the iOS bundle IDs itself.** Before each archive it registers any missing App
+  ID (app, receipt and content extensions) and turns on any missing capability through the App Store Connect API,
+  so a new extension needs no visit to the developer portal. Apple's API cannot assign the App Group to an App ID;
+  the export's automatic signing adds it, or says so if it cannot.
+
 - **Approver apps: a request opened from a notification says it is loading, not that it expired.** On a slow
   network (or before Tailscale reconnects) the iPhone and iPad app showed "Decided or expired" while it was still
   fetching the request. It now shows **Loading request…** with what the notification said, says when the broker is

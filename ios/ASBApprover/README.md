@@ -114,6 +114,12 @@ come from `macos/Signing.xcconfig`. At <https://developer.apple.com/account>, **
    capabilities. Register, open it again, **App Groups, Configure**, tick the group, Save.
 3. The same for `com.ryangregg.asb-approver.ios.receipt` and for `com.ryangregg.asb-approver.ios.content` (the
    expanded notification), each with **App Groups** only (configure the same group).
+   The TestFlight workflow now does steps 2 and 3 itself, except the group: before each archive it registers any
+   missing App ID and turns on any missing capability (`asc-ids.swift`, with the workflow's App Store Connect key),
+   so a new extension needs no visit here. Apple's API cannot assign the App Group to an App ID; the export's
+   automatic signing adds it when it makes the profile, and if the export fails saying the profile lacks
+   `group.com.ryangregg.asb-approver`, open the App ID here, **App Groups, Configure**, tick the group, Save, and
+   run the workflow again. Time Sensitive Notifications on the app's App ID is still ticked by hand.
 4. **Keys, +.** Name `ASB APNs`, tick **Apple Push Notification service (APNs)**, **Configure**: Sandbox &
    Production, Team Scoped (All Topics). Register, **Download** the `.p8` (only once) and note the **Key ID**. A key
    of its own, rather than one TaskTask already uses, means revoking either never breaks the other.

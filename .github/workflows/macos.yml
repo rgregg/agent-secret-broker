@@ -69,6 +69,16 @@ jobs:
         run: |
           xcodebuild test -scheme ASBApproverKit -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/kit-ios" \
             CODE_SIGNING_ALLOWED=NO
+      # The TestFlight workflow's bundle-ID registration (it runs only there, with the key): it must compile, and
+      # without the key it must refuse before calling Apple.
+      - name: asc-ids.swift compiles and refuses without a key
+        run: |
+          swiftc -typecheck ios/ASBApprover/asc-ids.swift
+          if env -u ASC_KEY_PATH -u ASC_KEY_ID -u ASC_ISSUER_ID swift ios/ASBApprover/asc-ids.swift \
+            "com.example.x=X=APP_GROUPS" 2> "$RUNNER_TEMP/asc-ids.err"; then
+            echo "asc-ids.swift ran without a key"; exit 1
+          fi
+          grep -q "set ASC_KEY_PATH" "$RUNNER_TEMP/asc-ids.err"
       - name: generate the Xcode project
         run: xcodegen --spec ios/ASBApprover/project.yml
       - name: app unit tests (simulator)
