@@ -64,8 +64,18 @@ func token() throws -> String {
 
 let api = "https://api.appstoreconnect.apple.com"
 
-/// `path` is under the API's root, or a whole URL the API returned (`links.next`).
+/// `path` is under the API's root, or a whole URL the API returned (`links.next`). Any error ends the run, unless
+/// `optional` (then it is printed as a warning and the reply is nil).
 func call(_ method: String, _ path: String, _ body: [String: Any]? = nil) async -> [String: Any] {
+    await call(method, path, body, optional: false) ?? [:]
+}
+
+func call(_ method: String, _ path: String, _ body: [String: Any]?, optional: Bool) async -> [String: Any]? {
+    func failed(_ message: String) -> [String: Any]? {
+        guard optional else { fail(message) }
+        print("asc-ids: warning: \(message)")
+        return nil
+    }
     guard let url = URL(string: path.hasPrefix(api + "/") ? path : api + path), url.host == URL(string: api)?.host else {
         fail("bad path \(path)")
     }
@@ -81,12 +91,12 @@ func call(_ method: String, _ path: String, _ body: [String: Any]? = nil) async 
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            fail("\(method) \(path): HTTP \(status): \(String(decoding: data, as: UTF8.self))")
+            return failed("\(method) \(path): HTTP \(status): \(String(decoding: data, as: UTF8.self))")
         }
         if data.isEmpty { return [:] }
         return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     } catch {
-        fail("\(method) \(path): \(error.localizedDescription)")
+        return failed("\(method) \(path): \(error.localizedDescription)")
     }
 }
 
@@ -134,7 +144,8 @@ for spec in specs {
         print("\(spec.id): created")
     }
 
-    var have = Set(await all("/v1/bundleIds/\(bundleID)/bundleIdCapabilities?limit=200")
+    // A relationship list: Apple refuses `limit` on it (PARAMETER_ERROR.ILLEGAL) and returns it whole.
+    var have = Set(await all("/v1/bundleIds/\(bundleID)/bundleIdCapabilities")
         .compactMap { attr($0, "capabilityType") })
     for cap in spec.caps where !have.contains(cap) {
         have.insert(cap)                // a capability named twice is enabled once
@@ -147,7 +158,9 @@ for spec in specs {
     }
     print("\(spec.id): capabilities \(have.sorted().joined(separator: ", "))")
 
-    let profiles = items(await call("GET", "/v1/bundleIds/\(bundleID)/profiles?limit=200"))
+    // Only for the log (the export makes the profiles): a refusal here is a warning, not a failed run.
+    guard let listed = await call("GET", "/v1/bundleIds/\(bundleID)/profiles", nil, optional: true) else { continue }
+    let profiles = items(listed)
         .map { "\(attr($0, "name") ?? "?") (\(attr($0, "profileType") ?? "?"), \(attr($0, "profileState") ?? "?"))" }
     print("\(spec.id): profiles: \(profiles.isEmpty ? "none yet (the export makes the App Store one)" : profiles.joined(separator: "; "))")
 }
