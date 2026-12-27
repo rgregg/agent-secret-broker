@@ -20,6 +20,7 @@ import CryptoKit
 import Foundation
 
 func fail(_ message: String) -> Never {
+    fflush(stdout)                      // what was printed so far comes before the error in the log
     FileHandle.standardError.write(Data("asc-ids: \(message)\n".utf8))
     exit(1)
 }
@@ -36,7 +37,7 @@ if specs.isEmpty {
     fail("usage: asc-ids.swift IDENTIFIER=NAME=CAP[,CAP...] ...")
 }
 guard let keyPath = env["ASC_KEY_PATH"], let keyID = env["ASC_KEY_ID"], let issuer = env["ASC_ISSUER_ID"],
-      !keyID.isEmpty, !issuer.isEmpty else {
+      !keyPath.isEmpty, !keyID.isEmpty, !issuer.isEmpty else {
     fail("set ASC_KEY_PATH, ASC_KEY_ID and ASC_ISSUER_ID")
 }
 guard let pem = try? String(contentsOfFile: keyPath, encoding: .utf8),
@@ -44,7 +45,8 @@ guard let pem = try? String(contentsOfFile: keyPath, encoding: .utf8),
     fail("ASC_KEY_PATH is not a readable .p8 (EC P-256) key")
 }
 
-// An App Store Connect token: ES256, 10 minutes (Apple allows at most 20).
+// An App Store Connect token: ES256, issued 60 s back (a runner clock a little ahead of Apple's is still accepted),
+// lasting 10 minutes from then (Apple allows at most 20).
 func base64url(_ data: Data) -> String {
     data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
         .replacingOccurrences(of: "=", with: "")
@@ -53,7 +55,7 @@ func token() throws -> String {
     let now = Int(Date().timeIntervalSince1970)
     let header = try JSONSerialization.data(withJSONObject: ["alg": "ES256", "kid": keyID, "typ": "JWT"])
     let claims = try JSONSerialization.data(withJSONObject: [
-        "iss": issuer, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1",
+        "iss": issuer, "iat": now - 60, "exp": now + 540, "aud": "appstoreconnect-v1",
     ] as [String: Any])
     let signing = base64url(header) + "." + base64url(claims)
     let signature = try key.signature(for: Data(signing.utf8)).rawRepresentation
@@ -62,8 +64,11 @@ func token() throws -> String {
 
 let api = "https://api.appstoreconnect.apple.com"
 
+/// `path` is under the API's root, or a whole URL the API returned (`links.next`).
 func call(_ method: String, _ path: String, _ body: [String: Any]? = nil) async -> [String: Any] {
-    guard let url = URL(string: api + path) else { fail("bad path \(path)") }
+    guard let url = URL(string: path.hasPrefix(api + "/") ? path : api + path), url.host == URL(string: api)?.host else {
+        fail("bad path \(path)")
+    }
     var req = URLRequest(url: url)
     req.httpMethod = method
     req.timeoutInterval = 30
@@ -88,6 +93,17 @@ func call(_ method: String, _ path: String, _ body: [String: Any]? = nil) async 
 func items(_ reply: [String: Any]) -> [[String: Any]] {
     reply["data"] as? [[String: Any]] ?? []
 }
+/// Every page of a list (`links.next`), so nothing past the first 200 is missed.
+func all(_ path: String) async -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    var next: String? = path
+    while let page = next {
+        let reply = await call("GET", page)
+        out += items(reply)
+        next = (reply["links"] as? [String: Any])?["next"] as? String
+    }
+    return out
+}
 func attr(_ item: [String: Any], _ name: String) -> String? {
     (item["attributes"] as? [String: Any])?[name] as? String
 }
@@ -96,9 +112,14 @@ func query(_ value: String) -> String {
 }
 
 for spec in specs {
-    // The filter matches more than the exact identifier (a prefix search), so the exact one is picked out here.
-    let found = items(await call("GET", "/v1/bundleIds?filter%5Bidentifier%5D=\(query(spec.id))&limit=200"))
-        .first { attr($0, "identifier") == spec.id }
+    // The filter matches more than the exact identifier (a prefix search), so the exact one is picked out here,
+    // and only an iOS (or universal) one will do: a macOS-only one cannot be given iOS capabilities.
+    let matches = await all("/v1/bundleIds?filter%5Bidentifier%5D=\(query(spec.id))&limit=200")
+        .filter { attr($0, "identifier") == spec.id }
+    let found = matches.first { ["IOS", "UNIVERSAL"].contains(attr($0, "platform") ?? "") }
+    if found == nil, let other = matches.first {
+        fail("\(spec.id) is registered for \(attr(other, "platform") ?? "?") only, not iOS: register the iOS one by hand")
+    }
     let bundleID: String
     if let found, let id = found["id"] as? String {
         bundleID = id
@@ -113,9 +134,10 @@ for spec in specs {
         print("\(spec.id): created")
     }
 
-    let have = Set(items(await call("GET", "/v1/bundleIds/\(bundleID)/bundleIdCapabilities?limit=200"))
+    var have = Set(await all("/v1/bundleIds/\(bundleID)/bundleIdCapabilities?limit=200")
         .compactMap { attr($0, "capabilityType") })
     for cap in spec.caps where !have.contains(cap) {
+        have.insert(cap)                // a capability named twice is enabled once
         _ = await call("POST", "/v1/bundleIdCapabilities", ["data": [
             "type": "bundleIdCapabilities",
             "attributes": ["capabilityType": cap],
@@ -123,7 +145,7 @@ for spec in specs {
         ]])
         print("\(spec.id): enabled \(cap)")
     }
-    print("\(spec.id): capabilities \(have.union(spec.caps).sorted().joined(separator: ", "))")
+    print("\(spec.id): capabilities \(have.sorted().joined(separator: ", "))")
 
     let profiles = items(await call("GET", "/v1/bundleIds/\(bundleID)/profiles?limit=200"))
         .map { "\(attr($0, "name") ?? "?") (\(attr($0, "profileType") ?? "?"), \(attr($0, "profileState") ?? "?"))" }
