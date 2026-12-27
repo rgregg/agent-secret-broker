@@ -52,6 +52,7 @@ from . import errclass
 from . import httpcheck
 from . import masking
 from . import notify as notify_mod
+from . import oauth2refresh as oauth2_mod
 from . import approver_api as approver_mod
 from . import approver_history as approver_history_mod
 from . import presence as presence_mod
@@ -321,6 +322,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         # ONE destination guard for every outbound call made for an agent (http, sessions, plans).
         # `dest_guard` is the Python-API injection point (tests); the JSON config only adds deny CIDRs.
         self.dest_guard = dest_guard or destguard.DestGuard.from_config(config)
+        self.oauth2 = oauth2_mod.Refresher()     # keeps oauth2 credentials' access tokens fresh
         # an explicit null means "default"; the REAL bound ports are registered again in serve()
         self.dest_guard.register_ports(config.get("client_port") or 8800, config.get("approval_port") or 8801)
         self._trusted_proxies = parse_trusted_proxies(config)      # client API listener only
@@ -634,6 +636,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if ssh or not hosts:
                 raise ValueError("ws only applies to an http credential with allowed_hosts")
             ws_cfg = ws_mod.parse_cred_config(meta["ws"], vars_)
+        oauth2_cfg = None
+        if meta.get("oauth2") is not None:
+            if ssh or not hosts:
+                raise ValueError("oauth2 only applies to an http credential with allowed_hosts")
+            oauth2_cfg = oauth2_mod.parse_cred_config(meta["oauth2"], vars_, [h.lower() for h in hosts])
         entry = {**meta, "vars": vars_, "allowed_hosts": [h.lower() for h in hosts],
                  "_human": "created" not in meta,     # not made by a store / credential request
                  "approval": approval, "_item": item, "_meta": meta,
@@ -644,6 +651,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if aliases:
             entry["aliases"] = aliases      # parsed; an input to resolve_names only, never in discovery/status output
         entry["_ws"] = ws_cfg           # operator config (handshake template, origin); never agent input, never listed
+        entry.pop("oauth2", None)
+        if oauth2_cfg:
+            entry["_oauth2"] = oauth2_cfg   # operator config (token endpoint, which variable is which); never listed
         if ginvalid:
             entry["guidance_invalid"] = ginvalid
         entry.pop("ssh_hosts", None)
@@ -7006,6 +7016,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 except structured.StructuredError as e:
                     raise BackendError(f"{var}: {e}") from None
             self.audit("secret_read", req, secret=n, vars=sorted(self.cfg["secrets"][n]["vars"]))
+            sc = self.cfg["secrets"][n]
+            if sc.get("_oauth2"):           # only ever inside an approved use: the refresh needs no prompt of its own
+                opener = _opener_for(self._tls_policy([n]), self.dest_guard, self._dest_entries([n]))
+                self.oauth2.ensure(n, sc, env, self.backend, opener,
+                                   lambda event, **f: self.audit(event, req, **f))
         return env
 
     def _ssh_sign(self, req):

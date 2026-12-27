@@ -1,0 +1,201 @@
+"""OAuth 2.0 refresh-token credentials: the broker keeps a short-lived access token fresh by itself.
+
+Some APIs (X, for one) only take user tokens that expire within hours. A credential with an `oauth2` setting
+holds the app's client id (and secret), a refresh token and the current access token as keys of ONE structured
+field (`asb store --keys`). When an approved request is about to use the credential, the broker checks the
+access token it last minted; if it is missing, unknown or near expiry, the broker posts the refresh grant to the
+credential's own `token_url` and writes the new access token, and the refresh token if the server rotated it,
+back into that same field in one vault write. Agents use `{{ACCESS_VAR}}` as with any token and never see
+either value; the refresh needs no approval of its own because it only ever happens inside an approved use.
+
+The setting is operator metadata (the Credentials tab's advanced box; never agent input), validated here when
+the catalog loads, so a bad one makes the credential invalid (fails closed):
+
+    "oauth2": {
+        "token_url": "https://api.example.com/2/oauth2/token",   https, its host one of allowed_hosts
+        "client_id": "MY_CLIENT_ID",                              variable names of this credential
+        "client_secret": "MY_CLIENT_SECRET",                      optional with client_auth "body"
+        "refresh_token": "MY_REFRESH_TOKEN",
+        "access_token": "MY_ACCESS_TOKEN",
+        "client_auth": "basic"                                    "basic" (HTTP Basic, default) or "body"
+    }
+
+refresh_token and access_token must be keys of the same item field, so a rotation is all or nothing.
+Errors that cross a trust boundary are fixed labels (errclass.OAUTH2); the server's status and its short
+`error` code go to the operator log only.
+"""
+import base64
+import hashlib
+import ipaddress
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from . import destguard, errclass, masking, structured
+
+OPTIONS = ("token_url", "client_id", "client_secret", "refresh_token", "access_token", "client_auth")
+CLIENT_AUTH = ("basic", "body")
+EARLY_S = 120               # refresh this long before the server's expiry
+DEFAULT_LIFETIME_S = 3600   # a reply without expires_in is trusted for this long
+MAX_LIFETIME_S = 86400      # and never longer than this, whatever the server says
+MAX_REPLY = 64 * 1024
+TIMEOUT_S = 30
+_ERROR_CODE = re.compile(r"[a-z_]{1,40}\Z")
+
+
+class RefreshFailed(errclass.ReleaseFailed):
+    """The refresh grant failed. `detail` (status and a short error code) is for the operator log only."""
+
+    def __init__(self, detail):
+        super().__init__(errclass.OAUTH2)
+        self.detail = detail
+
+
+def parse_cred_config(raw, vars_, hosts):
+    """The `oauth2` metadata -> a normalized dict. ValueError with fixed text on anything wrong."""
+    if not isinstance(raw, dict):
+        raise ValueError("oauth2 must be an object")
+    if any(k not in OPTIONS for k in raw):
+        raise ValueError("oauth2 has an option that is not known (" + ", ".join(OPTIONS) + ")")
+    url = raw.get("token_url")
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if (parts is None or parts.scheme not in ("https", "http") or not parts.hostname or parts.username
+            or parts.password or parts.query or parts.fragment or len(url) > 512
+            or (parts.scheme == "http" and not _private_ip(parts.hostname))):
+        raise ValueError("oauth2.token_url must be a plain https URL (http only for a private IP address)")
+    # the host must be one the credential may already be sent to; the destination guard checks the port on send
+    if parts.hostname.lower() not in destguard.host_parts(hosts):
+        raise ValueError("oauth2.token_url must be on one of the credential's allowed_hosts")
+    auth = raw.get("client_auth", "basic")
+    if auth not in CLIENT_AUTH:
+        raise ValueError("oauth2.client_auth must be basic or body")
+    out = {"token_url": url, "client_auth": auth}
+    for role in ("client_id", "client_secret", "refresh_token", "access_token"):
+        var = raw.get(role)
+        if var is None and role == "client_secret" and auth == "body":
+            out[role] = None            # a public client: no secret
+            continue
+        if not isinstance(var, str) or var not in vars_:
+            raise ValueError(f"oauth2.{role} must name one of the credential's variables")
+        out[role] = var
+    if len({out[r] for r in ("client_id", "refresh_token", "access_token")}) != 3:
+        raise ValueError("oauth2.client_id, refresh_token and access_token must be different variables")
+    rt, at = vars_[out["refresh_token"]], vars_[out["access_token"]]
+    if not rt.get("key") or not at.get("key") or (rt["item"], rt["field"]) != (at["item"], at["field"]):
+        raise ValueError("oauth2.refresh_token and access_token must be keys of the same field "
+                         "(store the credential with --keys)")
+    return out
+
+
+def _private_ip(host):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _storable(value):
+    return (isinstance(value, str) and "\x00" not in value and "\n" not in value
+            and masking.MIN_LEN <= len(value.encode()) <= 64 * 1024)
+
+
+class Refresher:
+    """Keeps every oauth2 credential's access token fresh. One lock per credential, so two requests that
+    race never spend the same refresh token twice (a rotating server would revoke the pair)."""
+
+    def __init__(self, clock=time.time):
+        self._clock = clock
+        self._guard = threading.Lock()
+        self._locks = {}
+        self._minted = {}           # name -> (expires_at, sha256 of the access token the broker minted)
+
+    def _lock(self, name):
+        with self._guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _fresh(self, name, access):
+        minted = self._minted.get(name)
+        return (minted is not None and minted[1] == _digest(access)
+                and minted[0] - EARLY_S > self._clock())
+
+    def ensure(self, name, sc, env, backend, opener, log):
+        """Make env's access token valid, refreshing (and storing the result) when needed. Returns True when a
+        refresh happened. `opener` is the destination-guarded urllib opener for this credential."""
+        cfg = sc["_oauth2"]
+        if self._fresh(name, env.get(cfg["access_token"], "")):
+            return False
+        with self._lock(name):
+            ref = sc["vars"][cfg["refresh_token"]]
+            aref = sc["vars"][cfg["access_token"]]
+            raw = backend.get(ref["item"], ref["field"])            # read again: another thread may have refreshed
+            access = structured.get(raw, aref["key"])
+            refresh = structured.get(raw, ref["key"])
+            if self._fresh(name, access):
+                env[cfg["access_token"]], env[cfg["refresh_token"]] = access, refresh
+                return False
+            new_access, new_refresh, lifetime = self._grant(cfg, env, refresh, opener, log, name)
+            updated = structured.set_key(raw, aref["key"], new_access)
+            if new_refresh is not None:
+                updated = structured.set_key(updated, ref["key"], new_refresh)
+            try:
+                backend.put(ref["item"], ref["field"], updated, create=False, keep_previous=True)
+            except Exception as e:  # noqa: BLE001 -- the server may already have revoked the old refresh token
+                log("oauth2_store_failed", secret=name, error=type(e).__name__, rotated=new_refresh is not None)
+                raise RefreshFailed("store") from None
+            self._minted[name] = (self._clock() + lifetime, _digest(new_access))
+            env[cfg["access_token"]] = new_access
+            if new_refresh is not None:
+                env[cfg["refresh_token"]] = new_refresh
+            log("oauth2_refreshed", secret=name, rotated=new_refresh is not None, expires_in=int(lifetime))
+            return True
+
+    def _grant(self, cfg, env, refresh, opener, log, name):
+        form = {"grant_type": "refresh_token", "refresh_token": refresh}
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+        client_id = env[cfg["client_id"]]
+        secret = env[cfg["client_secret"]] if cfg["client_secret"] else None
+        if cfg["client_auth"] == "basic":
+            pair = f"{urllib.parse.quote(client_id, safe='')}:{urllib.parse.quote(secret or '', safe='')}"
+            headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+        else:
+            form["client_id"] = client_id
+            if secret:
+                form["client_secret"] = secret
+        req = urllib.request.Request(cfg["token_url"], data=urllib.parse.urlencode(form).encode(),
+                                     method="POST", headers=headers)
+        try:
+            with opener.open(req, timeout=TIMEOUT_S) as r:
+                status, body = r.status, r.read(MAX_REPLY + 1)
+        except urllib.error.HTTPError as e:
+            status, body = e.code, e.read(MAX_REPLY + 1)
+        except Exception as e:  # noqa: BLE001 -- no text: the label is the whole message
+            log("oauth2_refresh_failed", secret=name, reason=errclass.classify(e))
+            raise RefreshFailed(errclass.classify(e)) from None
+        try:
+            reply = json.loads(body) if len(body) <= MAX_REPLY else None
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict):
+            reply = {}
+        if not 200 <= status < 300:
+            code = reply.get("error")
+            code = code if isinstance(code, str) and _ERROR_CODE.match(code) else "unknown"
+            log("oauth2_refresh_failed", secret=name, status=status, error=code)
+            raise RefreshFailed(f"{status} {code}")
+        access, rotated = reply.get("access_token"), reply.get("refresh_token")
+        if not _storable(access) or (rotated is not None and not _storable(rotated)):
+            log("oauth2_refresh_failed", secret=name, status=status, error="bad_reply")
+            raise RefreshFailed("bad reply")
+        lifetime = reply.get("expires_in")
+        if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime <= 0:
+            lifetime = DEFAULT_LIFETIME_S
+        return access, (rotated if rotated != refresh else None), min(lifetime, MAX_LIFETIME_S)

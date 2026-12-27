@@ -18,7 +18,9 @@ TIMEOUT, TLS, DNS, CONNECTION = "timeout", "tls", "dns", "connection"
 INVALID, VAULT, DENIED, OTHER = "invalid request", "vault", "destination not allowed", "other"
 CREDENTIAL_IN_RESPONSE = "credential_in_response"      # a binary body held a credential form and was withheld
 ENCODED_RESPONSE = "encoded_response"                  # a Content-Encoding other than identity: unmatchable bytes
-LABELS = (TIMEOUT, TLS, DNS, CONNECTION, INVALID, VAULT, DENIED, OTHER, CREDENTIAL_IN_RESPONSE, ENCODED_RESPONSE)
+OAUTH2 = "oauth2_refresh"                              # an oauth2 credential could not get a fresh access token
+LABELS = (TIMEOUT, TLS, DNS, CONNECTION, INVALID, VAULT, DENIED, OTHER, CREDENTIAL_IN_RESPONSE, ENCODED_RESPONSE,
+          OAUTH2)
 
 
 class InvalidRequest(ValueError):

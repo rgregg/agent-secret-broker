@@ -308,6 +308,8 @@ def widened(old, new):
             out.append("ws_enabled")
         elif old["ws"] != new["ws"] and not _allow_list_narrowed(old["ws"], new["ws"]):
             out.append("ws_changed")
+    if new.get("oauth2") is not None and new.get("oauth2") != old.get("oauth2"):
+        out.append("oauth2_changed")        # where the broker sends the client secret and refresh token, by itself
     return out
 
 
@@ -338,6 +340,8 @@ WIDEN_TEXT = {
     "secret_cleared": "stops masking a variable's value in responses (it is no longer treated as secret)",
     "ws_enabled": "allows WebSocket sessions (the broker signs in; the agent may then send any message not blocked)",
     "ws_changed": "changes how WebSocket sessions sign in or which messages they may send",
+    "oauth2_changed": "turns on or changes OAuth 2.0 refresh (the broker sends the client secret and refresh token "
+                      "to the token URL by itself and stores the tokens it gets back)",
 }
 
 
