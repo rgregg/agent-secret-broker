@@ -104,6 +104,7 @@ Cloudflare Access in front of it would need a service token in the app; the OIDC
 | Apple Developer Program team | TaskTask LLC, `2J65944APQ`: the Mac app's Developer ID team and the TaskTask iOS app's | Membership details |
 | App ID for the app | `com.ryangregg.asb-approver.ios` with Push Notifications, Time Sensitive Notifications and App Groups | Identifiers |
 | App ID for the extension | `com.ryangregg.asb-approver.ios.receipt` with App Groups | Identifiers |
+| App ID for the expanded notification | `com.ryangregg.asb-approver.ios.content` with App Groups (added later) | Identifiers |
 | App Group | `group.com.ryangregg.asb-approver` (the app and extension share the broker URL there) | Identifiers > App Groups |
 | APNs auth key | a `.p8` file with its Key ID; downloadable **once** | Keys |
 | Provisioning | Development (Xcode, automatic signing) for the first install; App Store for TestFlight | Profiles |

@@ -7,6 +7,15 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **Expanded approval notifications on iPhone and iPad.** Long-press an approval prompt (or pull it down) and it
+  opens in place with the whole request, fetched fresh from the broker: kind, credential, client, machine, host,
+  method and URL or the exact command, risk and time left. Its buttons are the decisions the request offers now:
+  Approve, Deny, Allow N min, Allow this host 15 min / 1 hr / 4 hr on a remote command, and Always where the broker
+  offers it; everything but Deny needs Face ID or the passcode on a locked device. A root command, or a review too
+  long to show, opens the app instead. A request already decided or expired says so, with no buttons. Open the app
+  once after updating: it moves its sign-in to the app group's Keychain item so the notification can use it. A new
+  App ID, `com.ryangregg.asb-approver.ios.content` (App Groups), is needed before the next TestFlight build.
+
 - **The iOS approver app runs on iPad.** ASB Approver is now a universal app: install it on an iPad from the same
   TestFlight build. Each iPad registers its own push token, so it gets its own prompts, notification buttons and
   cleanup; Settings lists it as "This iPad", and its decisions are audited as `ipad:<name>`. It runs in any

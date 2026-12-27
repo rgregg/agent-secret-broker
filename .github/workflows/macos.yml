@@ -79,12 +79,23 @@ jobs:
         run: |
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \
             -destination "generic/platform=iOS" -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
-      - name: check the extension is embedded
+      - name: check the extensions are embedded
         run: |
           APP=ios/ASBApprover/build/Build/Products/Release-iphoneos/ASBApprover.app
           test -f "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
             "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" | grep -qx com.apple.usernotifications.service
+          # The expanded notification: every prompt category, and taps that still open the app.
+          C="$APP/PlugIns/ASBApproverContent.appex/Info.plist"
+          test -f "$C"
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$C" \
+            | grep -qx com.apple.usernotifications.content-extension
+          CATS="$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionCategory json -o - "$C")"
+          for K in ASB_APPROVE_DENY ASB_DENY ASB_REVIEW ASB_REVIEW_ONLY ASB_ENTER_VALUE ASB_ENTER_VALUE_ONLY \
+            ASB_GRANT_DENY_1 ASB_GRANT_DENY_15 ASB_GRANT_DENY_60; do
+            echo "$CATS" | grep -q "\"$K\"" || { echo "content extension misses category $K"; exit 1; }
+          done
+          test "$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionUserInteractionEnabled raw -o - "$C")" = false
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
       # What testflight.yml does before its cloud-signed export: an unsigned archive, signed ad hoc with the app's
       # and the extension's entitlements (push, time-sensitive, the app group, the ids). No secrets needed.
@@ -102,11 +113,14 @@ jobs:
           get() { /usr/libexec/PlistBuddy -c "Print :$1" "$2"; }
           test "$(get CFBundleIdentifier "$APP/Info.plist")" = com.ryangregg.asb-approver.ios
           test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = com.ryangregg.asb-approver.ios.receipt
+          test "$(get CFBundleIdentifier "$APP/PlugIns/ASBApproverContent.appex/Info.plist")" = com.ryangregg.asb-approver.ios.content
           test "$(get ASBAppGroup "$APP/Info.plist")" = group.com.ryangregg.asb-approver
           test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist")" = group.com.ryangregg.asb-approver
-          # iPhone and iPad (UIDeviceFamily [1,2]) for the app and the extension. A universal app must list all four
+          test "$(get ASBAppGroup "$APP/PlugIns/ASBApproverContent.appex/Info.plist")" = group.com.ryangregg.asb-approver
+          # iPhone and iPad (UIDeviceFamily [1,2]) for the app and both extensions. A universal app must list all four
           # iPad orientations, or App Store Connect refuses it (error 90474); the iPhone stays portrait.
-          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist"; do
+          for P in "$APP/Info.plist" "$APP/PlugIns/ASBApproverReceipt.appex/Info.plist" \
+            "$APP/PlugIns/ASBApproverContent.appex/Info.plist"; do
             test "$(plutil -extract UIDeviceFamily json -o - "$P")" = "[1,2]" || { echo "UIDeviceFamily is not [1,2] in $P"; exit 1; }
           done
           for O in Portrait PortraitUpsideDown LandscapeLeft LandscapeRight; do
