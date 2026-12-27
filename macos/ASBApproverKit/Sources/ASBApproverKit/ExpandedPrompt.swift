@@ -153,6 +153,11 @@ public enum ExpandedPrompt {
         return (r.target ?? "") + "\n\n" + extra
     }
 
+    /// `approvalText` cut into the lines the view shows (`displayLines`), when it can be approved.
+    public static func approvalDisplay(_ r: PendingRequest) -> String? {
+        approvalText(r).flatMap(displayLines)?.joined(separator: "\n")
+    }
+
     enum DetailsCheck: Equatable {
         /// Nothing to add (nil), or the headers and body as the card shows them, whole.
         case shown(String?)
@@ -188,9 +193,12 @@ public enum ExpandedPrompt {
         return .shown(parts.isEmpty ? nil : parts.joined(separator: "\n\n"))
     }
 
-    /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE, monospaced).
+    /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE: 34 columns of
+    /// `approvalFontSize` monospaced take about 265 of its about 300 points).
     public static let textColumns = 34
     public static let textMaxLines = 8
+    /// The approval text's font size in the view: fixed (not Dynamic Type), so `textColumns` columns always fit.
+    public static let approvalFontSize: Double = 13
 
     /// Kinds whose `target` the broker may cut with no review to show instead (`env`: 200 characters of the argv,
     /// `Broker._what`), and no flag saying it did: the length that arrives cannot tell (characters are stripped
@@ -198,29 +206,41 @@ public enum ExpandedPrompt {
     /// beyond what fits.)
     static let clippedKinds: Set<String> = ["env"]
 
-    /// The lines `text` takes wrapped at `textColumns`, counted high: word by word as Text breaks it (a word too
-    /// long for a line is cut across lines), a line ending at every newline character (CR LF, U+2028, ...), a tab
-    /// as 8 columns and every scalar outside ASCII as two (wide characters, emoji and combining marks never make
-    /// the count low).
-    static func wrappedLines(_ text: String) -> Int {
-        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).reduce(0) { total, line in
-            var lines = 1
+    /// `text` as the view shows it when it can be approved: cut into lines of at most `textColumns` columns here,
+    /// so the view never wraps it again and what is counted is what is drawn (the view uses a fixed-size
+    /// monospaced font whose `textColumns` columns fit the narrowest notification). A line ends at every newline
+    /// character (CR LF, U+2028, ...); a character counts one column if ASCII, else two (wide characters and emoji
+    /// take at most that; combining marks less). Nil when the text has a control or format character (a tab,
+    /// a bidi or zero-width mark), whose drawn width or order cannot be known: such text is read in the app.
+    public static func displayLines(_ text: String) -> [String]? {
+        var out: [String] = []
+        for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            var line = ""
             var used = 0
-            for word in line.split(separator: " ", omittingEmptySubsequences: false) {
-                let w = word.unicodeScalars.reduce(0) { $0 + ($1 == "\t" ? 8 : $1.isASCII ? 1 : 2) }
-                let need = used == 0 ? w : used + 1 + w
-                if need <= textColumns {
-                    used = need
-                } else {
-                    if used > 0 {
-                        lines += 1
+            for ch in raw {
+                var w = 0
+                for u in ch.unicodeScalars {
+                    switch u.properties.generalCategory {
+                    case .control, .format: return nil
+                    default: w += u.isASCII ? 1 : 2
                     }
-                    lines += max(0, (w - 1) / textColumns)
-                    used = w == 0 ? 0 : (w - 1) % textColumns + 1
                 }
+                if used + w > textColumns && !line.isEmpty {
+                    out.append(line)
+                    line = ""
+                    used = 0
+                }
+                line.append(ch)
+                used += w
             }
-            return total + lines
+            out.append(line)
         }
+        return out
+    }
+
+    /// The lines `displayLines` cuts `text` into (Int.max when it cannot be shown).
+    static func wrappedLines(_ text: String) -> Int {
+        displayLines(text)?.count ?? Int.max
     }
 
     static func fits(_ text: String) -> Bool {

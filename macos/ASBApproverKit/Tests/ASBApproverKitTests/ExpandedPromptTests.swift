@@ -96,11 +96,13 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200))))
         XCTAssertEqual(ExpandedPrompt.actions(for: env("run: " + String(repeating: "a", count: 200))).map(\.title),
                        ["Review in app…", "Deny"])
-        // Wrapping is counted word by word, and wide characters as two columns.
-        let word = String(repeating: "w", count: cols / 2 + 1)            // two of these never share a line
-        XCTAssertEqual(ExpandedPrompt.wrappedLines(Array(repeating: word, count: rows).joined(separator: " ")), rows)
-        XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(
-            text: Array(repeating: word, count: rows + 1).joined(separator: " "), digest: "d"))))
+        // The view shows the text cut into exactly the lines counted: at most `cols` columns each, wide
+        // characters as two, so it never wraps again (a hyphen or slash cannot add a line).
+        XCTAssertEqual(ExpandedPrompt.displayLines(String(repeating: "x", count: cols + 1)),
+                       [String(repeating: "x", count: cols), "x"])
+        let dashes = Array(repeating: "a-b/c", count: 30).joined(separator: " ")
+        XCTAssertTrue(ExpandedPrompt.displayLines(dashes)!.allSatisfy { $0.count <= cols })
+        XCTAssertEqual(ExpandedPrompt.displayLines(dashes)!.joined(), dashes)
         XCTAssertEqual(ExpandedPrompt.wrappedLines(String(repeating: "界", count: cols)), 2)
         XCTAssertEqual(ExpandedPrompt.wrappedLines("a\n\nb"), 3)
         // An http body is shown under the URL and counted; one the broker cut, or binary, is read in the app.
@@ -127,13 +129,16 @@ final class ExpandedPromptTests: XCTestCase {
         h.details = .object(["headers": auth, "headersTruncated": .bool(false), "body": text("{}")])
         XCTAssertEqual(ExpandedPrompt.approvalText(h), "POST https://example.com/x\n\nAuthorization: Bearer {{T}}\n\n{}")
         XCTAssertTrue(ExpandedPrompt.approvable(h))
+        XCTAssertEqual(ExpandedPrompt.approvalDisplay(h), ExpandedPrompt.approvalText(h))   // short lines: as is
         h.details = .object(["headers": auth, "headersTruncated": .bool(true)])
         XCTAssertFalse(ExpandedPrompt.approvable(h))
         h.details = .object(["headers": .array([.string("odd")])])
         XCTAssertFalse(ExpandedPrompt.approvable(h))
-        // Every newline character ends a line, and a tab is 8 columns.
+        // Every newline character ends a line; a tab or a bidi or zero-width mark is never approved from here.
         XCTAssertEqual(ExpandedPrompt.wrappedLines("a\u{2028}b\u{2029}c\r\nd"), 4)
-        XCTAssertEqual(ExpandedPrompt.wrappedLines(String(repeating: "\t", count: 5)), 2)
+        XCTAssertNil(ExpandedPrompt.displayLines("ls\t-l"))
+        XCTAssertNil(ExpandedPrompt.displayLines("rm \u{202E}fdp.exe"))
+        XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: "echo\u{200B}hi", digest: "d"))))
     }
 
     func testValueEntryAndHold() {

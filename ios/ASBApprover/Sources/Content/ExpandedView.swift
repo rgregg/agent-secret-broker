@@ -165,11 +165,13 @@ struct RequestCard: View {
                     Text(verbatim: text).font(.subheadline).lineLimit(approvable ? 3 : 5)
                 }
             }
-            if approvable, let text = ExpandedPrompt.approvalText(r) {
+            if approvable, let text = ExpandedPrompt.approvalDisplay(r) {
                 // What an approval from here is of, whole (`ExpandedPrompt.approvable` checked it fits): the review
-                // when there is one (it has the command and where it runs), else the target. The notification
-                // cannot scroll, so nothing else long is shown with it.
-                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil)
+                // when there is one (it has the command and where it runs), else the target with an http request's
+                // headers and body. Already cut into the lines that were counted, in a fixed-size font they fit
+                // at, so nothing wraps again. The notification cannot scroll, so nothing else long is shown with it.
+                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil,
+                        fontSize: ExpandedPrompt.approvalFontSize)
             } else if let target = r.target, !target.isEmpty {
                 CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
             }
@@ -265,12 +267,15 @@ struct CodeBox: View {
     let text: String
     /// nil: every line.
     let lines: Int?
+    /// A font size that does not follow Dynamic Type (text already cut into lines that fit at it), else footnote.
+    var fontSize: Double?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             Text(verbatim: text)
-                .font(.system(.footnote, design: .monospaced))
+                .font(fontSize.map { Font.system(size: CGFloat($0), design: .monospaced) }
+                      ?? Font.system(.footnote, design: .monospaced))
                 .lineLimit(lines)
                 .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
