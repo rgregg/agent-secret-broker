@@ -224,9 +224,9 @@ enum Demo {
         r.details = .object([
             "headers": .array([.array([.string("Authorization"), .string("Bearer {{GITHUB_TOKEN}}")])]),
             "headersTotal": .number(1), "headersTruncated": .bool(false), "ctype": .string("application/json"),
-            "body": .object(["kind": .string("text"), "total": .number(48), "formatted": .bool(true),
+            "body": .object(["kind": .string("text"), "total": .number(28), "formatted": .bool(false),
                              "truncated": .bool(false),
-                             "text": .string("{\n  \"event\": \"REQUEST_CHANGES\"\n}")]),
+                             "text": .string("{\"event\": \"REQUEST_CHANGES\"}")]),
         ])
         return r
     }()

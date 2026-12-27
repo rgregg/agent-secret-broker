@@ -128,8 +128,8 @@ public enum ExpandedPrompt {
     /// in the app, never answered by one tap here.
     ///
     /// An expanded notification cannot scroll, so anything it cannot show whole is read in the app: the text an
-    /// approval is of (`approvalText`: the review, else the target and an http body) must fit `textMaxLines` lines
-    /// of `textColumns` characters, a body the broker cut or cannot show as text is read in the app, and at the
+    /// approval is of (`approvalText`: the review, else the target with an http request's headers and body) must fit `textMaxLines` lines
+    /// of `textColumns` characters, headers or a body the broker cut or cannot show as text are read in the app, and at the
     /// accessibility text sizes (`largeText`) nothing is approved from here.
     public static func approvable(_ r: PendingRequest, largeText: Bool = false) -> Bool {
         guard !largeText, r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
@@ -139,37 +139,53 @@ public enum ExpandedPrompt {
         if let review = r.review {
             return review.confirm == nil && fits(review.text)
         }
-        guard case .shown = body(r) else { return false }
+        guard case .shown = httpDetails(r) else { return false }
         return fits(approvalText(r) ?? "")
     }
 
     /// The text the view shows as what an approval is of: the review when there is one (it has the command and
-    /// where it runs), else the target, and under it an http request's body (masked by the broker).
+    /// where it runs), else the target, and under it an http request's headers and body (masked by the broker).
     public static func approvalText(_ r: PendingRequest) -> String? {
         if let review = r.review {
             return review.text
         }
-        if case .shown(let b?) = body(r) {
-            return (r.target ?? "") + "\n\n" + b
-        }
-        return r.target
+        guard case .shown(let extra?) = httpDetails(r) else { return r.target }
+        return (r.target ?? "") + "\n\n" + extra
     }
 
-    enum BodyCheck: Equatable {
-        /// No body (nil), or a text body the card shows whole.
+    enum DetailsCheck: Equatable {
+        /// Nothing to add (nil), or the headers and body as the card shows them, whole.
         case shown(String?)
-        /// Binary, or cut by the broker: the card cannot show it whole.
+        /// Cut by the broker, binary or unreadable: the card cannot show it whole.
         case notShown
     }
 
-    /// An http request's body from its masked details (`request_details`): `{kind: "text", text, truncated}`, or
+    /// An http request's headers and body from its masked details (`request_details`): `headers` as
+    /// `[[name, value]]` with `headersTruncated`, `body` as `{kind: "text", text, truncated}` or
     /// `{kind: "binary", total}`.
-    static func body(_ r: PendingRequest) -> BodyCheck {
-        guard let b = r.details?["body"], b != .null else { return .shown(nil) }
-        guard b["kind"] == .string("text"), case .string(let text)? = b["text"], b["truncated"] != .bool(true) else {
-            return .notShown
+    static func httpDetails(_ r: PendingRequest) -> DetailsCheck {
+        guard let d = r.details, d != .null else { return .shown(nil) }
+        var parts: [String] = []
+        if let h = d["headers"], h != .null {
+            guard case .array(let pairs) = h, d["headersTruncated"] != .bool(true) else { return .notShown }
+            var lines: [String] = []
+            for pair in pairs {
+                guard case .array(let nv) = pair, nv.count == 2, case .string(let n) = nv[0],
+                      case .string(let v) = nv[1] else { return .notShown }
+                lines.append("\(n): \(v)")
+            }
+            if !lines.isEmpty {
+                parts.append(lines.joined(separator: "\n"))
+            }
         }
-        return .shown(text.isEmpty ? nil : text)
+        if let b = d["body"], b != .null {
+            guard b["kind"] == .string("text"), case .string(let text)? = b["text"],
+                  b["truncated"] != .bool(true) else { return .notShown }
+            if !text.isEmpty {
+                parts.append(text)
+            }
+        }
+        return .shown(parts.isEmpty ? nil : parts.joined(separator: "\n\n"))
     }
 
     /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE, monospaced).
@@ -183,14 +199,15 @@ public enum ExpandedPrompt {
     static let clippedKinds: Set<String> = ["env"]
 
     /// The lines `text` takes wrapped at `textColumns`, counted high: word by word as Text breaks it (a word too
-    /// long for a line is cut across lines), and every scalar outside ASCII as two columns (wide characters,
-    /// emoji and combining marks never make the count low).
+    /// long for a line is cut across lines), a line ending at every newline character (CR LF, U+2028, ...), a tab
+    /// as 8 columns and every scalar outside ASCII as two (wide characters, emoji and combining marks never make
+    /// the count low).
     static func wrappedLines(_ text: String) -> Int {
-        text.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { total, line in
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).reduce(0) { total, line in
             var lines = 1
             var used = 0
             for word in line.split(separator: " ", omittingEmptySubsequences: false) {
-                let w = word.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
+                let w = word.unicodeScalars.reduce(0) { $0 + ($1 == "\t" ? 8 : $1.isASCII ? 1 : 2) }
                 let need = used == 0 ? w : used + 1 + w
                 if need <= textColumns {
                     used = need

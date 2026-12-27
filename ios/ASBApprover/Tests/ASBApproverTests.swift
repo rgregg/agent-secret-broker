@@ -33,6 +33,12 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.enterValueAction, PromptNotifications.enterValueAction)
     }
 
+    func testTheExpandedDemosAreApprovable() {
+        // The screenshots show the Approve buttons: their requests must fit the notification whole.
+        XCTAssertTrue(ExpandedPrompt.approvable(Demo.expandedHTTP))
+        XCTAssertTrue(ExpandedPrompt.approvable(Demo.execRequest))
+    }
+
     @MainActor
     func testButtons() throws {
         let cats = Dictionary(uniqueKeysWithValues: PromptNotifications.categories().map { ($0.identifier, $0) })

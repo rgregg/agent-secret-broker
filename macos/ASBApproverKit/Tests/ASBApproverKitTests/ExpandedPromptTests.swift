@@ -121,6 +121,19 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(http(text("{}", cut: true))))
         XCTAssertFalse(ExpandedPrompt.approvable(http(.object(["kind": .string("binary"), "total": .number(9)]))))
         XCTAssertFalse(ExpandedPrompt.approvable(http(.string("odd"))))
+        // Headers are shown and counted too; cut ones are read in the app.
+        let auth: JSONValue = .array([.array([.string("Authorization"), .string("Bearer {{T}}")])])
+        var h = http(text("{}"))
+        h.details = .object(["headers": auth, "headersTruncated": .bool(false), "body": text("{}")])
+        XCTAssertEqual(ExpandedPrompt.approvalText(h), "POST https://example.com/x\n\nAuthorization: Bearer {{T}}\n\n{}")
+        XCTAssertTrue(ExpandedPrompt.approvable(h))
+        h.details = .object(["headers": auth, "headersTruncated": .bool(true)])
+        XCTAssertFalse(ExpandedPrompt.approvable(h))
+        h.details = .object(["headers": .array([.string("odd")])])
+        XCTAssertFalse(ExpandedPrompt.approvable(h))
+        // Every newline character ends a line, and a tab is 8 columns.
+        XCTAssertEqual(ExpandedPrompt.wrappedLines("a\u{2028}b\u{2029}c\r\nd"), 4)
+        XCTAssertEqual(ExpandedPrompt.wrappedLines(String(repeating: "\t", count: 5)), 2)
     }
 
     func testValueEntryAndHold() {
