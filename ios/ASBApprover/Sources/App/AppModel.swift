@@ -572,7 +572,7 @@ final class AppModel {
                     ExpandedPrompt.actions(for: request).contains(where: { $0.id == action }) ? .deny : nil
                 }
             } else {
-                open(id)
+                open(id, preview: preview)
             }
         case _ where PromptCategory.grantMinutes(fromAction: action) != nil:
             // "Allow N min" (also unlocked only): the request's own offer of a timed approval for N minutes.
