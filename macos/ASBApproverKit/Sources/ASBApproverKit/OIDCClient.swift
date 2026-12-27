@@ -313,7 +313,10 @@ actor TokenState {
         inFlight?.task.cancel()
         inFlight = nil
         tokens = t
-        write { store.save(t) }
+        write {
+            store.save(t)
+            lock?.setLease(nil, until: 0)      // an old session's refresh lease no longer stands in the way
+        }
     }
 
     /// Ends the session: forgets the tokens and abandons any refresh in flight.
@@ -322,7 +325,10 @@ actor TokenState {
         inFlight?.task.cancel()
         inFlight = nil
         tokens = nil
-        write { store.clear() }
+        write {
+            store.clear()
+            lock?.setLease(nil, until: 0)
+        }
     }
 
     func refresh(_ perform: @escaping @Sendable (String) async throws -> Tokens) async throws -> Tokens {
@@ -431,13 +437,13 @@ actor TokenState {
         do {
             result = try await perform(token)
         } catch {
-            try? lock.critical { lock.setLease(nil, until: 0) }
+            try? lock.critical { lock.releaseLease(holder) }
             throw error
         }
         var fresh = result
         fresh.sessionID = base.sessionID
         return try lock.critical { () throws -> Tokens in
-            defer { lock.setLease(nil, until: 0) }
+            defer { lock.releaseLease(holder) }
             guard let now = store.load(), now.sessionID == base.sessionID, now.refreshToken == token else {
                 throw OIDCError.signInRequired
             }

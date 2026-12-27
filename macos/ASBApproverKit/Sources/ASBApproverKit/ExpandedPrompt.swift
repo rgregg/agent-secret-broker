@@ -139,8 +139,8 @@ public enum ExpandedPrompt {
         if let review = r.review {
             return review.confirm == nil && fits(review.text)
         }
-        guard case .shown = httpDetails(r) else { return false }
-        return fits(approvalText(r) ?? "")
+        guard case .shown = httpDetails(r), let text = approvalText(r), !text.isEmpty else { return false }
+        return fits(text)
     }
 
     /// The text the view shows as what an approval is of: the review when there is one (it has the command and
@@ -158,6 +158,9 @@ public enum ExpandedPrompt {
         approvalText(r).flatMap(displayLines)?.joined(separator: "\n")
     }
 
+    /// The keys of the broker's http details view (`request_details.build_view`, camel-cased by the decoder).
+    static let knownDetailKeys: Set<String> = ["headers", "headersTotal", "headersTruncated", "ctype", "body"]
+
     enum DetailsCheck: Equatable {
         /// Nothing to add (nil), or the headers and body as the card shows them, whole.
         case shown(String?)
@@ -170,6 +173,10 @@ public enum ExpandedPrompt {
     /// `{kind: "binary", total}`.
     static func httpDetails(_ r: PendingRequest) -> DetailsCheck {
         guard let d = r.details, d != .null else { return .shown(nil) }
+        // Only the http view this version draws: anything else in it (another kind's details, a later broker's
+        // additions) is not on the card, so the request is read in the app.
+        guard case .object(let fields) = d, r.mode == "http" || fields.isEmpty,
+              fields.keys.allSatisfy(knownDetailKeys.contains) else { return .notShown }
         var parts: [String] = []
         if let h = d["headers"], h != .null {
             guard case .array(let pairs) = h, d["headersTruncated"] != .bool(true) else { return .notShown }
@@ -346,12 +353,13 @@ public enum ExpandedPrompt {
     }
 
     /// Nothing an approval depends on changed since the view showed it: the review, the target, the credentials,
-    /// the risk (a re-rating widens what a ceiling grant covers), what each grant and Always cover.
+    /// the risk (a re-rating widens what a ceiling grant covers), what each grant and Always cover, and the http
+    /// headers and body shown.
     static func sameFacts(_ a: PendingRequest, _ b: PendingRequest) -> Bool {
         a.review?.digest == b.review?.digest && a.target == b.target && a.credentials == b.credentials
             && a.risk?.level == b.risk?.level && a.prompt?.risk == b.prompt?.risk
             && a.grantLabels == b.grantLabels && a.grantConfirm == b.grantConfirm && a.alwaysScope == b.alwaysScope
-            && a.defaultGrant == b.defaultGrant && a.mode == b.mode
+            && a.defaultGrant == b.defaultGrant && a.mode == b.mode && a.details == b.details
     }
 
     /// What a decision's result says in the view (and whether it went through).

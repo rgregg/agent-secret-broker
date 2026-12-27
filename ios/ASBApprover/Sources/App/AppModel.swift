@@ -572,7 +572,9 @@ final class AppModel {
                     ExpandedPrompt.actions(for: request).contains(where: { $0.id == action }) ? .deny : nil
                 }
             } else {
+                // The button may not bring the app forward: say so, so the tap is never silently lost.
                 open(id, preview: preview)
+                PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
             }
         case _ where PromptCategory.grantMinutes(fromAction: action) != nil:
             // "Allow N min" (also unlocked only): the request's own offer of a timed approval for N minutes.

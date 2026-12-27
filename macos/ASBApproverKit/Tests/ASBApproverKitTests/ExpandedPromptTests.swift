@@ -127,6 +127,22 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(http(text("{}", cut: true))))
         XCTAssertFalse(ExpandedPrompt.approvable(http(.object(["kind": .string("binary"), "total": .number(9)]))))
         XCTAssertFalse(ExpandedPrompt.approvable(http(.string("odd"))))
+        // Details that are not the http view this version draws (not an object, an unknown key) are read in
+        // the app; so is a request with nothing to show as what is approved.
+        var odd = http(nil)
+        for d: JSONValue in [.string("odd"), .array([]), .object(["scripts": .array([])]),
+                             .object(["headers": .array([]), "extra": .string("x")])] {
+            odd.details = d
+            XCTAssertFalse(ExpandedPrompt.approvable(odd), "\(d)")
+        }
+        odd.details = .object(["headers": .array([]), "headersTotal": .number(0), "headersTruncated": .bool(false),
+                               "ctype": .null, "body": .null])
+        XCTAssertTrue(ExpandedPrompt.approvable(odd))
+        odd.details = nil
+        odd.target = nil
+        XCTAssertFalse(ExpandedPrompt.approvable(odd))
+        odd.target = ""
+        XCTAssertFalse(ExpandedPrompt.approvable(odd))
         // Headers are shown and counted too; cut ones are read in the app.
         let auth: JSONValue = .array([.array([.string("Authorization"), .string("Bearer {{T}}")])])
         var h = http(text("{}"))
@@ -209,6 +225,10 @@ final class ExpandedPromptTests: XCTestCase {
         relabelled.grantLabels["ceiling"] = "anything rated high or lower"
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.grant:ceiling:15", shown: shown, fresh: relabelled),
                        .changed(relabelled))
+        var rebodied = shown
+        rebodied.details = .object(["body": .object(["kind": .string("text"), "text": .string("{\"x\": 2}")])])
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: shown, fresh: rebodied),
+                       .changed(rebodied))
         // Deny goes through whatever changed.
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.deny", shown: shown, fresh: rerated), .send(.deny, nil))
     }
@@ -513,6 +533,38 @@ final class SharedSessionTests: XCTestCase {
             return Tokens(accessToken: "a2", refreshToken: "r2")
         }
         XCTAssertEqual(got.refreshToken, "r2")
+    }
+
+    func testALateRefreshNeverDropsALeaseTakenOverSince() async throws {
+        // This process is suspended past its lease; another takes the lease over meanwhile. When this one comes
+        // back, it must leave the other's lease alone, whether its request worked or failed.
+        let clock = Locked<TimeInterval>(1000)
+        let lock = MemoryRefreshLock(clock: { clock.value })
+        let t = Tokens(accessToken: "a", refreshToken: "r1", sessionID: "s")
+        for fails in [false, true] {
+            let store = MemoryTokenStore(t)
+            try lock.critical { lock.setLease(nil, until: 0) }
+            _ = try? await refresh(store, lock, known: t, holder: "me") { _ in
+                clock.mutate { $0 += 31 }
+                try lock.critical { lock.setLease("other", until: clock.value + 30) }
+                if fails { throw URLError(.timedOut) }
+                return Tokens(accessToken: "a2", refreshToken: "r2")
+            }
+            XCTAssertEqual(try lock.critical { lock.leaseHolder(now: lock.now()) }, "other", "fails: \(fails)")
+        }
+    }
+
+    func testSignInAndSignOutDropAnOldSessionsLease() async throws {
+        let lock = MemoryRefreshLock()
+        let store = MemoryTokenStore(Tokens(accessToken: "a", refreshToken: "r1", sessionID: "s"))
+        let state = TokenState(store: store, lock: lock)
+        try lock.critical { lock.setLease("other", until: lock.now() + 30) }
+        await state.signOut()
+        XCTAssertNil(try lock.critical { lock.leaseHolder(now: lock.now()) })
+        try lock.critical { lock.setLease("other", until: lock.now() + 30) }
+        await state.signIn(Tokens(accessToken: "b", refreshToken: "n1", sessionID: "s2"))
+        XCTAssertNil(try lock.critical { lock.leaseHolder(now: lock.now()) })
+        XCTAssertEqual(store.load()?.sessionID, "s2")
     }
 
     func testTwoProcessesRefreshingAtOnceSpendTheTokenOnce() async throws {

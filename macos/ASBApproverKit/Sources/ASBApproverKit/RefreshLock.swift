@@ -26,6 +26,14 @@ public protocol RefreshLock: Sendable {
 
 extension RefreshLock {
     public func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Drops the lease only if `holder` still holds it: a process whose lease ran out while it was suspended must
+    /// not drop the lease another process took over since. Only inside `critical`.
+    public func releaseLease(_ holder: String) {
+        if leaseHolder(now: now()) == holder {
+            setLease(nil, until: 0)
+        }
+    }
 }
 
 /// In one process only (tests): an `NSLock` and the lease in memory.
@@ -67,10 +75,12 @@ public final class MemoryRefreshLock: RefreshLock, @unchecked Sendable {
 public final class FileRefreshLock: RefreshLock {
     public let url: URL
     public let leaseURL: URL
-    /// How long `critical` waits for the other process's section (they are short: a timeout means trouble).
+    /// How long `critical` waits for the other process's section. Those sections are a few Keychain calls and a
+    /// small file write (well under a millisecond), so the wait blocks the calling thread (a cooperative one, from
+    /// async code) only briefly, and never longer than this: a timeout means trouble, not contention.
     public let timeout: TimeInterval
 
-    public init(url: URL, timeout: TimeInterval = 3) {
+    public init(url: URL, timeout: TimeInterval = 1) {
         self.url = url
         self.leaseURL = url.appendingPathExtension("lease")
         self.timeout = timeout
@@ -93,7 +103,7 @@ public final class FileRefreshLock: RefreshLock {
             let err = errno
             guard err == EWOULDBLOCK || err == EINTR else { throw URLError(.cannotOpenFile) }
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
-            usleep(5_000)
+            usleep(1_000)
         }
         defer { flock(fd, LOCK_UN) }
         return try body()
