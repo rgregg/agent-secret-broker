@@ -21,8 +21,11 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// The category's buttons, put back when the expanded ones cannot be offered.
     private var bannerActions: [UNNotificationAction] = []
     private var api: APIClient?
-    /// The app's session the client was made for: a decision is sent only while it is still the app's.
+    /// The app's session the client was made for, and the sign-in its tokens are of: the client is used only while
+    /// both are still the app's (it did not sign out, or in again, at this broker or another, meanwhile).
     private var session: SharedSession?
+    private var sessionID: String?
+    private var store: (any TokenStore)?
     private var device = ""
     private var loadTask: Task<Void, Never>?
     private var lastWidth: CGFloat = 0
@@ -53,7 +56,16 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         }
     }
 
-    /// The notification's height follows its content.
+    /// The notification's height follows its content: measured on the next turn of the run loop, once SwiftUI has
+    /// drawn the new state (a change made in `ExpandedModel.state`'s `didSet` is not on screen yet).
+    private func scheduleResize() {
+        DispatchQueue.main.async { [weak self] in
+            self?.host?.view.setNeedsLayout()
+            self?.host?.view.layoutIfNeeded()
+            self?.resize()
+        }
+    }
+
     private func resize() {
         guard let host, view.bounds.width > 0 else { return }
         let fit = host.sizeThatFits(in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude))
@@ -79,43 +91,53 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     // MARK: - Loading
 
-    /// The extension's own client for the app's session. It may refresh the token (under the shared lock, so the
-    /// app and the extension never spend the same refresh token), but a refused refresh leaves the session for the
-    /// app to end.
-    private func client() -> (APIClient, String)? {
-        guard let shared = SharedSettings(bundle: .main), let session = shared.session else { return nil }
-        let oidc = OIDCClient(config: session.config, endpoints: session.endpoints, store: shared.sharedTokenStore(),
+    /// At the accessibility text sizes nothing is approved from here (`ExpandedPrompt.approvable`).
+    private var largeText: Bool { traitCollection.preferredContentSizeCategory.isAccessibilityCategory }
+
+    /// The extension's own client for the app's session (the app group's Keychain item, read as it is: the
+    /// extension has no session of its own). It may refresh the token, coordinated with the app so the two never
+    /// spend the same refresh token, but a refused refresh leaves the session for the app to end.
+    private func makeClient() async -> Bool {
+        guard let shared = SharedSettings(bundle: .main), let session = shared.session,
+              let store = shared.extensionTokenStore() else { return false }
+        let oidc = OIDCClient(config: session.config, endpoints: session.endpoints, store: store,
                               refreshLock: shared.refreshLock(), signOutOnRefusal: false)
         self.session = session
-        return (APIClient(baseURL: session.brokerURL, tokens: oidc), shared.decisionDevice ?? "")
+        self.store = store
+        sessionID = await oidc.sessionID()
+        device = shared.decisionDevice ?? ""
+        api = APIClient(baseURL: session.brokerURL, tokens: oidc)
+        return true
     }
 
-    /// The app still holds the session this client was made for (it did not sign out, or in at another broker,
-    /// while the notification was open): only then may its tokens go to this broker.
+    /// The app still holds the broker settings and the sign-in this client was made for: only then may its tokens
+    /// go to this broker.
     private var sessionUnchanged: Bool {
-        guard let session else { return false }
-        return SharedSettings(bundle: .main)?.session == session
+        guard let session, let store, let current = store.load() else { return false }
+        return SharedSettings(bundle: .main)?.session == session && current.sessionID == sessionID
     }
 
     private func load() {
         guard let id = requestID else { return }
         loadTask?.cancel()
-        if api == nil, let made = client() {
-            api = made.0
-            device = made.1
-        }
-        guard let api else {
-            model.state = .signedOut
-            return
-        }
         if case .ready = model.state {} else { model.state = .loading }
+        let large = largeText
         loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.api == nil || !self.sessionUnchanged {
+                self.api = nil
+                guard await self.makeClient(), self.sessionUnchanged else {
+                    self.model.state = .signedOut
+                    return
+                }
+            }
+            guard let api = self.api else { return }
             do {
                 let page = try await api.pending(since: nil, wait: 0)
                 guard !Task.isCancelled else { return }
-                self?.model.state = ExpandedPrompt.state(requestID: id, page: page)
+                self.model.state = ExpandedPrompt.state(requestID: id, page: page, largeText: large)
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled else { return }
                 self.model.state = ExpandedPrompt.state(error: error, shown: self.model.shownRequest)
             }
         }
@@ -125,7 +147,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     private func stateChanged() {
         setActions()
-        resize()
+        scheduleResize()
     }
 
     /// The buttons for the state: the request's own once it is known, none once it is settled or being decided,
@@ -178,6 +200,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         }
         model.state = .sending(shown, action)
         let device = self.device
+        let large = largeText
         loadTask?.cancel()
         loadTask = Task { @MainActor [weak self] in
             guard let self else {
@@ -188,24 +211,40 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                 // Checked again against the broker's list now, as the app does before a banner decision.
                 let page = try await api.pending(since: nil, wait: 0)
                 let fresh = page.requests.first(where: { $0.id == id })
-                switch ExpandedPrompt.resolve(actionID: actionID, shown: shown, fresh: fresh) {
+                switch ExpandedPrompt.resolve(actionID: actionID, shown: shown, fresh: fresh, largeText: large) {
                 case .send(let decision, let reviewed):
+                    guard self.sessionUnchanged else {      // the app signed out or in again meanwhile
+                        self.model.state = .signedOut
+                        completion(.doNotDismiss)
+                        return
+                    }
                     let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed)
-                    let outcome = ExpandedPrompt.outcome(result, action)
-                    if outcome.sent {
-                        self.model.state = .sent(outcome.text)
+                    switch result {
+                    case .ok:
+                        self.model.state = .sent(ExpandedPrompt.outcome(result, action).text)
                         await Self.removeDelivered(requestID: id)
                         try? await Task.sleep(nanoseconds: 900_000_000)
                         completion(.dismiss)
-                    } else {
-                        self.model.state = .failed(shown, outcome.text)
+                    case .alreadyDecided, .notFound:
+                        self.model.state = .settled(status: nil)
+                        await Self.removeDelivered(requestID: id)
+                        completion(.doNotDismiss)
+                    case .refused, .changed:
+                        // Show the request as it is now (or that it is gone), never the old one with the banner's
+                        // buttons back.
+                        let text = ExpandedPrompt.outcome(result, action).text
+                        let again = try await api.pending(since: nil, wait: 0)
+                        self.model.state = ExpandedPrompt.state(requestID: id, page: again, largeText: large)
+                        if case .ready = self.model.state {
+                            self.model.notice = text
+                        }
                         completion(.doNotDismiss)
                     }
                 case .settled:
-                    self.model.state = ExpandedPrompt.state(requestID: id, page: page)
+                    self.model.state = ExpandedPrompt.state(requestID: id, page: page, largeText: large)
                     completion(.doNotDismiss)
                 case .changed(let now):
-                    self.model.state = .ready(now, ExpandedPrompt.actions(for: now))
+                    self.model.state = .ready(now, ExpandedPrompt.actions(for: now, largeText: large))
                     self.model.notice = "This request changed after it was shown. Read it again."
                     completion(.doNotDismiss)
                 case .forward:

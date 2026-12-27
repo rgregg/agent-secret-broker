@@ -193,14 +193,20 @@ public struct SharedSession: Codable, Equatable, Sendable {
 
 #if canImport(Security)
 extension SharedSettings {
-    /// The session's token store, shared by the app and its extensions: the app group's Keychain item, which takes
-    /// over the session the app kept in its own group before (`MigratingTokenStore`). Without a group, the app's own.
+    /// The app's token store: the app group's Keychain item, shared with its extensions, which takes over the
+    /// session the app kept in its own group before (`MigratingTokenStore`). Without a group, the app's own.
     public func sharedTokenStore() -> any TokenStore {
         guard let group else { return KeychainTokenStore() }
-        return MigratingTokenStore(shared: KeychainTokenStore(accessGroup: group), legacy: KeychainTokenStore())
+        return MigratingTokenStore(shared: KeychainTokenStore.shared(group: group), legacy: KeychainTokenStore())
     }
 
-    /// The lock every refresh of the shared session holds (nil without an app group container).
+    /// An extension's view of the same session: the app group's item only (it has no session of its own to move).
+    public func extensionTokenStore() -> (any TokenStore)? {
+        group.map { KeychainTokenStore.shared(group: $0) }
+    }
+
+    /// What coordinates refreshes of the shared session between the processes (nil without an app group
+    /// container).
     public func refreshLock() -> (any RefreshLock)? {
         #if canImport(Darwin)
         return group.flatMap { FileRefreshLock.inAppGroup($0) }

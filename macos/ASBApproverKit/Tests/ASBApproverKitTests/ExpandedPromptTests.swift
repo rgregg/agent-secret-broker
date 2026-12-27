@@ -62,17 +62,31 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(r))
         let a = ExpandedPrompt.actions(for: r)
         XCTAssertEqual(a.map(\.id), ["asb.review", "asb.x.deny"])
-        XCTAssertEqual(a.first?.kind, .open)
+        XCTAssertEqual(a.first?.kind, .open(enterValue: false))
         XCTAssertTrue(a.first?.foreground ?? false)
         XCTAssertFalse(a.first?.needsUnlock ?? true)
     }
 
     func testReviewTooLongIsDecidedInTheApp() {
-        let long = String(repeating: "x", count: ExpandedPrompt.reviewMaxCharacters + 1)
+        // The notification cannot scroll: what an approval is of must fit whole, wrapping counted.
+        let cols = ExpandedPrompt.textColumns, rows = ExpandedPrompt.textMaxLines
+        let fits = String(repeating: "x", count: cols * rows)
+        XCTAssertTrue(ExpandedPrompt.approvable(exec(review: Review(text: fits, digest: "d"))))
+        let long = String(repeating: "x", count: cols * rows + 1)
         XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: long, digest: "d"))))
-        let many = Array(repeating: "ls", count: ExpandedPrompt.reviewMaxLines + 1).joined(separator: "\n")
+        let many = Array(repeating: "ls", count: rows + 1).joined(separator: "\n")
         XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: many, digest: "d"))))
         XCTAssertTrue(ExpandedPrompt.approvable(exec()))
+        // A long target without a review is read in the app too.
+        let url = "GET https://example.com/" + String(repeating: "a", count: cols * rows)
+        XCTAssertFalse(ExpandedPrompt.approvable(PendingRequest(id: "u", mode: "http", created: 0, expires: 60,
+                                                                credentials: ["k"], client: .init(name: nil, id: nil),
+                                                                target: url, actions: [.deny, .approve])))
+        // At the accessibility text sizes nothing is approved from the notification.
+        XCTAssertFalse(ExpandedPrompt.approvable(exec(), largeText: true))
+        XCTAssertEqual(ExpandedPrompt.actions(for: exec(), largeText: true).map(\.title), ["Review in app…", "Deny"])
+        // The view shows the review (it has the command and where it runs), not the target as well.
+        XCTAssertEqual(ExpandedPrompt.approvalText(exec()), "Run on nas.lan as ryan:\nuptime")
         // A command line the broker may cut (env: 200 characters of the argv) is always read in the app.
         func env(_ target: String) -> PendingRequest {
             PendingRequest(id: "e1", mode: "env", created: 0, expires: 60, credentials: ["openai"],
@@ -87,6 +101,8 @@ final class ExpandedPromptTests: XCTestCase {
     func testValueEntryAndHold() {
         let entry = http(["deny"], entry: URL(string: "https://broker.example/enter"))
         XCTAssertEqual(ExpandedPrompt.actions(for: entry).map(\.title), ["Open to enter value", "Deny"])
+        // It opens the entry page, as the banner's button does.
+        XCTAssertEqual(ExpandedPrompt.actions(for: entry).first?.id, "asb.enter_value")
         let held = http(["deny"], hold: "Too long for the app.")
         XCTAssertEqual(ExpandedPrompt.actions(for: held).map(\.title), ["Review in app…", "Deny"])
         // Deny only: no Open (nothing to approve).
@@ -135,6 +151,32 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.nonsense", shown: r, fresh: r), .forward)
     }
 
+    func testResolveRefusesWhatChangedSinceShown() {
+        let shown = http(["deny", "approve", "grant:ceiling:15"], defaultGrant: "grant:ceiling:15")
+        var rerated = shown
+        rerated.risk = .init(level: "high", reasons: ["re-rated"])
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.grant:ceiling:15", shown: shown, fresh: rerated),
+                       .changed(rerated))
+        var retargeted = shown
+        retargeted.target = "DELETE https://api.github.com/repos/o/r"
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: shown, fresh: retargeted),
+                       .changed(retargeted))
+        var relabelled = shown
+        relabelled.grantLabels["ceiling"] = "anything rated high or lower"
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.grant:ceiling:15", shown: shown, fresh: relabelled),
+                       .changed(relabelled))
+        // Deny goes through whatever changed.
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.deny", shown: shown, fresh: rerated), .send(.deny, nil))
+    }
+
+    func testNoWideDefaultGrantAndAHighRiskAlwaysWarns() {
+        var r = http(["deny", "approve", "grant:any:15", "always"], defaultGrant: nil)
+        r.defaultGrant = .grant(kind: .any, minutes: 15)       // never sent by the broker; refused all the same
+        XCTAssertFalse(ExpandedPrompt.actions(for: r).contains { $0.decision == .grant(kind: .any, minutes: 15) })
+        r.risk = .init(level: "high", reasons: [])
+        XCTAssertTrue(ExpandedPrompt.explanations(for: r).contains { $0.contains("rated high") })
+    }
+
     func testResolveSendsTheReviewThatWasShown() {
         let shown = exec()
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: shown, fresh: shown),
@@ -169,7 +211,8 @@ final class ExpandedPromptTests: XCTestCase {
     }
 }
 
-/// The session the iOS app shares with its extensions (`MigratingTokenStore`, the refresh lock).
+/// The session the iOS app shares with its extensions (`MigratingTokenStore`, `KeychainTokenStore`, the refresh
+/// lease).
 final class SharedSessionTests: XCTestCase {
     final class Writable: WritableTokenStore, @unchecked Sendable {
         let inner = MemoryTokenStore()
@@ -207,78 +250,270 @@ final class SharedSessionTests: XCTestCase {
         XCTAssertNil(shared.load())
     }
 
+    #if canImport(Security)
+    /// The iOS Keychain's matching rule the stores must live with: an attribute a query leaves out matches any value,
+    /// so a query without an access group reaches the item in every group the app may use (a delete too).
+    final class FakeKeychain: KeychainBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var items: [[String: Any]] = []
+        static let defaultGroup = "TEAMID.com.example.app"
+        private static let keys = [kSecClass as String, kSecAttrService as String, kSecAttrAccount as String,
+                                   kSecAttrAccessGroup as String]
+
+        private func matches(_ item: [String: Any], _ query: [String: Any]) -> Bool {
+            Self.keys.allSatisfy { k in
+                guard let want = query[k] else { return true }      // left out: any value
+                return (item[k] as? String) == (want as? String) || (item[k] as AnyObject).isEqual(want)
+            }
+        }
+
+        func copyData(_ query: [String: Any]) -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return items.first { matches($0, query) }?[kSecValueData as String] as? Data
+        }
+
+        func update(_ query: [String: Any], _ attributes: [String: Any]) -> OSStatus {
+            lock.lock()
+            defer { lock.unlock() }
+            var found = false
+            for i in items.indices where matches(items[i], query) {
+                found = true
+                for (k, v) in attributes { items[i][k] = v }
+            }
+            return found ? errSecSuccess : errSecItemNotFound
+        }
+
+        func add(_ attributes: [String: Any]) -> OSStatus {
+            lock.lock()
+            defer { lock.unlock() }
+            var item = attributes
+            if item[kSecAttrAccessGroup as String] == nil {
+                item[kSecAttrAccessGroup as String] = Self.defaultGroup
+            }
+            items.append(item)
+            return errSecSuccess
+        }
+
+        func delete(_ query: [String: Any]) -> OSStatus {
+            lock.lock()
+            defer { lock.unlock() }
+            let before = items.count
+            items.removeAll { matches($0, query) }
+            return items.count < before ? errSecSuccess : errSecItemNotFound
+        }
+    }
+
+    /// The review's critical finding: moving the app's old session to the shared item, then saving a refresh, must
+    /// leave the shared item in place (the old item's delete has no access group, so it must not match it).
+    func testMigrationThenSaveKeepsTheSharedKeychainItem() {
+        let keychain = FakeKeychain()
+        let legacy = KeychainTokenStore(backend: keychain)
+        legacy.save(Tokens(accessToken: "a1", refreshToken: "r1", sessionID: "s"))
+        let shared = KeychainTokenStore.shared(group: "group.example", backend: keychain)
+        let store = MigratingTokenStore(shared: shared, legacy: legacy)
+
+        XCTAssertEqual(store.load()?.refreshToken, "r1")               // migrated
+        XCTAssertEqual(shared.load()?.refreshToken, "r1")
+        XCTAssertNil(legacy.load())
+        store.save(Tokens(accessToken: "a2", refreshToken: "r2", sessionID: "s"))   // a refresh
+        XCTAssertEqual(shared.load()?.refreshToken, "r2")
+        XCTAssertEqual(KeychainTokenStore.shared(group: "group.example", backend: keychain).load()?.refreshToken, "r2")
+        XCTAssertEqual(keychain.items.count, 1)
+        // A new launch reads it back (what the extension reads too).
+        XCTAssertEqual(MigratingTokenStore(shared: shared, legacy: legacy).load()?.refreshToken, "r2")
+        store.clear()
+        XCTAssertTrue(keychain.items.isEmpty)
+    }
+
+    func testTheOldItemsQueryCannotReachTheSharedOne() {
+        let legacy = KeychainTokenStore()
+        let shared = KeychainTokenStore.shared(group: "group.example")
+        XCTAssertNil(legacy.query[kSecAttrAccessGroup as String])
+        XCTAssertNotEqual(legacy.query[kSecAttrAccount as String] as? String,
+                          shared.query[kSecAttrAccount as String] as? String)
+    }
+    #endif
+
+    // MARK: - Refreshes of a shared session
+
+    private func refresh(_ store: any TokenStore, _ lock: any RefreshLock, known: Tokens, usable: Bool = false,
+                         holder: String = "me",
+                         _ perform: @escaping @Sendable (String) async throws -> Tokens) async throws -> Tokens {
+        try await TokenState.sharedRefresh(store: store, lock: lock, known: known, usable: { _ in usable },
+                                           perform: perform, holder: holder)
+    }
+
     func testSharedRefreshUsesTheOtherProcesssTokens() async throws {
-        let mine = Tokens(accessToken: "a1", refreshToken: "r1")
-        let theirs = Tokens(accessToken: "a2", refreshToken: "r2", expiresAt: Date().addingTimeInterval(600))
+        let mine = Tokens(accessToken: "a1", refreshToken: "r1", sessionID: "s")
+        let theirs = Tokens(accessToken: "a2", refreshToken: "r2", sessionID: "s")
         let store = MemoryTokenStore(theirs)
         let used = Locked<[String]>([])
-        // Their access token is still good: no token request at all.
-        let t = try await TokenState.sharedRefresh(store: store, known: mine, refreshToken: "r1",
-                                                   usable: { _ in true }, perform: { rt in
-                                                       used.mutate { $0.append(rt) }
-                                                       return Tokens(accessToken: "x", refreshToken: "y")
-                                                   })
+        let t = try await refresh(store, MemoryRefreshLock(), known: mine, usable: true) { rt in
+            used.mutate { $0.append(rt) }
+            return Tokens(accessToken: "x", refreshToken: "y")
+        }
         XCTAssertEqual(t, theirs)
         XCTAssertEqual(used.value, [])
         // Expiring: refreshed with their (rotated) refresh token, never the spent one, and stored at once.
-        let t2 = try await TokenState.sharedRefresh(store: store, known: mine, refreshToken: "r1",
-                                                    usable: { _ in false }, perform: { rt in
-                                                        used.mutate { $0.append(rt) }
-                                                        return Tokens(accessToken: "a3", refreshToken: "r3")
-                                                    })
+        let t2 = try await refresh(store, MemoryRefreshLock(), known: mine) { rt in
+            used.mutate { $0.append(rt) }
+            return Tokens(accessToken: "a3", refreshToken: "r3")
+        }
         XCTAssertEqual(used.value, ["r2"])
         XCTAssertEqual(t2.refreshToken, "r3")
+        XCTAssertEqual(t2.sessionID, "s")                   // the sign-in goes on
         XCTAssertEqual(store.load()?.refreshToken, "r3")
+    }
+
+    func testNeverAdoptsAnotherSignIn() async {
+        // Signed out and in again (perhaps at another broker) since this process loaded its tokens.
+        let store = MemoryTokenStore(Tokens(accessToken: "new", refreshToken: "rn", sessionID: "s2"))
+        let used = Locked<[String]>([])
+        do {
+            _ = try await refresh(store, MemoryRefreshLock(),
+                                  known: Tokens(accessToken: "old", refreshToken: "ro", sessionID: "s1"),
+                                  usable: true) { rt in
+                used.mutate { $0.append(rt) }
+                return Tokens(accessToken: "x", refreshToken: "y")
+            }
+            XCTFail("another sign-in's tokens were adopted")
+        } catch {
+            XCTAssertEqual(error as? OIDCError, .signInRequired)
+        }
+        XCTAssertEqual(used.value, [])                      // its refresh token went nowhere
+        XCTAssertEqual(store.load()?.accessToken, "new")    // and it is untouched
     }
 
     func testSharedRefreshAfterSignOutElsewhere() async {
         let store = MemoryTokenStore()
         do {
-            _ = try await TokenState.sharedRefresh(store: store, known: Tokens(accessToken: "a", refreshToken: "r"),
-                                                   refreshToken: "r", usable: { _ in false },
-                                                   perform: { _ in Tokens(accessToken: "x", refreshToken: "y") })
+            _ = try await refresh(store, MemoryRefreshLock(),
+                                  known: Tokens(accessToken: "a", refreshToken: "r", sessionID: "s")) { _ in
+                Tokens(accessToken: "x", refreshToken: "y")
+            }
             XCTFail("signed out elsewhere: no refresh")
-        } catch {
-            XCTAssertEqual(error as? OIDCError, .signInRequired)
-        }
-        XCTAssertNil(store.load())      // and nothing brought back
-    }
-
-    func testSharedRefreshThatEndsAfterASignOutElsewhereIsDropped() async {
-        let t = Tokens(accessToken: "a", refreshToken: "r")
-        let store = MemoryTokenStore(t)
-        do {
-            _ = try await TokenState.sharedRefresh(store: store, known: t, refreshToken: "r", usable: { _ in false },
-                                                   perform: { _ in
-                                                       store.clear()       // the app signs out meanwhile
-                                                       return Tokens(accessToken: "x", refreshToken: "y")
-                                                   })
-            XCTFail("the session ended: the refresh's result is dropped")
         } catch {
             XCTAssertEqual(error as? OIDCError, .signInRequired)
         }
         XCTAssertNil(store.load())
     }
 
-    #if canImport(Darwin)
-    func testFileLockSerializes() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("asb-lock-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: url) }
-        let a = FileRefreshLock(url: url)
-        let b = FileRefreshLock(url: url, timeout: 0.2)
-        let order = Locked<[String]>([])
-        try await a.withLock {
-            order.mutate { $0.append("a") }
-            // Another holder (another open file description, as another process would have) cannot get it.
-            do {
-                try await b.withLock { order.mutate { $0.append("b") } }
-                XCTFail("b got the lock while a held it")
-            } catch {
-                XCTAssertEqual((error as? URLError)?.code, .timedOut)
+    func testARefreshThatEndsAfterASignOutElsewhereIsDropped() async {
+        let t = Tokens(accessToken: "a", refreshToken: "r", sessionID: "s")
+        let store = MemoryTokenStore(t)
+        let lock = MemoryRefreshLock()
+        do {
+            _ = try await refresh(store, lock, known: t) { _ in
+                try? lock.critical { store.clear() }        // the other process signs out meanwhile
+                return Tokens(accessToken: "x", refreshToken: "y")
+            }
+            XCTFail("the session ended: the refresh's result is dropped")
+        } catch {
+            XCTAssertEqual(error as? OIDCError, .signInRequired)
+        }
+        XCTAssertNil(store.load())
+        XCTAssertNil(lock.leaseHolder(now: lock.now()))     // and the lease is gone
+    }
+
+    func testARefreshThatEndsAfterANewSignInLeavesItAlone() async {
+        let t = Tokens(accessToken: "a", refreshToken: "r", sessionID: "s")
+        let store = MemoryTokenStore(t)
+        let lock = MemoryRefreshLock()
+        let newer = Tokens(accessToken: "n", refreshToken: "rn", sessionID: "s2")
+        do {
+            _ = try await refresh(store, lock, known: t) { _ in
+                try? lock.critical { store.save(newer) }
+                return Tokens(accessToken: "x", refreshToken: "y")
+            }
+            XCTFail("expected sign in again")
+        } catch {
+            XCTAssertEqual(error as? OIDCError, .signInRequired)
+        }
+        XCTAssertEqual(store.load(), newer)
+    }
+
+    func testALiveLeaseMeansWaitForTheOtherProcess() async throws {
+        let t = Tokens(accessToken: "a", refreshToken: "r1", sessionID: "s")
+        let store = MemoryTokenStore(t)
+        let lock = MemoryRefreshLock()
+        try lock.critical { lock.setLease("other", until: lock.now() + 10) }
+        let used = Locked<[String]>([])
+        // The other process finishes a moment later: stores its result, drops its lease.
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? lock.critical {
+                store.save(Tokens(accessToken: "a2", refreshToken: "r2", sessionID: "s"))
+                lock.setLease(nil, until: 0)
             }
         }
-        try await b.withLock { order.mutate { $0.append("b") } }
-        XCTAssertEqual(order.value, ["a", "b"])
+        let got = try await refresh(store, lock, known: t, usable: true) { rt in
+            used.mutate { $0.append(rt) }
+            return Tokens(accessToken: "x", refreshToken: "y")
+        }
+        XCTAssertEqual(got.refreshToken, "r2")
+        XCTAssertEqual(used.value, [])                      // r1 was never sent twice
+    }
+
+    func testAnExpiredLeaseIsTakenOver() async throws {
+        var now: TimeInterval = 1000
+        let clock = Locked<TimeInterval>(now)
+        let lock = MemoryRefreshLock(clock: { clock.value })
+        try lock.critical { lock.setLease("dead", until: now + 30) }
+        now += 31
+        clock.mutate { $0 = now }
+        let t = Tokens(accessToken: "a", refreshToken: "r1", sessionID: "s")
+        let store = MemoryTokenStore(t)
+        let got = try await refresh(store, lock, known: t) { rt in
+            XCTAssertEqual(rt, "r1")
+            return Tokens(accessToken: "a2", refreshToken: "r2")
+        }
+        XCTAssertEqual(got.refreshToken, "r2")
+    }
+
+    func testTwoProcessesRefreshingAtOnceSpendTheTokenOnce() async throws {
+        let t = Tokens(accessToken: "a", refreshToken: "r1", sessionID: "s")
+        let store = MemoryTokenStore(t)
+        let lock = MemoryRefreshLock()
+        let used = Locked<[String]>([])
+        let perform: @Sendable (String) async throws -> Tokens = { rt in
+            used.mutate { $0.append(rt) }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return Tokens(accessToken: "a-" + rt, refreshToken: rt + "+")
+        }
+        // Their fresh tokens are usable once stored (`usable` true for anything but the spent original).
+        async let a = TokenState.sharedRefresh(store: store, lock: lock, known: t, usable: { $0.refreshToken != "r1" },
+                                               perform: perform, holder: "app")
+        async let b = TokenState.sharedRefresh(store: store, lock: lock, known: t, usable: { $0.refreshToken != "r1" },
+                                               perform: perform, holder: "extension")
+        let (x, y) = try await (a, b)
+        XCTAssertEqual(used.value, ["r1"])
+        XCTAssertEqual(x, y)
+        XCTAssertEqual(store.load()?.refreshToken, "r1+")
+    }
+
+    #if canImport(Darwin)
+    func testFileLockAndLease() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("asb-lock-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.appendingPathExtension("lease"))
+        }
+        let a = FileRefreshLock(url: url)
+        let b = FileRefreshLock(url: url, timeout: 0.2)
+        try a.critical {
+            // Another holder (another open file description, as another process has) cannot enter meanwhile.
+            XCTAssertThrowsError(try b.critical { }) { XCTAssertEqual(($0 as? URLError)?.code, .timedOut) }
+            a.setLease("app", until: a.now() + 10)
+        }
+        try b.critical {
+            XCTAssertEqual(b.leaseHolder(now: b.now()), "app")
+            XCTAssertNil(b.leaseHolder(now: b.now() + 11))              // ended
+            b.setLease(nil, until: 0)
+            XCTAssertNil(b.leaseHolder(now: b.now()))
+        }
+        try a.critical { a.setLease("app", until: a.now() + 10_000) }
+        XCTAssertNil(try b.critical { b.leaseHolder(now: b.now()) })    // longer than any lease: from before a reboot
     }
     #endif
 }

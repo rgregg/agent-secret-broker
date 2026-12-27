@@ -10,12 +10,18 @@ public struct Tokens: Codable, Equatable, Sendable {
     /// When the access token expires (from `expires_in`), if the provider said.
     public var expiresAt: Date?
     public var idToken: String?
+    /// A random id per sign-in, kept through refreshes: a process that shares the stored session (the iOS app and
+    /// its expanded notification) never adopts tokens of another sign-in (`TokenState.sharedRefresh`). Nil for a
+    /// session stored before it existed.
+    public var sessionID: String?
 
-    public init(accessToken: String, refreshToken: String? = nil, expiresAt: Date? = nil, idToken: String? = nil) {
+    public init(accessToken: String, refreshToken: String? = nil, expiresAt: Date? = nil, idToken: String? = nil,
+                sessionID: String? = nil) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.expiresAt = expiresAt
         self.idToken = idToken
+        self.sessionID = sessionID
     }
 }
 
@@ -55,23 +61,70 @@ public final class MemoryTokenStore: TokenStore, @unchecked Sendable {
 }
 
 #if canImport(Security)
+/// The four Keychain calls `KeychainTokenStore` makes, so tests can stand in a model of the iOS Keychain's
+/// matching rules (`SystemKeychain` is the real one).
+public protocol KeychainBackend: Sendable {
+    func copyData(_ query: [String: Any]) -> Data?
+    func update(_ query: [String: Any], _ attributes: [String: Any]) -> OSStatus
+    func add(_ attributes: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+public struct SystemKeychain: KeychainBackend {
+    public init() {}
+
+    public func copyData(_ query: [String: Any]) -> Data? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
+    }
+
+    public func update(_ query: [String: Any], _ attributes: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    public func add(_ attributes: [String: Any]) -> OSStatus {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    public func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 /// One generic-password Keychain item (service `asb-approver`), readable only after the first
 /// unlock and never migrated to another device. The item holds the JSON-encoded `Tokens`.
 ///
 /// `accessGroup` (the iOS app group) puts the item where the app's extensions can read it too; nil is the
-/// app's own default group (the Mac app, and the iOS app before it shared its session).
+/// app's own default group (the Mac app, and the iOS app before it shared its session). A query without an access
+/// group matches the item in every group the app may use (a delete too), so the shared item has an account of its
+/// own (`sharedAccount`): the app's old item (`tokens`) can be read and deleted without touching it.
 public final class KeychainTokenStore: TokenStore {
     public let service: String
     public let account: String
     public let accessGroup: String?
+    private let backend: any KeychainBackend
 
-    public init(service: String = "asb-approver", account: String = "tokens", accessGroup: String? = nil) {
+    /// The account of the shared (app group) item.
+    public static let sharedAccount = "shared-tokens"
+
+    public init(service: String = "asb-approver", account: String = "tokens", accessGroup: String? = nil,
+                backend: any KeychainBackend = SystemKeychain()) {
         self.service = service
         self.account = account
         self.accessGroup = accessGroup
+        self.backend = backend
     }
 
-    private var query: [String: Any] {
+    /// The app group's item, shared by the iOS app and its extensions.
+    public static func shared(group: String, backend: any KeychainBackend = SystemKeychain()) -> KeychainTokenStore {
+        KeychainTokenStore(account: sharedAccount, accessGroup: group, backend: backend)
+    }
+
+    var query: [String: Any] {
         var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: service,
                                 kSecAttrAccount as String: account]
@@ -82,13 +135,7 @@ public final class KeychainTokenStore: TokenStore {
     }
 
     public func load() -> Tokens? {
-        var q = query
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else {
-            return nil
-        }
+        guard let data = backend.copyData(query) else { return nil }
         return try? JSONDecoder().decode(Tokens.self, from: data)
     }
 
@@ -104,17 +151,17 @@ public final class KeychainTokenStore: TokenStore {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        var status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        var status = backend.update(query, attrs)
         if status == errSecItemNotFound {
             var add = query
             for (k, v) in attrs { add[k] = v }
-            status = SecItemAdd(add as CFDictionary, nil)
+            status = backend.add(add)
         }
         return status == errSecSuccess
     }
 
     public func clear() {
-        _ = SecItemDelete(query as CFDictionary)
+        _ = backend.delete(query)
     }
 }
 #endif

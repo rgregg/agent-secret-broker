@@ -23,7 +23,9 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   locked), at every risk level: on an unlocked iPhone a high-risk Approve is one tap. Deny needs no unlock, so anyone
   holding the locked iPhone can deny a pending request (a plain deny, never Always or a rule); that is accepted.
 - On the Lock Screen, iOS's default **Show Previews: When Unlocked** hides the credential names ("Approval needed").
-  With **Always**, the names show there.
+  With **Always**, the names show there, and so does the expanded notification: anyone holding the locked iPhone
+  can long-press a prompt and read the whole request (the command, the URL, the review). Keep **When Unlocked** if
+  that matters to you; approving still needs the unlock either way.
 - **Expanded notification.** Long-press a prompt (or pull it down) and it opens in place: the app's Notification
   Content Extension fetches the request from the broker (a spinner until it has it) and shows all of it: what kind
   of request it is (HTTP, remote command over SSH, root command, session, ...), the credential, the client and the
@@ -37,10 +39,12 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   the notification. A request decided elsewhere or expired says so, with no buttons; when the broker cannot be
   reached it says that instead, and the banner's own buttons stay (they go to the app, which posts "Not sent" if it
   cannot reach the broker either). Tapping the notification's body opens the app on the request, as before.
-- The extension uses the app's session: the tokens live in the app group's Keychain item (the app moves them there
-  the first time it runs after this update, so open the app once after updating), and a token refresh from either
-  side holds a lock file in the group's container and reads the store first, so a rotated refresh token is never
-  spent twice. Signing out removes it for both.
+- The extension uses the app's session: the tokens live in their own Keychain item in the app group (the app copies
+  them there the first time it runs after this update, so open the app once after updating). Before a token refresh
+  either side takes a short lease in the group's container (a file lock held only while it reads or writes, never
+  across the network) and reads the store first, so a rotated refresh token is never spent twice. Each sign-in has
+  its own session id: a refresh that ends after a sign-out or a new sign-in is dropped, and the extension never
+  sends a decision with a session other than the one it showed the request with. Signing out removes it for both.
 - YOLO mode and client enrollments arrive as plain notices: no buttons, no receipt, never resent.
 - The app's Notification Service Extension posts a delivery receipt for each prompt, so the broker's audit shows
   `apns_delivered`, or `apns_unconfirmed` when none came (it then sends the prompt once more). The banner waits at

@@ -36,8 +36,9 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public enum Kind: Equatable, Sendable {
         /// Sends this decision (from the extension, like the app's own buttons).
         case decide(Decision)
-        /// Opens the app on the request (a review that asks a question first, a value to enter, a hold).
-        case open
+        /// Opens the app on the request (a review that asks a question first, a hold, too much to show here);
+        /// `enterValue`: on its value-entry page (the banner's Open to enter value).
+        case open(enterValue: Bool)
     }
 
     public let kind: Kind
@@ -53,7 +54,7 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public var id: String {
         switch kind {
         case .decide(let d): return ExpandedPrompt.actionPrefix + d.actionID
-        case .open: return ExpandedPrompt.openAction
+        case .open(let enterValue): return enterValue ? ExpandedPrompt.enterValueAction : ExpandedPrompt.openAction
         }
     }
 
@@ -73,7 +74,10 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public var destructive: Bool { decision == .deny }
 
     /// Opening the app brings it to the foreground.
-    public var foreground: Bool { kind == .open }
+    public var foreground: Bool {
+        if case .open = kind { return true }
+        return false
+    }
 }
 
 /// What a button press comes to, decided again against the broker's current list.
@@ -92,6 +96,8 @@ public enum ExpandedPrompt {
     public static let actionPrefix = "asb.x."
     /// The banner's Review… (`PromptNotifications.reviewAction`): the app opens the request.
     public static let openAction = "asb.review"
+    /// The banner's Open to enter value (`PromptNotifications.enterValueAction`): the app opens its entry page.
+    public static let enterValueAction = "asb.enter_value"
 
     /// The decision an expanded button stands for, from its identifier.
     public static func decision(fromAction id: String) -> Decision? {
@@ -101,9 +107,9 @@ public enum ExpandedPrompt {
 
     /// The state for a fresh page from the broker: the request when it is listed, else settled (with the status
     /// the page's `settled` list gives, when it does).
-    public static func state(requestID: String, page: PendingPage) -> ExpandedState {
+    public static func state(requestID: String, page: PendingPage, largeText: Bool = false) -> ExpandedState {
         if let r = page.requests.first(where: { $0.id == requestID }) {
-            return .ready(r, actions(for: r))
+            return .ready(r, actions(for: r, largeText: largeText))
         }
         return .settled(status: page.settled.first(where: { $0.id == requestID })?.status)
     }
@@ -117,52 +123,68 @@ public enum ExpandedPrompt {
     }
 
     /// Whether the request may be approved from the notification: the broker offers Approve, there is nothing to
-    /// type, nothing holds it, and its review (when it has one) asks no second question and fits the view whole.
-    /// A review question (a root command's "Run this as root?", a changed host key) is asked in the app, never
-    /// answered by one tap here; a review too long to show in a notification is read there too.
-    public static func approvable(_ r: PendingRequest) -> Bool {
-        guard r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
-        // The view shows the target (method and URL, the command line) whole when it may approve.
+    /// type, nothing holds it, its review (when it has one) asks no second question, and what an approval is of
+    /// fits the view whole. A review question (a root command's "Run this as root?", a changed host key) is asked
+    /// in the app, never answered by one tap here.
+    ///
+    /// An expanded notification cannot scroll, so anything it cannot show whole is read in the app: the text an
+    /// approval is of (the review, else the target) must fit `textMaxLines` lines of `textColumns` characters, and
+    /// at the accessibility text sizes (`largeText`) nothing is approved from here.
+    public static func approvable(_ r: PendingRequest, largeText: Bool = false) -> Bool {
+        guard !largeText, r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
         if clippedKinds.contains(r.mode) {
             return false
         }
-        if let target = r.target, !fits(target) {
-            return false
+        if let review = r.review {
+            return review.confirm == nil && fits(review.text)
         }
-        guard let review = r.review else { return true }
-        return review.confirm == nil && fits(review.text)
+        return fits(r.target ?? "")
     }
 
-    /// The longest review the expanded notification shows (and so may approve): it shows it whole, never clipped.
-    public static let reviewMaxCharacters = 1200
-    public static let reviewMaxLines = 24
+    /// The text the view shows as what an approval is of: the review when there is one (it has the command and
+    /// where it runs), else the target.
+    public static func approvalText(_ r: PendingRequest) -> String? {
+        r.review?.text ?? r.target
+    }
+
+    /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE, monospaced).
+    public static let textColumns = 34
+    public static let textMaxLines = 8
 
     /// Kinds whose `target` the broker may cut with no review to show instead (`env`: 200 characters of the argv,
     /// `Broker._what`), and no flag saying it did: the length that arrives cannot tell (characters are stripped
-    /// after the cut), so they are always read in the app. (Every target is also cut at 2000 characters, beyond
-    /// `reviewMaxCharacters`.)
+    /// after the cut), so they are always read in the app. (Every target is also cut at 2000 characters, far
+    /// beyond what fits.)
     static let clippedKinds: Set<String> = ["env"]
 
+    /// The lines `text` takes wrapped at `textColumns` (every character counted as one column; wide ones, rare in
+    /// commands and URLs, only make the estimate low by a little, so the limit keeps a margin).
+    static func wrappedLines(_ text: String) -> Int {
+        text.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + max(1, ($1.unicodeScalars.count + textColumns - 1) / textColumns) }
+    }
+
     static func fits(_ text: String) -> Bool {
-        text.count <= reviewMaxCharacters
-            && text.split(separator: "\n", omittingEmptySubsequences: false).count <= reviewMaxLines
+        wrappedLines(text) <= textMaxLines
     }
 
     /// The buttons, in order: Approve, Deny, the timed approvals (the default "Allow for N min", and on a remote
     /// command each "Allow this host" duration), Always where the broker offers it. A request this cannot approve
     /// gets Open in the app in place of Approve.
-    public static func actions(for r: PendingRequest) -> [ExpandedAction] {
+    public static func actions(for r: PendingRequest, largeText: Bool = false) -> [ExpandedAction] {
         var out: [ExpandedAction] = []
-        if approvable(r) {
+        if approvable(r, largeText: largeText) {
             let label = r.approveLabel
             out.append(ExpandedAction(kind: .decide(.approve), title: label == "Approve" ? "Approve once" : label))
         } else if r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
-            out.append(ExpandedAction(kind: .open, title: r.entryUrl != nil ? "Open to enter value" : "Review in app…"))
+            let entry = r.entryUrl != nil
+            out.append(ExpandedAction(kind: .open(enterValue: entry),
+                                      title: entry ? "Open to enter value" : "Review in app…"))
         }
         if r.actions.contains(.deny) {
             out.append(ExpandedAction(kind: .decide(.deny), title: "Deny"))
         }
-        guard approvable(r) else { return out }
+        guard approvable(r, largeText: largeText) else { return out }
         for d in grants(for: r) {
             guard case .grant(let kind, let m) = d else { continue }
             let span = ApprovalChoices.Duration.short(m)
@@ -183,7 +205,8 @@ public enum ExpandedPrompt {
     /// shortest first. Never "anything with this credential" or a root grant: those are the app's.
     static func grants(for r: PendingRequest) -> [Decision] {
         var out: [Decision] = []
-        if let g = r.defaultGrant {
+        // The broker sends option 3 or 2 only; anything wider is the app's (with its question), whatever arrives.
+        if let g = r.defaultGrant, case .grant(let kind, _) = g, kind == nil || kind == .ceiling || kind == .exact {
             out.append(g)
         }
         if r.mode == "exec" {
@@ -198,11 +221,11 @@ public enum ExpandedPrompt {
 
     /// What each timed or Always button covers, one line per kind of button, in the broker's words (the view shows
     /// them above the buttons, since a button title has no room).
-    public static func explanations(for r: PendingRequest) -> [String] {
-        guard approvable(r) else { return [] }
+    public static func explanations(for r: PendingRequest, largeText: Bool = false) -> [String] {
+        guard approvable(r, largeText: largeText) else { return [] }
         var out: [String] = []
         let ds = grants(for: r)
-        if let g = r.defaultGrant, case .grant(let kind, let m) = g,
+        if let g = ds.first, case .grant(let kind, let m) = g, kind != .host,
            let cover = r.grantOptions.first(where: { $0.kind == kind }) {
             out.append("Allow \(ApprovalChoices.Duration.short(m)): approves this request, and for "
                 + "\(ApprovalChoices.long(m)) also \(cover.label), without asking.")
@@ -218,7 +241,11 @@ public enum ExpandedPrompt {
                 out.append("Always: approves this session, and opens later "
                     + "\(r.alwaysScope ?? "sessions on the same hosts and methods") without asking.")
             } else {
-                out.append("Always: approves this request and every later matching one, without asking.")
+                let level = (r.prompt?.risk ?? r.risk?.level ?? "").lowercased()
+                let warn = level == "high" || level == "critical"
+                    ? " It is rated high risk: later matching ones are approved without asking even when they are "
+                        + "rated high too." : ""
+                out.append("Always: approves this request and every later matching one, without asking." + warn)
             }
         }
         if r.actions.contains(.alwaysScript) {
@@ -230,18 +257,28 @@ public enum ExpandedPrompt {
     /// A button press, checked against the request as the broker lists it now (`fresh`, nil when it is gone)
     /// and the one the view showed. The button must still be offered by the same rules, and an approval must be
     /// of the review that was shown (its digest goes with it, as from the app).
-    public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?) -> ExpandedResolution {
+    public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?,
+                               largeText: Bool = false) -> ExpandedResolution {
         guard let decision = decision(fromAction: actionID) else { return .forward }
         guard let fresh else { return .settled }
         guard let shown, shown.id == fresh.id else { return .changed(fresh) }
-        guard actions(for: fresh).contains(where: { $0.id == actionID }) else { return .changed(fresh) }
+        guard actions(for: fresh, largeText: largeText).contains(where: { $0.id == actionID }) else {
+            return .changed(fresh)
+        }
         if decision == .deny {
             return .send(.deny, nil)
         }
-        if shown.review?.digest != fresh.review?.digest {
-            return .changed(fresh)
-        }
+        guard sameFacts(shown, fresh) else { return .changed(fresh) }
         return .send(decision, fresh.reviewed(for: decision, confirmed: false))
+    }
+
+    /// Nothing an approval depends on changed since the view showed it: the review, the target, the credentials,
+    /// the risk (a re-rating widens what a ceiling grant covers), what each grant and Always cover.
+    static func sameFacts(_ a: PendingRequest, _ b: PendingRequest) -> Bool {
+        a.review?.digest == b.review?.digest && a.target == b.target && a.credentials == b.credentials
+            && a.risk?.level == b.risk?.level && a.prompt?.risk == b.prompt?.risk
+            && a.grantLabels == b.grantLabels && a.grantConfirm == b.grantConfirm && a.alwaysScope == b.alwaysScope
+            && a.defaultGrant == b.defaultGrant && a.mode == b.mode
     }
 
     /// What a decision's result says in the view (and whether it went through).
@@ -250,7 +287,7 @@ public enum ExpandedPrompt {
         case .ok:
             return (true, action.decision == .deny ? "Denied." : "Approved (\(action.title)).")
         case .alreadyDecided, .notFound:
-            return (true, "Already decided or expired.")
+            return (true, settledText(nil))
         case .refused:
             return (false, "The broker refused that decision (it no longer offers it).")
         case .changed:

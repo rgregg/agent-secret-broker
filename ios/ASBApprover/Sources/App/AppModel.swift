@@ -120,6 +120,7 @@ final class AppModel {
                 }
             } else {
                 self.state = .signedOut
+                self.shared?.session = nil      // nothing for the expanded notification to use
             }
         }
     }
@@ -287,6 +288,9 @@ final class AppModel {
             shared?.deviceID = nil
             shared?.brokerURL = nil
             shared?.session = nil
+            // Signed out for good: a later launch must not find the broker's settings and a session another
+            // process may have left behind, and sign in by itself.
+            UserDefaults.standard.removeObject(forKey: SavedBroker.key)
             UIApplication.shared.unregisterForRemoteNotifications()
         }
         feed = nil
@@ -517,12 +521,14 @@ final class AppModel {
             await decideFromNotification(id: id) { _ in .approve }
         case _ where ExpandedPrompt.decision(fromAction: action) != nil:
             // A button of the expanded notification that reached the app (the extension sends its own decisions;
-            // this is the fallback): only where it needs no review, since the app cannot know which one was shown.
-            let decision = ExpandedPrompt.decision(fromAction: action)
-            await decideFromNotification(id: id, expanded: true) { request in
-                guard let d = decision, d == .deny || request.review == nil,
-                      ExpandedPrompt.actions(for: request).contains(where: { $0.id == action }) else { return nil }
-                return d
+            // this is the fallback). The app cannot know what the view showed, so only Deny is sent from here; any
+            // approval opens the request, to be read and decided in the app.
+            if ExpandedPrompt.decision(fromAction: action) == .deny {
+                await decideFromNotification(id: id, expanded: true) { request in
+                    ExpandedPrompt.actions(for: request).contains(where: { $0.id == action }) ? .deny : nil
+                }
+            } else {
+                open(id)
             }
         case _ where PromptCategory.grantMinutes(fromAction: action) != nil:
             // "Allow N min" (also unlocked only): the request's own offer of a timed approval for N minutes.

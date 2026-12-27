@@ -30,6 +30,7 @@ final class ASBApproverTests: XCTestCase {
     /// Its Review button is the banner's: the app opens the request for it.
     func testExpandedOpenIsTheBannersReview() {
         XCTAssertEqual(ExpandedPrompt.openAction, PromptNotifications.reviewAction)
+        XCTAssertEqual(ExpandedPrompt.enterValueAction, PromptNotifications.enterValueAction)
     }
 
     @MainActor

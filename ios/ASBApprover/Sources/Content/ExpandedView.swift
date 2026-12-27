@@ -39,6 +39,7 @@ final class ExpandedModel: ObservableObject {
 /// only, never Markdown. Compiled into the extension and, for its demo screen, into the app's Debug build.
 struct ExpandedView: View {
     @ObservedObject var model: ExpandedModel
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -75,7 +76,8 @@ struct ExpandedView: View {
     }
 
     @ViewBuilder private func explanations(_ r: PendingRequest) -> some View {
-        let lines = ExpandedPrompt.explanations(for: r)
+        let large = typeSize.isAccessibilitySize
+        let lines = ExpandedPrompt.explanations(for: r, largeText: large)
         if !lines.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(lines, id: \.self) { line in
@@ -83,7 +85,8 @@ struct ExpandedView: View {
                 }
             }
         }
-        if !ExpandedPrompt.approvable(r), r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
+        if !ExpandedPrompt.approvable(r, largeText: large),
+           r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
             Text(verbatim: r.hold ?? (r.entryUrl != nil ? "A value has to be typed: open the app to enter it."
                 : "Approving this asks a question first, or needs more than fits here: open the app to decide."))
                 .font(.footnote)
@@ -130,6 +133,8 @@ struct RequestCard: View {
     let request: PendingRequest
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    private var approvable: Bool { ExpandedPrompt.approvable(request, largeText: typeSize.isAccessibilitySize) }
+
     var body: some View {
         let r = request
         VStack(alignment: .leading, spacing: 10) {
@@ -157,16 +162,16 @@ struct RequestCard: View {
                             .foregroundStyle(Color.brand)
                             .accessibilityLabel("Written by AI, not verified")
                     }
-                    Text(verbatim: text).font(.subheadline).lineLimit(5)
+                    Text(verbatim: text).font(.subheadline).lineLimit(approvable ? 3 : 5)
                 }
             }
-            if let target = r.target, !target.isEmpty {
-                // Whole when it may be approved from here (`ExpandedPrompt.approvable` checks it fits).
-                CodeBox(label: Self.targetLabel(r), text: target, lines: ExpandedPrompt.approvable(r) ? nil : 6)
-            }
-            if let review = r.review, ExpandedPrompt.approvable(r) {
-                // What an approval from here is of: shown whole (a longer one is decided in the app).
-                CodeBox(label: "What you approve", text: review.text, lines: nil)
+            if approvable, let text = ExpandedPrompt.approvalText(r) {
+                // What an approval from here is of, whole (`ExpandedPrompt.approvable` checked it fits): the review
+                // when there is one (it has the command and where it runs), else the target. The notification
+                // cannot scroll, so nothing else long is shown with it.
+                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil)
+            } else if let target = r.target, !target.isEmpty {
+                CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
             }
         }
     }
