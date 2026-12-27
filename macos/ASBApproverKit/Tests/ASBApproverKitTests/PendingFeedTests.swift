@@ -138,26 +138,157 @@ final class PendingFeedTests: XCTestCase {
         XCTAssertEqual(polls.first?.query["wait"], "0")
     }
 
-    /// A refresh that answers with an older version than the page already shown (the long poll got there first)
-    /// is dropped: the list never goes back in time.
+    /// `fetchNow` (a request screen opened from a notification waits on it): the fetched page, emitted; the
+    /// error when the broker can't be reached (the screen offers a retry); never an older page than the one shown.
+    func testFetchNowAnswersOrThrows() async throws {
+        let page = Self.json(Fixtures.page(5, [Fixtures.row("A", notified: true)]))
+        let failing = Box(false)
+        let s = server { _ in
+            failing.get ? .json(500, ["error": "boom"]) : .raw(200, page)
+        }
+        let (f, events) = feed(s)
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 5)
+        XCTAssertEqual(got.requests.map(\.id), ["A"])
+        await fulfillment(of: [events.expectation(count: 1)], timeout: 10)
+        XCTAssertEqual(events.snapshot.first?.page?.version, 5)
+        XCTAssertEqual(s.recorded(path: "/v1/approver/pending").first?.query["wait"], "0")
+
+        failing.update { $0 = true }
+        do {
+            _ = try await f.fetchNow()
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? APIError, .http(status: 500))
+        }
+        let current = await f.currentPage
+        XCTAssertEqual(current?.version, 5)
+    }
+
+    /// A refresh that was in flight while the long poll showed a newer page, and answers with an older one, is
+    /// dropped: the list never goes back in time.
     func testRefreshNowNeverRollsBack() async throws {
         let newer = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
         let older = Self.json(Fixtures.page(8, [Fixtures.row("A", notified: true)]))
         let s = server { rec in
-            // the long poll (no `wait=0`) answers v9 once, then holds; the refresh (wait=0) answers v8
+            // the refresh (wait=0) answers v8 late; the long poll answers v9 at once, then holds
             if rec.query["wait"] == "0" {
-                return .raw(200, older)
+                return .raw(200, older).after(1.0)
             }
-            return .raw(200, newer).after(rec.query["since"] != nil ? 2 : 0)
+            return .raw(200, newer).after(rec.query["since"] != nil ? 5 : 0)
         }
         let (f, events) = feed(s)
+        async let refreshed: Void = f.refreshNow()
+        try await Task.sleep(nanoseconds: 200_000_000)     // the refresh is in flight
         await f.start()
         await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v9 + newlyNotified
-        await f.refreshNow()
+        await refreshed
         let page = await f.currentPage
         XCTAssertEqual(page?.version, 9)
         XCTAssertEqual(page?.requests.count, 2)
         XCTAssertFalse(events.snapshot.contains { $0.page?.version == 8 })
+    }
+
+    /// The same overlap through `fetchNow`: it answers with the newer page shown, not its own older one.
+    func testFetchNowReturnsTheNewerPageShown() async throws {
+        let newer = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
+        let older = Self.json(Fixtures.page(8, [Fixtures.row("A", notified: true)]))
+        let s = server { rec in
+            if rec.query["wait"] == "0" {
+                return .raw(200, older).after(1.0)
+            }
+            return .raw(200, newer).after(rec.query["since"] != nil ? 5 : 0)
+        }
+        let (f, events) = feed(s)
+        async let fetched = f.fetchNow()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)
+        let got = try await fetched
+        XCTAssertEqual(got.version, 9)
+        XCTAssertEqual(got.requests.count, 2)
+    }
+
+    /// A broker restart starts its version again at 0: `fetchNow` takes the lower version when no other page came
+    /// while it was in flight (a request announced after the restart must not look gone).
+    func testFetchNowTakesALowerVersionAfterARestart() async throws {
+        let before = Self.json(Fixtures.page(9, [Fixtures.row("A", notified: true)]))
+        let after = Self.json(Fixtures.page(1, [Fixtures.row("C", notified: true)]))
+        let restarted = Box(false)
+        let s = server { rec in
+            if restarted.get && rec.query["wait"] == "0" {
+                return .raw(200, after)         // only fetchNow sees the restarted broker; the long poll holds
+            }
+            return .raw(200, before).after(rec.query["since"] != nil ? 5 : 0)
+        }
+        let (f, events) = feed(s)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v9 + newlyNotified
+        restarted.update { $0 = true }
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 1)
+        XCTAssertEqual(got.requests.map(\.id), ["C"])
+    }
+
+    /// A long poll that waited while `fetchNow` showed a newer page, and answers with an older one, is dropped
+    /// (the new request would flash "expired" and lose its notification); the loop polls again from the newer page.
+    func testStaleLongPollDoesNotRollBackAFetchedPage() async throws {
+        let v5 = Self.json(Fixtures.page(5, [Fixtures.row("A", notified: true)]))
+        let v6 = Self.json(Fixtures.page(6, [Fixtures.row("A", notified: true)]))
+        let v7 = Self.json(Fixtures.page(7, [Fixtures.row("A", notified: true), Fixtures.row("B", notified: true)]))
+        let s = server { rec in
+            if rec.query["wait"] == "0" {
+                return .raw(200, v7)                            // fetchNow: the new request B
+            }
+            switch rec.query["since"] {
+            case nil: return .raw(200, v5)
+            case "5": return .raw(200, v6).after(1.0)           // started before B, answers after fetchNow
+            default: return .raw(200, v7).after(5)
+            }
+        }
+        let (f, events) = feed(s)
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)     // page v5 + newlyNotified
+        try await Task.sleep(nanoseconds: 200_000_000)          // the since=5 poll is waiting
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 7)
+        try await Task.sleep(nanoseconds: 1_500_000_000)        // the stale v6 has come back
+        let current = await f.currentPage
+        XCTAssertEqual(current?.version, 7)
+        XCTAssertFalse(events.snapshot.contains { $0.page?.version == 6 })
+        XCTAssertTrue(s.recorded(path: "/v1/approver/pending").contains { $0.query["since"] == "7" })
+    }
+
+    /// After an outage, a `fetchNow` that gets through reports the recovery at once (a page, even unchanged), and
+    /// the loop still reports the next outage: the app does not sit on "ready" while the broker is gone again.
+    func testFetchNowRecoveryThenTheNextOutageIsReported() async throws {
+        let page = Self.json(Fixtures.page(3, [Fixtures.row("A", notified: true)]))
+        let down = Box(true)
+        let released = Box(false)
+        let s = server { _ in
+            down.get ? .json(500, ["error": "down"]) : .raw(200, page)
+        }
+        // The loop's backoff waits until the test releases it.
+        let (f, events) = feed(s, sleep: { _ in
+            while !released.get {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        })
+        await f.start()
+        await fulfillment(of: [events.expectation(count: 1)], timeout: 10)
+        XCTAssertEqual(events.snapshot.first, .unreachable)
+
+        down.update { $0 = false }
+        let got = try await f.fetchNow()
+        XCTAssertEqual(got.version, 3)
+        await fulfillment(of: [events.expectation(count: 2)], timeout: 10)
+        XCTAssertEqual(events.snapshot[1].page?.version, 3)
+
+        down.update { $0 = true }
+        released.update { $0 = true }
+        await fulfillment(of: [events.expectation(count: 4)], timeout: 10)     // + newlyNotified, + unreachable
+        XCTAssertEqual(events.snapshot.filter { $0 == .unreachable }.count, 2)
     }
 
     func testBackoffSequenceCapsAt30() async throws {

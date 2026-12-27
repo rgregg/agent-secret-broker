@@ -107,6 +107,30 @@ struct MenuContent: View {
 
     @ViewBuilder
     private var requestList: some View {
+        switch ListPlaceholder.of(rowCount: model.requests.count, loaded: model.listLoaded,
+                                  reachable: model.state != .unreachable) {
+        case .loading:
+            // No page yet (just launched, a slow network): not "Nothing is waiting", which it may not be.
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading requests…")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        case .unreachable:
+            // The notice above says the broker can't be reached.
+            Text("Couldn't load the requests yet.")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+        case .empty, .none:
+            loadedList
+        }
+    }
+
+    @ViewBuilder
+    private var loadedList: some View {
         if model.requests.isEmpty {
             // Nothing waiting is when the broker's web page (requests, grants, credentials) is most
             // likely wanted.
