@@ -206,32 +206,26 @@ public enum ExpandedPrompt {
     /// beyond what fits.)
     static let clippedKinds: Set<String> = ["env"]
 
-    /// `text` as the view shows it when it can be approved: cut into lines of at most `textColumns` columns here,
-    /// so the view never wraps it again and what is counted is what is drawn (the view uses a fixed-size
+    /// `text` as the view shows it when it can be approved: cut into lines of at most `textColumns` characters
+    /// here, so the view never wraps it again and what is counted is what is drawn (the view uses a fixed-size
     /// monospaced font whose `textColumns` columns fit the narrowest notification). A line ends at every newline
-    /// character (CR LF, U+2028, ...); a character counts one column if ASCII, else two (wide characters and emoji
-    /// take at most that; combining marks less). Nil when the text has a control or format character (a tab,
-    /// a bidi or zero-width mark), whose drawn width or order cannot be known: such text is read in the app.
+    /// (LF, CR LF, U+2028, ...). Nil unless every other character is printable ASCII, the only text whose drawn
+    /// width and order are known for certain (no wide or zero-width characters, no right-to-left runs, no tabs or
+    /// bidi marks): any other text is read in the app. Commands, URLs and JSON almost always are.
     public static func displayLines(_ text: String) -> [String]? {
         var out: [String] = []
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             var line = ""
             var used = 0
-            for ch in raw {
-                var w = 0
-                for u in ch.unicodeScalars {
-                    switch u.properties.generalCategory {
-                    case .control, .format: return nil
-                    default: w += u.isASCII ? 1 : 2
-                    }
-                }
-                if used + w > textColumns && !line.isEmpty {
+            for u in raw.unicodeScalars {
+                guard (0x20...0x7E).contains(u.value) else { return nil }
+                if used == textColumns {
                     out.append(line)
                     line = ""
                     used = 0
                 }
-                line.append(ch)
-                used += w
+                line.unicodeScalars.append(u)
+                used += 1
             }
             out.append(line)
         }

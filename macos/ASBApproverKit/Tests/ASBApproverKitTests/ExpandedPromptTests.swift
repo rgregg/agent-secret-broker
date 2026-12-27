@@ -96,14 +96,18 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200))))
         XCTAssertEqual(ExpandedPrompt.actions(for: env("run: " + String(repeating: "a", count: 200))).map(\.title),
                        ["Review in app…", "Deny"])
-        // The view shows the text cut into exactly the lines counted: at most `cols` columns each, wide
-        // characters as two, so it never wraps again (a hyphen or slash cannot add a line).
+        // The view shows the text cut into exactly the lines counted, at most `cols` characters each, so it
+        // never wraps again (a hyphen or slash cannot add a line).
         XCTAssertEqual(ExpandedPrompt.displayLines(String(repeating: "x", count: cols + 1)),
                        [String(repeating: "x", count: cols), "x"])
         let dashes = Array(repeating: "a-b/c", count: 30).joined(separator: " ")
         XCTAssertTrue(ExpandedPrompt.displayLines(dashes)!.allSatisfy { $0.count <= cols })
         XCTAssertEqual(ExpandedPrompt.displayLines(dashes)!.joined(), dashes)
-        XCTAssertEqual(ExpandedPrompt.wrappedLines(String(repeating: "界", count: cols)), 2)
+        // Only printable ASCII is approved from here: other text's drawn width or order is not known.
+        for odd in ["界", "é", "שלום", "\u{0645}", "🙂", "ls\t-l", "rm \u{202E}fdp.exe", "echo\u{200B}hi"] {
+            XCTAssertNil(ExpandedPrompt.displayLines(odd), odd)
+            XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: odd, digest: "d"))), odd)
+        }
         XCTAssertEqual(ExpandedPrompt.wrappedLines("a\n\nb"), 3)
         // An http body is shown under the URL and counted; one the broker cut, or binary, is read in the app.
         func http(_ body: JSONValue?) -> PendingRequest {
@@ -134,11 +138,8 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertFalse(ExpandedPrompt.approvable(h))
         h.details = .object(["headers": .array([.string("odd")])])
         XCTAssertFalse(ExpandedPrompt.approvable(h))
-        // Every newline character ends a line; a tab or a bidi or zero-width mark is never approved from here.
+        // Every newline character ends a line.
         XCTAssertEqual(ExpandedPrompt.wrappedLines("a\u{2028}b\u{2029}c\r\nd"), 4)
-        XCTAssertNil(ExpandedPrompt.displayLines("ls\t-l"))
-        XCTAssertNil(ExpandedPrompt.displayLines("rm \u{202E}fdp.exe"))
-        XCTAssertFalse(ExpandedPrompt.approvable(exec(review: Review(text: "echo\u{200B}hi", digest: "d"))))
     }
 
     func testValueEntryAndHold() {
