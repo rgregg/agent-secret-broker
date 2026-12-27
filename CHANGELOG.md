@@ -7,6 +7,17 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **New credentials from the web page can be logins or several named values.** The Credentials tab's New
+  credential form now asks what the credential holds: a token (as before), a username and password
+  (`NAME_USERNAME` / `NAME_PASSWORD`, a real Login item where the vault supports it), or 2 to 20 named values
+  (each name its own `{{VAR}}`, stored like `asb store --keys`). The same checks as `asb store`; values are
+  write-only and never shown back or logged. The list marks a credential with several values as such.
+
+- **The Credentials pages fit narrow windows.** Below about 830 px (half a laptop screen, a phone) the list
+  turns into one card per credential, with the name, its status icons and its hosts, instead of a table whose
+  name column was squeezed to a letter per line; the forms, value rows and dialogs stack cleanly down to phone
+  width.
+
 - **Expanded approval notifications on iPhone and iPad.** Long-press an approval prompt (or pull it down) and it
   opens in place with the whole request, fetched fresh from the broker: kind, credential, client, machine, host,
   method and URL or the exact command, risk and time left. Its buttons are the decisions the request offers now:

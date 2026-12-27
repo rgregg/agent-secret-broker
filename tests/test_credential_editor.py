@@ -394,6 +394,181 @@ class Create(Base):
         self.assertNotIn("fresh", self.vault_items())
 
 
+class CreateMulti(Base):
+    """The New credential form's other two shapes: a username and password, and several named values."""
+    VALUE, HOST = Create.VALUE, Create.HOST
+    create, vault_items = Create.create, Create.vault_items
+    USER, PW = "S3CR3T-user-a81", "S3CR3T-pass-b92\twith tab"
+    K1, K2 = "S3CR3T-key-one-c13", "S3CR3T-key-two-d24"
+
+    def login(self, **over):
+        f = {"kind": "login", "value": "", "username": self.USER, "password": self.PW}
+        f.update(over)
+        return self.create(**f)
+
+    def keys(self, pairs=None, **over):
+        pairs = [("AWS_ACCESS_KEY_ID", self.K1), ("AWS_SECRET_ACCESS_KEY", self.K2)] if pairs is None else pairs
+        f = {"kind": "keys", "value": ""}
+        for i, (k, v) in enumerate(pairs):
+            f[f"key_name_{i}"], f[f"key_value_{i}"] = k, v
+        f.update(over)
+        return self.create(**f)
+
+    def assert_secret_free(self, *extra):
+        with open(self.audit) as f:
+            text = f.read()
+        pages = self.get("/credentials")[1] + self.get("/credentials/new")[1]
+        for v in (self.VALUE, self.USER, self.PW, self.K1, self.K2) + extra:
+            self.assertNotIn(v, text)
+            self.assertNotIn(v, pages)
+
+    def test_the_form_offers_the_three_kinds_and_every_value_box_is_a_password_box(self):
+        code, body = self.get("/credentials/new")
+        self.assertEqual(code, 200)
+        for k in ("token", "login", "keys"):
+            self.assertIn(f"<input type=radio name=kind value={k}", body)
+        self.assertIn("name=kind value=token checked", body)                # the old form's shape stays the default
+        self.assertIn("<input type=password name=password", body)
+        self.assertIn("<input type=text id=cn-user name=username", body)
+        self.assertEqual(len(re.findall(r"<input type=password name=key_value_\d+ ", body)), crededitor.MAX_PAIRS)
+        # rows past the first few are marked for the script to hide (and reveal one by one); none is `hidden` in the
+        # markup, so without the script all of them can be filled in
+        self.assertEqual(len(re.findall(r"<div class='kvrow kx'>", body)), crededitor.MAX_PAIRS - crededitor.SHOWN_PAIRS)
+        self.assertEqual(len(re.findall(r"<div class='kvrow'>", body)), crededitor.SHOWN_PAIRS)
+        self.assertNotRegex(body, r"<div class='kvrow[^']*' hidden")
+        self.assertIn("<button type=button class='btn sm' id=kvmore hidden>", body)
+        self.assertNotRegex(body, r"type=password[^>]* value=")              # never filled in
+
+    def test_a_login_is_two_keyed_variables_in_one_json_note_where_the_backend_has_no_login_items(self):
+        code, body = self.login()
+        self.assertEqual(code, 200)
+        self.assertIn("Created: fresh", body)
+        rec = self.broker.backend._data["fresh"]
+        self.assertEqual(json.loads(rec["notes"]), {"username": self.USER, "password": self.PW})
+        meta = json.loads(rec["broker"])
+        self.assertEqual(meta["vars"], {"FRESH_USERNAME": {"field": "notes", "key": "username"},
+                                        "FRESH_PASSWORD": {"field": "notes", "key": "password"}})
+        self.assertEqual((meta["allowed_hosts"], meta["approval"]), ([self.HOST], "prompt"))
+        live = self.broker.cfg["secrets"]["fresh"]
+        self.assertEqual(sorted(live["vars"]), ["FRESH_PASSWORD", "FRESH_USERNAME"])
+        self.assertEqual(crededitor.kind_of(live), "login")
+        ev = self.events("credential_created")[-1]
+        self.assertEqual((ev["kind"], ev["vars"]), ("login", 2))
+        self.assertEqual(self.broker.reveal_value("fresh", "FRESH_PASSWORD", "alice")["value"], self.PW)
+        self.assert_secret_free()
+
+    def test_a_login_is_a_real_login_item_where_the_backend_can_make_one(self):
+        from secret_broker.backends import base as backend_base
+        made = {}
+
+        def create_login(item, username, password, uri=None, notes=None, meta=None):
+            made.update(item=item, username=username, password=password, uri=uri, meta=meta)
+            self.broker.backend._data[item] = {"username": username, "password": password,
+                                               "broker": json.dumps(meta)}
+        caps = self.broker.backend.capabilities | {backend_base.CAP_CREATE_LOGIN}
+        with mock.patch.object(self.broker.backend, "capabilities", caps), \
+                mock.patch.object(self.broker.backend, "create_login", side_effect=create_login, create=True):
+            code, body = self.login()
+        self.assertEqual(code, 200)
+        self.assertEqual((made["item"], made["username"], made["password"]), ("fresh", self.USER, self.PW))
+        self.assertEqual(made["uri"], [f"https://{self.HOST}"])
+        self.assertEqual(made["meta"]["vars"], {"FRESH_USERNAME": {"field": "username"},
+                                                "FRESH_PASSWORD": {"field": "password"}})
+        self.assertEqual(sorted(self.broker.cfg["secrets"]["fresh"]["vars"]), ["FRESH_PASSWORD", "FRESH_USERNAME"])
+        self.assert_secret_free()
+
+    def test_several_named_values_are_stored_like_asb_store_keys(self):
+        code, body = self.keys(pairs=[("AWS_ACCESS_KEY_ID", self.K1), ("", ""), ("AWS_SECRET_ACCESS_KEY", self.K2)])
+        self.assertEqual(code, 200)                                          # a blank row in between is skipped
+        rec = self.broker.backend._data["fresh"]
+        self.assertEqual(json.loads(rec["notes"]), {"AWS_ACCESS_KEY_ID": self.K1, "AWS_SECRET_ACCESS_KEY": self.K2})
+        self.assertEqual(json.loads(rec["broker"])["vars"],
+                         {"AWS_ACCESS_KEY_ID": {"field": "notes", "key": "AWS_ACCESS_KEY_ID"},
+                          "AWS_SECRET_ACCESS_KEY": {"field": "notes", "key": "AWS_SECRET_ACCESS_KEY"}})
+        self.assertEqual(crededitor.kind_of(self.broker.cfg["secrets"]["fresh"]), "keys")
+        self.assertEqual(self.broker.reveal_value("fresh", "AWS_SECRET_ACCESS_KEY", "alice")["value"], self.K2)
+        ev = self.events("credential_created")[-1]
+        self.assertEqual((ev["kind"], ev["vars"]), ("keys", 2))
+        self.assert_secret_free()
+
+    def test_only_the_chosen_kinds_fields_are_read(self):
+        code, _ = self.login(value=self.VALUE, key_name_0="OTHER", key_value_0=self.K1)
+        self.assertEqual(code, 200)
+        rec = self.broker.backend._data["fresh"]
+        self.assertEqual(json.loads(rec["notes"]), {"username": self.USER, "password": self.PW})
+        self.assertNotIn("OTHER", rec["broker"])
+
+    def test_refusals_write_nothing_say_why_and_echo_no_value(self):
+        before = self.vault_items()
+        cases = [
+            ("login", dict(username="")), ("login", dict(password="")),
+            ("login", dict(username="bad\nname")),
+            ("login", dict(password="x" * 20000)),
+            ("keys", dict(pairs=[("ONLY_ONE", self.K1)])),
+            ("keys", dict(pairs=[("", self.K1), ("B_KEY", self.K2)])),          # a value with no name
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("A_KEY", self.K2)])),     # a repeat
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("bad key", self.K2)])),
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("LD_PRELOAD", self.K2)])),  # changes how processes run
+            ("keys", dict(pairs=[("A_KEY", self.K1 + "\x00tail"), ("B_KEY", self.K2)])),  # a NUL, hidden by JSON
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", "")])),
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", self.K2)], name="svc")),
+            ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", self.K2)], allowed_hosts="")),
+            ("other", dict(kind="ssh")),
+        ]
+        for which, over in cases:
+            with self.subTest(which=which, over=sorted(over)):
+                code, body = (self.login(**over) if which == "login" else self.keys(**over) if which == "keys"
+                              else self.create(**over))
+                self.assertEqual(code, 400)
+                self.assertIn("class=err role=alert", body)                   # positive control: a reason shows
+                for v in (self.USER, self.PW, self.K1, self.K2, "x" * 100):
+                    self.assertNotIn(v, body)
+                self.assertEqual(self.vault_items(), before)
+        self.assertEqual(self.events("credential_created"), [])
+        self.assert_secret_free()
+
+    def test_a_name_that_starts_with_a_digit_works_for_named_values(self):
+        # each variable is named by its key, so the NAME_TOKEN a token would get (here 1PASS_TOKEN, not a valid
+        # variable) does not matter
+        code, body = self.keys(name="1pass")
+        self.assertEqual(code, 200, body[-400:])
+        self.assertEqual(sorted(self.broker.cfg["secrets"]["1pass"]["vars"]), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"])
+        self.assertEqual(self.create(name="2pass")[0], 400)              # positive control: a token still needs one
+
+    def test_a_nul_byte_in_a_named_value_is_refused_by_asb_store_keys_too(self):
+        from secret_broker.broker import Broker
+        with self.assertRaises(ValueError) as cm:
+            Broker._store_keys('{"A_KEY": "ok", "B_KEY": "x\\u0000y"}', "notes")
+        self.assertEqual(str(cm.exception), "with keys, a value contains a NUL byte: B_KEY")   # names the key only
+
+    def test_a_read_only_backend_disables_add_another_pair(self):
+        self.broker.backend.capabilities = frozenset()
+        body = self.get("/credentials/new")[1]
+        self.assertIn("id=kvmore hidden disabled>", body)
+        self.assertIn("more.hidden=!next()||more.disabled", body)
+
+    def test_variable_names_come_back_only_for_named_values(self):
+        code, body = self.login(username="", key_name_0="STRAY_NAME")
+        self.assertEqual(code, 400)
+        self.assertIn("name=kind value=login checked", body)
+        self.assertNotIn("STRAY_NAME", body)
+
+    def test_a_refusal_keeps_the_kind_name_hosts_and_variable_names(self):
+        code, body = self.keys(pairs=[("A_KEY", self.K1), ("B_KEY", "")])
+        self.assertEqual(code, 400)
+        self.assertIn("name=kind value=keys checked", body)
+        self.assertIn("name=key_name_0 value='A_KEY'", body)
+        self.assertIn("name=key_name_1 value='B_KEY'", body)
+        self.assertIn("value='fresh'", body)
+        self.assertIn(self.HOST, body)
+        self.assertNotIn(self.K1, body)
+
+    def test_the_list_marks_several_values(self):
+        self.assertEqual(self.keys()[0], 200)
+        body = self.get("/credentials")[1]
+        self.assertIn("Several values &middot; 2 variables", body)
+
+
 class Manage(Base):
     decision = None             # nobody answers: a request stays pending
 
@@ -1034,6 +1209,8 @@ class Units(unittest.TestCase):
                          "login")
         self.assertEqual(crededitor.kind_of({"vars": {"U": {"field": "notes", "key": "username"}}}), "login")
         self.assertEqual(crededitor.kind_of({"vars": {"T": {"field": "notes"}}}), "token")
+        self.assertEqual(crededitor.kind_of({"vars": {"A": {"field": "notes", "key": "A"},
+                                                      "B": {"field": "notes", "key": "B"}}}), "keys")
 
     def test_matches_needs_every_word(self):
         self.assertTrue(crededitor.matches("svc token 127.0.0.1", "SVC  127"))

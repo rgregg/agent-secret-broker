@@ -488,6 +488,8 @@ class Peek(Base):
         self.assertIn("querySelectorAll('button[data-peek]')", body)
         code, body = self.get("/credentials/new")
         self.assertIn("<span class=peek><input type=password name=value", body)
+        self.assertIn("<span class=peek><input type=password name=password", body)       # a login's password
+        self.assertEqual(body.count("<span class=peek><input type=password name=key_value_"), 20)  # each named value
         self.assertIn("querySelectorAll('button[data-peek]')", body)
 
     def test_the_toggle_never_carries_a_value(self):
