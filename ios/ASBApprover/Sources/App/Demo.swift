@@ -6,6 +6,11 @@ import ASBApproverKit
 /// `request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`) and the
 /// app shows that screen with these requests, without a broker or a sign-in. Release builds (TestFlight) do not
 /// contain it.
+///
+/// A request opened from a notification on a slow network: `requestLoading` (still fetching), `requestSlow` (fetching
+/// for a while), `requestFailed` (the fetch timed out: Try again), `requestGone` (fetched: expired or handled),
+/// `requestDelayed` (a demo fetch that answers after `delayedSeconds`, then shows the request), and `listLoading`
+/// (the list before its first page).
 @MainActor
 enum Demo {
     static var isOn = false
@@ -15,6 +20,10 @@ enum Demo {
     static var expandAdvanced = false
     /// The list opens its Settings sheet (screen `settings`).
     static var openSettings = false
+    /// The screen asked for, for `lookUp`.
+    static var screen = "list"
+    /// How long the `requestDelayed` demo fetch takes.
+    static let delayedSeconds: UInt64 = 6
 
     /// Starts demo mode when the launch arguments ask for it. True when it did.
     static func start(_ model: AppModel) -> Bool {
@@ -22,9 +31,11 @@ enum Demo {
         guard let i = args.firstIndex(of: "-ASBDemo") else { return false }
         let screen = i + 1 < args.count ? args[i + 1] : "list"
         isOn = true
+        self.screen = screen
         model.brokerURLText = "https://broker.example"
         model.state = .ready
         model.requests = pending
+        model.listVersion = 1
         model.grants = grants
         model.brokerSendsPush = true
         model.deviceID = devices[0].id
@@ -47,12 +58,64 @@ enum Demo {
         case "settings":
             openSettings = true
             model.path = []
+        case "requestLoading", "requestSlow", "requestFailed", "requestGone", "requestDelayed":
+            model.open(arriving.id, preview: arrivingPreview)
+        case "listLoading":
+            model.requests = []
+            model.grants = []
+            model.listVersion = nil
+            model.path = []
         default: model.path = []
         }
         return true
     }
 
     static let now = Date().timeIntervalSince1970
+
+    /// The demo fetch for a request screen opened from a notification (`AppModel.lookUp`), per screen.
+    static func lookUp(_ model: AppModel, _ id: String) async -> PendingPage? {
+        switch screen {
+        case "requestLoading":
+            return nil              // never answers: the screen stays "Loading request…"
+        case "requestSlow":
+            model.lookups[id] = .running(slow: true)
+            return nil
+        case "requestFailed":
+            model.lookups[id] = .failed(AppModel.describeFetch(URLError(.timedOut)))
+            return nil
+        case "requestDelayed":
+            // Loading, then slow after `ListFetch.slowAfter` (as a real fetch), then the request.
+            let slowAfter = UInt64(ListFetch.slowAfter * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: slowAfter)
+            model.lookups[id] = .running(slow: true)
+            try? await Task.sleep(nanoseconds: delayedSeconds * 1_000_000_000 - slowAfter)
+            let page = PendingPage(version: (model.listVersion ?? 0) + 1, requests: pending + [arriving],
+                                   grants: grants)
+            model.requests = page.requests
+            model.listVersion = page.version
+            model.lookups[id] = .done(version: page.version)
+            return page
+        default:                    // requestGone, and Check again: the list shown does not have it
+            model.lookups[id] = .done(version: model.listVersion ?? 0)
+            return nil
+        }
+    }
+
+    /// The request a notification announced (`requestLoading` and the like); `requestDelayed` loads it.
+    static let arriving = PendingRequest(
+        id: "demo-arriving", mode: "http", created: now - 3, expires: now + 297, credentials: ["home-assistant"],
+        client: .init(name: "voice", id: "c-5e10"), summary: "Turns off the living room lights.",
+        risk: .init(level: "low", reasons: ["changes a device's state (POST)"]),
+        target: "POST https://ha.example/api/services/light/turn_off",
+        notified: true, bannerActions: [.deny, .approve],
+        actions: [.deny, .approve, .grant(kind: .exact, minutes: 15), .always],
+        prompt: .init(credential: "home-assistant", description: "Turns off the living room lights.",
+                      short: "Turns off the living room lights.", ai: true, risk: "low", machine: "voice (kitchen-pi)"),
+        defaultMinutes: 15)
+
+    /// What its notification said (the broker's APNs alert).
+    static let arrivingPreview = NotificationPreview(title: "home-assistant", subtitle: "Low risk · voice (kitchen-pi)",
+                                                     body: "AI: Turns off the living room lights.")
 
     static let pending: [PendingRequest] = [
         PendingRequest(

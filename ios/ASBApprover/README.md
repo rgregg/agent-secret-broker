@@ -65,7 +65,9 @@ so the two differ. To build under another team, put `ASB_TEAM_ID` and `ASB_IOS_I
 ### Screenshots
 
 A Debug build has a demo mode with fixed requests and history and no broker: launch it with `-ASBDemo list`
-(`request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
+(`request`, `requestExpanded`, `requestAdvanced`, `requestError`, `history`, `historyDetail`, `settings`; and for a request
+opened from a notification on a slow network, `requestLoading`, `requestSlow`, `requestFailed`, `requestGone`,
+`requestDelayed` (a demo fetch that answers after 6 seconds) and `listLoading`). `ios/ASBApprover/screenshots.sh APP OUT` runs it on an iPhone SE and the
 newest Pro Max, light and dark, at the default and a large text size, plus the largest accessibility size for the
 request screens, and on the newest 13-inch iPad Pro (portrait); CI does that on every pull request
 (job `ios-screens`, artifacts `ios-screenshots` and `ios-screenshots-ipad`). Release builds leave the demo out.
@@ -175,6 +177,11 @@ a TestFlight install can both be registered.
 - Unlocked, a high-risk request: Approve sends at once, with no extra Face ID step.
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
+- A slow network (Settings, Developer, Network Link Conditioner, "Very Bad Network" or "High Latency DNS"): tap a
+  prompt. Its screen says **Loading request…** (with what the notification said), after a few seconds that the broker
+  is slow, then shows the request. "Expired or already handled" shows only once the broker's list has come back
+  without it; a fetch that times out says so, with **Try again**. Back on screen, the list's header says
+  **Refreshing…** while it fetches.
 - Decide on the dashboard: the iPhone's notification disappears.
 - With an iPhone and an iPad both signed in: a request reaches both; decide on one and the other's notification
   disappears. Settings on each lists both, marking "This iPhone" or "This iPad".

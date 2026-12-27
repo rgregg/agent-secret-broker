@@ -53,6 +53,19 @@ final class AppModel {
     var busyIDs: Set<String> = []
     /// The navigation path: a tapped notification opens its request.
     var path: [Route] = []
+    /// The version of the list shown (`requests`); nil until the first page since launch or sign-in, while the
+    /// list says "Loading requests…" instead of "Nothing is waiting".
+    var listVersion: Int?
+    /// Fetches of the list running that the user is waiting on (back on screen, pull to refresh).
+    private(set) var refreshesRunning = 0
+    /// The list shows "Refreshing…" while this is true.
+    var isRefreshing: Bool { refreshesRunning > 0 }
+    /// Request screens opened from a notification, and the list fetch each waits on before it may say the request
+    /// expired or was handled (`ListFetch`). A screen opened from the list is not here: that list is the one to go by.
+    var lookups: [String: ListFetch] = [:]
+    /// What a tapped prompt's notification said, shown on its screen while the request loads.
+    var notificationPreviews: [String: NotificationPreview] = [:]
+    @ObservationIgnored private var lookupTokens: [String: UUID] = [:]
     /// The newest finished requests (the approval site's History), newest first.
     var history: [HistoryEntry] = []
     /// Finished requests the broker's history holds in all.
@@ -93,8 +106,8 @@ final class AppModel {
         device = Self.deviceKind.lowercased() + ":" + Self.deviceLabel(Self.deviceName())
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         deviceID = shared?.deviceID
-        notifications.onResponse = { [weak self] id, action in
-            await self?.handleNotification(requestID: id, action: action)
+        notifications.onResponse = { [weak self] id, action, preview in
+            await self?.handleNotification(requestID: id, action: action, preview: preview)
         }
     }
 
@@ -113,6 +126,11 @@ final class AppModel {
             guard let self else { return }
             if await client.isSignedIn() {
                 self.state = .ready
+                // A notification tap during this check fetched the list already (`lookUp`), and `handle` ignored
+                // that page while signed out; the feed won't send it again until the list changes.
+                if let page = await self.feed?.currentPage {
+                    self.handle(.page(page))
+                }
                 self.registerForPush()
                 if self.foreground {
                     await self.feed?.start()
@@ -130,6 +148,8 @@ final class AppModel {
             refreshNotificationStatus()
             guard state != .signedOut, let feed else { return }
             Task { await feed.start() }
+            // The list may be minutes old: fetch it now (with "Refreshing…") rather than wait for the long poll.
+            Task { [weak self] in await self?.refreshList() }
             refreshDevices()
             loadHistory()
         case .background:
@@ -295,6 +315,7 @@ final class AppModel {
         busyIDs = []
         devices = []
         path = []
+        resetListState()
         historyTask?.cancel()
         history = []
         historyTotal = 0
@@ -393,7 +414,8 @@ final class AppModel {
 
     // MARK: - Feed
 
-    private func handle(_ event: FeedEvent) {
+    /// Internal, not private, for the unit tests.
+    func handle(_ event: FeedEvent) {
         switch event {
         case .page(let page):
             guard state != .signedOut else { return }
@@ -401,6 +423,19 @@ final class AppModel {
             let settled = !Set(requests.map(\.id)).isSubset(of: ids)
             requests = page.requests
             grants = page.grants
+            // The feed orders its pages (and drops stale ones); a lower version is a broker restart, taken as is.
+            listVersion = page.version
+            for (id, fetch) in lookups {
+                if ids.contains(id) {
+                    // The list has it: that answers the screen's lookup. One still running or failed is dropped,
+                    // so a late failure can't show "Couldn't load" once the request leaves the list.
+                    lookupTokens[id] = nil
+                    lookups[id] = .done(version: page.version)
+                } else if case .failed = fetch, path.last == .request(id) {
+                    // The broker answers again: the open request screen whose fetch failed tries again by itself.
+                    startLookUp(id)
+                }
+            }
             if settled || !historyLoaded {
                 loadHistory()           // a request left the list: it is in the history now
             }
@@ -420,9 +455,18 @@ final class AppModel {
             grants = []
             busyIDs = []
             path = []
+            resetListState()
             history = []
             historyLoaded = false
         }
+    }
+
+    private func resetListState() {
+        listVersion = nil
+        refreshesRunning = 0
+        lookups = [:]
+        lookupTokens = [:]
+        notificationPreviews = [:]
     }
 
     /// A request settled elsewhere (a silent push said so): drop its row now.
@@ -501,7 +545,7 @@ final class AppModel {
 
     /// A prompt's notification was tapped or one of its buttons. Called with the app possibly launched in the
     /// background just for this: it checks the request against the broker's current list before deciding.
-    func handleNotification(requestID id: String, action: String) async {
+    func handleNotification(requestID id: String, action: String, preview: NotificationPreview? = nil) async {
         switch action {
         case PromptNotifications.denyAction:
             await decideFromNotification(id: id) { _ in .deny }
@@ -514,25 +558,136 @@ final class AppModel {
             await decideFromNotification(id: id) { $0.notificationGrant(minutes: minutes) }
         default:
             // The notification itself, Review…, Open to enter value, or a "Not sent" notice: open the request.
-            open(id)
+            // Its screen says "Loading request…" until a list fetched now has come back (`lookUp`).
+            let lookup = open(id, preview: preview)
             if action == PromptNotifications.enterValueAction {
-                await refresh()
-                if let request = requests.first(where: { $0.id == id }) {
+                // Only if its screen is still the one shown (not backed out of, signed out, or another opened).
+                let page = await lookup.value
+                if let request = entryRequest(id, lookedUp: page) {
                     openEntry(request)
                 }
             }
         }
     }
 
-    func open(_ id: String) {
-        path = [.request(id)]
+    /// The request "Open to enter value" opens, once its lookup answered: only while its screen is still the one
+    /// shown (not backed out of, signed out, or another opened). From the lookup's page, else the list: the feed
+    /// often applies that page first, which answers the lookup and leaves the fetch itself nothing to return.
+    func entryRequest(_ id: String, lookedUp page: PendingPage?) -> PendingRequest? {
+        guard state != .signedOut, path.last == .request(id) else { return nil }
+        return (page?.requests ?? requests).first { $0.id == id }
     }
 
-    /// Pull to refresh (and before acting on a notification): the list, at once, and the history.
+    /// Opens a request's screen from a notification and fetches the list for it; the task answers with that list.
+    @discardableResult
+    func open(_ id: String, preview: NotificationPreview? = nil) -> Task<PendingPage?, Never> {
+        path = [.request(id)]
+        // One screen at a time: an earlier one's lookup is no longer wanted (nor its answer, when it comes).
+        lookups = lookups.filter { $0.key == id }
+        lookupTokens = lookupTokens.filter { $0.key == id }
+        notificationPreviews = notificationPreviews.filter { $0.key == id }
+        if let preview {
+            notificationPreviews[id] = preview
+        }
+        // "Loading request…" from now on, not once the task runs (until then an old list would say "gone").
+        return startLookUp(id)
+    }
+
+    /// Marks request `id`'s screen loading now and fetches the list for it in a task.
+    @discardableResult
+    private func startLookUp(_ id: String) -> Task<PendingPage?, Never> {
+        let token = beginLookUp(id)
+        return Task { [weak self] in await self?.fetchLookUp(id, token: token) }
+    }
+
+    /// Request `id`'s screen says "Loading request…" from now on; the token marks the fetch that may answer it.
+    private func beginLookUp(_ id: String) -> UUID {
+        let token = UUID()
+        lookupTokens[id] = token
+        lookups[id] = .running(slow: false)
+        return token
+    }
+
+    /// What request `id`'s screen shows: the request, "Loading request…", gone (expired or handled), or failed.
+    func requestScreen(_ id: String) -> RequestScreen {
+        (lookups[id] ?? .fromList).screen(for: id, requests: requests, shownVersion: listVersion)
+    }
+
+    /// Fetches the list for request `id`'s screen (opened from a notification, or Try again): the screen shows
+    /// "Loading request…" (and after `ListFetch.slowAfter` that it is slow) until the answer, then the request, or
+    /// that it expired or was handled; a failed fetch shows why, with Try again. A newer call for the same request
+    /// replaces this one.
+    @discardableResult
+    func lookUp(_ id: String) async -> PendingPage? {
+        await fetchLookUp(id, token: beginLookUp(id))
+    }
+
+    /// The fetch of a lookup: it answers the screen only while `token` is still the request's (nil otherwise).
+    private func fetchLookUp(_ id: String, token: UUID) async -> PendingPage? {
+        #if DEBUG
+        if Demo.isOn {
+            return await Demo.lookUp(self, id)
+        }
+        #endif
+        guard let feed else {
+            if lookupTokens[id] == token {
+                lookups[id] = .failed("Sign in to ASB Approver to see this request.")
+            }
+            return nil
+        }
+        let slowTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(ListFetch.slowAfter * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.lookupTokens[id] == token,
+                  self.lookups[id] == .running(slow: false) else { return }
+            self.lookups[id] = .running(slow: true)
+        }
+        defer { slowTimer.cancel() }
+        do {
+            let page = try await feed.fetchNow()
+            guard lookupTokens[id] == token else { return nil }
+            lookups[id] = .done(version: page.version)
+            return page
+        } catch {
+            guard lookupTokens[id] == token else { return nil }
+            if (error as? OIDCError) == .signInRequired {
+                handle(.signInRequired)
+                return nil
+            }
+            lookups[id] = .failed(Self.describeFetch(error))
+            return nil
+        }
+    }
+
+    /// Pull to refresh (it has its own spinner): the list fetched at once, and the history.
     func refresh() async {
         loadHistory()
-        guard let feed else { return }
-        await feed.refreshNow()
+        await refreshList(showProgress: false)
+    }
+
+    /// Fetches the list at once (back on screen: it may be minutes old), with "Refreshing…" while it runs.
+    func refreshList(showProgress: Bool = true) async {
+        #if DEBUG
+        if Demo.isOn { return }
+        #endif
+        guard let feed, state != .signedOut else { return }
+        if showProgress {
+            refreshesRunning += 1
+        }
+        defer {
+            // Only for the session it started in: signing out resets the count.
+            if showProgress, self.feed === feed {
+                refreshesRunning = max(refreshesRunning - 1, 0)
+            }
+        }
+        do {
+            try await feed.fetchNow()
+        } catch {
+            // A session that ended meanwhile (signed out, or signed in again) says nothing about this one.
+            if (error as? OIDCError) == .signInRequired, self.feed === feed {
+                handle(.signInRequired)
+            }
+            // Otherwise the long poll reports the outage (`.unreachable`) and keeps retrying.
+        }
     }
 
     // MARK: - History
@@ -755,6 +910,14 @@ final class AppModel {
             return "The sign-in window could not be shown."
         }
         return "Something went wrong."
+    }
+
+    /// Why a fetch of the list failed: a timeout says so (a slow network, Tailscale still connecting), else `describe`.
+    static func describeFetch(_ error: Error) -> String {
+        if let e = error as? URLError, e.code == .timedOut {
+            return "The broker took too long to answer. Away from home, check that Tailscale is connected."
+        }
+        return describe(error)
     }
 
     static let unreachableAdvice = "Can't reach the broker. Away from home, connect Tailscale (VPN On Demand keeps it "
