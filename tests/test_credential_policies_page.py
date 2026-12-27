@@ -215,7 +215,7 @@ class Tabs(PostBase):
         self.assertIn("cfg-ssh", pol)                                                    # the config rule is findable
         self.assertEqual(pol.count("data-label=Name>cfg-ssh<"), 1)
         row = [r for r in self.get("/credentials")[1].split("<tr class=r") if "href='/credentials/deploy'" in r][0]
-        self.assertIn("href='/credentials/deploy?tab=policies'>2</a>", row)
+        self.assertIn("href='/credentials/deploy?tab=policies'>2<span class=pl> policies</span></a>", row)
         self.assertIn("<td class=ic data-label=Policies><small class=muted>-</small>",
                       [r for r in self.get("/credentials")[1].split("<tr class=r") if "href='/credentials/other'" in r][0])
 
@@ -248,7 +248,7 @@ class ListCounts(PostBase):
         self.assertEqual(code, 200)
         self.assertIn("<th class=ic>Policies</th>", body)
         svc = self.row(body, "svc")
-        self.assertIn("data-label=Policies><a class=clink href='/credentials/svc?tab=policies'>3</a>", svc)  # grant + rule + legacy allow
+        self.assertIn("data-label=Policies><a class=clink href='/credentials/svc?tab=policies'>3<span class=pl> policies</span></a>", svc)  # grant + rule + legacy allow
         self.assertIn("data-label=Policies><small class=muted>-</small>", self.row(body, "other"))
         self.assertNotIn("?tab=policies", self.row(body, "other"))
 

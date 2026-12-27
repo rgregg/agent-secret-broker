@@ -886,8 +886,8 @@ narrowing it (a subset of the old list) is not. The Policies tab edits the list 
 - **No silent overwrite.** The page carries a hash of the stored metadata it loaded. If the vault changed since
   (an edit in Bitwarden, another save), the save is refused with 409 and the form re-renders with the current
   values.
-- **Create** (`GET/POST /credentials/new`): a name, allowed hosts and one of three kinds of value, each typed
-  into a password box:
+- **Create** (`GET/POST /credentials/new`): a name, allowed hosts and one of three kinds of value. Every secret
+  value is typed into a password box (a login's username, which is not secret, into a text box):
   - **Token**: one value, stored exactly like `asb store`: an item named like the credential, the token in its
     `notes` field, the variable `NAME_TOKEN`.
   - **Username and password**: the variables `NAME_USERNAME` and `NAME_PASSWORD`, as
@@ -896,7 +896,8 @@ narrowing it (a subset of the old list) is not. The Policies tab edits the list 
     required; the username may not contain control characters.
   - **Several named values**: 2 to 20 name/value rows, stored like `asb store --keys`: one JSON note in
     `notes`, each name a variable of the same name mapped to that key. Names must look like `MY_TOKEN` (and not
-    `LD_PRELOAD` and the like), may not repeat, and no value may be empty; wholly blank rows are skipped.
+    `LD_PRELOAD` and the like), may not repeat, and no value may be empty or hold a NUL byte; wholly blank rows are skipped. The form
+    shows three rows and the script reveals more on request; without the script all 20 show.
   Every kind runs the same validation as `asb store` (`_validate_store`: name, 1-10 hosts and acceptable
   destinations, the vault item not already used, never the broker's own summary key) in one atomic vault
   write, with `approval: prompt` and a `created: {by, at}` stamp. Only the chosen kind's fields are read. No

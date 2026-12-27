@@ -431,8 +431,12 @@ class CreateMulti(Base):
         self.assertIn("<input type=password name=password", body)
         self.assertIn("<input type=text id=cn-user name=username", body)
         self.assertEqual(len(re.findall(r"<input type=password name=key_value_\d+ ", body)), crededitor.MAX_PAIRS)
-        self.assertEqual(len(re.findall(r"<div class=kvrow hidden>", body)),
-                         crededitor.MAX_PAIRS - crededitor.SHOWN_PAIRS)       # the script reveals the rest
+        # rows past the first few are marked for the script to hide (and reveal one by one); none is `hidden` in the
+        # markup, so without the script all of them can be filled in
+        self.assertEqual(len(re.findall(r"<div class='kvrow kx'>", body)), crededitor.MAX_PAIRS - crededitor.SHOWN_PAIRS)
+        self.assertEqual(len(re.findall(r"<div class='kvrow'>", body)), crededitor.SHOWN_PAIRS)
+        self.assertNotRegex(body, r"<div class='kvrow[^']*' hidden")
+        self.assertIn("<button type=button class='btn sm' id=kvmore hidden>", body)
         self.assertNotRegex(body, r"type=password[^>]* value=")              # never filled in
 
     def test_a_login_is_two_keyed_variables_in_one_json_note_where_the_backend_has_no_login_items(self):
@@ -505,6 +509,7 @@ class CreateMulti(Base):
             ("keys", dict(pairs=[("A_KEY", self.K1), ("A_KEY", self.K2)])),     # a repeat
             ("keys", dict(pairs=[("A_KEY", self.K1), ("bad key", self.K2)])),
             ("keys", dict(pairs=[("A_KEY", self.K1), ("LD_PRELOAD", self.K2)])),  # changes how processes run
+            ("keys", dict(pairs=[("A_KEY", self.K1 + "\x00tail"), ("B_KEY", self.K2)])),  # a NUL, hidden by JSON
             ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", "")])),
             ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", self.K2)], name="svc")),
             ("keys", dict(pairs=[("A_KEY", self.K1), ("B_KEY", self.K2)], allowed_hosts="")),
@@ -521,6 +526,32 @@ class CreateMulti(Base):
                 self.assertEqual(self.vault_items(), before)
         self.assertEqual(self.events("credential_created"), [])
         self.assert_secret_free()
+
+    def test_a_name_that_starts_with_a_digit_works_for_named_values(self):
+        # each variable is named by its key, so the NAME_TOKEN a token would get (here 1PASS_TOKEN, not a valid
+        # variable) does not matter
+        code, body = self.keys(name="1pass")
+        self.assertEqual(code, 200, body[-400:])
+        self.assertEqual(sorted(self.broker.cfg["secrets"]["1pass"]["vars"]), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"])
+        self.assertEqual(self.create(name="2pass")[0], 400)              # positive control: a token still needs one
+
+    def test_a_nul_byte_in_a_named_value_is_refused_by_asb_store_keys_too(self):
+        from secret_broker.broker import Broker
+        with self.assertRaises(ValueError) as cm:
+            Broker._store_keys('{"A_KEY": "ok", "B_KEY": "x\\u0000y"}', "notes")
+        self.assertEqual(str(cm.exception), "with keys, a value contains a NUL byte: B_KEY")   # names the key only
+
+    def test_a_read_only_backend_disables_add_another_pair(self):
+        self.broker.backend.capabilities = frozenset()
+        body = self.get("/credentials/new")[1]
+        self.assertIn("id=kvmore hidden disabled>", body)
+        self.assertIn("more.hidden=!next()||more.disabled", body)
+
+    def test_variable_names_come_back_only_for_named_values(self):
+        code, body = self.login(username="", key_name_0="STRAY_NAME")
+        self.assertEqual(code, 400)
+        self.assertIn("name=kind value=login checked", body)
+        self.assertNotIn("STRAY_NAME", body)
 
     def test_a_refusal_keeps_the_kind_name_hosts_and_variable_names(self):
         code, body = self.keys(pairs=[("A_KEY", self.K1), ("B_KEY", "")])

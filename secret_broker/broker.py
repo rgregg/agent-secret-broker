@@ -3410,7 +3410,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise ValueError("bad field name")
             if not _ITEM_RE.match(spec["item"]) or _UUID_RE.match(spec["item"]):
                 raise ValueError("bad item name")
-            if not _VAR_RE.match(spec["var"]):
+            if not keys and not _VAR_RE.match(spec["var"]):     # with keys every variable is named by a key
                 raise ValueError("variable must look like MY_TOKEN")
             if keys:
                 spec["vars"] = self._store_keys(value, spec["field"])
@@ -3469,6 +3469,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise ValueError(f"with keys, each value must be text: {k}")
             if not v:
                 raise ValueError(f"with keys, a key has an empty value: {k}")
+            if "\x00" in v:            # JSON hides a NUL as \u0000 from the check on the whole value
+                raise ValueError(f"with keys, a value contains a NUL byte: {k}")
             out[k] = {"field": field, "key": k}
         return out
 
@@ -11021,7 +11023,7 @@ def approval_handler(broker):
                 # only the non-secret fields go back: the name, the hosts, the kind and the variable names
                 return self._credential_new(user, status=500 if res["status"] == "failed" else 400,
                                             name=one("name"), hosts=one("allowed_hosts"), error=res["message"],
-                                            kind=kind, key_names=[n[:64] for n in names])
+                                            kind=kind, key_names=[n[:64] for n in names] if kind == "keys" else ())
             name = parts[2] if len(parts) >= 4 else ""
             action = "/".join(parts[3:])
             if name not in cfg["secrets"] or action not in ("preview", "save", "rename", "delete", "fingerprint",

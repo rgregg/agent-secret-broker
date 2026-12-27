@@ -438,10 +438,10 @@ border:1px solid var(--line);border-radius:.5rem;background:var(--bg);color:var(
 .kvrow[hidden]{display:none}
 .cred-form .kvrow input[type=text]{font-family:ui-monospace,Menlo,monospace;font-size:.88rem}
 .ctbl .pl{display:none}
-/* the list: a compact table from 48rem up, cards below it */
+/* the list: a compact table from 52rem up, cards below it */
 @media (max-width:64rem){.ctbl th,.ctbl td{padding-left:.55rem;padding-right:.55rem}
- .ctbl th.ic,.ctbl td.ic{width:auto}.ctbl td[data-label=Name]{min-width:12rem}.hchip{max-width:16rem}}
-@media (max-width:48rem){
+ .ctbl th.ic,.ctbl td.ic{width:auto}.ctbl td[data-label=Name]{min-width:11rem}.hchip{max-width:13rem}}
+@media (max-width:52rem){
  .tbl.ctbl thead{display:none}
  .tbl.ctbl,.tbl.ctbl tbody{display:block;width:100%}
  .tbl.ctbl tr.r{display:grid;grid-template-columns:minmax(0,1fr) repeat(4,auto);column-gap:0;row-gap:.35rem;
@@ -461,7 +461,14 @@ border:1px solid var(--line);border-radius:.5rem;background:var(--bg);color:var(
 @media (max-width:42rem){.abar .btn,.abar button{flex:1 1 auto}
  .vline .vbox{flex:1 1 100%}
  .kvrow{grid-template-columns:1fr}.kvrow+.kvrow{border-top:1px solid var(--line);padding-top:.5rem}
- .ctool .n{flex:1 0 100%;order:2}}
+ .ctool .n{flex:1 0 100%;order:2}
+ /* phone cards: the name keeps the whole width; the status icons go on their own row, then the hosts */
+ .tbl.ctbl tr.r{grid-template-columns:2.5rem repeat(4,auto) minmax(0,1fr)}
+ .tbl.ctbl td[data-label=Name]{grid-column:1/-1}
+ .tbl.ctbl td.ic{grid-row:2;margin:0 .35rem 0 0}
+ .tbl.ctbl td[data-label=Approval]{grid-column:2}.tbl.ctbl td[data-label=TLS]{grid-column:3}
+ .tbl.ctbl td[data-label=Plans]{grid-column:4}.tbl.ctbl td[data-label=Policies]{grid-column:5}
+ .tbl.ctbl td[data-label=Hosts]{grid-column:2/-1;grid-row:3;padding-left:0}}
 """
 
 # Feather-style line icons (24x24, stroked by CSS). Static markup: nothing from the metadata goes in them.
@@ -557,8 +564,8 @@ def list_section(secrets, flash="", q="", counts=None):
         if meta.get("ws") is not None:
             plans = (plans if sc.get("plans") else "") + icon("ws", "warn", "WebSocket sessions allowed")
         n_pol = counts.get(name, 0)
-        pol = (f"<a class=clink href='/credentials/{e(name, quote=True)}?tab=policies'>{int(n_pol)}</a>"
-               f"<span class=pl> polic{'y' if n_pol == 1 else 'ies'}</span>"
+        pol = (f"<a class=clink href='/credentials/{e(name, quote=True)}?tab=policies'>{int(n_pol)}"
+               f"<span class=pl> polic{'y' if n_pol == 1 else 'ies'}</span></a>"
                if n_pol else "<small class=muted>-</small>")
         rows.append(
             f"<tr class=r data-s='{e(s)}'{'' if hit else ' hidden'}>"
@@ -613,8 +620,10 @@ JS_SRC = r"""
   // the new-credential form: "Add another pair" shows the next hidden name/value row
   var more=document.getElementById('kvmore');
   if(more){
+    // rows past the first few start hidden (without the script all of them show, so all 20 stay usable)
+    [].forEach.call(document.querySelectorAll('#kvrows .kvrow.kx'),function(r){r.hidden=true;});
     var next=function(){return document.querySelector('#kvrows .kvrow[hidden]');};
-    more.hidden=!next();
+    more.hidden=!next()||more.disabled;
     more.addEventListener('click',function(){var r=next();if(!r)return;r.hidden=false;
       var i=r.querySelector('input');if(i)i.focus();more.hidden=!next();});
   }
@@ -738,7 +747,7 @@ def new_section(token, name="", hosts="", error="", can_write=True, kind="token"
     names = list(key_names)[:MAX_PAIRS]
     last = max([i for i, n in enumerate(names) if n.strip()] + [SHOWN_PAIRS - 1])
     rows = "".join(
-        f"<div class=kvrow{' hidden' if i > last else ''}>"
+        f"<div class='kvrow{' kx' if i > last else ''}'>"
         f"<input type=text name=key_name_{i} value='{e(names[i] if i < len(names) else '')}' maxlength=64 "
         f"spellcheck=false autocapitalize=characters placeholder='VARIABLE_NAME' "
         f"aria-label='Variable name {i + 1}'{dis}>"
@@ -772,7 +781,7 @@ def new_section(token, name="", hosts="", error="", can_write=True, kind="token"
             f"<code>{{{{NAME}}}}</code> (letters, digits and _, like <code>AWS_SECRET_ACCESS_KEY</code>). Stored "
             f"like <code>asb store --keys</code>: one JSON note in the item's <code>notes</code> field.</p>"
             f"<div class=kvrows id=kvrows>{rows}</div>"
-            f"<p><button type=button class='btn sm' id=kvmore hidden>Add another pair</button></p></div>"
+            f"<p><button type=button class='btn sm' id=kvmore hidden{dis}>Add another pair</button></p></div>"
             f"<p class=hint>Approval is <code>prompt</code>. You can change everything but the name afterwards.</p>"
             f"<div class=abar><button type=submit class='btn approve'{dis}>Create</button><span class=sp></span>"
             f"<a class=btn href='/credentials'>Cancel</a></div></form></div></div>")

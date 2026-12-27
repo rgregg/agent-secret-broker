@@ -13,7 +13,7 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   (each name its own `{{VAR}}`, stored like `asb store --keys`). The same checks as `asb store`; values are
   write-only and never shown back or logged. The list marks a credential with several values as such.
 
-- **The Credentials pages fit narrow windows.** Below about 770 px (half a laptop screen, a phone) the list
+- **The Credentials pages fit narrow windows.** Below about 830 px (half a laptop screen, a phone) the list
   turns into one card per credential, with the name, its status icons and its hosts, instead of a table whose
   name column was squeezed to a letter per line; the forms, value rows and dialogs stack cleanly down to phone
   width.
