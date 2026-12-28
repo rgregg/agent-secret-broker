@@ -114,46 +114,14 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     // MARK: - Layout
 
-    /// Points the system takes around the card: the notification's own header and margins, and each button.
-    static let chromeHeight: CGFloat = 110
-    static let buttonHeight: CGFloat = 56
-    /// The least safe area counted above and below (a Dynamic Island iPhone's), whatever the window says.
-    static let minTopInset: CGFloat = 59
-    static let minBottomInset: CGFloat = 34
-
-    /// The card's budget for `r`: its columns from the card's width and the approval font, and whether the whole
-    /// card, laid out as it would be with Approve and its buttons, fits the screen with them (the notification
-    /// cannot scroll). When it does not, `lines` is 0 and the request is the app's (`ExpandedPrompt.appReason`).
-    /// Not laid out yet (no width): nothing fits, until `viewDidLayoutSubviews` measures again.
+    /// The card's budget for `r` on this screen (`CardFit.layout`): the full card, else Approve and Deny only, else
+    /// the app's. Not laid out yet (no width): nothing fits, until `viewDidLayoutSubviews` measures again.
     private func fittedLayout(for r: PendingRequest?) -> CardLayout {
-        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
-        let width = view.bounds.width
-        guard width > 0 else { return CardLayout(columns: CardLayout.minColumns, lines: 0, largeText: large) }
-        let font = UIFont.monospacedSystemFont(ofSize: CGFloat(ExpandedPrompt.approvalFontSize), weight: .regular)
-        let char = ("M" as NSString).size(withAttributes: [.font: font]).width
-        var layout = CardLayout(columns: CardLayout.fittingColumns(width: Double(width), charWidth: Double(char)),
-                                lines: CardLayout.unlimitedLines, largeText: large)
-        guard let r, ExpandedPrompt.approvable(r, layout: layout) else { return layout }
-        let buttons = ExpandedPrompt.actions(for: r, layout: layout)
-        let probe = ExpandedModel()
-        probe.layout = layout
-        probe.state = .ready(r, buttons)
-        let size = DynamicTypeSize(traitCollection.preferredContentSizeCategory) ?? .large
-        let measure = UIHostingController(rootView: AnyView(ExpandedView(model: probe).environment(\.dynamicTypeSize, size)))
-        let card = measure.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        if card + CGFloat(buttons.count) * Self.buttonHeight > availableHeight() {
-            layout.lines = 0
-        }
-        return layout
-    }
-
-    /// The screen's height less its safe areas and the notification's own chrome.
-    private func availableHeight() -> CGFloat {
         let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
-        // The extension's own window often reports no safe area: never count less than a Face ID iPhone's.
-        let insets = view.window?.safeAreaInsets ?? .zero
-        return screen.height - max(insets.top, Self.minTopInset) - max(insets.bottom, Self.minBottomInset)
-            - Self.chromeHeight
+        let available = CardFit.availableHeight(screenHeight: screen.height,
+                                                insets: view.window?.safeAreaInsets ?? .zero)
+        return CardFit.layout(for: r, width: view.bounds.width, available: available,
+                              contentSize: traitCollection.preferredContentSizeCategory)
     }
 
     /// The buttons for `r`: Open in app in place of approving when the owner's check cannot run here.

@@ -112,7 +112,10 @@ final class ExpandedPromptTests: XCTestCase {
         // A card that does not fit the screen with its buttons (the extension measures it): lines 0, the app's.
         let full = CardLayout(columns: 40, lines: 0)
         XCTAssertFalse(ExpandedPrompt.approvable(exec(), layout: full))
-        XCTAssertTrue(ExpandedPrompt.appReason(exec(), layout: full)?.contains("does not fit") ?? false)
+        // The true reason: its length, too tall for this screen even with Approve and Deny alone.
+        XCTAssertEqual(ExpandedPrompt.appReason(exec(), layout: full),
+                       "At 2 lines it is too tall to show whole on this screen with Approve and Deny: open the app to "
+                           + "read it.")
         XCTAssertEqual(ExpandedPrompt.actions(for: exec(), layout: full).map(\.title), ["Open in app", "Deny"])
         // A review the narrowest card cannot show whole fits a wider one: the remote command with its warning.
         let l = CardLayout(columns: 40, lines: CardLayout.unlimitedLines)
@@ -127,6 +130,28 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.actions(for: r, layout: l).first?.decision, .approve)
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: r, fresh: r, layout: l, ownerConfirmed: true),
                        .send(.approve, Reviewed(digest: "d", confirmed: false)))
+    }
+
+    func testTrimmedCardOffersApproveAndDenyOnly() {
+        // Too tall with every button: the card keeps Approve and Deny, and says the rest is in the app.
+        let x = exec()
+        let trimmed = CardLayout(columns: 40, lines: CardLayout.unlimitedLines, trimmed: true)
+        XCTAssertTrue(ExpandedPrompt.approvable(x, layout: trimmed))
+        XCTAssertEqual(ExpandedPrompt.actions(for: x, layout: trimmed).map(\.id), ["asb.x.approve", "asb.x.deny"])
+        XCTAssertEqual(ExpandedPrompt.explanations(for: x, layout: trimmed),
+                       ["Timed and Always approvals of this request are in the app: the card has room for Approve and "
+                           + "Deny only."])
+        XCTAssertTrue(ExpandedPrompt.hasMoreChoices(x))
+        // A host grant is not a button there, so it cannot be sent from it.
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.grant:host:60", shown: x, fresh: x, layout: trimmed,
+                                              ownerConfirmed: true), .changed(x))
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: x, fresh: x, layout: trimmed,
+                                              ownerConfirmed: true), .send(.approve, Reviewed(digest: "d1", confirmed: false)))
+        // A review's question stays on the trimmed card; nothing more to say when there were no other choices.
+        let q = exec(review: Review(text: "t", confirm: "Run as root?", digest: "d"), grants: [])
+        XCTAssertFalse(ExpandedPrompt.hasMoreChoices(q))
+        XCTAssertEqual(ExpandedPrompt.explanations(for: q, layout: trimmed).count, 1)
+        XCTAssertTrue(ExpandedPrompt.explanations(for: q, layout: trimmed)[0].hasPrefix("Run as root?"))
     }
 
     func testNothingButDenyIsSentWithoutTheOwner() {
