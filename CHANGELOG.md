@@ -114,6 +114,10 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Upgrading
 
+- **`asb` is now 1.3, and the broker expects 1.3.** `asb request-credential --kind oauth2` needs the new `asb`; an
+  older one rejects `--auth-url` and the other oauth2 flags. Once this broker is deployed, an `asb` 1.2 prints the
+  update notice (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.2"`
+  to keep the old threshold.
 - Enroll every machine before you upgrade: a machine still sending the old key gets `401 bad client key`
   (`asb` exit 3) and should run `asb enroll`.
 - Old settings do not stop the broker. `client_key_file`, `legacy_client_key`, a `clients.legacy` override and
