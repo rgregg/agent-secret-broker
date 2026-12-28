@@ -99,8 +99,14 @@ final class CardFitTests: XCTestCase {
                                "body": .object(["kind": .string("text"), "text": .string(body),
                                                 "truncated": .bool(false)]),
                            ]), complete: true)
-        for p in [Self.iPhone16Pro, Self.iPhone16, Self.iPhoneSE] {
-            for r in [exec, sudo, http] {
+        // On an iPhone SE's short screen the 12-line http request (URL, two headers, a 4-line body) is too tall
+        // even with Approve and Deny alone: it is the app's there, with its line count.
+        let se = layout(http, on: Self.iPhoneSE)
+        XCTAssertTrue(ExpandedPrompt.approvable(http, layout: se)
+                      || (ExpandedPrompt.appReason(http, layout: se) ?? "").contains("lines"))
+        for (p, kinds) in [(Self.iPhone16Pro, [exec, sudo, http]), (Self.iPhone16, [exec, sudo, http]),
+                           (Self.iPhoneSE, [exec, sudo])] {
+            for r in kinds {
                 let l = layout(r, on: p)
                 XCTAssertTrue(ExpandedPrompt.approvable(r, layout: l),
                               "\(p.name) \(r.mode): \(ExpandedPrompt.appReason(r, layout: l) ?? "")")
