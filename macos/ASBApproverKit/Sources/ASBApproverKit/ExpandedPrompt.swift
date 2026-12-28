@@ -116,11 +116,25 @@ public struct CardLayout: Equatable, Sendable {
     public var lines: Int
     /// An accessibility text size: nothing is approved from the card then (its fixed-size text would not match).
     public var largeText: Bool
+    /// The card has room for Approve and Deny only: the timed and Always approvals (each a button row, with its
+    /// line) are left to the app. The extension tries the full card first, then this one, before sending the
+    /// request to the app.
+    public var trimmed: Bool
+    /// Not measured yet (the card has no width): nothing is approved, and the reason says so rather than
+    /// guessing at a length.
+    public var pending: Bool
 
-    public init(columns: Int, lines: Int, largeText: Bool = false) {
+    public init(columns: Int, lines: Int, largeText: Bool = false, trimmed: Bool = false, pending: Bool = false) {
         self.columns = max(columns, 0)
         self.lines = max(lines, 0)
         self.largeText = largeText
+        self.trimmed = trimmed
+        self.pending = pending
+    }
+
+    /// The card before it is laid out: no lines, so nothing fits, with the reason "not laid out yet".
+    public static func unmeasured(largeText: Bool = false) -> CardLayout {
+        CardLayout(columns: minColumns, lines: 0, largeText: largeText, pending: true)
     }
 
     /// Fewer columns than this is too narrow to show a command exactly (the card sends it to the app).
@@ -210,6 +224,9 @@ public enum ExpandedPrompt {
         if layout.largeText {
             return "At this text size the card cannot show the request exactly: open the app to decide."
         }
+        if layout.pending {
+            return "The card is still being laid out: open the app to decide, or wait a moment."
+        }
         if layout.tooNarrow {
             return "The card is too narrow to show the request exactly: open the app to decide."
         }
@@ -230,7 +247,8 @@ public enum ExpandedPrompt {
         }
         if n > layout.lines {
             return layout.lines == 0
-                ? "It does not fit on the card whole, with its buttons: open the app to read it."
+                ? "At \(n) lines it is too tall to show whole on this screen with Approve and Deny: open the app to "
+                    + "read it."
                 : "It is too long to show whole on the card (\(n) lines): open the app to read it."
         }
         return nil
@@ -351,7 +369,7 @@ public enum ExpandedPrompt {
         if r.actions.contains(.deny) {
             out.append(ExpandedAction(kind: .decide(.deny), title: "Deny"))
         }
-        guard ok else { return out }
+        guard ok, !layout.trimmed else { return out }
         for d in grants(for: r) {
             guard case .grant(let kind, let m) = d else { continue }
             let span = ApprovalChoices.Duration.short(m)
@@ -365,6 +383,11 @@ public enum ExpandedPrompt {
             out.append(ExpandedAction(kind: .decide(.alwaysScript), title: "Always approve this script"))
         }
         return out
+    }
+
+    /// Whether the full card would offer more than Approve and Deny (a timed or Always approval).
+    public static func hasMoreChoices(_ r: PendingRequest) -> Bool {
+        !grants(for: r).isEmpty || r.actions.contains(.always) || r.actions.contains(.alwaysScript)
     }
 
     /// The timed approvals offered here: the broker's default grant (option 3, else 2: what the banner's
@@ -395,6 +418,16 @@ public enum ExpandedPrompt {
         if let q = r.review?.question {
             // The app asks it in a dialog; here approving is the answer, and Face ID (or the passcode) confirms it.
             out.append("\(q) Approving answers yes; Face ID or your passcode confirms it.")
+        }
+        if layout.trimmed {
+            let timed = !grants(for: r).isEmpty
+            let always = r.actions.contains(.always) || r.actions.contains(.alwaysScript)
+            let left = timed && always ? "Timed and Always approvals" : timed ? "Timed approvals"
+                : always ? "Always approvals" : nil
+            if let left {
+                out.append("\(left) of this request are in the app: the card has room for Approve and Deny only.")
+            }
+            return out
         }
         let ds = grants(for: r)
         if let g = ds.first, case .grant(let kind, let m) = g, kind != .host,

@@ -32,7 +32,8 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   machine, the host, the method and URL or the exact command, the risk and the time left. For a remote command it
   shows the review an approval is of, whole, right under the title, with the review's question and what each button
   covers under it (the card cannot scroll, so it offers an approval only when the whole card and its buttons fit the
-  screen). The buttons become the decisions the request offers now: Approve once (or the review's own label,
+  screen; when they do not with every button, it keeps Approve and Deny and leaves the timed and Always approvals
+  to the app). The buttons become the decisions the request offers now: Approve once (or the review's own label,
   such as Run as root), Deny, the default "Allow N min", "Allow this host 15 min / 1 hr / 4 hr" on a remote command,
   and Always only where the broker offers it, each with a line saying what it covers. Everything but Deny needs the
   device unlocked and then Face ID, Touch ID or the passcode for that approval; nothing is approved without it

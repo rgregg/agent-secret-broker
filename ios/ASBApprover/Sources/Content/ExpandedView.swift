@@ -183,7 +183,11 @@ struct RequestCard: View {
                     Text(verbatim: text).font(.subheadline).lineLimit(approvable ? 3 : 5)
                 }
             }
-            if !approvable, let target = r.target, !target.isEmpty {
+            if !approvable, let review = r.review?.text, !review.isEmpty {
+                // Not approvable here: the start of what an approval is of (a script's own lines, not just "a
+                // script"), to read whole in the app.
+                CodeBox(label: "What you would approve (start)", text: review, lines: 10, truncation: .tail)
+            } else if !approvable, let target = r.target, !target.isEmpty {
                 CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
             }
         }
@@ -280,6 +284,7 @@ struct CodeBox: View {
     let lines: Int?
     /// A font size that does not follow Dynamic Type (text already cut into lines that fit at it), else footnote.
     var fontSize: Double?
+    var truncation: Text.TruncationMode = .middle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -288,7 +293,7 @@ struct CodeBox: View {
                 .font(fontSize.map { Font.system(size: CGFloat($0), design: .monospaced) }
                       ?? Font.system(.footnote, design: .monospaced))
                 .lineLimit(lines)
-                .truncationMode(.middle)
+                .truncationMode(truncation)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)

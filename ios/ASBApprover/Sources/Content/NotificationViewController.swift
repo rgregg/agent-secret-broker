@@ -114,46 +114,15 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     // MARK: - Layout
 
-    /// Points the system takes around the card: the notification's own header and margins, and each button.
-    static let chromeHeight: CGFloat = 110
-    static let buttonHeight: CGFloat = 56
-    /// The least safe area counted above and below (a Dynamic Island iPhone's), whatever the window says.
-    static let minTopInset: CGFloat = 59
-    static let minBottomInset: CGFloat = 34
-
-    /// The card's budget for `r`: its columns from the card's width and the approval font, and whether the whole
-    /// card, laid out as it would be with Approve and its buttons, fits the screen with them (the notification
-    /// cannot scroll). When it does not, `lines` is 0 and the request is the app's (`ExpandedPrompt.appReason`).
-    /// Not laid out yet (no width): nothing fits, until `viewDidLayoutSubviews` measures again.
-    private func fittedLayout(for r: PendingRequest?) -> CardLayout {
-        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
-        let width = view.bounds.width
-        guard width > 0 else { return CardLayout(columns: CardLayout.minColumns, lines: 0, largeText: large) }
-        let font = UIFont.monospacedSystemFont(ofSize: CGFloat(ExpandedPrompt.approvalFontSize), weight: .regular)
-        let char = ("M" as NSString).size(withAttributes: [.font: font]).width
-        var layout = CardLayout(columns: CardLayout.fittingColumns(width: Double(width), charWidth: Double(char)),
-                                lines: CardLayout.unlimitedLines, largeText: large)
-        guard let r, ExpandedPrompt.approvable(r, layout: layout) else { return layout }
-        let buttons = ExpandedPrompt.actions(for: r, layout: layout)
-        let probe = ExpandedModel()
-        probe.layout = layout
-        probe.state = .ready(r, buttons)
-        let size = DynamicTypeSize(traitCollection.preferredContentSizeCategory) ?? .large
-        let measure = UIHostingController(rootView: AnyView(ExpandedView(model: probe).environment(\.dynamicTypeSize, size)))
-        let card = measure.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        if card + CGFloat(buttons.count) * Self.buttonHeight > availableHeight() {
-            layout.lines = 0
-        }
-        return layout
-    }
-
-    /// The screen's height less its safe areas and the notification's own chrome.
-    private func availableHeight() -> CGFloat {
+    /// The card's budget for `r` on this screen (`CardFit.layout`): the full card, else Approve and Deny only, else
+    /// the app's. Not laid out yet (no width): nothing fits, until `viewDidLayoutSubviews` measures again.
+    /// `notice` is the line the card is about to show with it (measured too).
+    private func fittedLayout(for r: PendingRequest?, notice: String? = nil) -> CardLayout {
         let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
-        // The extension's own window often reports no safe area: never count less than a Face ID iPhone's.
-        let insets = view.window?.safeAreaInsets ?? .zero
-        return screen.height - max(insets.top, Self.minTopInset) - max(insets.bottom, Self.minBottomInset)
-            - Self.chromeHeight
+        let available = CardFit.availableHeight(screen: screen, insets: view.window?.safeAreaInsets ?? .zero,
+                                                idiom: traitCollection.userInterfaceIdiom)
+        return CardFit.layout(for: r, width: view.bounds.width, available: available,
+                              contentSize: traitCollection.preferredContentSizeCategory, notice: notice)
     }
 
     /// The buttons for `r`: Open in app in place of approving when the owner's check cannot run here.
@@ -161,12 +130,12 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         ownerUnavailable.contains(r.id) ? ExpandedPrompt.openInAppActions(for: r) : ExpandedPrompt.actions(for: r, layout: layout)
     }
 
-    /// The state for a fresh page: `id`'s card, measured now, or settled.
-    private func state(for id: String, page: PendingPage) -> ExpandedState {
+    /// The state for a fresh page: `id`'s card, measured now (with the `notice` it is about to show), or settled.
+    private func state(for id: String, page: PendingPage, notice: String? = nil) -> ExpandedState {
         guard let r = page.requests.first(where: { $0.id == id }) else {
             return ExpandedPrompt.state(requestID: id, page: page)
         }
-        let layout = fittedLayout(for: r)
+        let layout = fittedLayout(for: r, notice: notice)
         model.layout = layout
         return .ready(r, offered(for: r, layout: layout))
     }
@@ -175,10 +144,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// buttons, follow.
     private func relayout() {
         guard case .ready(let r, _) = model.state else { return }
-        let layout = fittedLayout(for: r)
+        let notice = model.notice
+        let layout = fittedLayout(for: r, notice: notice)
         let buttons = offered(for: r, layout: layout)
         guard layout != model.layout || model.state != .ready(r, buttons) else { return }
-        let notice = model.notice
         model.layout = layout
         model.state = .ready(r, buttons)
         model.notice = notice
@@ -317,7 +286,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                     if check == .unavailable {
                         self.ownerUnavailable.insert(id)
                     }
-                    let layout = self.fittedLayout(for: shown)
+                    let layout = self.fittedLayout(for: shown, notice: refusal)
                     self.model.layout = layout
                     self.model.state = .ready(shown, self.offered(for: shown, layout: layout))
                     self.model.notice = refusal
@@ -368,7 +337,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                             completion(.doNotDismiss)
                             return
                         }
-                        self.model.state = self.state(for: id, page: again)
+                        self.model.state = self.state(for: id, page: again, notice: text)
                         if case .ready = self.model.state {
                             self.model.notice = text
                         }
@@ -378,13 +347,16 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                     self.model.state = self.state(for: id, page: page)
                     completion(.doNotDismiss)
                 case .changed(let now):
-                    self.model.layout = layout
-                    self.model.state = .ready(now, self.offered(for: now, layout: layout))
-                    self.model.notice = "This request changed after it was shown. Read it again."
+                    let notice = "This request changed after it was shown. Read it again."
+                    let shownLayout = self.fittedLayout(for: now, notice: notice)
+                    self.model.layout = shownLayout
+                    self.model.state = .ready(now, self.offered(for: now, layout: shownLayout))
+                    self.model.notice = notice
                     completion(.doNotDismiss)
                 case .unconfirmed:
-                    self.model.state = self.state(for: id, page: page)
-                    self.model.notice = ExpandedPrompt.ownerRefusal(.notConfirmed)
+                    let notice = ExpandedPrompt.ownerRefusal(.notConfirmed)
+                    self.model.state = self.state(for: id, page: page, notice: notice)
+                    self.model.notice = notice
                     completion(.doNotDismiss)
                 case .forward:
                     completion(.dismissAndForwardAction)
