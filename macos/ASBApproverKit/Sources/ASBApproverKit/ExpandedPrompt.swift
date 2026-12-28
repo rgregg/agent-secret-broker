@@ -24,6 +24,15 @@ public enum ExpandedState: Equatable, Sendable {
     /// The app holds no session the extension can use (signed out, or not opened since this update).
     case signedOut
 
+    /// A decision from the card is being confirmed, sent, or went through: a reload (the same notification
+    /// delivered again) must leave it alone, never put the request's buttons back meanwhile.
+    public var decisionUnderway: Bool {
+        switch self {
+        case .confirming, .sending, .sent: return true
+        default: return false
+        }
+    }
+
     /// A settled request offers nothing: every button goes.
     public var disablesButtons: Bool {
         switch self {
@@ -127,10 +136,11 @@ public struct CardLayout: Equatable, Sendable {
     public static let maxCardWidth = 680.0
 
     /// The columns of a monospaced font whose characters are `charWidth` wide that fit a card `width` points wide:
-    /// one less than fits (rounding). Never raised to a minimum: fewer than `minColumns` means too narrow.
+    /// one less than fits (rounding). Never raised to a minimum: fewer than `minColumns` means too narrow, and
+    /// a width or character width that is not positive (not measured) is 0, which is too narrow.
     public static func fittingColumns(width: Double, charWidth: Double) -> Int {
-        guard width > 0, charWidth > 0 else { return minColumns }
-        return Int(((min(width, maxCardWidth) - reservedWidth) / charWidth).rounded(.down)) - 1
+        guard width > 0, charWidth > 0, width.isFinite, charWidth.isFinite else { return 0 }
+        return max(Int(((min(width, maxCardWidth) - reservedWidth) / charWidth).rounded(.down)) - 1, 0)
     }
 
     public var tooNarrow: Bool { columns < Self.minColumns }

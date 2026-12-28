@@ -310,7 +310,13 @@ class Views(Base):
         # ssh_sign: a server name that contradicts a pinned host key.
         with mock.patch.object(type(self.broker), "server_naming", lambda s, r: {"pinned_mismatch": ["SHA256:x"]}):
             self.assertTrue(partial("ssh_sign", {}))
-        with mock.patch.object(type(self.broker), "server_naming", lambda s, r: {"pinned_mismatch": []}):
+        # ... or with the key saved under that name (a reinstalled server, or a man in the middle).
+        with mock.patch.object(type(self.broker), "server_naming",
+                               lambda s, r: {"pinned_mismatch": [], "mismatch": ["SHA256:old"]}):
+            self.assertTrue(partial("ssh_sign", {}))
+        with mock.patch.object(type(self.broker), "server_naming", lambda s, r: {"pinned_mismatch": [], "mismatch": []}):
+            self.assertFalse(partial("ssh_sign", {}))
+        with mock.patch.object(type(self.broker), "server_naming", lambda s, r: None):
             self.assertFalse(partial("ssh_sign", {}))
         # Reviewed kinds: the text is the review's, never the target's. Unknown kinds fail closed.
         for mode in ("sudo", "exec", "ws_message", "guidance", "rules", "plan", "credential", "later_kind"):

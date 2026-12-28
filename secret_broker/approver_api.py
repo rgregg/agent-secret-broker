@@ -548,7 +548,6 @@ def request_view(broker, req, api=1):
     }
 
 
-# The kinds `Broker._what` writes whole; any other (a command line: env) keeps only its first 200 characters.
 def _target_partial(broker, req):
     """True unless `target` is all an approval of this request is of, so a card that shows only `target` (and, for
     http, the `details` view) may approve it. Fails closed: a kind not named here is partial.
@@ -560,7 +559,8 @@ def _target_partial(broker, req):
       `target`), or its script is not visible;
     - store: a new or updated value with allowed hosts (`_what` leaves them out);
     - session: a WebSocket session (its path, port and message policy are on the page only);
-    - ssh_sign: the server's name disagrees with a pinned host key (the page's warning is not in `target`)."""
+    - ssh_sign: the server's name disagrees with a pinned host key, or with the key saved under that name in the
+      server directory (the page's red warning is not in `target`)."""
     sp = req.spec or {}
     if req.mode in review_mod.KINDS:
         return True
@@ -577,7 +577,7 @@ def _target_partial(broker, req):
         return sp.get("kind") == "ws"
     if req.mode == "ssh_sign":
         naming = broker.server_naming(req)
-        return bool(naming and naming.get("pinned_mismatch"))
+        return bool(naming and (naming.get("pinned_mismatch") or naming.get("mismatch")))
     return True
 
 

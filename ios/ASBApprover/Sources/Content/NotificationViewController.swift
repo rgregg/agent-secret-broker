@@ -115,8 +115,11 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     // MARK: - Layout
 
     /// Points the system takes around the card: the notification's own header and margins, and each button.
-    static let chromeHeight: CGFloat = 96
-    static let buttonHeight: CGFloat = 50
+    static let chromeHeight: CGFloat = 110
+    static let buttonHeight: CGFloat = 56
+    /// The least safe area counted above and below (a Dynamic Island iPhone's), whatever the window says.
+    static let minTopInset: CGFloat = 59
+    static let minBottomInset: CGFloat = 34
 
     /// The card's budget for `r`: its columns from the card's width and the approval font, and whether the whole
     /// card, laid out as it would be with Approve and its buttons, fits the screen with them (the notification
@@ -147,8 +150,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// The screen's height less its safe areas and the notification's own chrome.
     private func availableHeight() -> CGFloat {
         let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
-        let insets = view.window?.safeAreaInsets ?? UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
-        return screen.height - max(insets.top, 20) - max(insets.bottom, 20) - Self.chromeHeight
+        // The extension's own window often reports no safe area: never count less than a Face ID iPhone's.
+        let insets = view.window?.safeAreaInsets ?? .zero
+        return screen.height - max(insets.top, Self.minTopInset) - max(insets.bottom, Self.minBottomInset)
+            - Self.chromeHeight
     }
 
     /// The buttons for `r`: Open in app in place of approving when the owner's check cannot run here.
@@ -206,6 +211,9 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     private func load() {
         guard let id = requestID else { return }
+        // A decision under way (or done) for this request keeps its state: the same notification delivered again
+        // (a resend) must never put buttons back while Face ID is asked or the decision is sent.
+        guard !model.state.decisionUnderway else { return }
         loadTask?.cancel()
         if case .ready = model.state {} else { model.state = .loading }
         loadTask = Task { @MainActor [weak self] in
@@ -223,10 +231,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                 let page = try await api.pending(since: nil, wait: 0)
                 guard !Task.isCancelled, self.requestID == id else { return }
                 // A decision under way keeps its own state.
-                switch self.model.state {
-                case .confirming, .sending, .sent: return
-                default: break
-                }
+                guard !self.model.state.decisionUnderway else { return }
                 self.model.state = self.state(for: id, page: page)     // measured now, not before the fetch
             } catch {
                 guard !Task.isCancelled, self.requestID == id else { return }
@@ -340,6 +345,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                         return
                     }
                     let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed)
+                    guard self.requestID == id else {      // another notification is shown now: leave it be
+                        completion(.doNotDismiss)
+                        return
+                    }
                     switch result {
                     case .ok:
                         self.model.state = .sent(ExpandedPrompt.outcome(result, action).text)
@@ -355,6 +364,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                         // buttons back.
                         let text = ExpandedPrompt.outcome(result, action).text
                         let again = try await api.pending(since: nil, wait: 0)
+                        guard self.requestID == id else {
+                            completion(.doNotDismiss)
+                            return
+                        }
                         self.model.state = self.state(for: id, page: again)
                         if case .ready = self.model.state {
                             self.model.notice = text

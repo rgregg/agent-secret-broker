@@ -98,6 +98,12 @@ final class ExpandedPromptTests: XCTestCase {
         // An iPhone 15 card (377 points), SF Mono 13 (about 7.8 points a character).
         XCTAssertEqual(CardLayout.fittingColumns(width: 377, charWidth: 7.83), 40)
         XCTAssertEqual(CardLayout.fittingColumns(width: 2000, charWidth: 8), 77)        // the card's widest
+        // Not measured (no width, no font): 0 columns, too narrow, the app's.
+        for (w, c) in [(0.0, 8.0), (-1, 8), (377, 0), (377, -2), (.infinity, 8), (10, 8)] {
+            XCTAssertTrue(CardLayout(columns: CardLayout.fittingColumns(width: w, charWidth: c), lines: 100).tooNarrow,
+                          "\(w) \(c)")
+        }
+        XCTAssertEqual(CardLayout.fittingColumns(width: 0, charWidth: 8), 0)
         // Never raised to a minimum: a card too narrow for 34 columns sends the request to the app.
         let narrow = CardLayout(columns: CardLayout.fittingColumns(width: 300, charWidth: 8), lines: 100)
         XCTAssertTrue(narrow.tooNarrow)
@@ -347,6 +353,15 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.state(requestID: "gone", page: page), .settled(status: "denied"))
         XCTAssertEqual(ExpandedPrompt.state(requestID: "other", page: page), .settled(status: nil))
         XCTAssertTrue(ExpandedState.settled(status: nil).disablesButtons)
+        // A decision under way is never reloaded over (a resend of the same notification while Face ID is asked).
+        let tap = ExpandedAction(kind: .decide(.approve), title: "Approve once")
+        XCTAssertTrue(ExpandedState.confirming(r, tap).decisionUnderway)
+        XCTAssertTrue(ExpandedState.confirming(r, tap).disablesButtons)
+        XCTAssertTrue(ExpandedState.sending(r, tap).decisionUnderway)
+        XCTAssertTrue(ExpandedState.sent("Approved.").decisionUnderway)
+        for idle: ExpandedState in [.loading, .ready(r, []), .settled(status: nil), .failed(r, "x"), .signedOut] {
+            XCTAssertFalse(idle.decisionUnderway, "\(idle)")
+        }
         XCTAssertFalse(ExpandedState.loading.disablesButtons)
         XCTAssertEqual(ExpandedPrompt.settledText("expired"), "Expired.")
         XCTAssertEqual(ExpandedPrompt.settledText("approved"), "Already approved.")
