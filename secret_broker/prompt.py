@@ -132,6 +132,8 @@ def code_line(req, machine=None):
             return f"Change the allowed hosts of {cred}"
         return f"Save a new value for {cred}" + (f" ({sp['field']})" if sp.get("field") else "")
     if m == "credential":
+        if sp.get("kind") == "oauth2":
+            return f"Sign in to add the OAuth credential {cred} (you enter the client secret)"
         kind = "login" if sp.get("kind") == "login" else "token"
         return (f"Replace the {kind} for {cred} (you type the value)" if sp.get("replace")
                 else f"Add a new {kind} for {cred} (you type the value)")

@@ -253,8 +253,11 @@ def card_actions_html(req):
                "Review and sign in" if req.spec.get("kind") == "oauth2" else
                f"Review and enter {'new ' if req.spec.get('replace') else ''}value") + "</a>"
             "<button class='btn deny' name=decision value=deny>Deny</button></div>"
-            "<p class=scope><small class=muted>Nothing is stored unless you enter a value and press "
-            "Store. No standing approval can cover a credential request.</small></p>")
+            "<p class=scope><small class=muted>"
+            + ("Nothing is stored unless you sign in at the provider and it sends you back here. "
+               if req.spec.get("kind") == "oauth2" else
+               "Nothing is stored unless you enter a value and press Store. ")
+            + "No standing approval can cover a credential request.</small></p>")
 
 
 def form_html(req, csrf, values=None, errors=()):

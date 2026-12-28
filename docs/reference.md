@@ -863,7 +863,8 @@ The easy way to make one is to have the agent ask for it and sign in on the appr
 values and this setting itself. Writing it by hand still works.
 
 - Every value names one of the credential's variables, except `token_url` (https, on one of the credential's
-  `allowed_hosts`; http only to a private IP address) and `client_auth` (`basic`, the default: the client id
+  `allowed_hosts`; http only to a private LAN address, never link-local, unspecified or loopback; printable ASCII,
+  no query, user info or fragment, a canonical host and a port in 1..65535) and `client_auth` (`basic`, the default: the client id
   and secret go in an HTTP Basic header; or `body`: they go in the form, and `client_secret` may be left out
   for a public client). `refresh_token` and `access_token` must be keys of the same field (store the
   credential with `asb store NAME --keys`), so a rotation is written in one vault write. Anything else, or an
@@ -932,8 +933,11 @@ Request (client API, agent key): `POST /v1/requests` with
   and when it lists `code_challenge_methods_supported`, S256 must be in it. An explicit `--auth-url` or
   `--token-url` wins. A failure exits 2 with the reason.
 - **Validated before anyone is asked**, with the catalog's own rules: `auth_url` and `token_url` https (http only
-  to a private IP address), no fragment, no user info. `auth_url` must also have an authority a browser reads the
-  same way (a plain host name or IP literal and a numeric port; no backslash), and its query may carry only
+  to a private LAN address: never link-local such as 169.254.169.254, unspecified or loopback), printable ASCII
+  only, no fragment, no user info, and an authority a browser reads the same way (a plain host name or canonical
+  IP literal, not `127.1` or `2130706433`, and a port in 1..65535; no backslash). `token_url` has no query, and the
+  token endpoint's host and port are added to the hosts when the listed ones do not already allow them. A name
+  another credential's vault item already has (in any case) is refused too. `auth_url`'s query may carry only
   provider options that change how the sign-in page behaves, each once: `access_type` (Google's
   `access_type=offline`), `prompt`, `login_hint`, `domain_hint`, `hd`, `ui_locales`, `display`, `max_age` and
   `acr_values` (no `;`). The broker sets everything else (`response_type`, `client_id`, `redirect_uri`, `scope`,
@@ -990,9 +994,10 @@ to change the scopes. The page shows the setup and has the sign-in page URL and 
 setting; a credential written by hand may not have `auth_url` yet: enter it here) and the client ID and secret
 (empty keeps the stored ones; stored values are never put on the form). The same flow follows; the provider
 link on the next page carries the stored client ID, because the provider needs it (a client ID is public by
-design, RFC 6749 2.2): it is the one stored value that reaches the human's browser, and never the agent. on success the
-broker replaces the refresh and access tokens (and an entered client ID or secret) in one write under the
-credential's refresh lock (the old field is kept as `previous_value`), and saves a changed sign-in URL or scopes
+design, RFC 6749 2.2): it is the one stored value that reaches the human's browser, and never the agent. On success the
+broker replaces the refresh and access tokens (and an entered client ID or secret) under the credential's refresh
+lock, in one write of their field (a client ID or secret a hand-written credential keeps in another field, or in a
+plain field, gets its own write; the old token field is kept as `previous_value`), and saves a changed sign-in URL or scopes
 to the `oauth2` setting (`credential_changed`). The audit log gets `oauth2_signed_in` (`again`, which values
 changed, `expires_in`). A refresh that was in flight with the old refresh token finds it replaced and stores
 nothing (`oauth2_rotation_superseded`).

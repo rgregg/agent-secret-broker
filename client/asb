@@ -660,8 +660,10 @@ host is added for you. Signing in again is the human's: the credential's page ha
 example: asb request-credential myapi --kind token --for "read the Example API" --host api.example.com
          asb request-credential myapi --replace --for "the token expired; I need a new one"
          asb request-credential ha --ws home-assistant --for "edit dashboards over the websocket API"
-         asb request-credential gdrive --kind oauth2 --for "read my Drive files" --issuer https://accounts.google.com \\
-             --scope "openid https://www.googleapis.com/auth/drive.readonly" --host www.googleapis.com\"""",
+         asb request-credential gdrive --kind oauth2 --for "read my Drive files" --host www.googleapis.com \\
+             --auth-url "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent" \\
+             --token-url https://oauth2.googleapis.com/token \\
+             --scope "https://www.googleapis.com/auth/drive.readonly\"""",
     "update": """usage: asb update NAME [--var V]   < value
        asb update NAME [--add-host H[,H]] [--remove-host H[,H]]
 
@@ -1528,14 +1530,18 @@ OAUTH2_FLAGS = ("--auth-url", "--token-url", "--issuer", "--scope", "--resource"
 
 def plain_url(url, what):
     """An https URL (http only to a private or loopback IP address, for a test server), or a usage error."""
-    p = urllib.parse.urlsplit(url)
+    try:
+        p = urllib.parse.urlsplit(url)
+        p.port
+    except ValueError:
+        die(f"{what} must be an https URL")
     host = p.hostname or ""
     v4 = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}", host)
     a, b = (int(v4.group(1)), int(v4.group(2))) if v4 else (-1, -1)
     private = (a in (10, 127) or (a, b) == (192, 168) or (a == 172 and 16 <= b <= 31)
                or host == "::1" or re.match(r"f[cd][0-9a-f]{0,2}:", host) is not None)
-    if p.scheme not in ("https", "http") or not p.hostname or p.username or p.password or p.fragment or (
-            p.scheme == "http" and not private):
+    if (p.scheme not in ("https", "http") or not p.hostname or p.username is not None or p.password is not None
+            or p.fragment or (p.scheme == "http" and not private)):
         die(f"{what} must be an https URL")
     return url
 
@@ -1545,6 +1551,8 @@ def oidc_discover(issuer):
     credential): (auth_url, token_url). The document must name the same issuer and, when it lists PKCE
     methods, offer S256."""
     issuer = plain_url(issuer, "--issuer").rstrip("/")
+    if urllib.parse.urlsplit(issuer).query or "?" in issuer:    # OIDC Discovery 4: the path is appended to it
+        die("--issuer must be an https URL without a query")
     url = issuer + "/.well-known/openid-configuration"
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):

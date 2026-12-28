@@ -62,14 +62,17 @@ def proposal(raw):
         raise ValueError("an oauth2 request carries only " + ", ".join(PROPOSAL_KEYS)
                          + ": never a secret or a token (the human enters the client secret on the approval page)")
     out = {"auth_url": oauth2refresh.parse_auth_url(raw.get("auth_url"), "auth_url")}
-    out["client_auth"] = raw.get("client_auth") or "basic"
+    out["client_auth"] = raw.get("client_auth", "basic")
     if out["client_auth"] not in oauth2refresh.CLIENT_AUTH:
         raise ValueError("client_auth must be basic or body")
     out.update(oauth2refresh.parse_extras(raw, ""))
     cid = raw.get("client_id")
     if cid is not None and not client_id_ok(cid):
         raise ValueError("client_id must be 1 to 512 printable ASCII characters")
-    return out, raw.get("token_url"), cid
+    token_url = raw.get("token_url")
+    if oauth2refresh.plain_url(token_url, "token_url").query:     # the same checks as auth_url, before anything else
+        raise ValueError("token_url must be a plain https URL (http only for a private IP address)")
+    return out, token_url, cid
 
 
 def client_id_ok(value):

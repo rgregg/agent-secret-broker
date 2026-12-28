@@ -368,6 +368,18 @@ pub fn waiting_note(id: &str, expires_in: i64) -> String {
     )
 }
 
+/// The most of an anonymous reply that is read (the Python client's discovery cap): a longer body is cut there and so
+/// fails to parse.
+const ANONYMOUS_MAX_REPLY: u64 = 256 * 1024;
+
+fn read_capped(resp: ureq::Response) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(ANONYMOUS_MAX_REPLY)
+        .read_to_end(&mut buf)?;
+    String::from_utf8(buf).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+}
+
 /// An unauthenticated JSON call, for enrollment (which happens before the client has a key). `Err` is the CLASS of a
 /// network failure and never its text: the secret is not involved, but the Python client reports class only. An
 /// error status with a body that is not a JSON object gives an empty object.
@@ -386,22 +398,25 @@ pub fn anonymous_json(
     let req = agent
         .request(if body.is_some() { "POST" } else { "GET" }, &url)
         .timeout(timeout)
-        .set("Content-Type", "application/json");
+        .set("Accept", "application/json");
     let out = match body {
-        Some(b) => req.send_string(&b.to_string()),
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
         None => req.call(),
     };
     match out {
-        Ok(resp) => {
+        Ok(resp) if (200..300).contains(&resp.status()) => {
             let code = resp.status();
-            let text = resp.into_string().map_err(|_| "OSError".to_string())?;
+            let text = read_capped(resp).map_err(|_| "OSError".to_string())?;
             serde_json::from_str(&text)
                 .map(|v| (code, v))
                 .map_err(|_| "JSONDecodeError".to_string())
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            let v = resp
-                .into_string()
+        // a redirect (never followed) is an error status like any other, as in Python's urllib
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => {
+            let code = resp.status();
+            let v = read_capped(resp)
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             Ok((

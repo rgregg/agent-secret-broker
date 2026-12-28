@@ -390,7 +390,10 @@ fn url_host(url: &str) -> Option<(String, String)> {
         return None;
     }
     let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("").to_string()
+        let inner = v6.split(']').next().unwrap_or("");
+        // brackets hold an IPv6 literal only (Python's urlsplit refuses `[127.0.0.1]`)
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        inner.to_string()
     } else {
         authority.split(':').next().unwrap_or("").to_string()
     };
@@ -424,6 +427,10 @@ fn plain_url(url: &str, what: &str) -> Result<String, crate::exit::Die> {
 fn oidc_discover(issuer: &str) -> Result<(String, String), crate::exit::Die> {
     let issuer = plain_url(issuer, "--issuer")?;
     let issuer = issuer.trim_end_matches('/').to_string();
+    if issuer.contains('?') {
+        // OIDC Discovery 4: the well-known path is appended to the issuer, so it may not have a query
+        return Err(die("--issuer must be an https URL without a query", USAGE));
+    }
     let path = "/.well-known/openid-configuration";
     let url = format!("{issuer}{path}");
     let doc = match asb_client::anonymous_json(

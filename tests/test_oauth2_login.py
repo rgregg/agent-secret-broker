@@ -55,12 +55,13 @@ class Provider(BaseHTTPRequestHandler):
                                      "token_endpoint": base + "/token",
                                      "code_challenge_methods_supported": st.get("methods", ["S256"])})
         st["api"].append(self.headers.get("Authorization"))
-        self._reply(200, {"ok": True})
+        self._reply(200, {"ok": True, "echo": st.get("echo", [])})     # a careless API that repeats values
 
     def do_POST(self):
         st = self.server.state
-        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()))
-        st["grants"].append({"form": form, "auth": self.headers.get("Authorization")})
+        pairs = urllib.parse.parse_qsl(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        form = dict(pairs)
+        st["grants"].append({"form": form, "pairs": pairs, "auth": self.headers.get("Authorization")})
         if st.get("refuse"):
             return self._reply(400, {"error": "invalid_grant", "error_description": LEAK})
         if form.get("grant_type") == "refresh_token":
@@ -296,10 +297,18 @@ class SignIn(OAuthBase):
     def test_resource_and_audience_go_to_the_provider_and_into_the_setting(self):
         r = self.ask_oauth(resource=["https://api.example.com/", "https://files.example.com/"],
                            audience="https://api.example.com/")
-        q, (status, _, _) = self.sign_in(r["id"])
+        status, page = self.start(r["id"])
+        self.assertEqual(status, 200, page)
+        link = self.auth_link(page)
+        q, back = self.authorize(link)
+        status, _, _ = self.back(back)
         self.assertEqual(status, 200)
         self.assertEqual(q["audience"], "https://api.example.com/")
-        grant = self.prov.state["grants"][-1]["form"]
+        both = ["https://api.example.com/", "https://files.example.com/"]
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)["resource"], both)
+        grant = self.prov.state["grants"][-1]
+        self.assertEqual([v for k, v in grant["pairs"] if k == "resource"], both)     # repeated, RFC 8707
+        grant = grant["form"]
         self.assertEqual(grant.get("audience"), "https://api.example.com/")
         o2 = self.broker.cfg["secrets"]["newx"]["_oauth2"]
         self.assertEqual(o2["resource"], ["https://api.example.com/", "https://files.example.com/"])
@@ -332,10 +341,81 @@ class SignIn(OAuthBase):
         q, back = self.authorize(self.auth_link(page))
         status, body, _ = self.post("/credential", {"id": r["id"], "decision": "deny", "csrf": self.csrf()})
         self.assertEqual(status, 200, body)
+        with self.broker.oauth2_flows._lock:
+            self.assertEqual(self.broker.oauth2_flows._flows, {})   # the entered secret went with the deny
         status, body, _ = self.back(back)
-        self.assertEqual(status, 410)
+        self.assertEqual(status, 400)
+        self.assertIn("Sign-in not accepted", body)
         self.assertNotIn("newx", self.broker.cfg["secrets"])
         self.assertEqual(self.prov.state["grants"], [])
+
+    def test_a_request_that_expired_during_the_sign_in_spends_no_code(self):
+        r = self.ask_oauth()
+        status, page = self.start(r["id"])
+        q, back = self.authorize(self.auth_link(page))
+        self.broker._by_id[r["id"]].expires = time.time() - 1
+        status, body, _ = self.back(back)
+        self.assertIn(status, (400, 410))       # the expiry may already have dropped the flow
+        self.assertEqual(self.prov.state["grants"], [])             # the code was never exchanged
+        self.assertNotIn("newx", self.broker.cfg["secrets"])
+
+    def test_a_revoked_client_spends_no_code(self):
+        r = self.ask_oauth()
+        status, page = self.start(r["id"])
+        q, back = self.authorize(self.auth_link(page))
+        cid = self.broker._by_id[r["id"]].client["id"]
+        real = self.broker.clients.is_active
+        self.broker.clients.is_active = lambda c: c != cid and real(c)
+        self.addCleanup(setattr, self.broker.clients, "is_active", real)
+        status, body, _ = self.back(back)
+        self.assertEqual(status, 410)
+        self.assertEqual(self.prov.state["grants"], [])
+
+    def test_a_name_taken_during_the_sign_in_spends_no_code(self):
+        r = self.ask_oauth()
+        status, page = self.start(r["id"])
+        q, back = self.authorize(self.auth_link(page))
+        self.broker.backend._data["newx"] = {"token": "other-value-123456", "broker": json.dumps(
+            {"name": "other", "allowed_hosts": ["127.0.0.1"], "vars": {"OTHER_TOKEN": {"field": "token"}}})}
+        self.broker._catalog_at = 0.0
+        self.broker._refresh_if(0)
+        self.assertIn("other", self.broker.cfg["secrets"])          # premise: its item is newx
+        status, body, _ = self.back(back)
+        self.assertEqual(status, 409)
+        self.assertEqual(self.prov.state["grants"], [])
+        self.assertEqual(self.broker.backend.get("newx", "token"), "other-value-123456")
+
+    def test_the_first_use_after_sign_in_masks_every_value(self):
+        r = self.ask_oauth()
+        _, (status, _, _) = self.sign_in(r["id"])
+        self.assertEqual(status, 200)
+        stored = json.loads(self.broker.backend.get("newx", "notes"))
+        self.prov.state["echo"] = [stored["NEWX_CLIENT_SECRET"], stored["NEWX_REFRESH_TOKEN"],
+                                   stored["NEWX_ACCESS_TOKEN"]]
+        out = self.http_api("newx", "NEWX_ACCESS_TOKEN")
+        self.assertEqual(out["http"]["status"], 200)
+        text = json.dumps(out)
+        self.assertIn("echo", text)                                 # premise: the reply came back
+        for v in self.prov.state["echo"]:
+            self.assertNotIn(v, text)
+
+    def test_the_new_page_links_the_stored_credential_and_is_styled(self):
+        r = self.ask_oauth()
+        status, form, _ = self.get(f"/credential/{r['id']}")
+        self.assertIn(".o2 dd{", form)
+        _, (status, body, _) = self.sign_in(r["id"])
+        self.assertEqual(status, 200)
+        self.assertIn("href='/credentials/newx'", body)
+
+    def test_the_prompt_and_the_card_say_sign_in(self):
+        from secret_broker import credreq, prompt
+        r = self.ask_oauth()
+        req = self.broker._by_id[r["id"]]
+        self.assertIn("Sign in", prompt.code_line(req))
+        self.assertNotIn("you type the value", prompt.code_line(req))
+        card = credreq.card_actions_html(req)
+        self.assertIn("sign in at the provider", card)
+        self.assertNotIn("press Store", card)
 
 
 class Refused(OAuthBase):
@@ -377,11 +457,32 @@ class Refused(OAuthBase):
             "auth array name": {"auth_url": "https://idp.example.com/auth?redirect_uri[]=https://evil.example/"},
             "auth semicolon": {"auth_url": "https://idp.example.com/auth?prompt=consent;redirect_uri=x"},
             "auth repeated": {"auth_url": "https://idp.example.com/auth?prompt=a&prompt=b"},
+            "auth link-local": {"auth_url": "http://169.254.169.254/auth"},
+            "auth unspecified": {"auth_url": "http://0.0.0.0/auth"},
+            "auth v6 link-local": {"auth_url": "http://[fe80::1]/auth"},
+            "auth v6 unspecified": {"auth_url": "http://[::]/auth"},
+            "auth mapped link-local": {"auth_url": "http://[::ffff:169.254.169.254]/auth"},
+            "auth port 0": {"auth_url": "https://idp.example.com:0/auth"},
+            "auth legacy ip": {"auth_url": "https://2130706433/auth"},
+            "auth short ip": {"auth_url": "https://127.1/auth"},
+            "auth empty user": {"auth_url": "https://@idp.example.com/auth"},
+            "token bidi": {"token_url": "https://evil.example/\u202enekot/moc.elgoog"},
+            "token crlf": {"token_url": "https://idp.example.com/tok\r\nen"},
+            "token empty user": {"token_url": "https://@idp.example.com/token"},
+            "token backslash": {"token_url": "https://evil.example\\@idp.example.com/token"},
+            "token port": {"token_url": "https://idp.example.com:99999/token"},
+            "token port 0": {"token_url": "https://idp.example.com:0/token"},
+            "token legacy ip": {"token_url": "https://2130706433/token"},
+            "token query": {"token_url": "https://idp.example.com/token?x=1"},
+            "token link-local": {"token_url": "http://169.254.169.254/token"},
+            "name new": {"name": "new"},
         }
         for label, setup in cases.items():
             with self.subTest(label):
-                hosts = ["localhost"] if label == "loopback host" else []
-                self.ask_oauth(expect=400, hosts=hosts, **setup)
+                hosts = (["localhost"] if label == "loopback host" else
+                         ["idp.example.com"] if label == "token port" else [])
+                name = setup.pop("name", "newx")
+                self.ask_oauth(name=name, expect=400, hosts=hosts, **setup)
         self.assertEqual(self.notifier.sent, [])
 
     def test_an_auth_url_query_of_other_parameters_is_kept(self):
@@ -394,6 +495,35 @@ class Refused(OAuthBase):
     def test_an_existing_name_is_refused_with_the_sign_in_again_hint(self):
         r = self.ask_oauth(name="svc", expect=400)
         self.assertIn("Sign in again", r["error"])
+
+    def test_a_vault_item_another_credential_uses_is_refused_before_the_sign_in(self):
+        self.broker.backend._data["Taken"] = {"token": "other-value-123456", "broker": json.dumps(
+            {"name": "other", "allowed_hosts": ["127.0.0.1"], "vars": {"OTHER_TOKEN": {"field": "token"}}})}
+        self.broker._catalog_at = 0.0
+        self.broker._refresh_if(0)
+        r = self.ask_oauth(name="taken", expect=400)        # credential "other" keeps its value in item "Taken"
+        self.assertIn("vault item", r["error"])
+        self.assertEqual(self.notifier.sent, [])
+
+    def test_the_token_port_is_allowed_when_its_host_is_listed_on_another_port(self):
+        r = self.ask_oauth(hosts=["idp.example.com:443"], token_url="https://idp.example.com:8443/token",
+                           auth_url="https://idp.example.com/auth")
+        self.assertEqual(self.broker._by_id[r["id"]].spec["hosts"], ["idp.example.com:443", "idp.example.com:8443"])
+        r = self.ask_oauth(name="newy", hosts=["10.0.0.5"], token_url="http://10.0.0.5:8080/token",
+                           auth_url="https://idp.example.com/auth")
+        self.assertEqual(self.broker._by_id[r["id"]].spec["hosts"], ["10.0.0.5", "10.0.0.5:8080"])
+
+    def test_a_bare_name_allows_the_token_port_already(self):
+        r = self.ask_oauth(name="newz", hosts=["idp.example.com"], token_url="https://idp.example.com:8443/token",
+                           auth_url="https://idp.example.com/auth")
+        self.assertEqual(self.broker._by_id[r["id"]].spec["hosts"], ["idp.example.com"])   # any port of a name
+
+    def test_a_bare_ip_host_and_the_token_port_sign_in_end_to_end(self):
+        r = self.ask_oauth(hosts=["127.0.0.1"])
+        port = self.prov.server_address[1]
+        self.assertEqual(self.broker._by_id[r["id"]].spec["hosts"], ["127.0.0.1", f"127.0.0.1:{port}"])
+        _, (status, body, _) = self.sign_in(r["id"])
+        self.assertEqual(status, 200, body)
 
     def test_the_token_host_is_added_to_the_api_hosts(self):
         r = self.ask_oauth(hosts=["www.googleapis.com"], token_url="https://oauth2.googleapis.com/token",
@@ -453,6 +583,86 @@ class SignInAgain(OAuthBase):
         self.assertEqual(json.loads(self.broker.backend.get("newx", "notes"))["NEWX_CLIENT_SECRET"],
                          "CANARY-client-secret-new")
 
+    def again(self, name="newx", **form):
+        return self.post(f"/credentials/{name}/signin", {
+            "csrf": self.csrf(), "auth_url": self.purl + "/authorize", "scope": SCOPE, **form})
+
+    def test_only_the_latest_sign_in_again_is_open(self):
+        self.make()
+        _, first, _ = self.again(client_secret="CANARY-client-secret-one")
+        _, second, _ = self.again()
+        _, back1 = self.authorize(self.auth_link(first))
+        _, back2 = self.authorize(self.auth_link(second))
+        status, _, _ = self.back(back1)
+        self.assertEqual(status, 400)                       # superseded: its entered secret is gone
+        status, _, _ = self.back(back2)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(self.broker.backend.get("newx", "notes"))["NEWX_CLIENT_SECRET"], CSEC)
+
+    def test_deleting_the_credential_drops_its_open_sign_in(self):
+        self.make()
+        status, page, _ = self.again(client_secret="CANARY-client-secret-new")
+        self.assertEqual(status, 200, page)
+        self.assertEqual(self.broker.delete_credential("newx", "newx", "alice")["status"], "deleted")
+        with self.broker.oauth2_flows._lock:
+            self.assertEqual(self.broker.oauth2_flows._flows, {})
+
+    def test_sign_in_again_needs_an_approve_base_url(self):
+        self.make()
+        self.broker.cfg["approve_base_url"] = None
+        self.addCleanup(self.broker.cfg.__setitem__, "approve_base_url", "https://secrets.example")
+        status, page, _ = self.again()
+        self.assertEqual(status, 422, page)
+        self.assertIn("no approve_base_url", page)
+        with self.broker.oauth2_flows._lock:
+            self.assertEqual(self.broker.oauth2_flows._flows, {})
+
+    def hand_written(self):
+        """A credential written by hand: the client id in a plain field, the secret a key of another field, the
+        tokens keys of `notes`."""
+        self.broker.backend._data["Hand"] = {
+            "id": CID, "auth": json.dumps({"HAND_SECRET": CSEC}),
+            "notes": json.dumps({"HAND_RT": "CANARY-refresh-old", "HAND_AT": "CANARY-access-old"}),
+            "broker": json.dumps({"name": "hand", "allowed_hosts": [f"127.0.0.1:{self.prov.server_address[1]}"],
+                                  "vars": {"HAND_ID": {"field": "id"},
+                                           "HAND_SECRET": {"field": "auth", "key": "HAND_SECRET"},
+                                           "HAND_RT": {"field": "notes", "key": "HAND_RT"},
+                                           "HAND_AT": {"field": "notes", "key": "HAND_AT"}},
+                                  "oauth2": {"token_url": self.purl + "/token", "client_id": "HAND_ID",
+                                             "client_secret": "HAND_SECRET", "refresh_token": "HAND_RT",
+                                             "access_token": "HAND_AT"}})}
+        self.broker._catalog_at = 0.0
+        self.broker._refresh_if(0)
+        self.assertIn("hand", self.broker.cfg["secrets"])
+
+    def test_sign_in_again_on_a_hand_written_credential_keeps_each_value_in_its_field(self):
+        self.hand_written()
+        status, page, _ = self.again("hand")
+        self.assertEqual(status, 200, page)
+        q, back = self.authorize(self.auth_link(page))
+        self.assertEqual(q["client_id"], CID)               # read from the plain field
+        status, body, _ = self.back(back)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.prov.state["grants"][-1]["auth"],
+                         "Basic " + base64.b64encode(f"{CID}:{CSEC}".encode()).decode())
+        n = len(self.prov.state["grants"])
+        self.assertEqual(json.loads(self.broker.backend.get("Hand", "notes")),
+                         {"HAND_RT": f"CANARY-refresh-{n}", "HAND_AT": f"CANARY-access-{n}"})
+        # a new client id and secret go to their own fields, not into notes
+        status, page, _ = self.again("hand", client_id="new-client-id-1",
+                                     client_secret="CANARY-client-secret-new")
+        _, back = self.authorize(self.auth_link(page))
+        status, body, _ = self.back(back)
+        self.assertEqual(status, 200, body)
+        n = len(self.prov.state["grants"])
+        self.assertEqual(self.broker.backend.get("Hand", "id"), "new-client-id-1")
+        self.assertEqual(json.loads(self.broker.backend.get("Hand", "auth")),
+                         {"HAND_SECRET": "CANARY-client-secret-new"})
+        self.assertEqual(json.loads(self.broker.backend.get("Hand", "notes")),
+                         {"HAND_RT": f"CANARY-refresh-{n}", "HAND_AT": f"CANARY-access-{n}"})
+        self.assertEqual(json.loads(self.broker.backend.get("Hand", "previous_value")),
+                         {"HAND_RT": f"CANARY-refresh-{n - 1}", "HAND_AT": f"CANARY-access-{n - 1}"})
+
     def test_sign_in_again_needs_the_csrf_token_and_an_oauth2_credential(self):
         self.make()
         status, _, _ = self.post("/credentials/newx/signin", {"auth_url": self.purl + "/authorize"})
@@ -495,6 +705,27 @@ class Flows(unittest.TestCase):
         self.assertEqual(q["resource"], ["https://r1/", "https://r2/"])
         self.assertEqual((q["code_challenge"], q["code_challenge_method"], q["state"], q["scope"]),
                          (["ch"], ["S256"], ["st"], ["a b"]))
+
+
+class Urls(unittest.TestCase):
+    def test_http_is_for_a_lan_address_and_loopback_only_under_test(self):
+        from secret_broker import destguard, oauth2refresh
+        was = destguard.test_loopback_allowed()
+        self.addCleanup(destguard.allow_loopback_for_tests, was)
+        for on in (True, False):
+            destguard.allow_loopback_for_tests(on)
+            with self.subTest(loopback=on):
+                for url in ("http://10.0.0.5/a", "http://192.168.1.2:8080/a", "http://[fd00::1]/a",
+                            "https://idp.example.com/a", "https://idp.example.com:8443/a"):
+                    oauth2refresh.plain_url(url, "x")
+                for url in ("http://127.0.0.1/a", "http://[::1]/a"):
+                    if on:
+                        oauth2refresh.plain_url(url, "x")
+                    else:
+                        self.assertRaises(ValueError, oauth2refresh.plain_url, url, "x")
+                for url in ("http://169.254.169.254/a", "http://0.0.0.0/a", "http://224.0.0.1/a",
+                            "http://[fe80::1]/a", "http://idp.example.com/a", "https://0x7f.1/a"):
+                    self.assertRaises(ValueError, oauth2refresh.plain_url, url, "x")
 
 
 class Cli(OAuthBase):
@@ -557,7 +788,12 @@ class Cli(OAuthBase):
         self.assertEqual(self.broker.pending(), [])
 
     def test_usage_errors(self):
-        cases = [(("--client-secret", CSEC), "unexpected argument '--client-secret'"),
+        cases = [(("--issuer", self.purl + "/realm?x=1"), "--issuer must be an https URL without a query"),
+                 (("--auth-url", "https://@idp.example.com/a", "--token-url", self.purl + "/token"),
+                  "--auth-url must be an https URL"),
+                 (("--auth-url", "http://[127.0.0.1]/a", "--token-url", self.purl + "/token"),
+                  "--auth-url must be an https URL"),
+                 (("--client-secret", CSEC), "unexpected argument '--client-secret'"),
                  (("--auth-url", self.purl + "/a"), "needs --auth-url and --token-url, or --issuer"),
                  (("--issuer", "http://idp.example.com"), "--issuer must be an https URL"),
                  (("--issuer", self.purl, "--replace"), "takes no --replace"),

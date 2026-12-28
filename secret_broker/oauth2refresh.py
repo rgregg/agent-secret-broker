@@ -87,10 +87,11 @@ def parse_cred_config(raw, vars_, hosts):
     if any(k not in OPTIONS for k in raw):
         raise ValueError("oauth2 has an option that is not known (" + ", ".join(OPTIONS) + ")")
     url = raw.get("token_url")
-    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
-    if (parts is None or parts.scheme not in ("https", "http") or not parts.hostname or parts.username
-            or parts.password or parts.query or parts.fragment or len(url) > 512
-            or (parts.scheme == "http" and not _private_ip(parts.hostname))):
+    try:
+        parts = plain_url(url, "oauth2.token_url")
+    except ValueError:
+        raise ValueError("oauth2.token_url must be a plain https URL (http only for a private IP address)") from None
+    if parts.query:
         raise ValueError("oauth2.token_url must be a plain https URL (http only for a private IP address)")
     # the host must be one the credential may already be sent to; the destination guard checks the port on send
     if parts.hostname.lower() not in destguard.host_parts(hosts):
@@ -159,24 +160,33 @@ _HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[
 _NETLOC = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\Z")
 
 
-def parse_auth_url(url, label="auth_url"):
-    """The provider's authorization endpoint: where the human's browser is sent to sign in. https (http only for
-    a private IP address, for a test server), no credentials or fragment, and an authority a browser reads the
-    same way (a plain host name or IP literal and a numeric port: no backslash, which browsers take for "/").
-    A query may carry only AUTH_EXTRA_PARAMS (each once); the authorization URL is rebuilt from it."""
+def plain_url(url, label):
+    """The checks every OAuth endpoint URL gets (auth_url, token_url) -> its urlsplit parts. https (http only for
+    a private LAN address, for a test server), printable ASCII only (no bidi or control character can disguise it
+    on the approval page), no credentials or fragment, and an authority a browser and Python read the same way: a
+    plain host name or canonical IP literal (not 127.1 or 2130706433) and a port in 1..65535, no backslash
+    (browsers take it for "/"). ValueError with fixed text (never the URL) otherwise."""
     bad = ValueError(f"{label} must be a plain https URL (http only for a private IP address)")
     if not isinstance(url, str) or len(url) > 512 or not _TOKEN.match(url) or " " in url or "\\" in url:
         raise bad
     parts = urllib.parse.urlsplit(url)
     try:
-        parts.port
+        port = parts.port
     except ValueError:
         raise bad from None
     host = parts.hostname or ""
     if (parts.scheme not in ("https", "http") or not host or parts.username is not None
             or parts.password is not None or parts.fragment or not _NETLOC.match(parts.netloc)
-            or not (_HOSTNAME.match(host) or _ip(host)) or (parts.scheme == "http" and not _private_ip(host))):
+            or port == 0 or not (_HOSTNAME.match(host) or _ip(host)) or destguard.legacy_ip_form(host)
+            or (parts.scheme == "http" and not _private_ip(host))):
         raise bad
+    return parts
+
+
+def parse_auth_url(url, label="auth_url"):
+    """The provider's authorization endpoint: where the human's browser is sent to sign in (checked by plain_url).
+    A query may carry only AUTH_EXTRA_PARAMS (each once); the authorization URL is rebuilt from it."""
+    parts = plain_url(url, label)
     if ";" in urllib.parse.unquote(parts.query):
         raise ValueError(f"{label} may not have ; in its query")
     names = [k for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)]
@@ -213,7 +223,13 @@ def _private_ip(host):
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_private or ip.is_loopback
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    # a LAN address only: never link-local (169.254.169.254 is the cloud metadata service), unspecified (0.0.0.0,
+    # ::) or multicast; loopback only for the test suite's local servers
+    if ip.is_loopback:
+        return destguard.test_loopback_allowed()
+    return ip.is_private and not (ip.is_link_local or ip.is_unspecified or ip.is_multicast)
 
 
 def _digest(value):
