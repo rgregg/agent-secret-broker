@@ -117,6 +117,11 @@ final class ExpandedPromptTests: XCTestCase {
                        "At 2 lines it is too tall to show whole on this screen with Approve and Deny: open the app to "
                            + "read it.")
         XCTAssertEqual(ExpandedPrompt.actions(for: exec(), layout: full).map(\.title), ["Open in app", "Deny"])
+        // Not laid out yet: the app's, saying so (not a length it has not measured).
+        let unmeasured = CardLayout.unmeasured()
+        XCTAssertFalse(ExpandedPrompt.approvable(exec(), layout: unmeasured))
+        XCTAssertEqual(ExpandedPrompt.appReason(exec(), layout: unmeasured),
+                       "The card is still being laid out: open the app to decide, or wait a moment.")
         // A review the narrowest card cannot show whole fits a wider one: the remote command with its warning.
         let l = CardLayout(columns: 40, lines: CardLayout.unlimitedLines)
         let warning = "An agent asked the broker to run this on a remote host over SSH. The text shown is exactly "
@@ -139,8 +144,15 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertTrue(ExpandedPrompt.approvable(x, layout: trimmed))
         XCTAssertEqual(ExpandedPrompt.actions(for: x, layout: trimmed).map(\.id), ["asb.x.approve", "asb.x.deny"])
         XCTAssertEqual(ExpandedPrompt.explanations(for: x, layout: trimmed),
-                       ["Timed and Always approvals of this request are in the app: the card has room for Approve and "
-                           + "Deny only."])
+                       ["Timed approvals of this request are in the app: the card has room for Approve and Deny only."])
+        // The line names only what was left out: Always alone, or both.
+        let always = http(["deny", "approve", "always"])
+        XCTAssertEqual(ExpandedPrompt.explanations(for: always, layout: trimmed),
+                       ["Always approvals of this request are in the app: the card has room for Approve and Deny only."])
+        let both = http(["deny", "approve", "grant:ceiling:15", "always"], defaultGrant: "grant:ceiling:15")
+        XCTAssertEqual(ExpandedPrompt.explanations(for: both, layout: trimmed),
+                       ["Timed and Always approvals of this request are in the app: the card has room for Approve "
+                           + "and Deny only."])
         XCTAssertTrue(ExpandedPrompt.hasMoreChoices(x))
         // A host grant is not a button there, so it cannot be sent from it.
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.grant:host:60", shown: x, fresh: x, layout: trimmed,

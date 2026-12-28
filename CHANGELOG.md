@@ -70,9 +70,11 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   four-line `asb exec --script` showed only "a script" and "does not fit". The card's budget assumed far more
   space around it than iOS takes, and counted each "Allow this host" button as a full row. It is now measured
   against the screen the way iOS lays the notification out. When the full card does not fit, it keeps Approve and
-  Deny and says the timed and Always approvals are in the app. Only text too tall even then goes to the app, and the
-  card says so with its line count. A card that cannot approve shows the start of the review (the script itself),
-  not just "a script".
+  Deny and says which approvals (timed, Always or both) are in the app. Only text too tall even then goes to the
+  app, and the card says so with its line count. A card that cannot approve shows the start of the review (the
+  script itself), not just "a script". The budget counts a phone on its side (its home indicator too), caps an
+  iPad's at the size of its notification sheet, grows the button rows with larger text, and counts a refusal or
+  change notice the card shows.
 
 - **The expanded iPhone notification approves every request that only needs a yes or no.** A root command, a
   remote command (its review with the warning no longer overflows: the card measures how much text fits its width
