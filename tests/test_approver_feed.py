@@ -253,6 +253,19 @@ class Views(Base):
                 # test_approver_review
                 req.status = "denied"
 
+    def test_target_complete(self):
+        req = self.pushed()
+        self.assertIs(self.view(req)["target_complete"], True)
+        req.mode, req.spec = "env", {"argv": ["python3", "job.py"]}
+        v = self.view(req)
+        self.assertEqual((v["target"], v["target_complete"]), ("run: python3 job.py", True))
+        req.spec = {"argv": ["echo", "x" * 200]}               # the broker keeps 200 characters of a command line
+        v = self.view(req)
+        self.assertEqual((len(v["target"]), v["target_complete"]), (len("run: ") + 200, False))
+        req.spec = {"argv": ["echo", "a\x1bb"]}                # a control character is removed from what is shown
+        self.assertIs(self.view(req)["target_complete"], False)
+        req.status = "denied"
+
     def test_session_can_be_approved_in_the_app(self):
         for kind in ("http", "ws"):
             with self.subTest(kind=kind):
@@ -297,7 +310,7 @@ class Views(Base):
         v = self.view(req)
         self.assertEqual(set(v), {"id", "mode", "created", "expires", "credentials", "client", "summary",
                                   "summary_source", "risk", "target", "details", "notified", "banner_actions",
-                                  "actions", "browser_url", "always_scope"})
+                                  "actions", "browser_url", "always_scope", "target_complete"})
         self.assertIsNone(v["always_scope"])                        # only a session's Always has one
         self.assertEqual((v["id"], v["mode"], v["credentials"]), (req.id, "http", ["svc"]))
         self.assertEqual(v["client"], {"name": req.client["name"], "id": req.client["id"]})

@@ -22,6 +22,8 @@ final class ExpandedModel: ObservableObject {
         didSet { onChange?() }
     }
     var onChange: (() -> Void)?
+    /// How much approval text the card shows whole (measured by the controller; the floor in the app's demo).
+    var layout: CardLayout = .narrowest
 
     /// The request on screen, if one is.
     var shownRequest: PendingRequest? {
@@ -39,16 +41,15 @@ final class ExpandedModel: ObservableObject {
 /// only, never Markdown. Compiled into the extension and, for its demo screen, into the app's Debug build.
 struct ExpandedView: View {
     @ObservedObject var model: ExpandedModel
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
             case .ready(let r, _), .sending(let r, _):
-                RequestCard(request: r)
+                RequestCard(request: r, layout: model.layout)
                 explanations(r)
             case .failed(let r?, _):
-                RequestCard(request: r)
+                RequestCard(request: r, layout: model.layout)
             default:
                 headerOnly
             }
@@ -76,8 +77,7 @@ struct ExpandedView: View {
     }
 
     @ViewBuilder private func explanations(_ r: PendingRequest) -> some View {
-        let large = typeSize.isAccessibilitySize
-        let lines = ExpandedPrompt.explanations(for: r, largeText: large)
+        let lines = ExpandedPrompt.explanations(for: r, layout: model.layout)
         if !lines.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(lines, id: \.self) { line in
@@ -85,12 +85,9 @@ struct ExpandedView: View {
                 }
             }
         }
-        if !ExpandedPrompt.approvable(r, largeText: large),
-           r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
-            Text(verbatim: r.hold ?? (r.entryUrl != nil ? "A value has to be typed: open the app to enter it."
-                : "Approving this asks a question first, or needs more than fits here: open the app to decide."))
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+        if let reason = ExpandedPrompt.appReason(r, layout: model.layout) {
+            // Why Approve is Open in app here (the button under the card).
+            StatusLine(symbol: "arrow.up.forward.app", tint: .brand, text: reason)
         }
     }
 
@@ -131,9 +128,10 @@ struct ExpandedView: View {
 /// The request itself.
 struct RequestCard: View {
     let request: PendingRequest
+    var layout: CardLayout = .narrowest
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var approvable: Bool { ExpandedPrompt.approvable(request, largeText: typeSize.isAccessibilitySize) }
+    private var approvable: Bool { ExpandedPrompt.approvable(request, layout: layout) }
 
     var body: some View {
         let r = request
@@ -151,6 +149,14 @@ struct RequestCard: View {
                 .font(.title3.weight(.semibold))
                 .lineLimit(3)
                 .truncationMode(.middle)
+            if approvable, let text = ExpandedPrompt.approvalDisplay(r, layout: layout) {
+                // What an approval from here is of, whole (`ExpandedPrompt.approvable` checked it fits the measured
+                // layout): the review when there is one (it has the command and where it runs), else the target with
+                // an http request's headers and body. Already cut into the lines that were counted, in a fixed-size
+                // font they fit at, so nothing wraps again; right under the title, so it is on screen first.
+                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil,
+                        fontSize: ExpandedPrompt.approvalFontSize)
+            }
             facts(r)
             if let text = Self.description(r), !text.isEmpty {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -165,14 +171,7 @@ struct RequestCard: View {
                     Text(verbatim: text).font(.subheadline).lineLimit(approvable ? 3 : 5)
                 }
             }
-            if approvable, let text = ExpandedPrompt.approvalDisplay(r) {
-                // What an approval from here is of, whole (`ExpandedPrompt.approvable` checked it fits): the review
-                // when there is one (it has the command and where it runs), else the target with an http request's
-                // headers and body. Already cut into the lines that were counted, in a fixed-size font they fit
-                // at, so nothing wraps again. The notification cannot scroll, so nothing else long is shown with it.
-                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil,
-                        fontSize: ExpandedPrompt.approvalFontSize)
-            } else if let target = r.target, !target.isEmpty {
+            if !approvable, let target = r.target, !target.isEmpty {
                 CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
             }
         }

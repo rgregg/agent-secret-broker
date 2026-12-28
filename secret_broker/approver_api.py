@@ -22,6 +22,9 @@
   `grant_confirm` ({kind: the second-tap question}, for `any`, `host` and `root`), the same words as the card, so the
   app composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
+- `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
+  stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed).
+  The iPhone's expanded notification approves from `target` only when it is.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
 - API version 4: `POST /devices` takes `features`. An iPhone that registers with `grant` gets "Allow N min" + Deny
@@ -506,6 +509,8 @@ def request_view(broker, req, api=1):
     banner_actions = banner or []
     if rv is not None or browser_only(req):     # a banner cannot show the review: it may deny, or open the app on it
         banner_actions = [a for a in banner_actions if a == "deny"]
+    what = broker._what(req)
+    target = clean(what, TEXT_MAX, keep_newlines=True)
     risk = None
     if req.risk:
         risk = {"level": req.risk.get("level"),
@@ -520,7 +525,8 @@ def request_view(broker, req, api=1):
         "summary": clean(req.summary, SUMMARY_MAX),
         "summary_source": req.summary_source,
         "risk": risk,
-        "target": clean(broker._what(req), TEXT_MAX, keep_newlines=True),
+        "target": target,
+        "target_complete": target == what and not _target_cut(req),
         "details": _details(broker, req),
         "notified": banner is not None,
         "banner_actions": banner_actions,
@@ -536,6 +542,18 @@ def request_view(broker, req, api=1):
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
            if api >= 2 else {}),
     }
+
+
+# The kinds `Broker._what` writes whole; any other (a command line: env) keeps only its first 200 characters.
+_WHOLE_TARGET_MODES = frozenset({"http", "store", "guidance", "rules", "credential", "plan", "session", "sudo",
+                                 "ws_message", "exec", "ssh_sign"})
+
+
+def _target_cut(req):
+    """True when `Broker._what` cut this request's command line (its last branch keeps 200 characters)."""
+    if req.mode in _WHOLE_TARGET_MODES:
+        return False
+    return len(" ".join(req.spec.get("argv") or [])) > 200
 
 
 def _prompt_view(broker, req, actions):

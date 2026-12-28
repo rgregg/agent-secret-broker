@@ -174,13 +174,16 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ASBAppGroup: $(ASB_APP_GROUP)
+        # An approval from the expanded notification asks for Face ID (or the passcode) first.
+        NSFaceIDUsageDescription: ASB Approver asks for Face ID before an approval from a notification, so only you can approve.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationViewController
           NSExtensionAttributes:
-            # Every prompt category (PromptCategory, secret_broker/apns.py) but ASB_NONE, which notices use; the
-            # app's tests check this list.
+            # Every prompt category (PromptCategory, secret_broker/apns.py), ASB_NONE too: a prompt whose banner has
+            # no button gets it, and so does a notice (the view shows a notice's own text). The app's tests check it.
             UNNotificationExtensionCategory:
+              - ASB_NONE
               - ASB_APPROVE_DENY
               - ASB_DENY
               - ASB_REVIEW

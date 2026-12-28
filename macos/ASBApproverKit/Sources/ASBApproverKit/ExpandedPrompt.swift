@@ -36,7 +36,7 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public enum Kind: Equatable, Sendable {
         /// Sends this decision (from the extension, like the app's own buttons).
         case decide(Decision)
-        /// Opens the app on the request (a review that asks a question first, a hold, too much to show here);
+        /// Opens the app on the request (a hold, too much to show here, a value to type: `appReason`);
         /// `enterValue`: on its value-entry page (the banner's Open to enter value).
         case open(enterValue: Bool)
     }
@@ -49,7 +49,7 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
         self.title = title
     }
 
-    /// The action identifier: `asb.x.<action id>` for a decision, the banner's Review… / Open to enter value for
+    /// The action identifier: `asb.x.<action id>` for a decision, the banner's Review… (Open in app) / Open to enter value for
     /// opening the app (the app's handler opens the request for those).
     public var id: String {
         switch kind {
@@ -92,6 +92,57 @@ public enum ExpandedResolution: Equatable, Sendable {
     case forward
 }
 
+/// How much approval text the expanded notification shows whole: `columns` monospaced characters a line, and
+/// `lines` lines when it has no buttons, `linesPerButton` fewer for each button iOS draws under it. Measured by the
+/// extension from its width, the screen's height and the font (`measured`); `.narrowest` (an iPhone SE's width with
+/// every other line of the card counted) is the floor.
+public struct CardLayout: Equatable, Sendable {
+    public var columns: Int
+    public var lines: Int
+    public var linesPerButton: Int
+    /// An accessibility text size: nothing is approved from the card then (its fixed-size text would not match).
+    public var largeText: Bool
+
+    public init(columns: Int, lines: Int, linesPerButton: Int = 0, largeText: Bool = false) {
+        self.columns = max(columns, Self.minColumns)
+        self.lines = max(lines, Self.minLines)
+        self.linesPerButton = max(linesPerButton, 0)
+        self.largeText = largeText
+    }
+
+    public static let minColumns = 34
+    public static let minLines = 8
+    public static let narrowest = CardLayout(columns: minColumns, lines: minLines)
+    public static let accessibility = CardLayout(columns: minColumns, lines: minLines, largeText: true)
+
+    /// The points the card keeps for everything but the approval text (the notification's header, the chips,
+    /// title and label above it, the padding, the explanation lines under it) and each button iOS draws.
+    public static let reservedHeight = 300.0
+    public static let buttonHeight = 46.0
+    /// The card's horizontal padding plus the text box's (16 + 16 + 10 + 10) and its widest layout.
+    public static let reservedWidth = 52.0
+    public static let maxCardWidth = 680.0
+
+    /// The budget for a card `width` points wide on a screen `height` points tall, in a monospaced font whose
+    /// characters are `charWidth` wide and whose lines are `lineHeight` apart: one column less than fits (rounding),
+    /// never less than `.narrowest`.
+    public static func measured(width: Double, height: Double, charWidth: Double, lineHeight: Double,
+                                largeText: Bool) -> CardLayout {
+        guard width > 0, height > 0, charWidth > 0, lineHeight > 0 else {
+            return largeText ? .accessibility : .narrowest
+        }
+        let cols = Int(((min(width, maxCardWidth) - reservedWidth) / charWidth).rounded(.down)) - 1
+        let rows = Int(((height - reservedHeight) / lineHeight).rounded(.down))
+        return CardLayout(columns: cols, lines: rows, linesPerButton: Int((buttonHeight / lineHeight).rounded(.up)),
+                          largeText: largeText)
+    }
+
+    /// The lines of approval text that fit with `buttons` buttons under the card.
+    public func maxLines(buttons: Int) -> Int {
+        max(lines - linesPerButton * buttons, Self.minLines)
+    }
+}
+
 public enum ExpandedPrompt {
     public static let actionPrefix = "asb.x."
     /// The banner's Review… (`PromptNotifications.reviewAction`): the app opens the request.
@@ -107,9 +158,9 @@ public enum ExpandedPrompt {
 
     /// The state for a fresh page from the broker: the request when it is listed, else settled (with the status
     /// the page's `settled` list gives, when it does).
-    public static func state(requestID: String, page: PendingPage, largeText: Bool = false) -> ExpandedState {
+    public static func state(requestID: String, page: PendingPage, layout: CardLayout = .narrowest) -> ExpandedState {
         if let r = page.requests.first(where: { $0.id == requestID }) {
-            return .ready(r, actions(for: r, largeText: largeText))
+            return .ready(r, actions(for: r, layout: layout))
         }
         return .settled(status: page.settled.first(where: { $0.id == requestID })?.status)
     }
@@ -122,25 +173,55 @@ public enum ExpandedPrompt {
         return .failed(shown, describe(error))
     }
 
-    /// Whether the request may be approved from the notification: the broker offers Approve, there is nothing to
-    /// type, nothing holds it, its review (when it has one) asks no second question, and what an approval is of
-    /// fits the view whole. A review question (a root command's "Run this as root?", a changed host key) is asked
-    /// in the app, never answered by one tap here.
-    ///
-    /// An expanded notification cannot scroll, so anything it cannot show whole is read in the app: the text an
-    /// approval is of (`approvalText`: the review, else the target with an http request's headers and body) must fit `textMaxLines` lines
-    /// of `textColumns` characters, headers or a body the broker cut or cannot show as text are read in the app, and at the
-    /// accessibility text sizes (`largeText`) nothing is approved from here.
-    public static func approvable(_ r: PendingRequest, largeText: Bool = false) -> Bool {
-        guard !largeText, r.actions.contains(.approve), r.entryUrl == nil, r.hold == nil else { return false }
-        if clippedKinds.contains(r.mode) {
-            return false
+    /// Whether the request may be approved from the notification: the broker offers Approve and nothing sends it
+    /// to the app (`appReason`). A review's question (a root command's "Run this as root?", a changed host key, a
+    /// proposal's "Apply it?") is shown on the card above the buttons and answered by the approval itself, which
+    /// Face ID (or the passcode) confirms first, as the app's dialog does.
+    public static func approvable(_ r: PendingRequest, layout: CardLayout = .narrowest) -> Bool {
+        r.actions.contains(.approve) && appReason(r, layout: layout) == nil
+    }
+
+    /// Why this request is decided in the app rather than on the card, in a line the card shows above its Open in
+    /// app button; nil when the card can approve it (or it offers nothing but Deny). A value to type, a hold, an
+    /// accessibility text size, and anything the card cannot show whole: an expanded notification shows only so much,
+    /// so the text an approval is of (`approvalText`: the review, else the target with an http request's headers and
+    /// body) must fit `layout`, and a command line or headers or body the broker cut are read in the app.
+    public static func appReason(_ r: PendingRequest, layout: CardLayout = .narrowest) -> String? {
+        if r.entryUrl != nil {
+            return "A value has to be typed, which this card cannot take: open the app to enter it."
         }
-        if let review = r.review {
-            return review.confirm == nil && fits(review.text)
+        guard r.actions.contains(.approve) || r.hold != nil else { return nil }
+        if let hold = r.hold {
+            return hold.isEmpty ? "The broker cannot take an approval from here yet: open the app." : hold
         }
-        guard case .shown = httpDetails(r), let text = approvalText(r), !text.isEmpty else { return false }
-        return fits(text)
+        if layout.largeText {
+            return "At this text size the card cannot show the request exactly: open the app to decide."
+        }
+        if r.review == nil {
+            if r.targetComplete == false || (r.targetComplete == nil && clippedKinds.contains(r.mode)) {
+                return "The broker shortened this request's text for the card: open the app to decide."
+            }
+            if httpDetails(r) == .notShown {
+                return "Its headers or body are cut, binary or not shown on the card: open the app to read them."
+            }
+        }
+        guard let text = approvalText(r), !text.isEmpty else {
+            return "There is nothing here to show what an approval is of: open the app to decide."
+        }
+        guard let n = displayLines(text, columns: layout.columns)?.count else {
+            return "It has characters the card cannot show exactly: open the app to read it."
+        }
+        if n > maxLines(r, layout: layout) {
+            return "It is too long to show whole on the card (\(n) lines): open the app to read it."
+        }
+        return nil
+    }
+
+    /// The lines of approval text the card shows whole for this request, given the buttons it would have.
+    static func maxLines(_ r: PendingRequest, layout: CardLayout) -> Int {
+        var buttons = 1 + (r.actions.contains(.deny) ? 1 : 0) + grants(for: r).count
+        buttons += (r.actions.contains(.always) ? 1 : 0) + (r.actions.contains(.alwaysScript) ? 1 : 0)
+        return layout.maxLines(buttons: buttons)
     }
 
     /// The text the view shows as what an approval is of: the review when there is one (it has the command and
@@ -154,8 +235,8 @@ public enum ExpandedPrompt {
     }
 
     /// `approvalText` cut into the lines the view shows (`displayLines`), when it can be approved.
-    public static func approvalDisplay(_ r: PendingRequest) -> String? {
-        approvalText(r).flatMap(displayLines)?.joined(separator: "\n")
+    public static func approvalDisplay(_ r: PendingRequest, layout: CardLayout = .narrowest) -> String? {
+        approvalText(r).flatMap { displayLines($0, columns: layout.columns) }?.joined(separator: "\n")
     }
 
     /// The keys of the broker's http details view (`request_details.build_view`, camel-cased by the decoder).
@@ -200,33 +281,32 @@ public enum ExpandedPrompt {
         return .shown(parts.isEmpty ? nil : parts.joined(separator: "\n\n"))
     }
 
-    /// The most the view shows of that text: lines of the narrowest notification (an iPhone SE: 34 columns of
-    /// `approvalFontSize` monospaced take about 265 of its about 300 points).
-    public static let textColumns = 34
-    public static let textMaxLines = 8
-    /// The approval text's font size in the view: fixed (not Dynamic Type), so `textColumns` columns always fit.
+    /// The least the view shows of that text (`CardLayout.narrowest`: an iPhone SE, 34 columns of
+    /// `approvalFontSize` monospaced take about 265 of its about 300 points); the extension measures more.
+    public static let textColumns = CardLayout.minColumns
+    public static let textMaxLines = CardLayout.minLines
+    /// The approval text's font size in the view: fixed (not Dynamic Type), so the measured columns always fit.
     public static let approvalFontSize: Double = 13
 
     /// Kinds whose `target` the broker may cut with no review to show instead (`env`: 200 characters of the argv,
-    /// `Broker._what`), and no flag saying it did: the length that arrives cannot tell (characters are stripped
-    /// after the cut), so they are always read in the app. (Every target is also cut at 2000 characters, far
-    /// beyond what fits.)
+    /// `Broker._what`): read in the app unless the broker says it sent all of it (`targetComplete`, which an older
+    /// broker does not send).
     static let clippedKinds: Set<String> = ["env"]
 
-    /// `text` as the view shows it when it can be approved: cut into lines of at most `textColumns` characters
+    /// `text` as the view shows it when it can be approved: cut into lines of at most `columns` characters
     /// here, so the view never wraps it again and what is counted is what is drawn (the view uses a fixed-size
-    /// monospaced font whose `textColumns` columns fit the narrowest notification). A line ends at every newline
+    /// monospaced font whose `columns` columns fit the card, `CardLayout.measured`). A line ends at every newline
     /// (LF, CR LF, U+2028, ...). Nil unless every other character is printable ASCII, the only text whose drawn
     /// width and order are known for certain (no wide or zero-width characters, no right-to-left runs, no tabs or
     /// bidi marks): any other text is read in the app. Commands, URLs and JSON almost always are.
-    public static func displayLines(_ text: String) -> [String]? {
+    public static func displayLines(_ text: String, columns: Int = textColumns) -> [String]? {
         var out: [String] = []
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             var line = ""
             var used = 0
             for u in raw.unicodeScalars {
                 guard (0x20...0x7E).contains(u.value) else { return nil }
-                if used == textColumns {
+                if used == max(columns, 1) {
                     out.append(line)
                     line = ""
                     used = 0
@@ -240,31 +320,28 @@ public enum ExpandedPrompt {
     }
 
     /// The lines `displayLines` cuts `text` into (Int.max when it cannot be shown).
-    static func wrappedLines(_ text: String) -> Int {
-        displayLines(text)?.count ?? Int.max
-    }
-
-    static func fits(_ text: String) -> Bool {
-        wrappedLines(text) <= textMaxLines
+    static func wrappedLines(_ text: String, columns: Int = textColumns) -> Int {
+        displayLines(text, columns: columns)?.count ?? Int.max
     }
 
     /// The buttons, in order: Approve, Deny, the timed approvals (the default "Allow for N min", and on a remote
     /// command each "Allow this host" duration), Always where the broker offers it. A request this cannot approve
-    /// gets Open in the app in place of Approve.
-    public static func actions(for r: PendingRequest, largeText: Bool = false) -> [ExpandedAction] {
+    /// gets Open in app in place of Approve (with `appReason` on the card saying why).
+    public static func actions(for r: PendingRequest, layout: CardLayout = .narrowest) -> [ExpandedAction] {
         var out: [ExpandedAction] = []
-        if approvable(r, largeText: largeText) {
+        let ok = approvable(r, layout: layout)
+        if ok {
             let label = r.approveLabel
             out.append(ExpandedAction(kind: .decide(.approve), title: label == "Approve" ? "Approve once" : label))
         } else if r.actions.contains(.approve) || r.entryUrl != nil || r.hold != nil {
             let entry = r.entryUrl != nil
             out.append(ExpandedAction(kind: .open(enterValue: entry),
-                                      title: entry ? "Open to enter value" : "Review in app…"))
+                                      title: entry ? "Open to enter value" : "Open in app"))
         }
         if r.actions.contains(.deny) {
             out.append(ExpandedAction(kind: .decide(.deny), title: "Deny"))
         }
-        guard approvable(r, largeText: largeText) else { return out }
+        guard ok else { return out }
         for d in grants(for: r) {
             guard case .grant(let kind, let m) = d else { continue }
             let span = ApprovalChoices.Duration.short(m)
@@ -301,9 +378,13 @@ public enum ExpandedPrompt {
 
     /// What each timed or Always button covers, one line per kind of button, in the broker's words (the view shows
     /// them above the buttons, since a button title has no room).
-    public static func explanations(for r: PendingRequest, largeText: Bool = false) -> [String] {
-        guard approvable(r, largeText: largeText) else { return [] }
+    public static func explanations(for r: PendingRequest, layout: CardLayout = .narrowest) -> [String] {
+        guard approvable(r, layout: layout) else { return [] }
         var out: [String] = []
+        if let q = r.review?.confirm, !q.isEmpty {
+            // The app asks it in a dialog; here approving is the answer, and Face ID (or the passcode) confirms it.
+            out.append("\(q) Approving answers yes; Face ID or your passcode confirms it.")
+        }
         let ds = grants(for: r)
         if let g = ds.first, case .grant(let kind, let m) = g, kind != .host,
            let cover = r.grantOptions.first(where: { $0.kind == kind }) {
@@ -336,20 +417,22 @@ public enum ExpandedPrompt {
 
     /// A button press, checked against the request as the broker lists it now (`fresh`, nil when it is gone)
     /// and the one the view showed. The button must still be offered by the same rules, and an approval must be
-    /// of the review that was shown (its digest goes with it, as from the app).
+    /// of the review that was shown (its digest goes with it, as from the app). The review's question, shown on the
+    /// card, is answered yes by the approval (`confirmed`): the controller has the owner confirm it with Face ID or
+    /// the passcode before it sends anything but Deny.
     public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?,
-                               largeText: Bool = false) -> ExpandedResolution {
+                               layout: CardLayout = .narrowest) -> ExpandedResolution {
         guard let decision = decision(fromAction: actionID) else { return .forward }
         guard let fresh else { return .settled }
         guard let shown, shown.id == fresh.id else { return .changed(fresh) }
-        guard actions(for: fresh, largeText: largeText).contains(where: { $0.id == actionID }) else {
+        guard actions(for: fresh, layout: layout).contains(where: { $0.id == actionID }) else {
             return .changed(fresh)
         }
         if decision == .deny {
             return .send(.deny, nil)
         }
         guard sameFacts(shown, fresh) else { return .changed(fresh) }
-        return .send(decision, fresh.reviewed(for: decision, confirmed: false))
+        return .send(decision, fresh.reviewed(for: decision, confirmed: true))
     }
 
     /// Nothing an approval depends on changed since the view showed it: the review, the target, the credentials,

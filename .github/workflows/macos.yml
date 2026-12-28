@@ -101,7 +101,7 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$C" \
             | grep -qx com.apple.usernotifications.content-extension
           CATS="$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionCategory json -o - "$C")"
-          for K in ASB_APPROVE_DENY ASB_DENY ASB_REVIEW ASB_REVIEW_ONLY ASB_ENTER_VALUE ASB_ENTER_VALUE_ONLY \
+          for K in ASB_NONE ASB_APPROVE_DENY ASB_DENY ASB_REVIEW ASB_REVIEW_ONLY ASB_ENTER_VALUE ASB_ENTER_VALUE_ONLY \
             ASB_GRANT_DENY_1 ASB_GRANT_DENY_15 ASB_GRANT_DENY_60; do
             echo "$CATS" | grep -q "\"$K\"" || { echo "content extension misses category $K"; exit 1; }
           done

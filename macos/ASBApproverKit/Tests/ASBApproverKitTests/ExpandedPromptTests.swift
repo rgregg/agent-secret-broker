@@ -55,16 +55,71 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertTrue(lines[0].contains("every remote command on nas.lan as ryan"))
     }
 
-    func testReviewWithAQuestionIsDecidedInTheApp() {
-        // A root command's "Run this as root?" is never answered by one tap on a notification.
+    func testReviewWithAQuestionIsApprovedOnTheCard() {
+        // A root command's "Run this as root?" is a yes or no: the card shows the question, and the approval (which
+        // Face ID confirms first, in the extension) answers it.
         let r = exec(review: Review(text: "sudo reboot", approveLabel: "Run as root", confirm: "Run as root?",
                                     digest: "d2"), grants: [])
-        XCTAssertFalse(ExpandedPrompt.approvable(r))
+        XCTAssertTrue(ExpandedPrompt.approvable(r))
+        XCTAssertNil(ExpandedPrompt.appReason(r))
         let a = ExpandedPrompt.actions(for: r)
-        XCTAssertEqual(a.map(\.id), ["asb.review", "asb.x.deny"])
+        XCTAssertEqual(a.map(\.id), ["asb.x.approve", "asb.x.deny"])
+        XCTAssertEqual(a.first?.title, "Run as root")
+        XCTAssertTrue(a.first?.needsUnlock ?? false)
+        XCTAssertTrue(ExpandedPrompt.explanations(for: r).first?.hasPrefix("Run as root? Approving answers yes") ?? false)
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: r, fresh: r),
+                       .send(.approve, Reviewed(digest: "d2", confirmed: true)))
+        // Deny sends no review.
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.deny", shown: r, fresh: r), .send(.deny, nil))
+    }
+
+    func testOpenInAppSaysWhy() {
+        let held = http(["deny", "approve"], hold: "The host key is being checked.")
+        XCTAssertEqual(ExpandedPrompt.appReason(held), "The host key is being checked.")
+        let a = ExpandedPrompt.actions(for: held)
+        XCTAssertEqual(a.map(\.title), ["Open in app", "Deny"])
         XCTAssertEqual(a.first?.kind, .open(enterValue: false))
+        XCTAssertEqual(a.first?.id, "asb.review")
         XCTAssertTrue(a.first?.foreground ?? false)
         XCTAssertFalse(a.first?.needsUnlock ?? true)
+        XCTAssertTrue(ExpandedPrompt.appReason(http(["deny"], entry: URL(string: "https://b.example/e")))?
+            .contains("typed") ?? false)
+        XCTAssertTrue(ExpandedPrompt.appReason(exec(), layout: .accessibility)?.contains("text size") ?? false)
+        let long = exec(review: Review(text: String(repeating: "x", count: 34 * 40), digest: "d"))
+        XCTAssertTrue(ExpandedPrompt.appReason(long)?.contains("40 lines") ?? false)
+        XCTAssertTrue(ExpandedPrompt.appReason(exec(review: Review(text: "ls \u{202E}x", digest: "d")))?
+            .contains("characters") ?? false)
+        // Nothing to say for a Deny-only request, or one the card approves.
+        XCTAssertNil(ExpandedPrompt.appReason(http(["deny"])))
+        XCTAssertNil(ExpandedPrompt.appReason(http(["deny", "approve"])))
+    }
+
+    func testMeasuredLayout() {
+        // An iPhone 15 (393 x 852 points), SF Mono 13 (about 7.8 by 16 points): far more than the floor.
+        let l = CardLayout.measured(width: 377, height: 852, charWidth: 7.83, lineHeight: 16, largeText: false)
+        XCTAssertEqual(l.columns, 40)
+        XCTAssertEqual(l.lines, 34)
+        XCTAssertEqual(l.linesPerButton, 3)
+        XCTAssertEqual(l.maxLines(buttons: 5), 19)
+        XCTAssertEqual(l.maxLines(buttons: 20), CardLayout.minLines)
+        // Never below the narrowest card, nor wider than the card's widest.
+        XCTAssertEqual(CardLayout.measured(width: 200, height: 300, charWidth: 8, lineHeight: 16, largeText: false),
+                       CardLayout(columns: 34, lines: 8, linesPerButton: 3))
+        XCTAssertEqual(CardLayout.measured(width: 2000, height: 1000, charWidth: 8, lineHeight: 16, largeText: false)
+            .columns, 77)
+        XCTAssertEqual(CardLayout.measured(width: 0, height: 0, charWidth: 0, lineHeight: 0, largeText: true), .accessibility)
+        // A review the narrowest card cannot show whole fits a measured one: the remote command with its warning.
+        let warning = "An agent asked the broker to run this on a remote host over SSH. The text shown is exactly "
+            + "what will run; nothing else is sent. Approve only if you expect it."
+        let review = Review(text: "Run on nas.lan as ryan (host key known):\n\nsystemctl restart nginx\n\n" + warning,
+                            digest: "d")
+        let r = exec(review: review)
+        XCTAssertFalse(ExpandedPrompt.approvable(r))
+        XCTAssertTrue(ExpandedPrompt.approvable(r, layout: l))
+        XCTAssertTrue(ExpandedPrompt.approvalDisplay(r, layout: l)!.split(separator: "\n").allSatisfy { $0.count <= 40 })
+        XCTAssertEqual(ExpandedPrompt.actions(for: r, layout: l).first?.decision, .approve)
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: r, fresh: r, layout: l),
+                       .send(.approve, Reviewed(digest: "d", confirmed: false)))
     }
 
     func testReviewTooLongIsDecidedInTheApp() {
@@ -83,19 +138,30 @@ final class ExpandedPromptTests: XCTestCase {
                                                                 credentials: ["k"], client: .init(name: nil, id: nil),
                                                                 target: url, actions: [.deny, .approve])))
         // At the accessibility text sizes nothing is approved from the notification.
-        XCTAssertFalse(ExpandedPrompt.approvable(exec(), largeText: true))
-        XCTAssertEqual(ExpandedPrompt.actions(for: exec(), largeText: true).map(\.title), ["Review in app…", "Deny"])
+        XCTAssertFalse(ExpandedPrompt.approvable(exec(), layout: .accessibility))
+        XCTAssertEqual(ExpandedPrompt.actions(for: exec(), layout: .accessibility).map(\.title), ["Open in app", "Deny"])
         // The view shows the review (it has the command and where it runs), not the target as well.
         XCTAssertEqual(ExpandedPrompt.approvalText(exec()), "Run on nas.lan as ryan:\nuptime")
-        // A command line the broker may cut (env: 200 characters of the argv) is always read in the app.
-        func env(_ target: String) -> PendingRequest {
+        // A command line the broker may cut (env: 200 characters of the argv) is approved here only when the broker
+        // says it sent all of it (`targetComplete`; an older broker does not say).
+        func env(_ target: String, complete: Bool? = nil) -> PendingRequest {
             PendingRequest(id: "e1", mode: "env", created: 0, expires: 60, credentials: ["openai"],
-                           client: .init(name: "laptop", id: "c1"), target: target, actions: [.deny, .approve])
+                           client: .init(name: "laptop", id: "c1"), target: target, actions: [.deny, .approve],
+                           targetComplete: complete)
         }
         XCTAssertFalse(ExpandedPrompt.approvable(env("run: python3 job.py")))
-        XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200))))
+        XCTAssertTrue(ExpandedPrompt.approvable(env("run: python3 job.py", complete: true)))
+        XCTAssertFalse(ExpandedPrompt.approvable(env("run: " + String(repeating: "a", count: 200), complete: false)))
+        XCTAssertTrue(ExpandedPrompt.appReason(env("run: x", complete: false))?.contains("shortened") ?? false)
         XCTAssertEqual(ExpandedPrompt.actions(for: env("run: " + String(repeating: "a", count: 200))).map(\.title),
-                       ["Review in app…", "Deny"])
+                       ["Open in app", "Deny"])
+        // Any kind the broker says it cut is read in the app, whatever fits.
+        var cutHTTP = PendingRequest(id: "u", mode: "http", created: 0, expires: 60, credentials: ["k"],
+                                     client: .init(name: nil, id: nil), target: "GET https://example.com/",
+                                     actions: [.deny, .approve], targetComplete: false)
+        XCTAssertFalse(ExpandedPrompt.approvable(cutHTTP))
+        cutHTTP.targetComplete = true
+        XCTAssertTrue(ExpandedPrompt.approvable(cutHTTP))
         // The view shows the text cut into exactly the lines counted, at most `cols` characters each, so it
         // never wraps again (a hyphen or slash cannot add a line).
         XCTAssertEqual(ExpandedPrompt.displayLines(String(repeating: "x", count: cols + 1)),
@@ -164,7 +230,7 @@ final class ExpandedPromptTests: XCTestCase {
         // It opens the entry page, as the banner's button does.
         XCTAssertEqual(ExpandedPrompt.actions(for: entry).first?.id, "asb.enter_value")
         let held = http(["deny"], hold: "Too long for the app.")
-        XCTAssertEqual(ExpandedPrompt.actions(for: held).map(\.title), ["Review in app…", "Deny"])
+        XCTAssertEqual(ExpandedPrompt.actions(for: held).map(\.title), ["Open in app", "Deny"])
         // Deny only: no Open (nothing to approve).
         XCTAssertEqual(ExpandedPrompt.actions(for: http(["deny"])).map(\.title), ["Deny"])
     }
