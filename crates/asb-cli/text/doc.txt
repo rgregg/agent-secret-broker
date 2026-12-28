@@ -11,6 +11,8 @@ asb: ask the broker for a secret, wait for approval, use it.
   asb update NAME [--var V]                   < value   (or --add-host H / --remove-host H, no value)
   asb request-credential NAME --kind token|login --for "purpose" [--host H]... [--var V] [--mode http|env]
                                               ask the human to enter a NEW credential (you never see it)
+  asb request-credential NAME --kind oauth2 --for "purpose" --issuer URL|--auth-url URL --token-url URL [--scope S]
+                                              ask the human to sign in at an OAuth provider (the broker keeps the tokens)
   asb which HOST|URL                          is a credential available? (no approval)
   asb status [--json]                         broker version, uptime, catalog health (no approval)
   asb version                                 this asb's version, the broker's expected one, how to update

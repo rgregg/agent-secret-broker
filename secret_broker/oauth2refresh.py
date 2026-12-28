@@ -17,8 +17,15 @@ the catalog loads, so a bad one makes the credential invalid (fails closed):
         "client_secret": "MY_CLIENT_SECRET",                      optional with client_auth "body"
         "refresh_token": "MY_REFRESH_TOKEN",
         "access_token": "MY_ACCESS_TOKEN",
-        "client_auth": "basic"                                    "basic" (HTTP Basic, default) or "body"
+        "client_auth": "basic",                                   "basic" (HTTP Basic, default) or "body"
+        "scope": "read write",                                    optional: sent with every refresh grant
+        "resource": "https://api.example.com/",                   optional (RFC 8707): a URI, or a list of them
+        "audience": "https://api.example.com/",                   optional (Auth0 and others)
+        "auth_url": "https://example.com/oauth2/authorize"        optional: where "Sign in" sends the human
     }
+
+auth_url is used only by the web sign-in (oauth2login.py): the human's browser goes there, never a secret, so it
+need not be on allowed_hosts. Everything else the broker sends goes to token_url.
 
 refresh_token and access_token must be keys of the same item field, so a rotation is all or nothing.
 Errors that cross a trust boundary are fixed labels (errclass.OAUTH2); the server's status and its short
@@ -37,7 +44,9 @@ import urllib.request
 
 from . import destguard, errclass, masking, structured
 
-OPTIONS = ("token_url", "client_id", "client_secret", "refresh_token", "access_token", "client_auth")
+OPTIONS = ("token_url", "client_id", "client_secret", "refresh_token", "access_token", "client_auth",
+           "scope", "resource", "audience", "auth_url")
+EXTRAS = ("scope", "resource", "audience")      # sent with a grant when set
 CLIENT_AUTH = ("basic", "body")
 EARLY_S = 120               # refresh this long before the server's expiry
 DEFAULT_LIFETIME_S = 3600   # a reply without expires_in is trusted for this long
@@ -46,6 +55,10 @@ MAX_REPLY = 64 * 1024
 TIMEOUT_S = 30
 _ERROR_CODE = re.compile(r"[a-z_]{1,40}\Z")
 _TOKEN = re.compile(r"[\x20-\x7e]+\Z")     # RFC 6749 VSCHAR: printable ASCII, nothing that breaks a field
+_SCOPE = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+( [\x21\x23-\x5b\x5d-\x7e]+)*\Z")   # RFC 6749 3.3
+_AUDIENCE = re.compile(r"[\x21-\x7e]{1,256}\Z")
+MAX_SCOPE = 1024
+MAX_RESOURCES = 5
 
 
 def internal_vars(sc):
@@ -100,7 +113,66 @@ def parse_cred_config(raw, vars_, hosts):
     if not rt.get("key") or not at.get("key") or (rt["item"], rt["field"]) != (at["item"], at["field"]):
         raise ValueError("oauth2.refresh_token and access_token must be keys of the same field "
                          "(store the credential with --keys)")
+    out.update(parse_extras(raw, "oauth2."))
+    if raw.get("auth_url") is not None:
+        out["auth_url"] = parse_auth_url(raw["auth_url"], "oauth2.auth_url")
     return out
+
+
+def parse_extras(raw, label):
+    """The optional `scope`, `resource` and `audience` of a setting (or of an agent's sign-in proposal) ->
+    {name: value} for the ones set. ValueError with fixed text (never the value) otherwise."""
+    out = {}
+    scope = raw.get("scope")
+    if scope is not None:
+        if not isinstance(scope, str) or len(scope) > MAX_SCOPE or not _SCOPE.match(scope):
+            raise ValueError(f"{label}scope must be scope names separated by single spaces")
+        out["scope"] = scope
+    res = raw.get("resource")
+    if res is not None:
+        many = res if isinstance(res, list) else [res]
+        if not 1 <= len(many) <= MAX_RESOURCES or not all(_resource_ok(r) for r in many):
+            raise ValueError(f"{label}resource must be an absolute https URI without a fragment, "
+                             f"or a list of up to {MAX_RESOURCES}")
+        out["resource"] = res
+    aud = raw.get("audience")
+    if aud is not None:
+        if not isinstance(aud, str) or not _AUDIENCE.match(aud):
+            raise ValueError(f"{label}audience must be 1 to 256 printable ASCII characters without spaces")
+        out["audience"] = aud
+    return out
+
+
+def _resource_ok(uri):
+    if not isinstance(uri, str) or len(uri) > 512 or not _TOKEN.match(uri) or " " in uri:
+        return False
+    parts = urllib.parse.urlsplit(uri)
+    return parts.scheme == "https" and bool(parts.hostname) and not parts.fragment
+
+
+def parse_auth_url(url, label="auth_url"):
+    """The provider's authorization endpoint: where the human's browser is sent to sign in. https (http only for
+    a private IP address, for a test server), no credentials or fragment; a query is kept and added to."""
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if (parts is None or parts.scheme not in ("https", "http") or not parts.hostname or parts.username
+            or parts.password or parts.fragment or len(url) > 512 or not _TOKEN.match(url) or " " in url
+            or (parts.scheme == "http" and not _private_ip(parts.hostname))):
+        raise ValueError(f"{label} must be a plain https URL (http only for a private IP address)")
+    return url
+
+
+def grant_form(cfg):
+    """The optional parameters every grant to this credential's token endpoint carries (scope, resource,
+    audience), as (key, value) pairs; `resource` may repeat (RFC 8707)."""
+    pairs = []
+    if cfg.get("scope"):
+        pairs.append(("scope", cfg["scope"]))
+    res = cfg.get("resource")
+    for r in (res if isinstance(res, list) else [res] if res else []):
+        pairs.append(("resource", r))
+    if cfg.get("audience"):
+        pairs.append(("audience", cfg["audience"]))
+    return pairs
 
 
 def _private_ip(host):
@@ -193,43 +265,68 @@ class Refresher:
             return True
 
     def _grant(self, cfg, env, refresh, opener, log, name):
-        form = {"grant_type": "refresh_token", "refresh_token": refresh}
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
         client_id = env[cfg["client_id"]]
         secret = env[cfg["client_secret"]] if cfg["client_secret"] else None
-        if cfg["client_auth"] == "basic":
-            pair = f"{urllib.parse.quote(client_id, safe='')}:{urllib.parse.quote(secret or '', safe='')}"
-            headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
-        else:
-            form["client_id"] = client_id
-            if secret:
-                form["client_secret"] = secret
-        req = urllib.request.Request(cfg["token_url"], data=urllib.parse.urlencode(form).encode(),
-                                     method="POST", headers=headers)
-        try:
-            with opener.open(req, timeout=TIMEOUT_S) as r:
-                status, body = r.status, r.read(MAX_REPLY + 1)
-        except urllib.error.HTTPError as e:
-            status, body = e.code, e.read(MAX_REPLY + 1)
-        except Exception as e:  # noqa: BLE001 -- no text: the label is the whole message
-            log("oauth2_refresh_failed", secret=name, reason=errclass.classify(e))
-            raise RefreshFailed(errclass.classify(e)) from None
-        try:
-            reply = json.loads(body) if len(body) <= MAX_REPLY else None
-        except ValueError:
-            reply = None
-        if not isinstance(reply, dict):
-            reply = {}
-        if not 200 <= status < 300:
-            code = reply.get("error")
-            code = code if isinstance(code, str) and _ERROR_CODE.match(code) else "unknown"
-            log("oauth2_refresh_failed", secret=name, status=status, error=code)
-            raise RefreshFailed(f"{status} {code}")
-        access, rotated = reply.get("access_token"), reply.get("refresh_token")
-        if not _storable(access) or (rotated is not None and not _storable(rotated)):
-            log("oauth2_refresh_failed", secret=name, status=status, error="bad_reply")
-            raise RefreshFailed("bad reply")
-        lifetime = reply.get("expires_in")
-        if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime <= 0:
-            lifetime = DEFAULT_LIFETIME_S
-        return access, (rotated if rotated != refresh else None), min(lifetime, MAX_LIFETIME_S)
+        form = [("grant_type", "refresh_token"), ("refresh_token", refresh)] + grant_form(cfg)
+        access, rotated, lifetime = post_grant(cfg["token_url"], cfg["client_auth"], client_id, secret, form,
+                                               opener, log, name, "oauth2_refresh_failed")
+        return access, (rotated if rotated != refresh else None), lifetime
+
+    def seed(self, name, access, lifetime):
+        """A sign-in just stored this access token: it is fresh until the server's expiry."""
+        with self._lock(name):
+            self._minted[name] = (self._clock() + lifetime, _digest(access))
+
+    def lock(self, name):
+        """The per-credential lock, for a sign-in that writes the token field."""
+        return self._lock(name)
+
+
+def post_grant(token_url, client_auth, client_id, secret, form, opener, log, name, event, need_refresh=False):
+    """POST one grant to the token endpoint through `opener` (the destination guard) -> (access_token,
+    refresh_token or None, lifetime in seconds). RefreshFailed with a fixed label on anything else; the log gets
+    the status and the server's short `error` code, never its description or a value."""
+    form = list(form)
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    if client_auth == "basic":
+        pair = f"{urllib.parse.quote(client_id, safe='')}:{urllib.parse.quote(secret or '', safe='')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+    else:
+        form.append(("client_id", client_id))
+        if secret:
+            form.append(("client_secret", secret))
+    req = urllib.request.Request(token_url, data=urllib.parse.urlencode(form).encode(),
+                                 method="POST", headers=headers)
+    try:
+        with opener.open(req, timeout=TIMEOUT_S) as r:
+            status, body = r.status, r.read(MAX_REPLY + 1)
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read(MAX_REPLY + 1)
+    except Exception as e:  # noqa: BLE001 -- no text: the label is the whole message
+        log(event, secret=name, reason=errclass.classify(e))
+        raise RefreshFailed(errclass.classify(e)) from None
+    try:
+        reply = json.loads(body) if len(body) <= MAX_REPLY else None
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        reply = {}
+    if not 200 <= status < 300:
+        code = error_code(reply.get("error"))
+        log(event, secret=name, status=status, error=code)
+        raise RefreshFailed(f"{status} {code}")
+    access, rotated = reply.get("access_token"), reply.get("refresh_token")
+    if (not _storable(access) or (rotated is not None and not _storable(rotated))
+            or (need_refresh and rotated is None)):
+        log(event, secret=name, status=status, error="bad_reply" if rotated is not None or not need_refresh
+            else "no_refresh_token")
+        raise RefreshFailed("bad reply" if rotated is not None or not need_refresh else "no refresh token")
+    lifetime = reply.get("expires_in")
+    if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime <= 0:
+        lifetime = DEFAULT_LIFETIME_S
+    return access, rotated, min(lifetime, MAX_LIFETIME_S)
+
+
+def error_code(code):
+    """A server's `error` value when it is a short code (`invalid_grant`), else "unknown": never free text."""
+    return code if isinstance(code, str) and _ERROR_CODE.match(code) else "unknown"

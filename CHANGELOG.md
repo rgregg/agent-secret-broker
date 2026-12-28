@@ -7,6 +7,15 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **OAuth sign-in for any OAuth 2.0 / OpenID Connect provider.** `asb request-credential NAME --kind oauth2`
+  (with `--auth-url`/`--token-url` or `--issuer`, `--scope`, `--resource`, `--audience`) asks the human to sign in;
+  on the approval page they enter the client ID and secret and sign in at the provider, and the broker's callback
+  (`APPROVE_BASE_URL/oauth2/callback`) exchanges the code with PKCE (S256) and a checked state, then stores the
+  credential with its refresh token and `oauth2` setting. No secret or token passes through the CLI or the agent.
+  An oauth2 credential's page has **Sign in again**. The `oauth2` setting gains optional `scope`, `resource` and
+  `audience` (sent with every refresh) and `auth_url`. Worked examples for X, Google and Authentik are in
+  docs/reference.md.
+
 - **New credentials from the web page can be logins or several named values.** The Credentials tab's New
   credential form now asks what the credential holds: a token (as before), a username and password
   (`NAME_USERNAME` / `NAME_PASSWORD`, a real Login item where the vault supports it), or 2 to 20 named values

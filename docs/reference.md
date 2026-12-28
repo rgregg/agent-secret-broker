@@ -854,7 +854,13 @@ indefinitely:
     "oauth2": {"token_url": "https://api.example.com/2/oauth2/token",
                "client_id": "MY_CLIENT_ID", "client_secret": "MY_CLIENT_SECRET",
                "refresh_token": "MY_REFRESH_TOKEN", "access_token": "MY_ACCESS_TOKEN",
-               "client_auth": "basic"}
+               "client_auth": "basic",
+               "scope": "read write", "resource": "https://api.example.com/", "audience": "https://api.example.com/",
+               "auth_url": "https://example.com/oauth2/authorize"}
+
+The easy way to make one is to have the agent ask for it and sign in on the approval page
+([Signing in with OAuth](#signing-in-with-oauth-the-human-signs-in-on-the-approval-page)): the broker writes the
+values and this setting itself. Writing it by hand still works.
 
 - Every value names one of the credential's variables, except `token_url` (https, on one of the credential's
   `allowed_hosts`; http only to a private IP address) and `client_auth` (`basic`, the default: the client id
@@ -862,6 +868,17 @@ indefinitely:
   for a public client). `refresh_token` and `access_token` must be keys of the same field (store the
   credential with `asb store NAME --keys`), so a rotation is written in one vault write. Anything else, or an
   unknown option, makes the credential invalid (fails closed).
+- **Optional, sent with every refresh grant when set:** `scope` (scope names separated by single spaces, RFC 6749
+  3.3; at most 1024 characters), `resource` (an absolute https URI without a fragment, or a list of up to 5; each
+  is sent as its own `resource` parameter, RFC 8707) and `audience` (1 to 256 printable characters, no spaces; Auth0
+  and others). Most providers need none of them on a refresh; set them when the provider's docs say so.
+  `auth_url` (https, no fragment) is used only by **Sign in again**: it is where the human's browser goes, never a
+  secret, so it need not be on `allowed_hosts`.
+- **The token endpoint's host may differ from the API's.** `token_url` must be on one of the credential's
+  `allowed_hosts`, so list both (up to 10): Google, for example, issues tokens at `oauth2.googleapis.com` and
+  serves the APIs at `www.googleapis.com`, so the credential has `"allowed_hosts": ["www.googleapis.com",
+  "oauth2.googleapis.com"]`. The access token may then be sent to either host; the client secret and refresh
+  token go only to `token_url`. A sign-in request adds the token host for you.
 - **When it refreshes.** Only while an approved request is being released (http, session, plan, env): if the
   access token is not one the broker minted in this run, or it expires within two minutes, the broker posts
   `grant_type=refresh_token` to `token_url` through the destination guard, under a per-credential lock (two
@@ -884,9 +901,146 @@ indefinitely:
   (`rotated`, `expires_in`), `oauth2_refresh_failed` (the status and the server's short `error` code, such as
   `invalid_grant`) or `oauth2_store_failed`; never a value. `invalid_grant` means the refresh token is no
   longer valid: sign in again and replace it (`asb update NAME --var MY_REFRESH_TOKEN`).
-- Set it in the Credentials tab's advanced JSON (it is operator metadata, never agent input). Turning it on
-  or changing it is flagged as a widening (`oauth2_changed`) that needs the tick. It is never listed by
-  `list`, `which` or `/v1/secrets`.
+- Set it in the Credentials tab's advanced JSON (it is operator metadata, never agent input), or let a sign-in
+  write it. Turning it on or changing it on the tab is flagged as a widening (`oauth2_changed`) that needs the
+  tick. It is never listed by `list`, `which` or `/v1/secrets`.
+
+### Signing in with OAuth: the human signs in on the approval page
+
+An agent that needs an API with OAuth 2.0 user sign-in asks for the credential with the **non-secret** setup
+only. Everything secret happens in the broker's web UI, which only the human reaches: the human enters the client
+ID and secret there, signs in at the provider, and the broker exchanges the code and stores the tokens. The client
+secret, the code and the tokens never pass through the CLI or the agent.
+
+    asb request-credential NAME --kind oauth2 --for "purpose" (--auth-url URL --token-url URL | --issuer URL)
+        [--scope "a b"] [--resource URI]... [--audience A] [--client-id ID] [--client-auth basic|body]
+        [--host H[,H]]... [--var PREFIX]
+
+Request (client API, agent key): `POST /v1/requests` with
+
+    {"mode": "credential", "names": ["NAME"], "kind": "oauth2", "purpose": "...", "hosts": ["api.example.com"],
+     "var": "PREFIX", "oauth2": {"auth_url": "...", "token_url": "...", "scope": "...", "resource": "...",
+                                 "audience": "...", "client_id": "...", "client_auth": "basic"}}
+
+- **The callback URL to register** with every provider is the approval site's own:
+  `APPROVE_BASE_URL/oauth2/callback` (for `approve_base_url: https://broker.example.com`, that is
+  `https://broker.example.com/oauth2/callback`). The card and the entry page show it. It is a normal approval
+  route: keep it behind the same sign-in (SSO) as the rest of the approval site, never on an unauthenticated
+  path. The provider sends the human's browser there as a top-level navigation, which carries the SSO session.
+- `--issuer URL` reads `URL/.well-known/openid-configuration` (on the agent's machine; public, no credential, no
+  redirects followed) for `authorization_endpoint` and `token_endpoint`. The document must name the same issuer,
+  and when it lists `code_challenge_methods_supported`, S256 must be in it. An explicit `--auth-url` or
+  `--token-url` wins. A failure exits 2 with the reason.
+- **Validated before anyone is asked**, with the catalog's own rules: `auth_url` and `token_url` https (http only
+  to a private IP address), no fragment, no user info; `scope`, `resource` and `audience` as above; `client_id`
+  printable ASCII up to 512 characters; `client_auth` `basic` (default) or `body`. The token endpoint's host is
+  added to the hosts (with its port for an IP literal); the hosts pass the same checks as any credential
+  request's. Only `http` mode, no `ws`. The name must be new: an existing credential signs in again from its own
+  page (below). The broker needs `approve_base_url`.
+- **Refused (400): any key in `oauth2` other than those above**, among them `client_secret`, `refresh_token`,
+  `access_token`, `code`, `code_verifier` and `redirect_uri`, and any of the top-level value keys every credential
+  request refuses (`value`, `secret`, `token`, ...). There is no way to send a secret through the client API.
+- Like every credential request: always HIGH by code, no model call, never auto-approved (no `approval: allow`,
+  Always, timed grant or rule), the notification carries only `OAuth sign-in requested: NAME` and has no
+  buttons, and the app opens the approval page for it. **Approving it means finishing a sign-in**: the entry
+  form's Store and the approver API cannot approve it.
+
+**What the human does (web UI).**
+
+1. Open the card (**Review and sign in**). The page shows the purpose (the agent's unverified claim), the
+   sign-in page's host and URL, the token endpoint (where the broker will send the client secret), the client
+   authentication, scopes, resource and audience, the allowed hosts, and the redirect URI to register.
+2. Enter the **client ID** (pre-filled with the agent's suggestion, if any: check it) and the **client secret**
+   (a `type=password` box; leave it empty for a public client, which needs `--client-auth body`). Press
+   **Continue to sign-in**. The broker makes a PKCE verifier (RFC 7636, 64 random bytes) and a `state` value (32
+   random bytes) and keeps both, with the secret, in memory only: never on a page, in a URL it logs, the audit log
+   or the vault.
+3. Follow **Sign in at HOST**: the provider's authorization endpoint with `response_type=code`, `client_id`,
+   `redirect_uri`, `scope`, `resource`/`audience` when set, `state`, `code_challenge` and
+   `code_challenge_method=S256`. Sign in and approve.
+4. The provider sends the browser to `/oauth2/callback`. The broker accepts the `state` only if it issued it, it
+   is unused (one use), at most 10 minutes old (`FLOW_TTL_S`; at most 8 open at once) and the same signed-in
+   user's; anything else is **Sign-in not accepted** (400, `oauth2_signin_refused` with `reason: state`) and no
+   code is exchanged. A provider `error` (you cancelled) is **Not signed in** (`reason: provider` and the short
+   error code). Otherwise the broker posts `grant_type=authorization_code` with the code, `redirect_uri` and
+   `code_verifier` to `token_url` through the destination guard (no redirects; client authentication as set),
+   and needs an access token **and a refresh token** in the reply (ask for the scope that grants one, such as
+   `offline.access` or `offline_access`; Google needs `access_type=offline`, see below). A refused exchange is
+   **Sign-in failed** (502; `oauth2_signin_failed` with the status and the server's short `error` code, never its
+   description); the request stays pending, so you can start again.
+5. The broker stores credential NAME in ONE vault create: a note holding `PREFIX_CLIENT_ID`,
+   `PREFIX_CLIENT_SECRET` (left out for a public client), `PREFIX_REFRESH_TOKEN` and `PREFIX_ACCESS_TOKEN` as
+   keys (PREFIX defaults to NAME in capitals), each its own variable, with `approval: prompt`, the confirmed
+   hosts and the `oauth2` setting (including `auth_url` and the scopes). The access token it just got counts as
+   fresh, so the first use does not refresh. The page says **Signed in and stored**; the agent's `asb` prints
+   `stored: NAME`.
+
+The agent then uses `{{PREFIX_ACCESS_TOKEN}}` (and `{{PREFIX_CLIENT_ID}}` if an API wants it); the secret and the
+refresh token are broker-only, as for any oauth2 credential.
+
+**Sign in again (web UI only).** An oauth2 credential's Settings page on the Credentials tab has **Sign in
+again** (`/credentials/NAME/signin`): when the refresh token stops working (`invalid_grant` in the audit log), or
+to change the scopes. The page shows the setup and has the sign-in page URL and scopes (pre-filled from the
+setting; a credential written by hand may not have `auth_url` yet: enter it here) and the client ID and secret
+(empty keeps the stored ones; stored values are never put on the form). The same flow follows; the provider
+link on the next page carries the stored client ID, because the provider needs it (a client ID is public by
+design, RFC 6749 2.2): it is the one stored value that reaches the human's browser, and never the agent. on success the
+broker replaces the refresh and access tokens (and an entered client ID or secret) in one write under the
+credential's refresh lock (the old field is kept as `previous_value`), and saves a changed sign-in URL or scopes
+to the `oauth2` setting (`credential_changed`). The audit log gets `oauth2_signed_in` (`again`, which values
+changed, `expires_in`). A refresh that was in flight with the old refresh token finds it replaced and stores
+nothing (`oauth2_rotation_superseded`).
+
+**Audit.** `requested` (`cred_kind: oauth2`, `auth_host`, `token_host`, the hosts, the purpose's length and
+hash), `oauth2_signin_started` (who, the sign-in host), `oauth2_signin_refused` / `oauth2_signin_failed`,
+`credential_provided` (variable names, value size, `public_client`) and `stored`, then `approved`/`denied`/
+`expired`. Never a value, a code, the state or the verifier.
+
+**Not supported (yet):** client authentication with `private_key_jwt` or mTLS, and the `client_credentials`
+grant (machine-to-machine, no human sign-in). Both would fit the same setting: the first as a new `client_auth`
+value with a key held by the broker, the second as a grant that needs no refresh token.
+
+#### Example: X (Twitter) API v2
+
+In the X developer portal, set the app's type to **Web App** (a confidential client), add the callback
+`https://broker.example.com/oauth2/callback`, and copy the OAuth 2.0 client ID and secret. The agent asks:
+
+    asb request-credential xapi --kind oauth2 --for "post to my X account" --host api.x.com \
+        --auth-url https://x.com/i/oauth2/authorize --token-url https://api.x.com/2/oauth2/token \
+        --scope "tweet.read tweet.write users.read offline.access"
+
+`offline.access` is what makes X return a refresh token. X rotates the refresh token on every refresh and
+access tokens last two hours; the broker handles both. Use `-H 'Authorization: Bearer {{XAPI_ACCESS_TOKEN}}'`.
+
+#### Example: Google APIs
+
+In the Google Cloud console, create an OAuth client of type **Web application** with the authorized redirect URI
+`https://broker.example.com/oauth2/callback`. Google only returns a refresh token when the authorization URL asks
+for offline access, so put those parameters in `--auth-url` (its query is kept):
+
+    asb request-credential gdrive --kind oauth2 --for "read my Drive files" --host www.googleapis.com \
+        --auth-url "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent" \
+        --token-url https://oauth2.googleapis.com/token \
+        --scope "https://www.googleapis.com/auth/drive.readonly"
+
+The hosts become `oauth2.googleapis.com` (the token endpoint, added) and `www.googleapis.com` (the API). `--issuer
+https://accounts.google.com` finds the same endpoints but cannot add the offline parameters, so use the explicit
+URLs. Google's refresh tokens do not rotate; a reply without one keeps the stored one.
+
+#### Example: a generic OpenID Connect provider (Authentik)
+
+In Authentik, create an **OAuth2/OpenID Provider** (client type *Confidential*), add the redirect URI
+`https://broker.example.com/oauth2/callback` (strict), and include the `offline_access` scope mapping so it issues
+refresh tokens; bind it to an Application with slug `myapp`. Then:
+
+    asb request-credential myapp --kind oauth2 --for "call the internal API as me" \
+        --issuer https://auth.example.com/application/o/myapp/ --host api.example.com \
+        --scope "openid profile offline_access"
+
+`--issuer` reads `https://auth.example.com/application/o/myapp/.well-known/openid-configuration` and fills in
+`/application/o/authorize/` and `/application/o/token/`; the token host `auth.example.com` is added to the hosts.
+The same works for Keycloak (`https://kc.example.com/realms/REALM`), Okta, Auth0 (add `--audience` for the API
+you call) and Microsoft Entra ID (`https://login.microsoftonline.com/TENANT/v2.0`, add `offline_access`).
 
 ## Editing credentials: the Credentials tab
 
@@ -3825,6 +3979,9 @@ Request (client API, agent key): `POST /v1/requests` with
   history, the audit log or the broker log, because an exception could embed the value in a form no scrubber
   would catch. To investigate a failed store, reproduce it against the backend (for example with
   `asb store` of a throwaway value, or the backend's own tooling).
+
+`--kind oauth2` asks the human to sign in at an OAuth provider instead of typing a value: see
+[Signing in with OAuth](#signing-in-with-oauth-the-human-signs-in-on-the-approval-page).
 
 ### Replacing the value of an existing credential
 

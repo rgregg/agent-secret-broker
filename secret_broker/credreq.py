@@ -224,6 +224,16 @@ def describe_html(req):
                 f"Purpose, as the agent put it (unverified):<div class=crpurpose>{_esc(sp['purpose'])}</div>{flag}"
                 f"Stays as it is: allowed hosts ({e(', '.join(sp['hosts']) or 'none')}), approval policy and "
                 "variables. Only the value changes; the old value is kept as previous_value.", REPLACE_WARNING)
+    if sp.get("kind") == "oauth2":
+        import urllib.parse
+        na = guidance_mod.non_ascii_count(sp["purpose"])
+        flag = (f" <span class='pill warn'>Non-ASCII characters: {na} (shown as U+XXXX)</span>" if na else "")
+        from . import oauth2login
+        return (f"<b>OAuth credential request</b>: {credlinks.link(req.names[0])} (sign in at "
+                f"<b>{e(urllib.parse.urlsplit(sp['oauth2']['auth_url']).hostname or '')}</b>)<br>"
+                f"Purpose, as the agent put it (unverified):<div class=crpurpose>{_esc(sp['purpose'])}</div>{flag}"
+                f"Hosts: {e(', '.join(sp['hosts']))}<br>Scopes: {e(sp['oauth2'].get('scope') or 'none')}",
+                oauth2login.WARNING)
     hosts = ", ".join(sp.get("hosts") or []) or "none suggested"
     na = guidance_mod.non_ascii_count(sp["purpose"])
     flag = (f" <span class='pill warn'>Non-ASCII characters: {na} (shown as U+XXXX)</span>" if na else "")
@@ -240,6 +250,7 @@ def card_actions_html(req):
     dashboard refreshes itself and must never hold a half-typed secret)."""
     return (f"<div class=decide-row><a class='btn approve' href='/credential/{html.escape(req.id)}'>"
             + ("Review WebSocket setup" if req.spec.get("ws_change") else
+               "Review and sign in" if req.spec.get("kind") == "oauth2" else
                f"Review and enter {'new ' if req.spec.get('replace') else ''}value") + "</a>"
             "<button class='btn deny' name=decision value=deny>Deny</button></div>"
             "<p class=scope><small class=muted>Nothing is stored unless you enter a value and press "

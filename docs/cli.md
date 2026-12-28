@@ -319,6 +319,8 @@ to read current guidance: the client never sees it. The review flow and its safe
     asb request-credential NAME --kind token|login --for "purpose" [--host H[,H]]... [--var VAR] [--mode http|env]
     asb request-credential NAME --replace --for "purpose" [--var VAR]
     asb request-credential NAME --ws home-assistant|FILE|off --for "purpose"
+    asb request-credential NAME --kind oauth2 --for "purpose" (--auth-url URL --token-url URL | --issuer URL)
+        [--scope "a b"] [--resource URI]... [--audience A] [--client-id ID] [--client-auth basic|body] [--host H]...
 
 When the agent needs a service the broker does not know, it runs this instead of asking in chat or
 reading a secret itself. A card appears on the approval site (and a notification that names only the
@@ -328,6 +330,14 @@ sees the value and never reads stdin. `--for` (one line, up to 300 characters) i
 unverified claim. `--host` may repeat or be comma separated; `--mode http` (default) needs at least one,
 `--mode env` may have none. `--var` suggests the placeholder (for a login, the prefix of `NAME_USERNAME` and
 `NAME_PASSWORD`). The request waits about 15 minutes (`credential_requests.ttl_s`).
+
+**`--kind oauth2` asks you to sign in at an OAuth 2.0 / OpenID Connect provider** (X, Google, Authentik, ...).
+The agent sends only the endpoints (or `--issuer`, read from its discovery document), scopes and hosts. On the
+card you enter the client ID and secret, press Continue to sign-in, sign in at the provider, and the broker's own
+callback (`APPROVE_BASE_URL/oauth2/callback`: register it with the provider) exchanges the code (PKCE S256, state
+checked) and stores the tokens; it keeps the access token fresh from then on. Signing in again is the **Sign in
+again** button on the credential's page. Details and worked examples:
+[reference.md](reference.md#signing-in-with-oauth-the-human-signs-in-on-the-approval-page).
 
 **`--replace` asks for a new value of a credential that already exists**: a token that expired or was
 rotated, which the agent cannot supply itself (`asb update` needs the value on stdin, and the agent does not
