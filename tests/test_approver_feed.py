@@ -256,9 +256,18 @@ class Views(Base):
     def test_target_complete(self):
         req = self.pushed()
         self.assertIs(self.view(req)["target_complete"], True)
-        req.mode, req.spec = "env", {"argv": ["python3", "job.py"]}
+        req.mode, req.spec = "env", {"argv": ["curl", "https://example.com/"]}
         v = self.view(req)
-        self.assertEqual((v["target"], v["target_complete"]), ("run: python3 job.py", True))
+        self.assertEqual((v["target"], v["target_complete"]), ("run: curl https://example.com/", True))
+        # A script the command runs is not in the target: in `details` when request details are on, else nowhere.
+        # Either way the card cannot show it, so it is not complete.
+        req.spec = {"argv": ["python3", "job.py"]}             # its text was not sent: not visible
+        self.assertIs(self.view(req)["target_complete"], False)
+        req.spec = {"argv": ["bash", "deploy.sh"],
+                    "scripts": [{"path": "deploy.sh", "size": 16, "text": "rm -rf /srv/app\n", "sha256": "0" * 64}]}
+        for enabled in (True, False):
+            with self.subTest(details=enabled), mock.patch.dict(self.broker.details_cfg, enabled=enabled):
+                self.assertIs(self.view(req)["target_complete"], False)
         req.spec = {"argv": ["echo", "x" * 200]}               # the broker keeps 200 characters of a command line
         v = self.view(req)
         self.assertEqual((len(v["target"]), v["target_complete"]), (len("run: ") + 200, False))

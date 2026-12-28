@@ -23,7 +23,8 @@
   app composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
 - `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
-  stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed).
+  stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
+  and false for an env command that runs a script (its text is not in `target`) or whose script is not visible.
   The iPhone's expanded notification approves from `target` only when it is.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
@@ -526,7 +527,7 @@ def request_view(broker, req, api=1):
         "summary_source": req.summary_source,
         "risk": risk,
         "target": target,
-        "target_complete": target == what and not _target_cut(req),
+        "target_complete": target == what and not _target_partial(broker, req),
         "details": _details(broker, req),
         "notified": banner is not None,
         "banner_actions": banner_actions,
@@ -549,10 +550,15 @@ _WHOLE_TARGET_MODES = frozenset({"http", "store", "guidance", "rules", "credenti
                                  "ws_message", "exec", "ssh_sign"})
 
 
-def _target_cut(req):
-    """True when `Broker._what` cut this request's command line (its last branch keeps 200 characters)."""
+def _target_partial(broker, req):
+    """True when `target` is not all an approval is of: `Broker._what` cut the command line (its last branch keeps
+    200 characters), or an env command runs a script whose text the target does not carry (in `details` when
+    request details are on, else nowhere; or not visible at all). A card that cannot show it sends the approver to
+    the app."""
     if req.mode in _WHOLE_TARGET_MODES:
         return False
+    if req.mode == "env" and (req.spec.get("scripts") or broker._script_not_visible(req.mode, req.spec)):
+        return True
     return len(" ".join(req.spec.get("argv") or [])) > 200
 
 
