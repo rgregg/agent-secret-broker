@@ -373,6 +373,10 @@ class Refused(OAuthBase):
             "auth backslash": {"auth_url": "https://evil.example\\@idp.example.com/auth"},
             "auth port": {"auth_url": "https://idp.example.com:99999/auth"},
             "auth underscore host": {"auth_url": "https://id_p.example.com/auth"},
+            "auth unknown param": {"auth_url": "https://idp.example.com/auth?include_granted_scopes=true"},
+            "auth array name": {"auth_url": "https://idp.example.com/auth?redirect_uri[]=https://evil.example/"},
+            "auth semicolon": {"auth_url": "https://idp.example.com/auth?prompt=consent;redirect_uri=x"},
+            "auth repeated": {"auth_url": "https://idp.example.com/auth?prompt=a&prompt=b"},
         }
         for label, setup in cases.items():
             with self.subTest(label):

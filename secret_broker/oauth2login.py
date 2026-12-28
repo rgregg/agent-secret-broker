@@ -97,7 +97,8 @@ def authorize_url(auth_url, client_id, redirect, setup, state, challenge):
     params += [p for p in oauth2refresh.grant_form(setup) if p[0] != "scope"]
     params += [("state", state), ("code_challenge", challenge), ("code_challenge_method", "S256")]
     parts = urllib.parse.urlsplit(auth_url)
-    query = (parts.query + "&" if parts.query else "") + urllib.parse.urlencode(params)
+    # rebuilt from the parsed pairs (parse_auth_url allowed only AUTH_EXTRA_PARAMS), never copied as raw text
+    query = urllib.parse.urlencode(urllib.parse.parse_qsl(parts.query, keep_blank_values=True) + params)
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 

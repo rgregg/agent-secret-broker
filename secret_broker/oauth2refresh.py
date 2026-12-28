@@ -150,11 +150,11 @@ def _resource_ok(uri):
     return parts.scheme == "https" and bool(parts.hostname) and not parts.fragment
 
 
-# parameters the broker sets on the authorization request: an auth_url may not carry them (one written there first
-# could win at the provider and send the code elsewhere, or ask for a token in the URL)
-RESERVED_AUTH_PARAMS = frozenset({"response_type", "response_mode", "client_id", "redirect_uri", "scope", "state",
-                                  "code_challenge", "code_challenge_method", "resource", "audience", "request",
-                                  "request_uri", "nonce"})
+# the only parameters an auth_url query may carry: provider options that change how the sign-in page behaves, never
+# where the code goes or what is granted (the broker sets response_type, client_id, redirect_uri, scope, state and
+# the PKCE challenge itself; anything else could win at the provider or widen the grant)
+AUTH_EXTRA_PARAMS = frozenset({"access_type", "prompt", "login_hint", "domain_hint", "hd", "ui_locales", "display",
+                               "max_age", "acr_values"})
 _HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _NETLOC = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\Z")
 
@@ -163,7 +163,7 @@ def parse_auth_url(url, label="auth_url"):
     """The provider's authorization endpoint: where the human's browser is sent to sign in. https (http only for
     a private IP address, for a test server), no credentials or fragment, and an authority a browser reads the
     same way (a plain host name or IP literal and a numeric port: no backslash, which browsers take for "/").
-    A query is kept and added to, but may not set a parameter the broker sets (RESERVED_AUTH_PARAMS)."""
+    A query may carry only AUTH_EXTRA_PARAMS (each once); the authorization URL is rebuilt from it."""
     bad = ValueError(f"{label} must be a plain https URL (http only for a private IP address)")
     if not isinstance(url, str) or len(url) > 512 or not _TOKEN.match(url) or " " in url or "\\" in url:
         raise bad
@@ -177,10 +177,12 @@ def parse_auth_url(url, label="auth_url"):
             or parts.password is not None or parts.fragment or not _NETLOC.match(parts.netloc)
             or not (_HOSTNAME.match(host) or _ip(host)) or (parts.scheme == "http" and not _private_ip(host))):
         raise bad
-    names = {k.lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
-    if names & RESERVED_AUTH_PARAMS:
-        raise ValueError(f"{label} may not set " + ", ".join(sorted(names & RESERVED_AUTH_PARAMS))
-                         + ": the broker sets those itself")
+    if ";" in urllib.parse.unquote(parts.query):
+        raise ValueError(f"{label} may not have ; in its query")
+    names = [k for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)]
+    if any(n not in AUTH_EXTRA_PARAMS for n in names) or len(names) != len(set(names)):
+        raise ValueError(f"{label} may carry only these parameters, once each: "
+                         + ", ".join(sorted(AUTH_EXTRA_PARAMS)) + " (the broker sets the rest itself)")
     return url
 
 
