@@ -23,12 +23,12 @@ final class ExpandedModel: ObservableObject {
     }
     var onChange: (() -> Void)?
     /// How much approval text the card shows whole (measured by the controller; the floor in the app's demo).
-    var layout: CardLayout = .narrowest
+    @Published var layout: CardLayout = .narrowest
 
     /// The request on screen, if one is.
     var shownRequest: PendingRequest? {
         switch state {
-        case .ready(let r, _), .sending(let r, _): return r
+        case .ready(let r, _), .confirming(let r, _), .sending(let r, _): return r
         case .failed(let r, _): return r
         default: return nil
         }
@@ -45,9 +45,9 @@ struct ExpandedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
-            case .ready(let r, _), .sending(let r, _):
-                RequestCard(request: r, layout: model.layout)
-                explanations(r)
+            case .ready(let r, _), .confirming(let r, _), .sending(let r, _):
+                RequestCard(request: r, layout: model.layout, showsChoices: true)
+                appReason(r)
             case .failed(let r?, _):
                 RequestCard(request: r, layout: model.layout)
             default:
@@ -76,15 +76,7 @@ struct ExpandedView: View {
         }
     }
 
-    @ViewBuilder private func explanations(_ r: PendingRequest) -> some View {
-        let lines = ExpandedPrompt.explanations(for: r, layout: model.layout)
-        if !lines.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(lines, id: \.self) { line in
-                    Text(verbatim: line).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-        }
+    @ViewBuilder private func appReason(_ r: PendingRequest) -> some View {
         if let reason = ExpandedPrompt.appReason(r, layout: model.layout) {
             // Why Approve is Open in app here (the button under the card).
             StatusLine(symbol: "arrow.up.forward.app", tint: .brand, text: reason)
@@ -101,6 +93,11 @@ struct ExpandedView: View {
         case .ready:
             if let notice = model.notice {
                 StatusLine(symbol: "exclamationmark.triangle.fill", tint: .orange, text: notice)
+            }
+        case .confirming:
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Confirm with Face ID or your passcode…").font(.subheadline).foregroundStyle(.secondary)
             }
         case .sending(_, let action):
             HStack(spacing: 8) {
@@ -129,6 +126,8 @@ struct ExpandedView: View {
 struct RequestCard: View {
     let request: PendingRequest
     var layout: CardLayout = .narrowest
+    /// Show what each button covers (and a review's question), right under what is approved.
+    var showsChoices = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var approvable: Bool { ExpandedPrompt.approvable(request, layout: layout) }
@@ -156,6 +155,19 @@ struct RequestCard: View {
                 // font they fit at, so nothing wraps again; right under the title, so it is on screen first.
                 CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil,
                         fontSize: ExpandedPrompt.approvalFontSize)
+            }
+            if showsChoices {
+                // The review's question and what each timed or Always button covers: right under what is approved,
+                // so they are on screen with it (the controller checks the whole card fits before offering them).
+                let lines = ExpandedPrompt.explanations(for: r, layout: layout)
+                if !lines.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(lines, id: \.self) { line in
+                            Text(verbatim: line).font(.footnote).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
             }
             facts(r)
             if let text = Self.description(r), !text.isEmpty {

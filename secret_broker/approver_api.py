@@ -24,8 +24,11 @@
   option 3 (`ceiling`) and is offered only where option 3 is.
 - `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
   stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
-  and false for an env command that runs a script (its text is not in `target`) or whose script is not visible.
-  The iPhone's expanded notification approves from `target` only when it is.
+  and false whenever an approval covers more than `target` (and, for http, `details`) shows: a reviewed kind (its
+  text is in `review`), an env command that runs a script or whose script is not visible, http that stores the
+  response or whose headers or body are not in `details`, a store with allowed hosts, a WebSocket session, an
+  ssh_sign whose server name disagrees with a pinned key (`_target_partial`). The iPhone's expanded notification
+  approves a request with no review from `target` only when it is true.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
 - API version 4: `POST /devices` takes `features`. An iPhone that registers with `grant` gets "Allow N min" + Deny
@@ -546,20 +549,36 @@ def request_view(broker, req, api=1):
 
 
 # The kinds `Broker._what` writes whole; any other (a command line: env) keeps only its first 200 characters.
-_WHOLE_TARGET_MODES = frozenset({"http", "store", "guidance", "rules", "credential", "plan", "session", "sudo",
-                                 "ws_message", "exec", "ssh_sign"})
-
-
 def _target_partial(broker, req):
-    """True when `target` is not all an approval is of: `Broker._what` cut the command line (its last branch keeps
-    200 characters), or an env command runs a script whose text the target does not carry (in `details` when
-    request details are on, else nowhere; or not visible at all). A card that cannot show it sends the approver to
-    the app."""
-    if req.mode in _WHOLE_TARGET_MODES:
-        return False
-    if req.mode == "env" and (req.spec.get("scripts") or broker._script_not_visible(req.mode, req.spec)):
+    """True unless `target` is all an approval of this request is of, so a card that shows only `target` (and, for
+    http, the `details` view) may approve it. Fails closed: a kind not named here is partial.
+
+    - a reviewed kind (`approver_review.KINDS`): its text is in `review`, never in `target`;
+    - http: partial when it stores the response in a credential, or when request details are off and it has
+      headers or a body (they are then in no field the card sees);
+    - env: the command line was cut (`Broker._what` keeps 200 characters), or it runs a script (its text is not in
+      `target`), or its script is not visible;
+    - store: a new or updated value with allowed hosts (`_what` leaves them out);
+    - session: a WebSocket session (its path, port and message policy are on the page only);
+    - ssh_sign: the server's name disagrees with a pinned host key (the page's warning is not in `target`)."""
+    sp = req.spec or {}
+    if req.mode in review_mod.KINDS:
         return True
-    return len(" ".join(req.spec.get("argv") or [])) > 200
+    if req.mode == "http":
+        if sp.get("store_as"):
+            return True
+        return not broker.details_cfg["enabled"] and bool(sp.get("headers") or details_mod._raw_body(sp))
+    if req.mode == "env":
+        return bool(sp.get("scripts") or broker._script_not_visible(req.mode, sp)
+                    or len(" ".join(sp.get("argv") or [])) > 200)
+    if req.mode == "store":
+        return sp.get("hosts_after") is None and bool(sp.get("allowed_hosts"))
+    if req.mode == "session":
+        return sp.get("kind") == "ws"
+    if req.mode == "ssh_sign":
+        naming = broker.server_naming(req)
+        return bool(naming and naming.get("pinned_mismatch"))
+    return True
 
 
 def _prompt_view(broker, req, actions):

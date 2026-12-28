@@ -273,6 +273,49 @@ class Views(Base):
         self.assertEqual((len(v["target"]), v["target_complete"]), (len("run: ") + 200, False))
         req.spec = {"argv": ["echo", "a\x1bb"]}                # a control character is removed from what is shown
         self.assertIs(self.view(req)["target_complete"], False)
+        # The 200-character cut: 200 is whole, 201 is not.
+        req.spec = {"argv": ["echo", "x" * 195]}               # "echo " + 195 = 200
+        self.assertIs(self.view(req)["target_complete"], True)
+        req.spec = {"argv": ["echo", "x" * 196]}
+        self.assertIs(self.view(req)["target_complete"], False)
+        req.status = "denied"
+
+    def test_target_complete_by_kind(self):
+        """Anything an approval covers beyond `target` (and http `details`) makes it incomplete; unknown kinds too."""
+        from secret_broker import approver_api as api
+        req = self.pushed()
+        base = dict(req.spec)
+
+        def partial(mode, spec, **cfg):
+            req.mode, req.spec = mode, spec
+            with mock.patch.dict(self.broker.details_cfg, **cfg):
+                return api._target_partial(self.broker, req)
+        # http: headers or a body with request details off are in no field the card sees; storing the response
+        # in a credential is the app's.
+        self.assertFalse(partial("http", base, enabled=True))
+        self.assertFalse(partial("http", dict(base, headers={}), enabled=False))
+        self.assertTrue(partial("http", dict(base, headers={"X-A": "1"}), enabled=False))
+        self.assertTrue(partial("http", dict(base, body="{}"), enabled=False))
+        self.assertTrue(partial("http", dict(base, body_b64="AAE="), enabled=False))
+        self.assertFalse(partial("http", dict(base, headers={"X-A": "1"}, body="{}"), enabled=True))
+        self.assertTrue(partial("http", dict(base, store_as={"item": "i", "var": "V"}), enabled=True))
+        # store: allowed hosts are left out of `target`.
+        store = {"op": "create", "item": "i", "field": "f", "value_bytes": 3}
+        self.assertFalse(partial("store", store))
+        self.assertTrue(partial("store", dict(store, allowed_hosts=["api.example.com"])))
+        self.assertFalse(partial("store", dict(store, hosts_after=["a.example"], allowed_hosts=["b"])))
+        # session: an HTTP session is all in `target`; a WebSocket one is not (path, port, message policy).
+        self.assertFalse(partial("session", {"kind": "http"}))
+        self.assertTrue(partial("session", {"kind": "ws"}))
+        # ssh_sign: a server name that contradicts a pinned host key.
+        with mock.patch.object(type(self.broker), "server_naming", lambda s, r: {"pinned_mismatch": ["SHA256:x"]}):
+            self.assertTrue(partial("ssh_sign", {}))
+        with mock.patch.object(type(self.broker), "server_naming", lambda s, r: {"pinned_mismatch": []}):
+            self.assertFalse(partial("ssh_sign", {}))
+        # Reviewed kinds: the text is the review's, never the target's. Unknown kinds fail closed.
+        for mode in ("sudo", "exec", "ws_message", "guidance", "rules", "plan", "credential", "later_kind"):
+            self.assertTrue(partial(mode, {}), mode)
+        req.mode, req.spec = "http", base
         req.status = "denied"
 
     def test_session_can_be_approved_in_the_app(self):

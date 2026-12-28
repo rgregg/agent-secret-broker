@@ -12,6 +12,8 @@ public enum ExpandedState: Equatable, Sendable {
     case ready(PendingRequest, [ExpandedAction])
     /// The broker's list no longer has it: decided elsewhere or expired (`status` when the broker said which).
     case settled(status: String?)
+    /// Asking for Face ID, Touch ID or the passcode for this approval (nothing is sent yet).
+    case confirming(PendingRequest, ExpandedAction)
     /// A decision from these buttons is on its way.
     case sending(PendingRequest, ExpandedAction)
     /// It went through: `text` says what was sent.
@@ -25,7 +27,7 @@ public enum ExpandedState: Equatable, Sendable {
     /// A settled request offers nothing: every button goes.
     public var disablesButtons: Bool {
         switch self {
-        case .settled, .sent, .sending: return true
+        case .settled, .sent, .sending, .confirming: return true
         default: return false
         }
     }
@@ -90,57 +92,58 @@ public enum ExpandedResolution: Equatable, Sendable {
     case changed(PendingRequest)
     /// Not one of the expanded buttons: leave it to the app's handler.
     case forward
+    /// An approval the owner has not confirmed with Face ID, Touch ID or the passcode: nothing is sent.
+    case unconfirmed
 }
 
-/// How much approval text the expanded notification shows whole: `columns` monospaced characters a line, and
-/// `lines` lines when it has no buttons, `linesPerButton` fewer for each button iOS draws under it. Measured by the
-/// extension from its width, the screen's height and the font (`measured`); `.narrowest` (an iPhone SE's width with
-/// every other line of the card counted) is the floor.
+/// How much approval text the expanded notification shows whole: `columns` monospaced characters a line and at most
+/// `lines` lines. The notification cannot scroll, so the extension sets both from the card itself: `columns` from its
+/// width (`fittingColumns(width:charWidth:)`), and `lines` from a measurement of the whole card with its buttons against the
+/// screen (it lays the card out and, when it does not fit, sets `lines` to 0, which sends the request to the app).
+/// `.narrowest` (34 x 8: an iPhone SE's width with the rest of the card counted) is the default for tests and the
+/// app's demo screen.
 public struct CardLayout: Equatable, Sendable {
     public var columns: Int
     public var lines: Int
-    public var linesPerButton: Int
     /// An accessibility text size: nothing is approved from the card then (its fixed-size text would not match).
     public var largeText: Bool
 
-    public init(columns: Int, lines: Int, linesPerButton: Int = 0, largeText: Bool = false) {
-        self.columns = max(columns, Self.minColumns)
-        self.lines = max(lines, Self.minLines)
-        self.linesPerButton = max(linesPerButton, 0)
+    public init(columns: Int, lines: Int, largeText: Bool = false) {
+        self.columns = max(columns, 0)
+        self.lines = max(lines, 0)
         self.largeText = largeText
     }
 
+    /// Fewer columns than this is too narrow to show a command exactly (the card sends it to the app).
     public static let minColumns = 34
     public static let minLines = 8
     public static let narrowest = CardLayout(columns: minColumns, lines: minLines)
     public static let accessibility = CardLayout(columns: minColumns, lines: minLines, largeText: true)
+    /// Lines with no limit of their own: for laying the card out before the screen says whether it fits.
+    public static let unlimitedLines = 10_000
 
-    /// The points the card keeps for everything but the approval text (the notification's header, the chips,
-    /// title and label above it, the padding, the explanation lines under it) and each button iOS draws.
-    public static let reservedHeight = 300.0
-    public static let buttonHeight = 46.0
-    /// The card's horizontal padding plus the text box's (16 + 16 + 10 + 10) and its widest layout.
+    /// The card's horizontal padding plus the text box's (16 + 16 + 10 + 10), and its widest layout.
     public static let reservedWidth = 52.0
     public static let maxCardWidth = 680.0
 
-    /// The budget for a card `width` points wide on a screen `height` points tall, in a monospaced font whose
-    /// characters are `charWidth` wide and whose lines are `lineHeight` apart: one column less than fits (rounding),
-    /// never less than `.narrowest`.
-    public static func measured(width: Double, height: Double, charWidth: Double, lineHeight: Double,
-                                largeText: Bool) -> CardLayout {
-        guard width > 0, height > 0, charWidth > 0, lineHeight > 0 else {
-            return largeText ? .accessibility : .narrowest
-        }
-        let cols = Int(((min(width, maxCardWidth) - reservedWidth) / charWidth).rounded(.down)) - 1
-        let rows = Int(((height - reservedHeight) / lineHeight).rounded(.down))
-        return CardLayout(columns: cols, lines: rows, linesPerButton: Int((buttonHeight / lineHeight).rounded(.up)),
-                          largeText: largeText)
+    /// The columns of a monospaced font whose characters are `charWidth` wide that fit a card `width` points wide:
+    /// one less than fits (rounding). Never raised to a minimum: fewer than `minColumns` means too narrow.
+    public static func fittingColumns(width: Double, charWidth: Double) -> Int {
+        guard width > 0, charWidth > 0 else { return minColumns }
+        return Int(((min(width, maxCardWidth) - reservedWidth) / charWidth).rounded(.down)) - 1
     }
 
-    /// The lines of approval text that fit with `buttons` buttons under the card.
-    public func maxLines(buttons: Int) -> Int {
-        max(lines - linesPerButton * buttons, Self.minLines)
-    }
+    public var tooNarrow: Bool { columns < Self.minColumns }
+}
+
+/// How the owner's confirmation (Face ID, Touch ID or the passcode) of an approval from the card came out.
+public enum OwnerCheck: Equatable, Sendable {
+    case confirmed
+    /// Cancelled or failed: nothing is sent; the buttons stay, to try again.
+    case notConfirmed
+    /// The system could not ask here (no passcode, locked out, not available in this view, any other error):
+    /// nothing is sent; the card offers Open in app instead of approving.
+    case unavailable
 }
 
 public enum ExpandedPrompt {
@@ -197,9 +200,13 @@ public enum ExpandedPrompt {
         if layout.largeText {
             return "At this text size the card cannot show the request exactly: open the app to decide."
         }
+        if layout.tooNarrow {
+            return "The card is too narrow to show the request exactly: open the app to decide."
+        }
         if r.review == nil {
-            if r.targetComplete == false || (r.targetComplete == nil && clippedKinds.contains(r.mode)) {
-                return "The broker shortened this request's text for the card: open the app to decide."
+            // Only what the broker says is all of it (an older broker does not say: the app decides those).
+            guard r.targetComplete == true else {
+                return "The card cannot show everything this approval covers: open the app to decide."
             }
             if httpDetails(r) == .notShown {
                 return "Its headers or body are cut, binary or not shown on the card: open the app to read them."
@@ -211,17 +218,12 @@ public enum ExpandedPrompt {
         guard let n = displayLines(text, columns: layout.columns)?.count else {
             return "It has characters the card cannot show exactly: open the app to read it."
         }
-        if n > maxLines(r, layout: layout) {
-            return "It is too long to show whole on the card (\(n) lines): open the app to read it."
+        if n > layout.lines {
+            return layout.lines == 0
+                ? "It does not fit on the card whole, with its buttons: open the app to read it."
+                : "It is too long to show whole on the card (\(n) lines): open the app to read it."
         }
         return nil
-    }
-
-    /// The lines of approval text the card shows whole for this request, given the buttons it would have.
-    static func maxLines(_ r: PendingRequest, layout: CardLayout) -> Int {
-        var buttons = 1 + (r.actions.contains(.deny) ? 1 : 0) + grants(for: r).count
-        buttons += (r.actions.contains(.always) ? 1 : 0) + (r.actions.contains(.alwaysScript) ? 1 : 0)
-        return layout.maxLines(buttons: buttons)
     }
 
     /// The text the view shows as what an approval is of: the review when there is one (it has the command and
@@ -272,8 +274,10 @@ public enum ExpandedPrompt {
             }
         }
         if let b = d["body"], b != .null {
+            // A body with a warning (duplicate JSON keys, unusual numbers: it may be read two ways) is the app's.
             guard b["kind"] == .string("text"), case .string(let text)? = b["text"],
-                  b["truncated"] != .bool(true) else { return .notShown }
+                  b["truncated"] != .bool(true), b["warn"] == nil || b["warn"] == .null
+                  || b["warn"] == .array([]) else { return .notShown }
             if !text.isEmpty {
                 parts.append(text)
             }
@@ -289,10 +293,6 @@ public enum ExpandedPrompt {
     public static let approvalFontSize: Double = 13
 
     /// Kinds whose `target` the broker may cut with no review to show instead (`env`: 200 characters of the argv,
-    /// `Broker._what`): read in the app unless the broker says it sent all of it (`targetComplete`, which an older
-    /// broker does not send).
-    static let clippedKinds: Set<String> = ["env"]
-
     /// `text` as the view shows it when it can be approved: cut into lines of at most `columns` characters
     /// here, so the view never wraps it again and what is counted is what is drawn (the view uses a fixed-size
     /// monospaced font whose `columns` columns fit the card, `CardLayout.measured`). A line ends at every newline
@@ -363,7 +363,8 @@ public enum ExpandedPrompt {
     static func grants(for r: PendingRequest) -> [Decision] {
         var out: [Decision] = []
         // The broker sends option 3 or 2 only; anything wider is the app's (with its question), whatever arrives.
-        if let g = r.defaultGrant, case .grant(let kind, _) = g, kind == nil || kind == .ceiling || kind == .exact {
+        if let g = r.defaultGrant, r.actions.contains(g), case .grant(let kind, _) = g,
+           kind == nil || kind == .ceiling || kind == .exact {
             out.append(g)
         }
         if r.mode == "exec" {
@@ -381,7 +382,7 @@ public enum ExpandedPrompt {
     public static func explanations(for r: PendingRequest, layout: CardLayout = .narrowest) -> [String] {
         guard approvable(r, layout: layout) else { return [] }
         var out: [String] = []
-        if let q = r.review?.confirm, !q.isEmpty {
+        if let q = r.review?.question {
             // The app asks it in a dialog; here approving is the answer, and Face ID (or the passcode) confirms it.
             out.append("\(q) Approving answers yes; Face ID or your passcode confirms it.")
         }
@@ -418,10 +419,11 @@ public enum ExpandedPrompt {
     /// A button press, checked against the request as the broker lists it now (`fresh`, nil when it is gone)
     /// and the one the view showed. The button must still be offered by the same rules, and an approval must be
     /// of the review that was shown (its digest goes with it, as from the app). The review's question, shown on the
-    /// card, is answered yes by the approval (`confirmed`): the controller has the owner confirm it with Face ID or
-    /// the passcode before it sends anything but Deny.
+    /// card, is answered yes by the approval (`confirmed`). Anything but Deny needs `ownerConfirmed`: the owner
+    /// confirmed this approval with Face ID, Touch ID or the passcode (`OwnerCheck.confirmed`); without it nothing
+    /// is sent (`.unconfirmed`).
     public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?,
-                               layout: CardLayout = .narrowest) -> ExpandedResolution {
+                               layout: CardLayout = .narrowest, ownerConfirmed: Bool = false) -> ExpandedResolution {
         guard let decision = decision(fromAction: actionID) else { return .forward }
         guard let fresh else { return .settled }
         guard let shown, shown.id == fresh.id else { return .changed(fresh) }
@@ -431,6 +433,7 @@ public enum ExpandedPrompt {
         if decision == .deny {
             return .send(.deny, nil)
         }
+        guard ownerConfirmed else { return .unconfirmed }
         guard sameFacts(shown, fresh) else { return .changed(fresh) }
         return .send(decision, fresh.reviewed(for: decision, confirmed: true))
     }
@@ -439,10 +442,61 @@ public enum ExpandedPrompt {
     /// the risk (a re-rating widens what a ceiling grant covers), what each grant and Always cover, and the http
     /// headers and body shown.
     static func sameFacts(_ a: PendingRequest, _ b: PendingRequest) -> Bool {
-        a.review?.digest == b.review?.digest && a.target == b.target && a.credentials == b.credentials
+        a.review == b.review && a.target == b.target && a.targetComplete == b.targetComplete && a.credentials == b.credentials
             && a.risk?.level == b.risk?.level && a.prompt?.risk == b.prompt?.risk
             && a.grantLabels == b.grantLabels && a.grantConfirm == b.grantConfirm && a.alwaysScope == b.alwaysScope
             && a.defaultGrant == b.defaultGrant && a.mode == b.mode && a.details == b.details
+    }
+
+    /// What the Face ID or passcode prompt says for an approval from the card: the review's question, else what a
+    /// timed or Always approval covers (the broker's question for a host grant, the card's line for Always), else
+    /// the button and the credential.
+    public static func ownerReason(_ r: PendingRequest, _ action: ExpandedAction) -> String {
+        if let q = r.review?.question {
+            return q
+        }
+        let what = r.prompt.map(\.credential).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (r.credentials.isEmpty ? kindLabel(r.mode) : r.credentials.joined(separator: ", "))
+        switch action.decision {
+        case .grant(.host, _)?:
+            if let q = r.grantOptions.first(where: { $0.kind == .host })?.confirm, !q.isEmpty {
+                return "\(action.title): \(q)"
+            }
+        case .grant?, .always?, .alwaysScript?:
+            let label: String
+            switch action.decision {
+            case .always?: label = "Always"
+            case .alwaysScript?: label = "Always (script)"
+            default: label = "Allow"
+            }
+            // The card's own lines (whatever its size: they are only words here).
+            let any = CardLayout(columns: CardLayout.unlimitedLines, lines: CardLayout.unlimitedLines)
+            if let line = explanations(for: r, layout: any).first(where: { $0.hasPrefix(label) }) {
+                return line
+            }
+        default:
+            break
+        }
+        return "\(action.title): \(what)"
+    }
+
+    /// The line the card shows when the owner's check did not confirm an approval (nil: it did; send it).
+    public static func ownerRefusal(_ check: OwnerCheck) -> String? {
+        switch check {
+        case .confirmed: return nil
+        case .notConfirmed: return "Not approved: Face ID or the passcode was not confirmed."
+        case .unavailable:
+            return "Not approved: Face ID or the passcode cannot be asked for here. Open the app to approve it."
+        }
+    }
+
+    /// The buttons once the owner's check is unavailable on the card: Open in app (to approve it there), and Deny.
+    public static func openInAppActions(for r: PendingRequest) -> [ExpandedAction] {
+        var out = [ExpandedAction(kind: .open(enterValue: false), title: "Open in app")]
+        if r.actions.contains(.deny) {
+            out.append(ExpandedAction(kind: .decide(.deny), title: "Deny"))
+        }
+        return out
     }
 
     /// What a decision's result says in the view (and whether it went through).

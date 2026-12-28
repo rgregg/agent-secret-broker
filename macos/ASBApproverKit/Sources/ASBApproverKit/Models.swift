@@ -164,6 +164,13 @@ public struct Review: Codable, Equatable, Sendable {
         self.digest = digest
     }
 
+    /// The question to ask before approving, nil when there is none (an empty one counts as none on screen; the
+    /// approval still says `confirmed`, as `PendingRequest.reviewed` sends it whenever `confirm` is set).
+    public var question: String? {
+        guard let q = confirm, !q.isEmpty else { return nil }
+        return q
+    }
+
     enum CodingKeys: String, CodingKey {
         case text, approveLabel, confirm, digest
     }
@@ -411,7 +418,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         summarySource = try c.decodeIfPresent(String.self, forKey: .summarySource)
         risk = try c.decodeIfPresent(Risk.self, forKey: .risk)
         target = try c.decodeIfPresent(String.self, forKey: .target)
-        targetComplete = try? c.decodeIfPresent(Bool.self, forKey: .targetComplete)
+        // Absent (an older broker): nil. Present but not a Bool (null, a string): false, never "complete".
+        targetComplete = c.contains(.targetComplete)
+            ? ((try? c.decode(Bool.self, forKey: .targetComplete)) ?? false) : nil
         details = try c.decodeIfPresent(JSONValue.self, forKey: .details)
         notified = try c.decodeIfPresent(Bool.self, forKey: .notified) ?? false
         // Lossy: an action id a newer broker adds is skipped, not a decoding failure.
