@@ -52,6 +52,7 @@ from email.utils import parsedate_to_datetime
 
 from .backends import BackendError
 from . import destguard
+from . import oauth2refresh as oauth2_mod
 from . import placeholders as placeholders_mod
 from . import httpcheck
 from . import masking
@@ -887,7 +888,7 @@ def scope_problem(s, sc, names, method, spec, capture_names=(), allowed=destguar
         if ph.startswith("session."):
             if ph[8:] not in names_in:
                 return "missing_value", "a {{session.NAME}} value used here has not been captured in this session"
-        elif ph not in sc["vars"]:
+        elif ph not in sc["vars"] or ph in oauth2_mod.internal_vars(sc):
             return "placeholder", "a placeholder is not provided by the session's credential"
     return None
 

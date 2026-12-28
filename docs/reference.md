@@ -843,6 +843,51 @@ defaults (next section). The object looks like this:
   --config /data/config.json [--apply]` writes each secret's metadata onto its
   item (dry run by default).
 
+### OAuth 2.0 refresh: `oauth2`
+
+Some APIs only accept user access tokens that expire within hours and are renewed with a refresh token, which
+the server may rotate on every use (X does: each refresh returns a new refresh token and revokes the old one).
+A credential with an `oauth2` setting keeps such a token fresh by itself, so an agent uses it like any other
+bearer token (`-H 'Authorization: Bearer {{MY_ACCESS_TOKEN}}'`) and one standing approval keeps working
+indefinitely:
+
+    "oauth2": {"token_url": "https://api.example.com/2/oauth2/token",
+               "client_id": "MY_CLIENT_ID", "client_secret": "MY_CLIENT_SECRET",
+               "refresh_token": "MY_REFRESH_TOKEN", "access_token": "MY_ACCESS_TOKEN",
+               "client_auth": "basic"}
+
+- Every value names one of the credential's variables, except `token_url` (https, on one of the credential's
+  `allowed_hosts`; http only to a private IP address) and `client_auth` (`basic`, the default: the client id
+  and secret go in an HTTP Basic header; or `body`: they go in the form, and `client_secret` may be left out
+  for a public client). `refresh_token` and `access_token` must be keys of the same field (store the
+  credential with `asb store NAME --keys`), so a rotation is written in one vault write. Anything else, or an
+  unknown option, makes the credential invalid (fails closed).
+- **When it refreshes.** Only while an approved request is being released (http, session, plan, env): if the
+  access token is not one the broker minted in this run, or it expires within two minutes, the broker posts
+  `grant_type=refresh_token` to `token_url` through the destination guard, under a per-credential lock (two
+  racing requests spend the refresh token once), writes the new access token and any rotated refresh token
+  back (the old field value is kept as `previous_value`), and fills the request with the new token. The
+  refresh needs no approval of its own, because it only ever happens inside one. After a restart the first
+  use refreshes once.
+- **Broker-only values.** The `client_secret` and `refresh_token` variables are used by the broker alone: a
+  request (http, download, session) that names either as a placeholder is refused before any approval, and
+  they are left out of every release, env mode included. Otherwise an approved call could carry the refresh
+  token to the token endpoint itself and get back a fresh token pair the masker has never seen. Agents use
+  the access token (and the client id, which is not secret). Responses still mask both values (and every
+  refresh token this run has seen), in case an upstream echoes one.
+- If the refresh token was replaced on the Credentials tab while a refresh was in flight, the tokens just
+  minted belong to the old sign-in: nothing is stored, the release fails with `oauth2_refresh`
+  (`oauth2_rotation_superseded` in the audit log), and the next use refreshes from the new sign-in. Tokens
+  must be printable ASCII (RFC 6749), or the reply is refused.
+- **Failures.** A refused or unreadable grant, or a vault write that fails after the grant, fails the release
+  with the label `oauth2_refresh`; the upstream request is not sent. The audit log gets `oauth2_refreshed`
+  (`rotated`, `expires_in`), `oauth2_refresh_failed` (the status and the server's short `error` code, such as
+  `invalid_grant`) or `oauth2_store_failed`; never a value. `invalid_grant` means the refresh token is no
+  longer valid: sign in again and replace it (`asb update NAME --var MY_REFRESH_TOKEN`).
+- Set it in the Credentials tab's advanced JSON (it is operator metadata, never agent input). Turning it on
+  or changing it is flagged as a widening (`oauth2_changed`) that needs the tick. It is never listed by
+  `list`, `which` or `/v1/secrets`.
+
 ## Editing credentials: the Credentials tab
 
 A credential's policy is the JSON `broker` field of its vault item. The **Credentials** tab edits it without
