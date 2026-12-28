@@ -150,15 +150,46 @@ def _resource_ok(uri):
     return parts.scheme == "https" and bool(parts.hostname) and not parts.fragment
 
 
+# parameters the broker sets on the authorization request: an auth_url may not carry them (one written there first
+# could win at the provider and send the code elsewhere, or ask for a token in the URL)
+RESERVED_AUTH_PARAMS = frozenset({"response_type", "response_mode", "client_id", "redirect_uri", "scope", "state",
+                                  "code_challenge", "code_challenge_method", "resource", "audience", "request",
+                                  "request_uri", "nonce"})
+_HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_NETLOC = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\Z")
+
+
 def parse_auth_url(url, label="auth_url"):
     """The provider's authorization endpoint: where the human's browser is sent to sign in. https (http only for
-    a private IP address, for a test server), no credentials or fragment; a query is kept and added to."""
-    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
-    if (parts is None or parts.scheme not in ("https", "http") or not parts.hostname or parts.username
-            or parts.password or parts.fragment or len(url) > 512 or not _TOKEN.match(url) or " " in url
-            or (parts.scheme == "http" and not _private_ip(parts.hostname))):
-        raise ValueError(f"{label} must be a plain https URL (http only for a private IP address)")
+    a private IP address, for a test server), no credentials or fragment, and an authority a browser reads the
+    same way (a plain host name or IP literal and a numeric port: no backslash, which browsers take for "/").
+    A query is kept and added to, but may not set a parameter the broker sets (RESERVED_AUTH_PARAMS)."""
+    bad = ValueError(f"{label} must be a plain https URL (http only for a private IP address)")
+    if not isinstance(url, str) or len(url) > 512 or not _TOKEN.match(url) or " " in url or "\\" in url:
+        raise bad
+    parts = urllib.parse.urlsplit(url)
+    try:
+        parts.port
+    except ValueError:
+        raise bad from None
+    host = parts.hostname or ""
+    if (parts.scheme not in ("https", "http") or not host or parts.username is not None
+            or parts.password is not None or parts.fragment or not _NETLOC.match(parts.netloc)
+            or not (_HOSTNAME.match(host) or _ip(host)) or (parts.scheme == "http" and not _private_ip(host))):
+        raise bad
+    names = {k.lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
+    if names & RESERVED_AUTH_PARAMS:
+        raise ValueError(f"{label} may not set " + ", ".join(sorted(names & RESERVED_AUTH_PARAMS))
+                         + ": the broker sets those itself")
     return url
+
+
+def _ip(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def grant_form(cfg):

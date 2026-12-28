@@ -932,7 +932,12 @@ Request (client API, agent key): `POST /v1/requests` with
   and when it lists `code_challenge_methods_supported`, S256 must be in it. An explicit `--auth-url` or
   `--token-url` wins. A failure exits 2 with the reason.
 - **Validated before anyone is asked**, with the catalog's own rules: `auth_url` and `token_url` https (http only
-  to a private IP address), no fragment, no user info; `scope`, `resource` and `audience` as above; `client_id`
+  to a private IP address), no fragment, no user info. `auth_url` must also have an authority a browser reads the
+  same way (a plain host name or IP literal and a numeric port; no backslash), and its query (kept, as for
+  Google's `access_type=offline`) may not set a parameter the broker sets: `response_type`, `response_mode`,
+  `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `resource`,
+  `audience`, `request` or `request_uri` (one written there first could win at the provider and send the code
+  elsewhere); `scope`, `resource` and `audience` as above; `client_id`
   printable ASCII up to 512 characters; `client_auth` `basic` (default) or `body`. The token endpoint's host is
   added to the hosts (with its port for an IP literal); the hosts pass the same checks as any credential
   request's. Only `http` mode, no `ws`. The name must be new: an existing credential signs in again from its own

@@ -367,12 +367,25 @@ class Refused(OAuthBase):
             "scope": {"scope": "a  b"},
             "client_auth": {"client_auth": "jwt"},
             "loopback host": {},
+            "auth sets redirect_uri": {"auth_url": "https://idp.example.com/auth?redirect_uri=https://evil.example/cb"},
+            "auth sets response_type": {"auth_url": "https://idp.example.com/auth?prompt=x&Response_Type=token"},
+            "auth sets encoded state": {"auth_url": "https://idp.example.com/auth?st%61te=x"},
+            "auth backslash": {"auth_url": "https://evil.example\\@idp.example.com/auth"},
+            "auth port": {"auth_url": "https://idp.example.com:99999/auth"},
+            "auth underscore host": {"auth_url": "https://id_p.example.com/auth"},
         }
         for label, setup in cases.items():
             with self.subTest(label):
                 hosts = ["localhost"] if label == "loopback host" else []
                 self.ask_oauth(expect=400, hosts=hosts, **setup)
         self.assertEqual(self.notifier.sent, [])
+
+    def test_an_auth_url_query_of_other_parameters_is_kept(self):
+        r = self.ask_oauth(auth_url=self.purl + "/authorize?access_type=offline&prompt=consent")
+        status, page = self.start(r["id"])
+        self.assertEqual(status, 200, page)
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.auth_link(page)).query)
+        self.assertEqual((q["access_type"], q["prompt"], q["redirect_uri"]), (["offline"], ["consent"], [self.callback]))
 
     def test_an_existing_name_is_refused_with_the_sign_in_again_hint(self):
         r = self.ask_oauth(name="svc", expect=400)
