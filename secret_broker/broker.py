@@ -53,6 +53,7 @@ from . import httpcheck
 from . import masking
 from . import notify as notify_mod
 from . import oauth2refresh as oauth2_mod
+from . import oauth2login as oauth2login_mod
 from . import approver_api as approver_mod
 from . import approver_history as approver_history_mod
 from . import presence as presence_mod
@@ -323,6 +324,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         # `dest_guard` is the Python-API injection point (tests); the JSON config only adds deny CIDRs.
         self.dest_guard = dest_guard or destguard.DestGuard.from_config(config)
         self.oauth2 = oauth2_mod.Refresher()     # keeps oauth2 credentials' access tokens fresh
+        self.oauth2_flows = oauth2login_mod.Flows()  # web sign-ins in progress (PKCE verifier, entered secret)
         # an explicit null means "default"; the REAL bound ports are registered again in serve()
         self.dest_guard.register_ports(config.get("client_port") or 8800, config.get("approval_port") or 8801)
         self._trusted_proxies = parse_trusted_proxies(config)      # client API listener only
@@ -1185,6 +1187,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if sp.get("replace"):
                 rec.setdefault("replace", True)
                 rec.setdefault("var", sp.get("var"))
+            if sp.get("kind") == "oauth2":  # where the human signs in and the token endpoint; never a value
+                rec.setdefault("auth_host", urllib.parse.urlsplit(sp["oauth2"]["auth_url"]).hostname)
+                rec.setdefault("token_host", urllib.parse.urlsplit(sp["token_url"]).hostname)
             if sp.get("ws_change"):         # whether it turns sessions on or off; never the setup's text
                 rec.setdefault("ws_change", "off" if sp["ws"] is None else "on")
             elif sp.get("ws") is not None:
@@ -2210,6 +2215,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
         finally:
             self._release_cred_manage(name)
+        self.oauth2_flows.drop_for(("credential", name))     # an open Sign in again of the old name
         self._refresh_if(0)
         self.log("credential_renamed", new_secret=new_name, alias_kept=bool(keep_alias), **who)
         return {"status": "renamed", "reason": "", "message": ""}
@@ -2298,6 +2304,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 self.cfg["aliases"], _ = aliases_mod.build_map(new_secrets)
         finally:
             self._release_cred_manage(name)
+        self.oauth2_flows.drop_for(("credential", name))     # an open Sign in again, and its entered secret
         self._refresh_if(0)
         self.log("credential_deleted", **who)
         return {"status": "deleted", "reason": "", "message": ""}
@@ -3036,6 +3043,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if replace:
             return self._validate_replacement(name, spec)
         spec.pop("replace", None)
+        if spec.get("kind") == "oauth2":
+            return self._validate_oauth2_request(name, spec)
         if name in self.cfg["secrets"] or self._alias_taken(name):
             raise ValueError(f"{name} already exists; to replace its value use `asb update {name}`, or ask "
                              f"the human for a new one with `asb request-credential {name} --replace`")
@@ -3067,6 +3076,272 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         spec.clear()
         spec.update(kind=kind, cred_mode=mode, purpose=purpose,
                     hosts=sorted(set(h.lower() for h in hosts)), var=var, ws=ws)
+
+    def _validate_oauth2_request(self, name, spec):
+        """An agent's request for a new OAuth credential: the non-secret sign-in setup only (oauth2login.py). The
+        human enters the client id and secret on the approval page and signs in at the provider; the broker
+        exchanges the code. The metadata the sign-in would store is checked by the catalog's own loader now, so
+        the human is never sent to sign in for something that cannot be saved."""
+        if name in self.RESERVED_NAMES:
+            raise ValueError(f"{name} cannot be used as a credential name")
+        if name in self.cfg["secrets"] or self._alias_taken(name):
+            raise ValueError(f"{name} already exists; to sign in again, open it on the Credentials tab and press "
+                             "Sign in again")
+        if self._oauth2_item_taken(name):
+            raise ValueError(f"another credential already uses the vault item {name}; choose another name")
+        if spec.get("cred_mode") not in (None, "", "http") or spec.get("ws") is not None:
+            raise ValueError("an oauth2 credential is used in http mode and takes no ws setup")
+        purpose = credreq_mod.validate_purpose(spec.get("purpose"))
+        setup, token_url, client_id = oauth2login_mod.proposal(spec.get("oauth2"))
+        hosts = spec.get("hosts") or []
+        if (not isinstance(hosts, list) or len(hosts) > 10
+                or not all(isinstance(h, str) and _HOST_ENTRY_RE.match(h) for h in hosts)):
+            raise ValueError("hosts must be up to 10 plain hostnames")
+        hosts = sorted(set(h.lower() for h in hosts))
+        parts = urllib.parse.urlsplit(token_url) if isinstance(token_url, str) else None
+        if parts is None or not parts.hostname:
+            raise ValueError("token_url must be a plain https URL")
+        th = parts.hostname.lower()
+        tport = parts.port or (443 if parts.scheme == "https" else 80)
+        if not destguard.entry_allows(hosts, th, tport):   # the token endpoint is where the broker sends the secret
+            # a bare name allows every port of it, unless the human already limited it to some ports; a bare IP
+            # literal allows only 80 and 443
+            bare = th not in destguard.host_parts(hosts) and not (parts.port and destguard.parse_ip(th))
+            hosts = sorted(set(hosts) | {th if bare else f"{th}:{tport}"})
+        if len(hosts) > 10:
+            raise ValueError("hosts must be up to 10 plain hostnames")
+        self._hosts_problem(hosts)
+        var = spec.get("var")
+        if var is not None and (not isinstance(var, str) or not _VAR_RE.match(var)
+                                or _DANGEROUS_VAR_RE.match(var)):
+            raise ValueError("variable must look like MY_TOKEN")
+        vars_ = oauth2login_mod.default_vars(name, var)
+        for v in vars_.values():
+            if not _VAR_RE.match(v) or _DANGEROUS_VAR_RE.match(v):
+                raise ValueError("variable must look like MY_TOKEN")
+        if not oauth2login_mod.redirect_uri(self.cfg).startswith(("https://", "http://")):
+            raise ValueError("this broker has no approve_base_url, so it cannot receive a sign-in")
+        self._entry(name, self._oauth2_meta(name, hosts, vars_, setup, token_url, False, "check"))
+        spec.clear()
+        spec.update(kind="oauth2", cred_mode="http", purpose=purpose, hosts=hosts, var=var, vars=vars_,
+                    oauth2=setup, token_url=token_url, client_id=client_id, ws=None)
+
+    def _oauth2_item_taken(self, name):
+        """True when another credential already keeps a value in the vault item a new oauth2 credential would use
+        (item names compare without case)."""
+        return any(str(ref["item"]).lower() == name.lower()
+                   for sc in self.cfg["secrets"].values() for ref in sc["vars"].values())
+
+    @staticmethod
+    def _oauth2_meta(name, hosts, vars_, setup, token_url, public, by):
+        """The broker metadata of a credential made by a web sign-in: the four values as keys of one field (the
+        client secret left out for a public client) and the oauth2 setting that refreshes the access token."""
+        roles = [r for r in oauth2login_mod.ROLES if not (public and r == "client_secret")]
+        o2 = {"token_url": token_url, **{r: vars_[r] for r in roles}, "client_auth": setup["client_auth"]}
+        o2.update({k: setup[k] for k in ("scope", "resource", "audience", "auth_url") if setup.get(k) is not None})
+        return {"name": name, "vars": {vars_[r]: {"field": "notes", "key": vars_[r]} for r in roles},
+                "allowed_hosts": hosts, "approval": "prompt", "oauth2": o2,
+                "created": {"by": by, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
+
+    def oauth2_signin_start(self, user, form, *, rid=None, name=None, peer=None, client_ip=None):
+        """The human pressed Continue to sign-in, on an oauth2 credential request (`rid`) or on Sign in again for
+        an existing oauth2 credential (`name`). Returns (200, authorization URL), (422, errors) for something the
+        human can fix (nothing is kept, the secret is never shown again) or (404, None). The client secret and
+        the PKCE verifier stay in memory, in the flow, until the callback."""
+        one = lambda k: form.get(k) if isinstance(form.get(k), str) else ""  # noqa: E731
+        errs, cid, secret = [], one("client_id").strip(), one("client_secret").strip()
+        if rid is not None:
+            with self._lock:
+                self._expire_locked()
+                req = self._by_id.get(rid)
+                if (req is None or req.mode != "credential" or req.status != "pending"
+                        or req.spec.get("kind") != "oauth2"):
+                    return 404, None
+            sp = req.spec
+            setup, token_url, hosts, target = dict(sp["oauth2"]), sp["token_url"], sp["hosts"], ("request", rid)
+            if not oauth2login_mod.client_id_ok(cid):
+                errs.append("enter the client ID (printable ASCII, up to 512 characters)")
+            if not secret and setup["client_auth"] == "basic":
+                errs.append("enter the client secret (a public client without one needs client authentication "
+                            "in the form body: ask the agent to request it with --client-auth body)")
+        else:
+            sc = self.cfg["secrets"].get(name)
+            if sc is None or not sc.get("_oauth2") or name in self._internal_secrets()[0]:
+                return 404, None
+            o2 = sc["_oauth2"]
+            setup = {k: o2[k] for k in ("client_auth", "scope", "resource", "audience", "auth_url") if k in o2}
+            token_url, hosts, target = o2["token_url"], list(sc["allowed_hosts"]), ("credential", name)
+            try:
+                setup["auth_url"] = oauth2_mod.parse_auth_url(one("auth_url").strip(), "the sign-in page")
+            except ValueError as e:
+                errs.append(str(e))
+            scope = " ".join(one("scope").split())
+            if scope:
+                try:
+                    setup.update(oauth2_mod.parse_extras({"scope": scope}, ""))
+                except ValueError as e:
+                    errs.append(str(e))
+            else:
+                setup.pop("scope", None)
+            if cid and not oauth2login_mod.client_id_ok(cid):
+                errs.append("the client ID must be printable ASCII, up to 512 characters")
+            if secret and not o2["client_secret"]:
+                errs.append("this credential is a public client: it has no client secret to replace")
+        if secret and not oauth2login_mod.secret_ok(secret):
+            errs.append("the client secret must be printable ASCII, up to 4096 characters")
+        client_id = cid
+        if not errs and not cid:
+            try:            # the stored one: public by design (RFC 6749 2.2), and the provider needs it in the link
+                client_id = self._oauth2_stored(name, "client_id")
+            except (OSError, ValueError, KeyError, BackendError, structured.StructuredError):
+                errs.append("could not read the vault; try again")
+        redirect = oauth2login_mod.redirect_uri(self.cfg)
+        if not redirect.startswith(("https://", "http://")):
+            errs.append("this broker has no approve_base_url, so it cannot receive a sign-in")
+        if errs:
+            return 422, errs
+        self.oauth2_flows.drop_for(target)      # one open sign-in per request or credential: the latest
+        state, challenge = self.oauth2_flows.start(user=user, target=target, client_id=cid or None,
+                                                   client_secret=secret or None, setup=setup, token_url=token_url,
+                                                   hosts=hosts, redirect=redirect)
+        form.pop("client_secret", None)
+        who = target[1] if target[0] == "credential" else None
+        self.log("oauth2_signin_started", user=user, request_id=rid, secret=who or (req.names[0] if rid else None),
+                 auth_host=urllib.parse.urlsplit(setup["auth_url"]).hostname, peer=peer, client_ip=client_ip,
+                 again=rid is None)
+        return 200, oauth2login_mod.authorize_url(setup["auth_url"], client_id, redirect, setup, state, challenge)
+
+    def _oauth2_stored(self, name, role):
+        """One stored value of an oauth2 credential (signing in again with the client id or secret kept)."""
+        sc = self.cfg["secrets"][name]
+        ref = sc["vars"][sc["_oauth2"][role]]
+        raw = self.backend.get(ref["item"], ref["field"])
+        return structured.get(raw, ref["key"]) if ref.get("key") else raw
+
+    def oauth2_callback(self, query, user, *, peer=None, client_ip=None):
+        """GET /oauth2/callback from the provider, in the human's browser. Returns (status, outcome, name):
+        outcome is a fixed key for the page ("stored", "signed_in", "state", "denied", "exchange", "gone",
+        "store"). The state must be one this broker issued, unused, at most ten minutes old and the same signed-in
+        user's; the code is exchanged with that flow's PKCE verifier. Nothing the provider sent is echoed except
+        a short error code."""
+        q = urllib.parse.parse_qs(query or "", keep_blank_values=True)
+        get = lambda k: (q.get(k) or [""])[0]  # noqa: E731
+        flow = self.oauth2_flows.take(get("state")[:256], user)
+        if flow is None:
+            self.log("oauth2_signin_refused", user=user, reason="state", peer=peer, client_ip=client_ip)
+            return 400, "state", None
+        kind, target = flow["target"]
+        name = target if kind == "credential" else None
+        if get("error") or not get("code"):
+            self.log("oauth2_signin_refused", user=user, reason="provider",
+                     error=oauth2_mod.error_code(get("error")) if get("error") else "no_code",
+                     secret=name, request_id=target if kind == "request" else None)
+            return 400, "denied", name
+        if kind == "request":
+            with self._lock:
+                self._expire_locked()       # a request that expired while the human signed in: no code is spent
+                req = self._by_id.get(target)
+                if req is None or req.status != "pending" or not self.clients.is_active(req.client["id"]):
+                    return 410, "gone", None
+            name = req.names[0]
+            if name in self.cfg["secrets"] or self._alias_taken(name) or self._oauth2_item_taken(name):
+                return 409, "store", name   # made or renamed into meanwhile: nothing is exchanged or stored
+        elif target not in self.cfg["secrets"] or not self.cfg["secrets"][target].get("_oauth2"):
+            return 410, "gone", None
+        try:
+            secret = flow["client_secret"]
+            cid = flow["client_id"]
+            if kind == "credential":
+                cid = cid or self._oauth2_stored(target, "client_id")
+                if secret is None and self.cfg["secrets"][target]["_oauth2"]["client_secret"]:
+                    secret = self._oauth2_stored(target, "client_secret")
+            form = [("grant_type", "authorization_code"), ("code", get("code")),
+                    ("redirect_uri", flow["redirect"]), ("code_verifier", flow["verifier"])]
+            form += [p for p in oauth2_mod.grant_form(flow["setup"]) if p[0] != "scope"]
+            opener = _opener_for({"fingerprint": None, "verify": True} if kind == "request" else
+                                 self._tls_policy([target]), self.dest_guard,
+                                 flow["hosts"] if kind == "request" else self._dest_entries([target]))
+            access, refresh, lifetime = oauth2_mod.post_grant(
+                flow["token_url"], flow["setup"]["client_auth"], cid, secret, form, opener,
+                lambda event, **f: self.log(event, user=user, **f), name, "oauth2_signin_failed",
+                need_refresh=True)
+        except (oauth2_mod.RefreshFailed, BackendError, structured.StructuredError, KeyError, OSError):
+            return 502, "exchange", name
+        tokens = {"client_id": cid, "client_secret": secret, "refresh_token": refresh, "access_token": access}
+        if kind == "request":
+            return self._oauth2_finish_request(req, flow, tokens, lifetime, user, peer, client_ip)
+        return self._oauth2_finish_again(target, flow, tokens, lifetime, user, peer, client_ip)
+
+    def _oauth2_finish_request(self, req, flow, tokens, lifetime, user, peer, client_ip):
+        sp, name = req.spec, req.names[0]
+        public = tokens["client_secret"] is None
+        vars_ = sp["vars"]
+        value = json.dumps({vars_[r]: tokens[r] for r in oauth2login_mod.ROLES if tokens[r] is not None})
+        final = {"oauth2_login": True, "name": name, "item": name, "field": "notes", "kind": "oauth2",
+                 "cred_mode": "http", "hosts": sp["hosts"], "no_hosts": False, "public": public,
+                 "vars": {r: v for r, v in vars_.items() if not (public and r == "client_secret")}}
+        if name in self.cfg["secrets"] or self._alias_taken(name) or self._oauth2_item_taken(name):
+            return 409, "store", name
+        secret = {"value": value, "access": tokens["access_token"], "lifetime": lifetime,
+                  "hide": [t for t in (tokens["client_secret"], tokens["refresh_token"]) if t]}
+        code, done = self.decide_via("dashboard", req.id, "approve", user, peer=peer, client_ip=client_ip,
+                                     credential=(final, secret))
+        if done is None:
+            return 410, "gone", name
+        done.done.wait(15)
+        self.oauth2_flows.drop_for(("request", req.id))
+        return (200, "stored", name) if done.status in ("approved", "released") else (500, "store", name)
+
+    def _oauth2_finish_again(self, name, flow, tokens, lifetime, user, peer, client_ip):
+        """Sign in again: write the new refresh and access tokens (and a client id or secret the human entered)
+        into the credential's field under its refresh lock, so no refresh in flight overwrites them, then save the
+        sign-in page and scopes to its oauth2 setting if they changed."""
+        self.oauth2_flows.drop_for(("credential", name))     # any other open Sign in again of it is void now
+        sc = self.cfg["secrets"][name]
+        o2 = sc["_oauth2"]
+        changed = [r for r in ("client_id", "client_secret") if flow[r] is not None]
+        # each value goes where the credential keeps it: the refresh and access tokens are keys of one field
+        # (parse_cred_config), a hand-written client id or secret may be a plain field or another field's key
+        writes = {}
+        for role in ["refresh_token", "access_token"] + changed:
+            ref = sc["vars"][o2[role]]
+            writes.setdefault((ref["item"], ref["field"]), []).append((ref.get("key"), tokens[role]))
+        if any(len(w) > 1 and not all(k for k, _ in w) for w in writes.values()):
+            self.log("oauth2_store_failed", secret=name, user=user, error="layout", again=True)
+            return 500, "store", name
+        try:
+            with self.oauth2.lock(name):
+                kept = set()        # previous_value is one per item: it keeps the old tokens, written first
+                for (item, field), w in writes.items():     # the token field first: dicts keep insertion order
+                    if w[0][0]:
+                        raw = self.backend.get(item, field)
+                        for key, value in w:
+                            raw = structured.set_key(raw, key, value)
+                    else:
+                        raw = w[0][1]
+                    self.backend.put(item, field, raw, create=False, keep_previous=str(item).lower() not in kept)
+                    kept.add(str(item).lower())
+            self.oauth2.seed(name, tokens["access_token"], lifetime)
+            self.oauth2.hide(name, [t for t in (tokens["client_secret"], tokens["refresh_token"]) if t])
+        except Exception as e:  # noqa: BLE001 -- the class only: an exception could carry a value
+            self.log("oauth2_store_failed", secret=name, user=user, error=type(e).__name__, again=True)
+            return 500, "store", name
+        self.log("oauth2_signed_in", secret=name, user=user, again=True, changed=changed,
+                 expires_in=int(lifetime), peer=peer, client_ip=client_ip)
+        new_setup = {k: v for k, v in flow["setup"].items() if k in ("auth_url", "scope")}
+        old = {k: o2.get(k) for k in ("auth_url", "scope")}
+        if {k: new_setup.get(k) for k in old} != old:
+            try:
+                stored = self.credential_stored_meta(name)
+                meta = dict(stored)
+                meta["oauth2"] = {**{k: v for k, v in meta["oauth2"].items() if k not in old}, **new_setup}
+                r = self.set_credential_meta(name, meta, crededitor_mod.digest(stored),
+                                             user, confirm_widen=True, peer=peer, client_ip=client_ip)
+                if r["status"] not in ("saved", "unchanged"):
+                    return 200, "signed_in_meta", name
+            except (OSError, ValueError, KeyError, BackendError):
+                return 200, "signed_in_meta", name
+        return 200, "signed_in", name
 
     def _validate_replacement(self, name, spec):
         """An agent's request for a NEW VALUE of an existing credential (it expired, was revoked or
@@ -3219,6 +3494,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         one = lambda k: form.get(k) if isinstance(form.get(k), str) else ""  # noqa: E731
         if sp.get("replace"):
             return self._replacement_check(req, one)
+        if sp.get("kind") == "oauth2":  # decided only by a finished sign-in (oauth2_callback), never by a form
+            return {}, {}, ["sign in on the approval page"], {}
         if sp.get("ws_change"):         # nothing to enter: approving the shown change is the whole decision
             return ({"ws_change": True, "name": req.names[0], "item": sp["item"], "field": sp["field"],
                      "ws": sp["ws"], "ws_before": sp["ws_before"], "hosts": sp["hosts"],
@@ -4191,6 +4468,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         elif req.mode == "credential":
             return (f"Credential replacement requested: {req.names[0]}" if req.spec.get("replace")
                     else f"WebSocket setup change requested: {req.names[0]}" if req.spec.get("ws_change")
+                    else f"OAuth sign-in requested: {req.names[0]}" if req.spec.get("kind") == "oauth2"
                     else f"Credential requested: {req.names[0]}")
         elif req.mode == "plan":
             k = len(req.spec["rules"])
@@ -4247,6 +4525,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             msg = f"{what}\nFrom {req.source}. Open the approval page to enter the value or deny."
             title = ("Credential replacement requested [HIGH]" if req.spec.get("replace")
                      else "WebSocket setup change requested [HIGH]" if req.spec.get("ws_change")
+                     else "OAuth sign-in requested [HIGH]" if req.spec.get("kind") == "oauth2"
                      else "Credential requested [HIGH]")
         elif req.mode == "plan":        # names only: never the task, description or any rule text
             msg = f"{what}\nOpen the approval page to read the plan and approve or deny it."
@@ -4776,6 +5055,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 if r.mode == "store":
                     r.spec["value"] = None
                 r.spec.pop("secret", None)
+                if r.spec.get("kind") == "oauth2":
+                    self.oauth2_flows.drop_for(("request", r.id))   # an entered client secret goes with it
                 self.audit("expired", r)
                 if r.mode == "guidance":
                     r.result = proposals_mod.outcome(r, "expired")
@@ -4804,6 +5085,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if req.mode == "store":
                 req.spec["value"] = None        # never keep a credential longer than needed
             req.spec.pop("secret", None)
+            if req.spec.get("kind") == "oauth2":
+                self.oauth2_flows.drop_for(("request", req.id))     # an entered client secret goes with it
             if req.mode == "guidance" and req.result is None:
                 req.result = proposals_mod.outcome(req, status)
             if req.mode == "rules" and req.result is None:
@@ -6632,6 +6915,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return self._credential_replace(req, fin, sec, who)
         if fin.get("ws_change"):
             return self._credential_ws_apply(req, fin, who)
+        if fin.get("oauth2_login"):
+            return self._credential_oauth2_store(req, fin, sec, who)
         name = fin["name"]
         by = req.approver or "unknown"
         t0 = time.time()
@@ -6664,6 +6949,30 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         self.audit("stored", req, op="create", item=fin["item"], field=fin["field"], hosts=fin["hosts"],
                    value_bytes=len(value.encode()), duration_ms=int((time.time() - t0) * 1000))
         return {"stored": {"name": name, "op": "create", "item": fin["item"], "field": fin["field"]}}
+
+    def _credential_oauth2_store(self, req, fin, sec, who):
+        """Create the vault item of a finished web sign-in: the four values as keys of one note and the oauth2
+        setting, in ONE atomic create, then the live catalog entry. The access token is fresh: the first use does
+        not refresh."""
+        name, by, sp = fin["name"], req.approver or "unknown", req.spec
+        t0 = time.time()
+        meta = self._oauth2_meta(name, fin["hosts"], sp["vars"], sp["oauth2"], sp["token_url"], fin["public"], by)
+        value = sec["value"]
+        self.audit("credential_provided", req, approver=by, cred_kind="oauth2", cred_mode="http", hosts=fin["hosts"],
+                   no_hosts=False, var_names=sorted(fin["vars"].values()), requested_name=name, edited=[],
+                   value_bytes=len(value.encode()), ws=False, public_client=fin["public"],
+                   **{k: v for k, v in who.items() if k == "channel"})
+        _, entry = self._entry(name, meta)
+        self._guard_entry_hosts(name, entry)
+        self.backend.put(name, "notes", value, create=True, meta=meta)
+        self.oauth2.hide(name, sec["hide"])
+        self.oauth2.seed(name, sec["access"], sec["lifetime"])
+        with self._cfg_lock:
+            self._cfg_gen += 1
+            self.cfg["secrets"] = {**self.cfg["secrets"], name: entry}
+        self.audit("stored", req, op="create", item=name, field="notes", hosts=fin["hosts"],
+                   value_bytes=len(value.encode()), duration_ms=int((time.time() - t0) * 1000))
+        return {"stored": {"name": name, "op": "create", "item": name, "field": "notes"}}
 
     def _credential_ws_apply(self, req, fin, who):
         """Apply an approved WebSocket setup change through the Credentials editor's own save (one validator,
@@ -8566,7 +8875,7 @@ def _page(h, code, body, wide=False, nav=True, script=None, tab=None, badge=0, u
            f"<link rel=icon href=\"{_ICON}\">"
            f"<link rel=apple-touch-icon sizes=180x180 href=\"{_ICON_PNG_URI}\">"
            "<link rel=manifest href=/manifest.webmanifest crossorigin=use-credentials>"
-           f"<style>{_CSS}{_LOGO_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
+           f"<style>{_CSS}{_LOGO_CSS}{scripts_mod.CSS}{details_mod.CSS}{proposals_mod.CSS}{rulesprop_mod.CSS}{credreq_mod.CSS}{oauth2login_mod.CSS}{crededitor_mod.CSS}{peek_mod.CSS}{clients_mod.CSS}{clientspage_mod.CSS}{sessions_mod.CSS}{plans_mod.CSS}{yolo_mod.CSS}</style><body>{yolo_bar}{_chrome(tab, badge, user) if nav else ''}"
            f"<main class='{'wide' if wide else 'narrow'}'>{_SIGNED_OUT if nav else ''}{body}</main>{lt}{scr}</body></html>")
     raw = emailsafe_mod.shield(raw).encode()        # user@host text must survive an address-rewriting edge proxy
     h.send_response(code)
@@ -9994,6 +10303,8 @@ def client_handler(broker):
                             "hosts": body.get("hosts"), "var": body.get("var"),
                             "cred_mode": body.get("cred_mode"), "replace": body.get("replace"),
                             "ws": body.get("ws"), "ws_change": body.get("ws_change")}
+                    if body.get("oauth2") is not None:      # the sign-in setup; secrets are refused in it
+                        spec["oauth2"] = body["oauth2"]
                 elif mode == "sudo":
                     if body.get("names"):
                         raise ValueError("a sudo request names no credential")
@@ -10498,8 +10809,55 @@ def approval_handler(broker):
         def _credential_page(self, req, user, status=200, values=None, errors=()):
             """The credential entry page. Served only to the authenticated approver. The secret
             fields are never filled in, so an error re-render cannot echo the value."""
-            body = credreq_mod.form_html(req, self._tok(user), values, errors)
+            if req.spec.get("kind") == "oauth2":
+                body = oauth2login_mod.request_form_html(req, self._tok(user), oauth2login_mod.redirect_uri(cfg),
+                                                         errors, (values or {}).get("client_id"))
+            else:
+                body = credreq_mod.form_html(req, self._tok(user), values, errors)
             _page(self, status, body, tab="requests", script=peek_mod.JS, badge=broker.attention(), user=user)
+
+        def _oauth2_go(self, user, url):
+            """After Continue to sign-in: one link to the provider (its authorization URL)."""
+            host = urllib.parse.urlsplit(url).hostname or ""
+            _page(self, 200, oauth2login_mod.go_html(url, host, oauth2login_mod.redirect_uri(cfg)), tab="requests",
+                  badge=broker.attention(), user=user)
+
+        def _oauth2_callback(self, user, query):
+            """GET /oauth2/callback: the provider sent the human back with a code (or an error)."""
+            code, outcome, name = broker.oauth2_callback(query, user, peer=self._ip, client_ip=self._fwd())
+            credlinks_mod.use(broker.linkable_names())      # the credential this sign-in just made links too
+            link = credlinks_mod.link(name) if name else ""
+            body = {
+                "stored": f"<h1>Signed in and stored</h1><p>The credential <b>{link}</b> is in the vault with its "
+                          "refresh token; the broker keeps its access token fresh. The agent was told only its "
+                          "name. You can close this page.</p>",
+                "signed_in": f"<h1>Signed in again</h1><p>The tokens of <b>{link}</b> were replaced. You can close "
+                             "this page.</p>",
+                "signed_in_meta": f"<h1>Signed in again</h1><p>The tokens of <b>{link}</b> were replaced, but the "
+                                  "new sign-in page or scopes could not be saved to its oauth2 setting: check it on "
+                                  "the Credentials tab.</p>",
+                "state": "<h1>Sign-in not accepted</h1><p>This sign-in is unknown, expired, already finished or was "
+                         "started by someone else, so nothing was stored. Start again from the request or the "
+                         "credential's page.</p>",
+                "denied": "<h1>Not signed in</h1><p>The provider did not sign you in (you may have cancelled), so "
+                          "nothing was stored. Start again from the request or the credential's page.</p>",
+                "exchange": "<h1>Sign-in failed</h1><p>The token endpoint did not accept the sign-in (the audit log "
+                            "has its status and error code), so nothing was stored. Check the client ID, secret and "
+                            "redirect URI, then start again.</p>",
+                "gone": "<h1>Request not found or already handled</h1><p>Nothing was stored.</p>",
+                "store": "<h1>Not stored</h1><p>The sign-in worked but the vault refused the write, so nothing was "
+                         "stored. See the history on the Requests tab.</p>",
+            }[outcome]
+            _page(self, code, body, tab="requests", badge=broker.attention(), user=user)
+
+        def _oauth2_signin_page(self, user, name, status=200, errors=()):
+            sc = cfg["secrets"][name]
+            o2 = sc["_oauth2"]
+            setup = {k: o2[k] for k in ("client_auth", "scope", "resource", "audience", "auth_url") if k in o2}
+            setup.setdefault("auth_url", "")
+            _page(self, status, oauth2login_mod.signin_form_html(
+                name, self._tok(user), setup, o2["token_url"], sc["allowed_hosts"],
+                oauth2login_mod.redirect_uri(cfg), errors), tab="credentials", script=peek_mod.JS, user=user)
 
         def _plan_page(self, req, user):
             """/a/<nonce> for a plan: the whole card, with its own CSRF-protected form. The nonce
@@ -10566,8 +10924,23 @@ def approval_handler(broker):
             decision = form.get("decision", [""])[0]
             peer, fwd = self._ip, self._fwd()
             r = broker._by_id.get(rid)
-            if r is None or r.mode != "credential" or decision not in ("approve", "deny"):
+            oauth2 = r is not None and r.spec.get("kind") == "oauth2"
+            # an oauth2 request is approved only by a finished sign-in; any other by the entered value
+            if r is None or r.mode != "credential" or decision not in (
+                    "deny", "signin" if oauth2 else "approve"):
                 return self._redirect("/?note=stale")
+            if decision == "signin":
+                one = {k: v[0] for k, v in form.items() if k in ("client_id", "client_secret")}
+                form.pop("client_secret", None)
+                code, out = broker.oauth2_signin_start(user, one, rid=rid, peer=peer, client_ip=fwd)
+                cid = one.get("client_id", "")
+                one.clear()
+                if code == 422:
+                    return self._credential_page(r, user, 422, {"client_id": cid}, out)
+                if code != 200:
+                    return _page(self, 404, "<h1>Request not found or already handled</h1>", tab="requests",
+                                 badge=broker.attention(), user=user)
+                return self._oauth2_go(user, out)
             if decision == "deny":
                 code, done = broker.decide_via("dashboard", rid, "deny", user, peer=peer, client_ip=fwd)
                 if done is None:
@@ -10951,6 +11324,8 @@ def approval_handler(broker):
             values = "" if kw.get("preview") is not None or broker.is_internal_secret(name) else \
                 crededitor_mod.values_section(name, sc, self._tok(user), crededitor_mod.digest(stored),
                                               can_write=can_write, revealed=revealed, dialog=dialog)
+            if sc.get("_oauth2") and kw.get("preview") is None and not broker.is_internal_secret(name):
+                values = oauth2login_mod.signin_again_html(name) + values
             if kw.get("preview") is None:
                 per, _ = broker.standing_by_credential()
                 c = credpolicy_mod.counts(name, sc, per.get(name, []), broker.config_rules_for(name))
@@ -11050,6 +11425,17 @@ def approval_handler(broker):
                                             kind=kind, key_names=[n[:64] for n in names] if kind == "keys" else ())
             name = parts[2] if len(parts) >= 4 else ""
             action = "/".join(parts[3:])
+            if action == "signin" and name in cfg["secrets"] and cfg["secrets"][name].get("_oauth2"):
+                entered = {k: one(k) for k in ("auth_url", "scope", "client_id", "client_secret")}
+                form.pop("client_secret", None)
+                code, out = broker.oauth2_signin_start(user, entered, name=name, peer=self._ip,
+                                                       client_ip=self._fwd())
+                entered.clear()
+                if code == 422:
+                    return self._oauth2_signin_page(user, name, 422, out)
+                if code != 200:
+                    return _page(self, 404, "<h1>Not found</h1>")
+                return self._oauth2_go(user, out)
             if name not in cfg["secrets"] or action not in ("preview", "save", "rename", "delete", "fingerprint",
                                                             "reveal", "value", "value/add", "value/remove",
                                                             "alias/remove"):
@@ -11177,6 +11563,8 @@ def approval_handler(broker):
                 return self._redirect("/?" + urllib.parse.urlencode(keep))
             if u.path.startswith("/credential/"):
                 return self._credential_get(user, u.path[len("/credential/"):][:64])
+            if u.path == oauth2login_mod.CALLBACK_PATH:
+                return self._oauth2_callback(user, u.query)
             if u.path.startswith("/request/"):
                 q = urllib.parse.parse_qs(u.query)
                 return self._request_detail(user, u.path[len("/request/"):],
@@ -11197,6 +11585,11 @@ def approval_handler(broker):
                 return self._credentials_page(user, q=(urllib.parse.parse_qs(u.query).get("q") or [""])[0])
             if u.path == "/credentials/new":
                 return self._credential_new(user)
+            if u.path.startswith("/credentials/") and u.path.endswith("/signin") and u.path.count("/") == 3:
+                nm = u.path[len("/credentials/"):-len("/signin")]
+                if nm not in cfg["secrets"] or not cfg["secrets"][nm].get("_oauth2"):
+                    return _page(self, 404, "<h1>Not found</h1>", tab="credentials", user=user)
+                return self._oauth2_signin_page(user, nm)
             if u.path.startswith("/credentials/") and u.path.count("/") == 2:
                 nm = u.path[len("/credentials/"):]
                 if nm not in cfg["secrets"]:

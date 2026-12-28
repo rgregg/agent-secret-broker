@@ -192,7 +192,7 @@ pub fn request_credential(argv: &[String]) -> R {
     check_name(&argv[0], "NAME")?;
     let rest = &argv[1..];
     let (mut opts, mut hosts): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
-    let (mut i, mut replace) = (0, false);
+    let (mut i, mut replace, mut resources) = (0, false, Vec::<String>::new());
     while i < rest.len() {
         let k = rest[i].as_str();
         if k == "--replace" {
@@ -203,7 +203,8 @@ pub fn request_credential(argv: &[String]) -> R {
             i += 1;
             continue;
         }
-        if !["--kind", "--for", "--host", "--var", "--mode", "--ws"].contains(&k)
+        if !(["--kind", "--for", "--host", "--var", "--mode", "--ws"].contains(&k)
+            || OAUTH2_FLAGS.contains(&k))
             || i + 1 >= rest.len()
         {
             return Err(die(
@@ -214,6 +215,8 @@ pub fn request_credential(argv: &[String]) -> R {
         let v = &rest[i + 1];
         if k == "--host" {
             hosts.extend(v.split(',').filter(|h| !h.is_empty()).map(String::from));
+        } else if k == "--resource" {
+            resources.push(v.clone());
         } else if opts.iter().any(|(key, _)| key == k) {
             return Err(die(format!("{k} given twice"), USAGE));
         } else {
@@ -235,6 +238,26 @@ pub fn request_credential(argv: &[String]) -> R {
     }
     if purpose.chars().count() > 300 {
         return Err(die("--for is limited to 300 characters", USAGE));
+    }
+    let mut oauth: Vec<&str> = OAUTH2_FLAGS
+        .iter()
+        .copied()
+        .filter(|f| get(f).is_some())
+        .collect();
+    if !resources.is_empty() {
+        oauth.push("--resource");
+    }
+    if get("--kind") == Some("oauth2") {
+        if replace || get("--ws").is_some() || get("--mode").is_some() {
+            return Err(die(
+                format!(
+                    "--kind oauth2 takes no --replace, --ws or --mode (to sign in again, the human uses the credential's page on the Credentials tab)\n{}",
+                    help()
+                ),
+                USAGE,
+            ));
+        }
+        return request_oauth2(&argv[0], &get, purpose, &hosts, &resources);
     }
     let mut ws: Option<Value> = None;
     if let Some(arg) = get("--ws") {
@@ -298,10 +321,16 @@ pub fn request_credential(argv: &[String]) -> R {
         println!("replaced: {}", argv[0]);
         return Ok(0);
     }
+    if let Some(first) = oauth.first() {
+        return Err(die(
+            format!("{first} applies to --kind oauth2\n{}", help()),
+            USAGE,
+        ));
+    }
     let kind = get("--kind");
     if !matches!(kind, Some("token" | "login")) {
         return Err(die(
-            format!("--kind must be token or login\n{}", help()),
+            format!("--kind must be token, login or oauth2\n{}", help()),
             USAGE,
         ));
     }
@@ -331,6 +360,206 @@ pub fn request_credential(argv: &[String]) -> R {
     let r = obtain(
         payload,
         "waiting for the human to enter the credential on the approval page (you will not see the value)...",
+    )?;
+    println!("stored: {}", py_str(&r["stored"]["name"]));
+    eprintln!("asb: see `asb list` for its variables and hosts");
+    Ok(0)
+}
+
+const OAUTH2_FLAGS: &[&str] = &[
+    "--auth-url",
+    "--token-url",
+    "--issuer",
+    "--scope",
+    "--resource",
+    "--audience",
+    "--client-id",
+    "--client-auth",
+];
+
+/// The host of an http(s) URL, lowercased, when it has no user info or fragment: what `plain_url` checks.
+fn url_host(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if url.contains('#') {
+        return None;
+    }
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        let inner = v6.split(']').next().unwrap_or("");
+        // brackets hold an IPv6 literal only (Python's urlsplit refuses `[127.0.0.1]`)
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        inner.to_string()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase()))
+}
+
+/// An https URL (http only to a private or loopback IP address, for a test server), or a usage error.
+fn plain_url(url: &str, what: &str) -> Result<String, crate::exit::Die> {
+    let ok = match url_host(url) {
+        Some((scheme, host)) if scheme == "https" => !host.is_empty(),
+        Some((scheme, host)) if scheme == "http" => match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback(),
+            Ok(std::net::IpAddr::V6(ip)) => {
+                ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    if !ok {
+        return Err(die(format!("{what} must be an https URL"), USAGE));
+    }
+    Ok(url.to_string())
+}
+
+/// The authorization and token endpoints from the issuer's OpenID discovery document (public, no credential). The
+/// document must name the same issuer and, when it lists PKCE methods, offer S256.
+fn oidc_discover(issuer: &str) -> Result<(String, String), crate::exit::Die> {
+    let issuer = plain_url(issuer, "--issuer")?;
+    let issuer = issuer.trim_end_matches('/').to_string();
+    if issuer.contains('?') {
+        // OIDC Discovery 4: the well-known path is appended to the issuer, so it may not have a query
+        return Err(die("--issuer must be an https URL without a query", USAGE));
+    }
+    let path = "/.well-known/openid-configuration";
+    let url = format!("{issuer}{path}");
+    let doc = match asb_client::anonymous_json(
+        &issuer,
+        crate::broker::USER_AGENT,
+        path,
+        None,
+        std::time::Duration::from_secs(20),
+    ) {
+        Ok((200, doc)) => doc,
+        Ok(_) => {
+            return Err(die(
+                format!("--issuer: could not read {url} (HTTPError)"),
+                USAGE,
+            ))
+        }
+        Err(class) => {
+            return Err(die(
+                format!("--issuer: could not read {url} ({class})"),
+                USAGE,
+            ))
+        }
+    };
+    let named = doc["issuer"].as_str().unwrap_or("").trim_end_matches('/');
+    if !doc.is_object() || named != issuer {
+        return Err(die(
+            format!(
+                "--issuer: {url} is not the discovery document of {issuer} (its issuer differs)"
+            ),
+            USAGE,
+        ));
+    }
+    let (auth, token) = match (
+        doc["authorization_endpoint"].as_str(),
+        doc["token_endpoint"].as_str(),
+    ) {
+        (Some(a), Some(t)) => (a.to_string(), t.to_string()),
+        _ => {
+            return Err(die(
+                format!("--issuer: {url} has no authorization_endpoint or token_endpoint"),
+                USAGE,
+            ))
+        }
+    };
+    if let Some(methods) = doc["code_challenge_methods_supported"].as_array() {
+        if !methods.iter().any(|m| m.as_str() == Some("S256")) {
+            return Err(die(
+                "--issuer: the provider does not offer PKCE with S256",
+                USAGE,
+            ));
+        }
+    }
+    Ok((auth, token))
+}
+
+/// `asb request-credential NAME --kind oauth2`: ask the human to sign in at an OAuth 2.0 provider. Only the
+/// non-secret setup is sent; the human enters the client secret and signs in on the approval page, and the broker
+/// exchanges the code and keeps the tokens. Nothing secret is read or printed here.
+fn request_oauth2<'a>(
+    name: &str,
+    get: &dyn Fn(&str) -> Option<&'a str>,
+    purpose: &str,
+    hosts: &[String],
+    resources: &[String],
+) -> R {
+    let help = || crate::text_gen::help("request-credential").unwrap_or_default();
+    let (mut auth, mut token) = (
+        get("--auth-url").map(String::from),
+        get("--token-url").map(String::from),
+    );
+    if let Some(issuer) = get("--issuer") {
+        let (a, t) = oidc_discover(issuer)?;
+        auth = auth.or(Some(a));
+        token = token.or(Some(t));
+    }
+    let (auth, token) = match (auth, token) {
+        (Some(a), Some(t)) if !a.is_empty() && !t.is_empty() => (a, t),
+        _ => {
+            return Err(die(
+                format!(
+                    "--kind oauth2 needs --auth-url and --token-url, or --issuer\n{}",
+                    help()
+                ),
+                USAGE,
+            ))
+        }
+    };
+    let mut setup = Map::new();
+    setup.insert("auth_url".into(), json!(plain_url(&auth, "--auth-url")?));
+    setup.insert("token_url".into(), json!(plain_url(&token, "--token-url")?));
+    for (flag, key) in [
+        ("--scope", "scope"),
+        ("--audience", "audience"),
+        ("--client-id", "client_id"),
+        ("--client-auth", "client_auth"),
+    ] {
+        if let Some(v) = get(flag).filter(|v| !v.is_empty()) {
+            let v = if key == "scope" {
+                v.split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                v.to_string()
+            };
+            setup.insert(key.into(), json!(v));
+        }
+    }
+    if !matches!(
+        setup.get("client_auth").and_then(Value::as_str),
+        None | Some("basic" | "body")
+    ) {
+        return Err(die("--client-auth must be basic or body", USAGE));
+    }
+    if resources.len() == 1 {
+        setup.insert("resource".into(), json!(resources[0]));
+    } else if !resources.is_empty() {
+        setup.insert("resource".into(), json!(resources));
+    }
+    let mut payload = Map::new();
+    payload.insert("mode".into(), json!("credential"));
+    payload.insert("names".into(), json!([name]));
+    payload.insert("kind".into(), json!("oauth2"));
+    payload.insert("purpose".into(), json!(purpose));
+    payload.insert("hosts".into(), json!(hosts));
+    payload.insert("oauth2".into(), Value::Object(setup));
+    if let Some(v) = get("--var").filter(|v| !v.is_empty()) {
+        payload.insert("var".into(), json!(v));
+    }
+    let r = obtain(
+        payload,
+        "waiting for the human to sign in on the approval page (you will not see the client secret or any token)...",
     )?;
     println!("stored: {}", py_str(&r["stored"]["name"]));
     eprintln!("asb: see `asb list` for its variables and hosts");

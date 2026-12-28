@@ -12,6 +12,8 @@
   asb update NAME [--var V]                   < value   (or --add-host H / --remove-host H, no value)
   asb request-credential NAME --kind token|login --for "purpose" [--host H]... [--var V] [--mode http|env]
                                               ask the human to enter a NEW credential (you never see it)
+  asb request-credential NAME --kind oauth2 --for "purpose" --issuer URL|--auth-url URL --token-url URL [--scope S]
+                                              ask the human to sign in at an OAuth provider (the broker keeps the tokens)
   asb which HOST|URL                          is a credential available? (no approval)
   asb status [--json]                         broker version, uptime, catalog health (no approval)
   asb version                                 this asb's version, the broker's expected one, how to update
@@ -288,6 +290,13 @@ Asking the human for a credential you do not have (you never see the value)
   page, the old one is kept as previous_value, and the hosts and approval policy stay as they are.
   Prints "replaced: NAME"; then retry the call. Do not ask for one on a first failure that is not an
   authentication error, and do not retry a denial.
+  An API that wants an OAuth 2.0 user sign-in (short-lived access tokens and a refresh token)? Ask for it:
+    asb request-credential xapi --kind oauth2 --for "post to my X account" --host api.x.com \\
+        --auth-url https://x.com/i/oauth2/authorize --token-url https://api.x.com/2/oauth2/token \\
+        --scope "tweet.read tweet.write users.read offline.access"
+  (or --issuer URL for an OpenID provider). The human enters the client secret and signs in on the
+  approval page; you get the name. Use {{XAPI_ACCESS_TOKEN}}: the broker refreshes it by itself. Never
+  ask for the client secret, a code or a token, and never try to sign in yourself.
 
 Plans: an unattended or long job (use one for MANY calls; do not submit a plan for one call)
   A plan is a manifest of the exact calls the job will make, approved by the human ONCE, for a limited
@@ -613,6 +622,9 @@ object (2 to 20 keys). It is one credential; each key becomes a variable of the 
 so keys must look like MY_TOKEN. Change one later with asb update NAME --var KEY.""",
     "request-credential": """usage: asb request-credential NAME --kind token|login --for "purpose"
                               [--host H[,H]]... [--var VAR] [--mode http|env] [--ws SETUP]
+       asb request-credential NAME --kind oauth2 --for "purpose" (--auth-url URL --token-url URL | --issuer URL)
+                              [--scope "a b"] [--resource URI]... [--audience A] [--client-id ID]
+                              [--client-auth basic|body] [--host H[,H]]... [--var PREFIX]
        asb request-credential NAME --replace --for "purpose" [--var VAR]
        asb request-credential NAME --ws SETUP|off --for "purpose"
 
@@ -636,9 +648,22 @@ home-assistant (the preset: the broker signs in with the token and blocks token 
 commands) or a file holding the `ws` JSON object (see docs/reference.md, "WebSocket sessions").
 With --kind the human sees it on the entry page and may tick it; for an existing credential (no
 --kind) the human approves or denies the change, and `off` removes it. Prints "ws updated: NAME".
+--kind oauth2 asks the human to sign in at an OAuth 2.0 / OpenID Connect provider. You send only the
+non-secret setup: the authorization (--auth-url) and token (--token-url) endpoints, or --issuer to read
+both from its .well-known/openid-configuration; --scope; --resource and --audience when the provider
+wants them; --client-id if you know it; --client-auth body for a public client. The human enters the
+client ID and secret and signs in on the approval page; the broker exchanges the code (PKCE) and stores
+NAME with PREFIX_CLIENT_ID, PREFIX_CLIENT_SECRET, PREFIX_REFRESH_TOKEN and PREFIX_ACCESS_TOKEN
+(PREFIX defaults to NAME in capitals) and keeps the access token fresh. Use {{PREFIX_ACCESS_TOKEN}};
+the secret and refresh token are the broker's alone. --host adds the API hosts; the token endpoint's
+host is added for you. Signing in again is the human's: the credential's page has Sign in again.
 example: asb request-credential myapi --kind token --for "read the Example API" --host api.example.com
          asb request-credential myapi --replace --for "the token expired; I need a new one"
-         asb request-credential ha --ws home-assistant --for "edit dashboards over the websocket API\"""",
+         asb request-credential ha --ws home-assistant --for "edit dashboards over the websocket API"
+         asb request-credential gdrive --kind oauth2 --for "read my Drive files" --host www.googleapis.com \\
+             --auth-url "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent" \\
+             --token-url https://oauth2.googleapis.com/token \\
+             --scope "https://www.googleapis.com/auth/drive.readonly\"""",
     "update": """usage: asb update NAME [--var V]   < value
        asb update NAME [--add-host H[,H]] [--remove-host H[,H]]
 
@@ -1422,7 +1447,7 @@ def run_request_credential(argv):
     if not argv:
         die(HELP["request-credential"])
     name, rest = check_name(argv[0]), argv[1:]
-    opts, hosts, i, replace = {}, [], 0, False
+    opts, hosts, i, replace, resources = {}, [], 0, False, []
     while i < len(rest):
         k = rest[i]
         if k == "--replace":
@@ -1430,11 +1455,13 @@ def run_request_credential(argv):
                 die("--replace given twice")
             replace, i = True, i + 1
             continue
-        if k not in ("--kind", "--for", "--host", "--var", "--mode", "--ws") or i + 1 >= len(rest):
+        if k not in ("--kind", "--for", "--host", "--var", "--mode", "--ws") + OAUTH2_FLAGS or i + 1 >= len(rest):
             die(f"unexpected argument {k!r}\n" + HELP["request-credential"])
         v = rest[i + 1]
         if k == "--host":
             hosts += [h for h in v.split(",") if h]
+        elif k == "--resource":
+            resources.append(v)
         elif k in opts:
             die(f"{k} given twice")
         else:
@@ -1444,6 +1471,12 @@ def run_request_credential(argv):
         die('--for "what it is for" is required\n' + HELP["request-credential"])
     if len(opts["--for"]) > 300:
         die("--for is limited to 300 characters")
+    oauth = [k for k in OAUTH2_FLAGS if k in opts] + (["--resource"] if resources else [])
+    if opts.get("--kind") == "oauth2":
+        if replace or "--ws" in opts or "--mode" in opts:
+            die("--kind oauth2 takes no --replace, --ws or --mode (to sign in again, the human uses the "
+                "credential's page on the Credentials tab)\n" + HELP["request-credential"])
+        return request_oauth2(name, opts, hosts, resources)
     ws = None
     if "--ws" in opts:
         if replace:
@@ -1468,8 +1501,10 @@ def run_request_credential(argv):
                         "(you will not see it)...")
         print(f"replaced: {name}")
         return 0
+    if oauth:
+        die(f"{oauth[0]} applies to --kind oauth2\n" + HELP["request-credential"])
     if opts.get("--kind") not in ("token", "login"):
-        die("--kind must be token or login\n" + HELP["request-credential"])
+        die("--kind must be token, login or oauth2\n" + HELP["request-credential"])
     mode = opts.get("--mode", "http")
     if mode not in ("http", "env"):
         die("--mode must be http or env")
@@ -1484,6 +1519,86 @@ def run_request_credential(argv):
         payload["ws"] = ws
     r = obtain(payload, "waiting for the human to enter the credential on the approval page "
                         "(you will not see the value)...")["stored"]
+    print(f"stored: {r['name']}")
+    print("asb: see `asb list` for its variables and hosts", file=sys.stderr)
+    return 0
+
+
+OAUTH2_FLAGS = ("--auth-url", "--token-url", "--issuer", "--scope", "--resource", "--audience", "--client-id",
+                "--client-auth")
+
+
+def plain_url(url, what):
+    """An https URL (http only to a private or loopback IP address, for a test server), or a usage error."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        p.port
+    except ValueError:
+        die(f"{what} must be an https URL")
+    host = p.hostname or ""
+    v4 = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}", host)
+    a, b = (int(v4.group(1)), int(v4.group(2))) if v4 else (-1, -1)
+    private = (a in (10, 127) or (a, b) == (192, 168) or (a == 172 and 16 <= b <= 31)
+               or host == "::1" or re.match(r"f[cd][0-9a-f]{0,2}:", host) is not None)
+    if (p.scheme not in ("https", "http") or not p.hostname or p.username is not None or p.password is not None
+            or p.fragment or (p.scheme == "http" and not private)):
+        die(f"{what} must be an https URL")
+    return url
+
+
+def oidc_discover(issuer):
+    """The authorization and token endpoints from the issuer's OpenID discovery document (public, no
+    credential): (auth_url, token_url). The document must name the same issuer and, when it lists PKCE
+    methods, offer S256."""
+    issuer = plain_url(issuer, "--issuer").rstrip("/")
+    if urllib.parse.urlsplit(issuer).query or "?" in issuer:    # OIDC Discovery 4: the path is appended to it
+        die("--issuer must be an https URL without a query")
+    url = issuer + "/.well-known/openid-configuration"
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirect).open(
+                urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=20) as r:
+            doc = json.loads(r.read(256 * 1024))
+    except (OSError, ValueError) as e:
+        die(f"--issuer: could not read {url} ({type(e).__name__})")
+    if not isinstance(doc, dict) or str(doc.get("issuer", "")).rstrip("/") != issuer:
+        die(f"--issuer: {url} is not the discovery document of {issuer} (its issuer differs)")
+    auth, token = doc.get("authorization_endpoint"), doc.get("token_endpoint")
+    if not isinstance(auth, str) or not isinstance(token, str):
+        die(f"--issuer: {url} has no authorization_endpoint or token_endpoint")
+    methods = doc.get("code_challenge_methods_supported")
+    if isinstance(methods, list) and "S256" not in methods:
+        die("--issuer: the provider does not offer PKCE with S256")
+    return auth, token
+
+
+def request_oauth2(name, opts, hosts, resources):
+    """asb request-credential NAME --kind oauth2: ask the human to sign in at an OAuth 2.0 provider. Only the
+    non-secret setup is sent; the human enters the client secret and signs in on the approval page, and the
+    broker exchanges the code and keeps the tokens. Nothing secret is read or printed here."""
+    auth, token = opts.get("--auth-url"), opts.get("--token-url")
+    if "--issuer" in opts:
+        found = oidc_discover(opts["--issuer"])
+        auth, token = auth or found[0], token or found[1]
+    if not auth or not token:
+        die("--kind oauth2 needs --auth-url and --token-url, or --issuer\n" + HELP["request-credential"])
+    setup = {"auth_url": plain_url(auth, "--auth-url"), "token_url": plain_url(token, "--token-url")}
+    for flag, key in (("--scope", "scope"), ("--audience", "audience"), ("--client-id", "client_id"),
+                      ("--client-auth", "client_auth")):
+        if opts.get(flag):
+            setup[key] = " ".join(opts[flag].split()) if key == "scope" else opts[flag]
+    if setup.get("client_auth") not in (None, "basic", "body"):
+        die("--client-auth must be basic or body")
+    if resources:
+        setup["resource"] = resources[0] if len(resources) == 1 else resources
+    payload = {"mode": "credential", "names": [name], "kind": "oauth2", "purpose": opts["--for"],
+               "hosts": hosts, "oauth2": setup}
+    if opts.get("--var"):
+        payload["var"] = opts["--var"]
+    r = obtain(payload, "waiting for the human to sign in on the approval page "
+                        "(you will not see the client secret or any token)...")["stored"]
     print(f"stored: {r['name']}")
     print("asb: see `asb list` for its variables and hosts", file=sys.stderr)
     return 0

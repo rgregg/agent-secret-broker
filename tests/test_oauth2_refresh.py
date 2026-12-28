@@ -47,7 +47,7 @@ class TokenServer(BaseHTTPRequestHandler):
                 reply["echo"] = [CLIENT_SECRET, REFRESH0, st["valid_refresh"]]
             return self._reply(200, reply)
         form = dict(urllib.parse.parse_qsl(data))
-        st["grants"].append({"form": form, "auth": self.headers.get("Authorization")})
+        st["grants"].append({"form": form, "auth": self.headers.get("Authorization"), "raw": data})
         if st.get("fail"):
             return self._reply(400, {"error": "invalid_grant", "error_description": "S3CR3T-leaky " + data})
         if form.get("refresh_token") != st["valid_refresh"]:
@@ -117,6 +117,21 @@ class Refresh(Base):
         ev = self.events("oauth2_refreshed")
         self.assertEqual([(e["secret"], e["rotated"]) for e in ev], [("xacct", True)])
         self.assertNotIn("S3CR3T", self.audit_text())
+
+    def test_scope_resource_and_audience_are_sent_with_the_refresh_when_set(self):
+        o2 = self.broker.cfg["secrets"]["xacct"]["_oauth2"]
+        self.assertNotIn("scope", o2)                   # premise: none set by default
+        self.post()
+        self.assertEqual(self.tok.state["grants"][0]["form"], {"grant_type": "refresh_token", "refresh_token": REFRESH0})
+        o2.update(scope="tweet.read offline.access", audience="https://api.example.com/",
+                  resource=["https://api.example.com/", "https://upload.example.com/"])
+        self.broker.oauth2 = oauth2.Refresher()          # forget the minted token: the next use refreshes
+        self.post()
+        grant = self.tok.state["grants"][1]
+        self.assertEqual(grant["form"]["scope"], "tweet.read offline.access")
+        self.assertEqual(grant["form"]["audience"], "https://api.example.com/")
+        self.assertEqual(urllib.parse.parse_qs(grant["raw"])["resource"],
+                         ["https://api.example.com/", "https://upload.example.com/"])
 
     def test_a_fresh_token_is_reused_and_an_expiring_one_is_refreshed_with_the_rotated_token(self):
         self.post()
@@ -197,7 +212,15 @@ class Config(unittest.TestCase):
             "same var": self.meta(access_token="RT"),
             "no secret for basic": self.meta(client_secret=None),
             "auth": self.meta(client_auth="post"),
-            "option": self.meta(scope="all"),
+            "option": self.meta(grant_type="password"),
+            "scope": self.meta(scope="a  b"),
+            "scope quote": self.meta(scope='a"b'),
+            "resource scheme": self.meta(resource="http://api.example.com/"),
+            "resource fragment": self.meta(resource="https://api.example.com/#x"),
+            "resource list": self.meta(resource=["https://a.example/"] * 6),
+            "audience space": self.meta(audience="a b"),
+            "auth_url scheme": self.meta(auth_url="ftp://example.com/auth"),
+            "auth_url fragment": self.meta(auth_url="https://example.com/auth#x"),
         }
         split = self.meta()
         split["vars"]["AT"] = {"field": "other", "key": "AT"}
@@ -211,6 +234,23 @@ class Config(unittest.TestCase):
         for label, meta in cases.items():
             with self.subTest(label), self.assertRaises(ValueError):
                 Broker._entry("X", meta)
+
+    def test_the_optional_fields_are_parsed(self):
+        _, entry = Broker._entry("X", self.meta(scope="a b:c", resource="https://api.example.com/",
+                                                audience="urn:example:api", auth_url="https://example.com/authorize"))
+        o2 = entry["_oauth2"]
+        self.assertEqual((o2["scope"], o2["resource"], o2["audience"], o2["auth_url"]),
+                         ("a b:c", "https://api.example.com/", "urn:example:api", "https://example.com/authorize"))
+        self.assertEqual(oauth2.grant_form(o2), [("scope", "a b:c"), ("resource", "https://api.example.com/"),
+                                                 ("audience", "urn:example:api")])
+
+    def test_two_hosts_let_the_token_endpoint_differ_from_the_api(self):
+        meta = self.meta(token_url="https://oauth2.googleapis.com/token")
+        with self.assertRaises(ValueError):
+            Broker._entry("X", meta)                    # premise: the token host must be allowed
+        meta["allowed_hosts"] = ["www.googleapis.com", "oauth2.googleapis.com"]
+        _, entry = Broker._entry("X", meta)
+        self.assertEqual(entry["_oauth2"]["token_url"], "https://oauth2.googleapis.com/token")
 
     def test_a_public_client_may_leave_out_the_secret(self):
         _, entry = Broker._entry("X", self.meta(client_auth="body", client_secret=None))
@@ -284,10 +324,6 @@ class Concurrency(unittest.TestCase):
         self.assertEqual(json.loads(store["v"])["RT"], "S3CR3T-refresh-1-ee")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class InternalVars(Base):
     """The client secret and refresh token are the broker's alone: an approved request can never carry them."""
 
@@ -357,3 +393,7 @@ class Storable(unittest.TestCase):
         for bad in ("S3CR3T-line\nbreak", "S3CR3T-tab\there", "S3CR3T-nul\x00x", "S3CR3T-\u00e9t\u00e9", "", 5):
             with self.subTest(repr(bad)):
                 self.assertFalse(oauth2._storable(bad))
+
+
+if __name__ == "__main__":
+    unittest.main()

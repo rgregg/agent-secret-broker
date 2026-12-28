@@ -209,7 +209,12 @@ def quiesce(*brokers, timeout=10.0):
         if not live:
             return
         for t in live:
-            t.join(max(0.0, end - _time.monotonic()))
+            try:
+                t.join(max(0.0, end - _time.monotonic()))
+            except RuntimeError:
+                # threading.enumerate() also lists a thread whose start() has not finished yet (it is "in limbo"),
+                # and join() refuses one that has not started: look again in a moment
+                _time.sleep(0.001)
         assert _time.monotonic() < end, f"background threads still running: {[t.name for t in live]}"
 
 

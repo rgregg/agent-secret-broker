@@ -181,6 +181,13 @@ Asking the human for a credential you do not have (you never see the value)
   page, the old one is kept as previous_value, and the hosts and approval policy stay as they are.
   Prints "replaced: NAME"; then retry the call. Do not ask for one on a first failure that is not an
   authentication error, and do not retry a denial.
+  An API that wants an OAuth 2.0 user sign-in (short-lived access tokens and a refresh token)? Ask for it:
+    asb request-credential xapi --kind oauth2 --for "post to my X account" --host api.x.com \
+        --auth-url https://x.com/i/oauth2/authorize --token-url https://api.x.com/2/oauth2/token \
+        --scope "tweet.read tweet.write users.read offline.access"
+  (or --issuer URL for an OpenID provider). The human enters the client secret and signs in on the
+  approval page; you get the name. Use {{XAPI_ACCESS_TOKEN}}: the broker refreshes it by itself. Never
+  ask for the client secret, a code or a token, and never try to sign in yourself.
 
 Plans: an unattended or long job (use one for MANY calls; do not submit a plan for one call)
   A plan is a manifest of the exact calls the job will make, approved by the human ONCE, for a limited
