@@ -11,8 +11,8 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(ids, Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))))
     }
 
-    /// The expanded notification (the Content extension) takes every prompt category but ASB_NONE (notices), and
-    /// leaves taps to the app.
+    /// The expanded notification (the Content extension) takes every prompt category, ASB_NONE too (a prompt with
+    /// no banner button, and notices), and leaves taps to the app. Its approvals ask for Face ID.
     func testContentExtensionCoversEveryPromptCategory() throws {
         let url = try XCTUnwrap(Bundle.main.builtInPlugInsURL?
             .appendingPathComponent("ASBApproverContent.appex/Info.plist"))
@@ -22,7 +22,8 @@ final class ASBApproverTests: XCTestCase {
         let attrs = try XCTUnwrap(ext["NSExtensionAttributes"] as? [String: Any])
         let cats = Set(try XCTUnwrap(attrs["UNNotificationExtensionCategory"] as? [String]))
         let prompts = Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:)))
-        XCTAssertEqual(cats, prompts.subtracting([PromptCategory.none]))
+        XCTAssertEqual(cats, prompts)
+        XCTAssertFalse((plist["NSFaceIDUsageDescription"] as? String ?? "").isEmpty)
         XCTAssertEqual(attrs["UNNotificationExtensionUserInteractionEnabled"] as? Bool, false)
         XCTAssertEqual(attrs["UNNotificationExtensionDefaultContentHidden"] as? Bool, true)
     }

@@ -164,6 +164,13 @@ public struct Review: Codable, Equatable, Sendable {
         self.digest = digest
     }
 
+    /// The question to ask before approving, nil when there is none (an empty one counts as none on screen; the
+    /// approval still says `confirmed`, as `PendingRequest.reviewed` sends it whenever `confirm` is set).
+    public var question: String? {
+        guard let q = confirm, !q.isEmpty else { return nil }
+        return q
+    }
+
     enum CodingKeys: String, CodingKey {
         case text, approveLabel, confirm, digest
     }
@@ -292,6 +299,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var risk: Risk?
     /// What the dashboard shows: method and URL, host, or argv.
     public var target: String?
+    /// True when `target` is all of it (the broker cut nothing: a command line is kept to 200 characters, every
+    /// target to 2000, control characters removed); nil from an older broker.
+    public var targetComplete: Bool?
     /// The masked request-details view, or nil. Free-form; its object keys went through
     /// `.convertFromSnakeCase` like everything else (e.g. `headers_total` -> `headersTotal`).
     public var details: JSONValue?
@@ -358,7 +368,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, mode, created, expires, credentials, client, summary, summarySource, risk, target,
+        case id, mode, created, expires, credentials, client, summary, summarySource, risk, target, targetComplete,
              details, notified, bannerActions, actions, browserUrl, alwaysScope, review, hold, entryUrl,
              grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant
     }
@@ -369,7 +379,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
                 bannerActions: [Decision] = [], actions: [Decision] = [.deny], browserUrl: URL? = nil,
                 review: Review? = nil, hold: String? = nil, entryUrl: URL? = nil,
                 grantLabels: [String: String] = [:], grantConfirm: [String: String] = [:], prompt: Prompt? = nil,
-                defaultMinutes: Int? = nil, defaultGrant: Decision? = nil) {
+                defaultMinutes: Int? = nil, defaultGrant: Decision? = nil, targetComplete: Bool? = nil) {
         self.id = id
         self.mode = mode
         self.created = created
@@ -380,6 +390,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         self.summarySource = summarySource
         self.risk = risk
         self.target = target
+        self.targetComplete = targetComplete
         self.details = details
         self.notified = notified
         self.bannerActions = bannerActions
@@ -407,6 +418,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         summarySource = try c.decodeIfPresent(String.self, forKey: .summarySource)
         risk = try c.decodeIfPresent(Risk.self, forKey: .risk)
         target = try c.decodeIfPresent(String.self, forKey: .target)
+        // Absent (an older broker): nil. Present but not a Bool (null, a string): false, never "complete".
+        targetComplete = c.contains(.targetComplete)
+            ? ((try? c.decode(Bool.self, forKey: .targetComplete)) ?? false) : nil
         details = try c.decodeIfPresent(JSONValue.self, forKey: .details)
         notified = try c.decodeIfPresent(Bool.self, forKey: .notified) ?? false
         // Lossy: an action id a newer broker adds is skipped, not a decoding failure.

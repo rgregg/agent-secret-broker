@@ -2052,7 +2052,13 @@ answers at once with `Retry-After: 2` and the app should back off.
 
 Each request row: `id`, `mode`, `created`, `expires`, `credentials` (names), `client` (`name`,
 `id`), `summary` and `summary_source`, `risk` (`level`, `reasons`), `target` (what the dashboard
-shows: method and URL, host, or argv), `details` (the masked request-details view, or null),
+shows: method and URL, host, or argv), `target_complete` (true only when `target`, with an http request's
+`details`, is everything an approval covers: false for a reviewed kind, whose text is in `review`; for an env command
+line the broker cut, or one that runs a script or whose script is not visible; for http that stores the response, or
+whose headers or body are not in `details`; for a store with allowed hosts; for a WebSocket session; for an
+ssh_sign whose server name contradicts a pinned host key; and for any kind the broker does not name. The iPhone's
+expanded notification approves a request with no review only when it is true), `details` (the masked
+request-details view, or null),
 `notified` (true once a human is really being asked; before that the row is still being assessed),
 `banner_actions` (the action ids the banner offered), `actions` (the decisions the app may offer:
 `deny`, `approve`, `grant:<minutes>` for each offered duration (levels 1-2: approval option 3, "up to this

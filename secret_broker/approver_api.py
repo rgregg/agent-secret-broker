@@ -22,6 +22,13 @@
   `grant_confirm` ({kind: the second-tap question}, for `any`, `host` and `root`), the same words as the card, so the
   app composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
   option 3 (`ceiling`) and is offered only where option 3 is.
+- `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
+  stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
+  and false whenever an approval covers more than `target` (and, for http, `details`) shows: a reviewed kind (its
+  text is in `review`), an env command that runs a script or whose script is not visible, http that stores the
+  response or whose headers or body are not in `details`, a store with allowed hosts, a WebSocket session, an
+  ssh_sign whose server name disagrees with a pinned key (`_target_partial`). The iPhone's expanded notification
+  approves a request with no review from `target` only when it is true.
 - The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
 - API version 4: `POST /devices` takes `features`. An iPhone that registers with `grant` gets "Allow N min" + Deny
@@ -506,6 +513,8 @@ def request_view(broker, req, api=1):
     banner_actions = banner or []
     if rv is not None or browser_only(req):     # a banner cannot show the review: it may deny, or open the app on it
         banner_actions = [a for a in banner_actions if a == "deny"]
+    what = broker._what(req)
+    target = clean(what, TEXT_MAX, keep_newlines=True)
     risk = None
     if req.risk:
         risk = {"level": req.risk.get("level"),
@@ -520,7 +529,8 @@ def request_view(broker, req, api=1):
         "summary": clean(req.summary, SUMMARY_MAX),
         "summary_source": req.summary_source,
         "risk": risk,
-        "target": clean(broker._what(req), TEXT_MAX, keep_newlines=True),
+        "target": target,
+        "target_complete": target == what and not _target_partial(broker, req),
         "details": _details(broker, req),
         "notified": banner is not None,
         "banner_actions": banner_actions,
@@ -536,6 +546,39 @@ def request_view(broker, req, api=1):
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
            if api >= 2 else {}),
     }
+
+
+def _target_partial(broker, req):
+    """True unless `target` is all an approval of this request is of, so a card that shows only `target` (and, for
+    http, the `details` view) may approve it. Fails closed: a kind not named here is partial.
+
+    - a reviewed kind (`approver_review.KINDS`): its text is in `review`, never in `target`;
+    - http: partial when it stores the response in a credential, or when request details are off and it has
+      headers or a body (they are then in no field the card sees);
+    - env: the command line was cut (`Broker._what` keeps 200 characters), or it runs a script (its text is not in
+      `target`), or its script is not visible;
+    - store: a new or updated value with allowed hosts (`_what` leaves them out);
+    - session: a WebSocket session (its path, port and message policy are on the page only);
+    - ssh_sign: the server's name disagrees with a pinned host key, or with the key saved under that name in the
+      server directory (the page's red warning is not in `target`)."""
+    sp = req.spec or {}
+    if req.mode in review_mod.KINDS:
+        return True
+    if req.mode == "http":
+        if sp.get("store_as"):
+            return True
+        return not broker.details_cfg["enabled"] and bool(sp.get("headers") or details_mod._raw_body(sp))
+    if req.mode == "env":
+        return bool(sp.get("scripts") or broker._script_not_visible(req.mode, sp)
+                    or len(" ".join(sp.get("argv") or [])) > 200)
+    if req.mode == "store":
+        return sp.get("hosts_after") is None and bool(sp.get("allowed_hosts"))
+    if req.mode == "session":
+        return sp.get("kind") == "ws"
+    if req.mode == "ssh_sign":
+        naming = broker.server_naming(req)
+        return bool(naming and (naming.get("pinned_mismatch") or naming.get("mismatch")))
+    return True
 
 
 def _prompt_view(broker, req, actions):

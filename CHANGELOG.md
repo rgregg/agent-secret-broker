@@ -66,6 +66,18 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **The expanded iPhone notification approves every request that only needs a yes or no.** A root command, a
+  remote command (its review with the warning no longer overflows: the card measures how much text fits its width
+  and the screen, and shows it right under the title), a changed host key, a proposal or plan with its question, an
+  `env` command line the broker sent whole, and long HTTP requests with headers and body can now be approved from
+  the card. Every approval from it asks for Face ID, Touch ID or the passcode first, and nothing is approved without
+  it; a review's question is shown on the card, under what is approved, and the approval answers it. The card is
+  offered an approval only when all of it, with its buttons, fits the screen. What really needs the app (a value to type, a hold, an accessibility text
+  size, text the card cannot show whole or exactly, headers or a body the broker cut) gets **Open in app** with a
+  line saying why, instead of a missing Approve. A prompt whose banner has no button now gets the expanded view too.
+  The approver feed gains `target_complete` (the target, with an http request's details, is all an approval
+  covers); older apps ignore it, and this app approves a request with no review only when it is true.
+
 - **The TestFlight workflow registers the iOS bundle IDs itself.** Before each archive it registers any missing App
   ID (app, receipt and content extensions) and turns on any missing capability through the App Store Connect API,
   so a new extension needs no visit to the developer portal. Apple's API cannot assign the App Group to an App ID;

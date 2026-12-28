@@ -284,6 +284,7 @@ enum Demo {
     static let expandedHTTP: PendingRequest = {
         var r = pending[0]
         r.target = "POST https://api.github.com/repos/example-org/app/pulls/1234/reviews"
+        r.targetComplete = true             // the broker says this target, with its details, is all of it
         r.details = .object([
             "headers": .array([.array([.string("Authorization"), .string("Bearer {{GITHUB_TOKEN}}")])]),
             "headersTotal": .number(1), "headersTruncated": .bool(false), "ctype": .string("application/json"),
