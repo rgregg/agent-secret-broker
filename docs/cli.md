@@ -337,7 +337,7 @@ card you enter the client ID and secret, press Continue to sign-in, sign in at t
 callback (`APPROVE_BASE_URL/oauth2/callback`: register it with the provider) exchanges the code (PKCE S256, state
 checked) and stores the tokens; it keeps the access token fresh from then on. Signing in again is the **Sign in
 again** button on the credential's page. Details and worked examples:
-[reference.md](reference.md#signing-in-with-oauth-the-human-signs-in-on-the-approval-page).
+[reference.md](reference.md#signing-in-with-oauth-the-human-signs-in-on-the-approval-page). Added in `asb` 1.3.
 
 **`--replace` asks for a new value of a credential that already exists**: a token that expired or was
 rotated, which the agent cannot supply itself (`asb update` needs the value on stdin, and the agent does not
