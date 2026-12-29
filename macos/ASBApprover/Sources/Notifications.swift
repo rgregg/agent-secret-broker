@@ -3,16 +3,16 @@ import Security
 import UserNotifications
 import ASBApproverKit
 
-/// Local banners for requests that need a human. A banner's identifier is the request id; its
-/// category (and so its buttons) comes from the request's `banner_actions`.
+/// Local banners for requests that need a human: the approval card, as the iPhone's expanded notification has it.
+/// A banner's identifier is the request id; its buttons are the card's (`ExpandedPrompt.actions`): Approve (Touch ID
+/// or the password first, in `AppModel`), Decline and More details (the popover, on the request). How long the
+/// request is never takes Approve away: what the card cannot approve for what the request is (a value to type, a
+/// broker hold, a target the broker cut) has Decline and More details only.
 ///
-/// Banner text is design v2's four facts, as the iPhone's push shows them: title the credential, subtitle
-/// "<Risk> risk · <machine>", body what the agent is trying to do ("AI: " first when a model wrote it). From an
-/// older broker (no `prompt`): title "Secret request [RISK]", body "<credentials> from <client>". Never the
-/// target or details.
-///
-/// "Allow N min" + Deny (ASB_GRANT_DENY_<N>) replaces Approve + Deny where the broker offers a default grant;
-/// its button sends the request's own offer for N, checked against the current page like any banner action.
+/// Banner text: title the credential, subtitle "<Risk> risk · <machine>", body the card's compact text
+/// (`ExpandedPrompt.compactText`): what the agent is trying to do first ("AI: " in front when a model wrote it),
+/// then a review's question, then what an approval is of. macOS shows as much of it as fits and cuts the rest; More
+/// details has all of it. From an older broker (no `prompt`): title "Secret request [RISK]".
 ///
 /// Every banner here is an approval prompt, someone waiting on an answer, so it is posted as
 /// time-sensitive: it breaks through a Focus that allows time-sensitive notifications. That needs the
@@ -21,21 +21,11 @@ import ASBApproverKit
 /// banner at the normal level, and `displayAlert()` says so, so the broker does not hold the phone's push.
 @MainActor
 final class Notifications: NSObject, UNUserNotificationCenterDelegate {
-    static let approveDenyCategory = "ASB_APPROVE_DENY"
-    static let denyCategory = "ASB_DENY"
+    /// No buttons: a settled request's banner ("Expired: ...").
     static let noneCategory = "ASB_NONE"
-    /// A request approved only after its review is read in the popover: Review… and Deny.
-    static let reviewCategory = "ASB_REVIEW"
-    /// A credential request whose value is typed on the approval page: Open to enter value and Deny.
-    static let enterValueCategory = "ASB_ENTER_VALUE"
-    /// The same two, without Deny: the broker's banner policy offers no Deny (`banner_actions` lacks it).
-    static let reviewOnlyCategory = "ASB_REVIEW_ONLY"
-    static let enterValueOnlyCategory = "ASB_ENTER_VALUE_ONLY"
-    static let reviewAction = "asb.review"
-    static let enterValueAction = "asb.enter_value"
 
-    /// A banner button was pressed: (request id, what it picks).
-    var onAction: ((String, BannerPick) -> Void)?
+    /// A card button that decides (Approve, Decline) was pressed: (request id, its action identifier).
+    var onAction: ((String, String) -> Void)?
     /// The banner itself was clicked, or its Review… button: request id.
     var onOpen: ((String) -> Void)?
     /// The banner's Open to enter value button: request id.
@@ -45,38 +35,35 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
+    /// Each request as this process posted its banner: what the banner showed, checked again before an approval
+    /// from it is sent (`ExpandedPrompt.resolve`). A banner from before a relaunch has none, so it approves nothing
+    /// (More details does).
+    private(set) var shown: [String: PendingRequest] = [:]
+
     /// Sets the delegate and the categories. Call from `applicationWillFinishLaunching`, so a
     /// response that launched the app is delivered.
     func configure() {
         center.delegate = self
-        let approve = UNNotificationAction(identifier: Decision.approve.actionID, title: "Approve", options: [])
-        let deny = UNNotificationAction(identifier: Decision.deny.actionID, title: "Deny", options: [.destructive])
-        let review = UNNotificationAction(identifier: Self.reviewAction, title: "Review…", options: [.foreground])
-        let enter = UNNotificationAction(identifier: Self.enterValueAction, title: "Open to enter value",
-                                         options: [.foreground])
-        let grants = PromptCategory.grantMinutes.map { m in
-            UNNotificationCategory(identifier: PromptCategory.grant(minutes: m),
-                                   actions: [UNNotificationAction(identifier: PromptCategory.grantAction(minutes: m),
-                                                                  title: "Allow " + ApprovalChoices.Duration.minutes(m).label,
-                                                                  options: []), deny],
+        var categories = Set(ExpandedPrompt.actionSets.map { set in
+            UNNotificationCategory(identifier: ExpandedPrompt.categoryID(for: set), actions: set.map(Self.action),
                                    intentIdentifiers: [], options: [])
+        })
+        categories.insert(UNNotificationCategory(identifier: Self.noneCategory, actions: [],
+                                                 intentIdentifiers: [], options: []))
+        center.setNotificationCategories(categories)
+    }
+
+    /// A card button as a banner button: Decline is destructive, More details and Open to enter value bring the app
+    /// forward. Approve asks for nothing here: the app asks for Touch ID or the password before it sends anything.
+    static func action(_ a: ExpandedAction) -> UNNotificationAction {
+        var options: UNNotificationActionOptions = []
+        if a.destructive {
+            options.insert(.destructive)
         }
-        center.setNotificationCategories(Set(grants).union([
-            UNNotificationCategory(identifier: Self.approveDenyCategory, actions: [approve, deny],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.denyCategory, actions: [deny],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.noneCategory, actions: [],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.reviewCategory, actions: [review, deny],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.enterValueCategory, actions: [enter, deny],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.reviewOnlyCategory, actions: [review],
-                                   intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: Self.enterValueOnlyCategory, actions: [enter],
-                                   intentIdentifiers: [], options: []),
-        ]))
+        if a.foreground {
+            options.insert(.foreground)
+        }
+        return UNNotificationAction(identifier: a.id, title: a.title, options: options)
     }
 
     /// Asks once for permission to show banners. False when the user said no.
@@ -120,24 +107,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Content
 
-    /// The banner's category: `PendingRequest.bannerButtons` (Deny only when the broker offers one on banners).
+    /// The banner's category: the card's buttons for the request (`ExpandedPrompt.actions`).
     static func category(for request: PendingRequest) -> String {
-        switch request.bannerButtons {
-        case .enterValue(let deny):
-            return deny ? enterValueCategory : enterValueOnlyCategory
-        case .review(let deny):
-            return deny ? reviewCategory : reviewOnlyCategory
-        case .approveDeny:
-            // design v2: "Allow N min" in place of Approve when the broker offers a timed approval by default
-            if let g = request.defaultGrant, case .grant(_, let m) = g, PromptCategory.grantMinutes.contains(m) {
-                return PromptCategory.grant(minutes: m)
-            }
-            return approveDenyCategory
-        case .deny:
-            return denyCategory
-        case .empty:
-            return noneCategory
-        }
+        ExpandedPrompt.categoryID(for: ExpandedPrompt.actions(for: request))
     }
 
     static func title(for request: PendingRequest) -> String {
@@ -163,14 +135,14 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         return p.machine.isEmpty ? risk : risk + " · " + p.machine
     }
 
+    /// The card's compact text, at most `bodyLimit` characters (macOS shows a few lines of it, more when the banner
+    /// is expanded; More details has all of it).
     static func body(for request: PendingRequest) -> String {
-        if let p = request.prompt, !p.description.isEmpty {
-            return (p.ai ? "AI: " : "") + p.description
-        }
-        let names = request.credentials.isEmpty ? request.mode : request.credentials.joined(separator: ", ")
-        let client = request.client.name ?? request.client.id ?? "an unknown client"
-        return "\(names) from \(client)"
+        let text = ExpandedPrompt.compactText(request)
+        return text.count > bodyLimit ? String(text.prefix(bodyLimit - 1)) + "…" : text
     }
+
+    static let bodyLimit = 2000
 
     // MARK: - Posting and removing
 
@@ -193,10 +165,12 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if shown {
-                    // still on screen (a relaunch): re-ack with the settings as they are now
+                    // still on screen (a relaunch): re-ack with the settings as they are now. What that banner
+                    // showed is not known here, so it approves nothing (`shown` stays empty for it).
                     if DisplayAckReporter.shouldAck(alreadyShown: true, addFailed: false) { self.onPosted?(id) }
                     return
                 }
+                self.shown[id] = request
                 self.center.add(note) { error in
                     if let error {
                         appLog.error("banner for \(id, privacy: .public) not posted: \(error.localizedDescription, privacy: .public)")
@@ -230,6 +204,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     func removeDelivered(_ ids: [String]) {
         guard !ids.isEmpty else { return }
+        for id in ids {
+            shown[id] = nil
+        }
         center.removeDeliveredNotifications(withIdentifiers: ids)
         center.removePendingNotificationRequests(withIdentifiers: ids)
     }
@@ -246,6 +223,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func removeAllDelivered() {
+        shown = [:]
         center.removeAllDeliveredNotifications()
         center.removeAllPendingNotificationRequests()
     }
@@ -277,38 +255,15 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
             onOpen?(id)
         case UNNotificationDismissActionIdentifier:
             break
-        case Self.reviewAction:
-            onOpen?(id)
-        case Self.enterValueAction:
+        case ExpandedPrompt.openAction:
+            onOpen?(id)                     // More details
+        case ExpandedPrompt.enterValueAction:
             onEnterValue?(id)
         default:
-            // Only the buttons the categories define; anything else is ignored.
-            if let minutes = PromptCategory.grantMinutes(fromAction: action) {
-                onAction?(id, .grant(minutes: minutes))
-                return
-            }
-            guard let decision = Decision(actionID: action), decision == .approve || decision == .deny else { return }
-            onAction?(id, .decision(decision))
+            // Only the card's own decisions (Approve, Decline); anything else, a banner from an older version
+            // included, is ignored.
+            guard let d = ExpandedPrompt.decision(fromAction: action), d == .approve || d == .deny else { return }
+            onAction?(id, action)
         }
-    }
-}
-
-/// What a banner button picks: a decision, or "Allow N min" (resolved against the request as listed when sent).
-enum BannerPick: Equatable {
-    case decision(Decision)
-    case grant(minutes: Int)
-
-    /// The decision for `request`, or nil when it no longer offers it from a banner (no Approve on its banner, a
-    /// review to read, or no timed approval for N).
-    func resolve(_ request: PendingRequest) -> Decision? {
-        let d: Decision?
-        switch self {
-        case .decision(let decision):
-            d = request.bannerActions.contains(decision) ? decision : nil
-        case .grant(let minutes):
-            d = request.bannerActions.contains(.approve) ? request.notificationGrant(minutes: minutes) : nil
-        }
-        guard let d, request.actions.contains(d) else { return nil }
-        return d
     }
 }

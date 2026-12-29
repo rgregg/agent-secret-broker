@@ -27,23 +27,23 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   can long-press a prompt and read the whole request (the command, the URL, the review). Keep **When Unlocked** if
   that matters to you; approving still needs the unlock either way.
 - **Expanded notification.** Long-press a prompt (or pull it down) and it opens in place: the app's Notification
-  Content Extension fetches the request from the broker (a spinner until it has it) and shows all of it: what kind
-  of request it is (HTTP, remote command over SSH, root command, session, ...), the credential, the client and the
-  machine, the host, the method and URL or the exact command, the risk and the time left. For a remote command it
-  shows the review an approval is of, whole, right under the title, with the review's question and what each button
-  covers under it (the card cannot scroll, so it offers an approval only when the whole card and its buttons fit the
-  screen; when they do not with every button, it keeps Approve and Deny and leaves the timed and Always approvals
-  to the app). The buttons become the decisions the request offers now: Approve once (or the review's own label,
-  such as Run as root), Deny, the default "Allow N min", "Allow this host 15 min / 1 hr / 4 hr" on a remote command,
-  and Always only where the broker offers it, each with a line saying what it covers. Everything but Deny needs the
-  device unlocked and then Face ID, Touch ID or the passcode for that approval; nothing is approved without it
-  (cancelled: nothing is sent; not available in the notification: the card offers Open in app instead). A review that asks a question (a
-  root command's "Run this as root?", a changed host key, a proposal) shows the question on the card, and the
-  approval answers it. Only what needs the app gets **Open in app** instead of Approve, with a line saying why: a
-  value to type, a hold from the broker (a host key being checked), an accessibility text size, a request too long
-  to show whole, text the card cannot show exactly, a card too narrow for it, or anything the broker says the card
-  cannot show all of (`target_complete`: headers or a body not sent, a command line cut, a script it runs, a store's
-  allowed hosts, a WebSocket session, a server name that contradicts a pinned host key). The extension sends
+  Content Extension fetches the request from the broker (a spinner until it has it) and shows it in a compact card,
+  most important first: what kind of request it is (HTTP, remote command over SSH, root command, session, ...) with
+  its risk and the time left, the credential, what it does (the AI's summary, enough on its own), a review's
+  question, the client, machine and host, then what an approval is of (the review, else the method and URL with
+  headers and body, or the exact command). The notification cannot scroll, so a card too tall for the screen with
+  its buttons shows what fits in that order, cuts the rest, and says **More details** shows all of it; it works the
+  same on an iPhone or an iPad, upright or on its side, and at large text sizes. The buttons are always **Approve**,
+  **Decline** and **More details** (which opens the app on the request); timed and Always approvals are chosen in
+  the app. How long a request is never takes Approve away. Approve needs the device unlocked and then Face ID, Touch
+  ID or the passcode for that approval; nothing is approved without it (cancelled: nothing is sent; not available
+  in the notification: Approve goes, and More details opens the app to approve there). A review that asks a question
+  (a root command's "Run this as root?", a changed host key, a proposal) shows the question on the card, and the
+  approval answers it. Only what the request itself makes the app's has no Approve, with a line saying why: a
+  value to type (**Open to enter value** takes Approve's place), a hold from the broker (a host key being checked),
+  text with characters that could pass for others (anything but printable ASCII), or anything the broker says the
+  card cannot show all of (`target_complete`: headers or a body not sent, a command line cut, a script it runs, a
+  store's allowed hosts, a WebSocket session, a server name that contradicts a pinned host key). The extension sends
   the decision itself, the way the app does (same session, same `device` label, the review's digest), then removes
   the notification. A request decided elsewhere or expired says so, with no buttons; when the broker cannot be
   reached it says that instead, and the banner's own buttons stay (they go to the app, which posts "Not sent" if it

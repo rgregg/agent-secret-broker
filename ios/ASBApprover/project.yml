@@ -47,7 +47,7 @@ targets:
       - path: Sources/App
       # The expanded notification's view, for its Debug demo screen (screenshots).
       - path: Sources/Content/ExpandedView.swift
-      # ... and whether a card fits the screen, which the app's tests measure at iPhone sizes.
+      # ... and the card's height budget (CardFit), which the app's tests lay out at iPhone and iPad sizes.
       - path: Sources/Content/CardFit.swift
       - path: Resources
     dependencies:

@@ -6,13 +6,14 @@ import UserNotificationsUI
 import ASBApproverKit
 
 /// The expanded approval notification (a long press, or pulling the banner down): it fetches the request from the
-/// broker, shows all of it (`ExpandedView`), and replaces the banner's buttons with the decisions the request offers
-/// now (`ExpandedPrompt.actions`). A decision is sent from here, as the app sends it: the same session (the app
-/// group's Keychain item), the same API call, the same `device` label, with the review that was shown. Every button
-/// but Deny and Open needs the device unlocked first (`.authenticationRequired`), and then Face ID, Touch ID or the
-/// passcode again for this approval (`confirmOwner`), which fails closed: nothing but Deny is sent unless the owner
+/// broker, shows as much of it as fits (`ExpandedView`, AI summary first), and replaces the banner's buttons with
+/// Approve, Decline and More details (`ExpandedPrompt.actions`). A decision is sent from here, as the app sends it:
+/// the same session (the app group's Keychain item), the same API call, the same `device` label, with the review that
+/// was shown. Approve needs the device unlocked first (`.authenticationRequired`), and then Face ID, Touch ID or the
+/// passcode again for this approval (`confirmOwner`), which fails closed: nothing but Decline is sent unless the owner
 /// confirmed it. That answers a review's question (shown on the card), as the app's dialog does. The card cannot
-/// scroll, so an approval is offered only when the whole card with its buttons fits the screen (`fittedLayout`).
+/// scroll, so it is held to the height that leaves its buttons on screen (`CardFit`) and cuts what does not fit;
+/// how long a request is never takes Approve away.
 ///
 /// Until the request is known, and whenever loading fails, the banner's own buttons stay: they reach the app's
 /// handler, which checks the request itself (and posts "Not sent" when the broker is out of reach). Tapping the
@@ -35,7 +36,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     private var decideTask: Task<Void, Never>?
     /// The action identifiers this view last set (to tell them from a new notification's category).
     private var installed: [String]?
-    /// Requests whose approval could not be confirmed here (no Face ID or passcode in this view): offered Open in app.
+    /// Requests whose approval could not be confirmed here (no Face ID or passcode in this view): Approve goes.
     private var ownerUnavailable: Set<String> = []
     private var lastWidth: CGFloat = 0
 
@@ -55,9 +56,8 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         host.didMove(toParent: self)
         self.host = host
         model.onChange = { [weak self] in self?.stateChanged() }
-        // A text size change while the card is open changes what fits (and the accessibility sizes approve nothing).
+        // A text size change while the card is open changes how much of it fits (never its buttons).
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _: UITraitCollection) in
-            self.relayout()
             self.scheduleResize()
         }
     }
@@ -66,7 +66,6 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         super.viewDidLayoutSubviews()
         if view.bounds.width != lastWidth {
             lastWidth = view.bounds.width
-            relayout()
             resize()
         }
     }
@@ -81,10 +80,24 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         }
     }
 
+    /// The card's height: all of it when it fits the screen with its buttons, else the budget that leaves them on
+    /// screen (`CardFit.cardBudget`), and the view cuts the rest (`ExpandedModel.maxHeight`).
     private func resize() {
-        guard let host, view.bounds.width > 0 else { return }
-        let fit = host.sizeThatFits(in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude))
-        let size = CGSize(width: view.bounds.width, height: ceil(fit.height))
+        guard host != nil, view.bounds.width > 0 else { return }
+        let width = view.bounds.width
+        let contentSize = traitCollection.preferredContentSizeCategory
+        let natural = CardFit.height(of: model.state, notice: model.notice, header: model.header, width: width,
+                                     contentSize: contentSize)
+        let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
+        let available = CardFit.availableHeight(screen: screen, insets: view.window?.safeAreaInsets ?? .zero,
+                                                idiom: traitCollection.userInterfaceIdiom)
+        let buttons = extensionContext?.notificationActions.count ?? 3
+        let budget = CardFit.cardBudget(available: available, buttons: buttons, contentSize: contentSize)
+        let cap: CGFloat? = natural > budget ? budget : nil
+        if model.maxHeight != cap {
+            model.maxHeight = cap
+        }
+        let size = CGSize(width: width, height: ceil(min(natural, budget)))
         if size != preferredContentSize {
             preferredContentSize = size
         }
@@ -112,45 +125,19 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         load()
     }
 
-    // MARK: - Layout
+    // MARK: - Buttons for a request
 
-    /// The card's budget for `r` on this screen (`CardFit.layout`): the full card, else Approve and Deny only, else
-    /// the app's. Not laid out yet (no width): nothing fits, until `viewDidLayoutSubviews` measures again.
-    /// `notice` is the line the card is about to show with it (measured too).
-    private func fittedLayout(for r: PendingRequest?, notice: String? = nil) -> CardLayout {
-        let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
-        let available = CardFit.availableHeight(screen: screen, insets: view.window?.safeAreaInsets ?? .zero,
-                                                idiom: traitCollection.userInterfaceIdiom)
-        return CardFit.layout(for: r, width: view.bounds.width, available: available,
-                              contentSize: traitCollection.preferredContentSizeCategory, notice: notice)
+    /// The buttons for `r`: Decline and More details only when the owner's check cannot run here.
+    private func offered(for r: PendingRequest) -> [ExpandedAction] {
+        ownerUnavailable.contains(r.id) ? ExpandedPrompt.openInAppActions(for: r) : ExpandedPrompt.actions(for: r)
     }
 
-    /// The buttons for `r`: Open in app in place of approving when the owner's check cannot run here.
-    private func offered(for r: PendingRequest, layout: CardLayout) -> [ExpandedAction] {
-        ownerUnavailable.contains(r.id) ? ExpandedPrompt.openInAppActions(for: r) : ExpandedPrompt.actions(for: r, layout: layout)
-    }
-
-    /// The state for a fresh page: `id`'s card, measured now (with the `notice` it is about to show), or settled.
-    private func state(for id: String, page: PendingPage, notice: String? = nil) -> ExpandedState {
+    /// The state for a fresh page: `id`'s card with its buttons, or settled.
+    private func state(for id: String, page: PendingPage) -> ExpandedState {
         guard let r = page.requests.first(where: { $0.id == id }) else {
             return ExpandedPrompt.state(requestID: id, page: page)
         }
-        let layout = fittedLayout(for: r, notice: notice)
-        model.layout = layout
-        return .ready(r, offered(for: r, layout: layout))
-    }
-
-    /// The width or text size changed (rotation, a split view, Dynamic Type): the card's budget, and so its
-    /// buttons, follow.
-    private func relayout() {
-        guard case .ready(let r, _) = model.state else { return }
-        let notice = model.notice
-        let layout = fittedLayout(for: r, notice: notice)
-        let buttons = offered(for: r, layout: layout)
-        guard layout != model.layout || model.state != .ready(r, buttons) else { return }
-        model.layout = layout
-        model.state = .ready(r, buttons)
-        model.notice = notice
+        return .ready(r, offered(for: r))
     }
 
     // MARK: - Loading
@@ -201,7 +188,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                 guard !Task.isCancelled, self.requestID == id else { return }
                 // A decision under way keeps its own state.
                 guard !self.model.state.decisionUnderway else { return }
-                self.model.state = self.state(for: id, page: page)     // measured now, not before the fetch
+                self.model.state = self.state(for: id, page: page)
             } catch {
                 guard !Task.isCancelled, self.requestID == id else { return }
                 self.model.state = ExpandedPrompt.state(error: error, shown: self.model.shownRequest)
@@ -286,9 +273,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                     if check == .unavailable {
                         self.ownerUnavailable.insert(id)
                     }
-                    let layout = self.fittedLayout(for: shown, notice: refusal)
-                    self.model.layout = layout
-                    self.model.state = .ready(shown, self.offered(for: shown, layout: layout))
+                    self.model.state = .ready(shown, self.offered(for: shown))
                     self.model.notice = refusal
                     completion(.doNotDismiss)
                     return
@@ -304,8 +289,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                     return
                 }
                 let fresh = page.requests.first(where: { $0.id == id })
-                let layout = self.fittedLayout(for: fresh)
-                switch ExpandedPrompt.resolve(actionID: actionID, shown: shown, fresh: fresh, layout: layout,
+                switch ExpandedPrompt.resolve(actionID: actionID, shown: shown, fresh: fresh,
                                               ownerConfirmed: ownerConfirmed) {
                 case .send(let decision, let reviewed):
                     guard self.sessionUnchanged else {      // the app signed out or in again meanwhile
@@ -337,7 +321,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                             completion(.doNotDismiss)
                             return
                         }
-                        self.model.state = self.state(for: id, page: again, notice: text)
+                        self.model.state = self.state(for: id, page: again)
                         if case .ready = self.model.state {
                             self.model.notice = text
                         }
@@ -348,14 +332,12 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                     completion(.doNotDismiss)
                 case .changed(let now):
                     let notice = "This request changed after it was shown. Read it again."
-                    let shownLayout = self.fittedLayout(for: now, notice: notice)
-                    self.model.layout = shownLayout
-                    self.model.state = .ready(now, self.offered(for: now, layout: shownLayout))
+                    self.model.state = .ready(now, self.offered(for: now))
                     self.model.notice = notice
                     completion(.doNotDismiss)
                 case .unconfirmed:
                     let notice = ExpandedPrompt.ownerRefusal(.notConfirmed)
-                    self.model.state = self.state(for: id, page: page, notice: notice)
+                    self.model.state = self.state(for: id, page: page)
                     self.model.notice = notice
                     completion(.doNotDismiss)
                 case .forward:
@@ -374,7 +356,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     /// Face ID, Touch ID or the passcode for this approval. Fails closed: only a successful evaluation is
     /// `.confirmed`; a cancel or failed match is `.notConfirmed` (try again), and anything else (no passcode set,
-    /// locked out, not available in this view, any other error) is `.unavailable` (the card offers Open in app).
+    /// locked out, not available in this view, any other error) is `.unavailable` (the card drops Approve).
     static func confirmOwner(reason: String) async -> OwnerCheck {
         let context = LAContext()
         var error: NSError?

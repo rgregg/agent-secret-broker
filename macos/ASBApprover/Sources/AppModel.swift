@@ -1,6 +1,7 @@
 import AppKit
 import AuthenticationServices
 import Foundation
+import LocalAuthentication
 import Observation
 import os
 import ASBApproverKit
@@ -82,7 +83,7 @@ final class AppModel {
     /// that page has it, else its banner goes. `open`: the popover could not open yet (no status item before launch),
     /// so it opens then.
     @ObservationIgnored private var pendingFocus: (id: String, open: Bool)?
-    @ObservationIgnored private var queuedBannerActions: [(id: String, pick: BannerPick)] = []
+    @ObservationIgnored private var queuedBannerActions: [(id: String, action: String)] = []
 
     let notifications: Notifications
     let presence: PresenceReporter
@@ -98,8 +99,8 @@ final class AppModel {
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         // Wired here rather than in `launch()`: the model is created in
         // `applicationWillFinishLaunching`, before any notification response can be delivered.
-        notifications.onAction = { [weak self] id, pick in
-            self?.decideFromBanner(id: id, pick)
+        notifications.onAction = { [weak self] id, action in
+            self?.decideFromBanner(id: id, action)
         }
         notifications.onOpen = { [weak self] id in
             self?.focus(id)
@@ -483,37 +484,99 @@ final class AppModel {
     /// last pending request.
     @ObservationIgnored var closePopover: (@MainActor () -> Void)?
 
-    /// A banner button. The banner offered only the request's `banner_actions`. Before the first
-    /// page the list is not known yet, so the action is queued (never sent unchecked).
-    private func decideFromBanner(id: String, _ pick: BannerPick) {
+    /// A banner's Approve or Decline (the card's buttons, `ExpandedPrompt.actions`). Before the first page the list
+    /// is not known yet, so the action is queued (never sent unchecked). Decline is sent if the request still offers
+    /// it. Approve is sent only after Touch ID or the password confirms it (`confirmOwner`, failing closed), and only
+    /// if the request is still as its banner showed it (`ExpandedPrompt.resolve`); otherwise the popover opens on it.
+    private func decideFromBanner(id: String, _ action: String) {
         if launched && feed == nil {
             notifications.removeDelivered([id])     // signed out: no page will come
             return
         }
         guard receivedFirstPage else {
-            queuedBannerActions.append((id: id, pick: pick))
+            queuedBannerActions.append((id: id, action: action))
             return
         }
-        if let request = requests.first(where: { $0.id == id }), request.review != nil, pick != .decision(.deny) {
-            focus(id)           // approved only in the popover, where the review is shown
-            return
+        guard let decision = ExpandedPrompt.decision(fromAction: action) else { return }
+        let fresh = requests.first(where: { $0.id == id })
+        let shown = notifications.shown[id]
+        // Declining needs nothing shown; an approval needs the banner this process posted.
+        switch ExpandedPrompt.resolve(actionID: action, shown: decision == .deny ? (shown ?? fresh) : shown,
+                                      fresh: fresh) {
+        case .send(.deny, _):
+            send(id: id, .deny)
+        case .unconfirmed:
+            if let shown {
+                approveFromBanner(id: id, action: action, shown: shown)
+            }
+        case .settled:
+            notifications.removeDelivered([id])     // decided elsewhere, expired: drop the stale banner
+        case .changed, .send:
+            // Not as its banner showed it (or posted before a relaunch): read it in the popover.
+            focus(id)
+        case .forward:
+            break
         }
-        guard let request = requests.first(where: { $0.id == id }), let decision = pick.resolve(request) else {
-            // Not shown any more (decided elsewhere, expired): drop the stale banner.
-            notifications.removeDelivered([id])
-            return
-        }
-        send(id: id, decision)
     }
 
-    /// The first page arrived: each queued action is sent only if its request is in the page and
-    /// the decision is in that request's `banner_actions` and `actions`; otherwise its banner is
-    /// removed and nothing is sent.
+    /// An Approve from a banner: Touch ID or the password first, then checked again against the list as it is now.
+    private func approveFromBanner(id: String, action: String, shown: PendingRequest) {
+        guard !busyIDs.contains(id) else { return }
+        let approve = ExpandedAction(kind: .decide(.approve), title: ExpandedPrompt.approveTitle)
+        let reason = "approve " + ExpandedPrompt.ownerReason(shown, approve)
+        Task { [weak self] in
+            let check = await Self.confirmOwner(reason: reason)
+            guard let self else { return }
+            let fresh = self.requests.first(where: { $0.id == id })
+            switch ExpandedPrompt.resolve(actionID: action, shown: shown, fresh: fresh,
+                                          ownerConfirmed: check == .confirmed) {
+            case .send(let decision, let reviewed):
+                self.send(id: id, decision, reviewed: reviewed)
+            case .settled:
+                self.notifications.removeDelivered([id])
+            case .unconfirmed:
+                self.decideError = check == .unavailable
+                    ? "Not approved: Touch ID or your password could not be asked for. Approve it here instead."
+                    : "Not approved: Touch ID or your password was not confirmed."
+                self.focus(id)
+            case .changed:
+                self.decideError = "This request changed after its notification was shown. Read it again."
+                self.focus(id)
+            case .forward:
+                break
+            }
+        }
+    }
+
+    /// Touch ID, or the Mac's password, for this approval. Fails closed: only a successful evaluation is
+    /// `.confirmed`; a cancel or failed match is `.notConfirmed`, and anything else (no Touch ID and no password
+    /// prompt possible, locked out, any other error) is `.unavailable`.
+    static func confirmOwner(reason: String) async -> OwnerCheck {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { return .unavailable }
+        do {
+            let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return ok ? .confirmed : .notConfirmed
+        } catch let e as LAError {
+            switch e.code {
+            case .userCancel, .appCancel, .systemCancel, .userFallback, .authenticationFailed:
+                return .notConfirmed
+            default:
+                return .unavailable
+            }
+        } catch {
+            return .unavailable
+        }
+    }
+
+    /// The first page arrived: each queued action is checked against it as any banner action is
+    /// (`decideFromBanner`); a request no longer in it has its banner removed and nothing is sent.
     private func applyQueuedBannerActions() {
         let queued = queuedBannerActions
         queuedBannerActions = []
         for action in queued {
-            decideFromBanner(id: action.id, action.pick)
+            decideFromBanner(id: action.id, action.action)
         }
     }
 

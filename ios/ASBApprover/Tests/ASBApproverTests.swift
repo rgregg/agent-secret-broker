@@ -35,9 +35,21 @@ final class ASBApproverTests: XCTestCase {
     }
 
     func testTheExpandedDemosAreApprovable() {
-        // The screenshots show the Approve buttons: their requests must fit the notification whole.
-        XCTAssertTrue(ExpandedPrompt.approvable(Demo.expandedHTTP))
-        XCTAssertTrue(ExpandedPrompt.approvable(Demo.execRequest))
+        // The screenshots show the card's three buttons: Approve, Decline, More details.
+        for r in [Demo.expandedHTTP, Demo.execRequest] {
+            XCTAssertTrue(ExpandedPrompt.approvable(r))
+            XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.title), ["Approve", "Decline", "More details"])
+        }
+    }
+
+    /// The card's buttons: Approve asks for the unlocked device (and Face ID after), Decline is destructive, More
+    /// details opens the app on the request (the banner's Review…, which the app's handler opens).
+    func testTheCardsButtons() {
+        let a = ExpandedPrompt.actions(for: Demo.execRequest)
+        XCTAssertEqual(a.map(\.id), ["asb.x.approve", "asb.x.deny", PromptNotifications.reviewAction])
+        XCTAssertEqual(a.map(\.needsUnlock), [true, false, false])
+        XCTAssertEqual(a.map(\.destructive), [false, true, false])
+        XCTAssertEqual(a.map(\.foreground), [false, false, true])
     }
 
     @MainActor
