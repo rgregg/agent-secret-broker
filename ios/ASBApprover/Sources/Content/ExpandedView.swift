@@ -68,7 +68,7 @@ struct ExpandedView: View {
                 .layoutPriority(10)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: 680, alignment: .leading)
         .frame(maxWidth: .infinity, maxHeight: model.maxHeight, alignment: .topLeading)
         .clipped()
@@ -148,7 +148,7 @@ struct RequestCard: View {
 
     var body: some View {
         let r = request
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 ExpandedChip(text: ExpandedPrompt.kindLabel(r.mode), tint: .brand)
                 if let level = r.prompt?.risk ?? r.risk?.level, !level.isEmpty {
@@ -299,7 +299,7 @@ struct CodeBox: View {
                 .font(.system(.footnote, design: .monospaced))
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
+                .padding(8)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
         }
     }
