@@ -12,8 +12,18 @@ final class ExpandedNotificationUITests: XCTestCase {
     }
 
     func testTheExpandedNotificationShowsTheCard() throws {
+        try showsTheCard(fixture: nil, expect: "Restarts the nginx service")
+    }
+
+    /// A script for a remote host (`asb exec --script`, ASB_REVIEW), as the broker sends it: TestFlight 1901 showed
+    /// only the notification's text and its Review… and Deny for this kind.
+    func testAnExecScriptShowsTheCard() throws {
+        try showsTheCard(fixture: "exec-script", expect: "Does a thing")
+    }
+
+    private func showsTheCard(fixture: String?, expect text: String) throws {
         let app = XCUIApplication()
-        app.launchArguments = ["-asb-test-notification"]
+        app.launchArguments = ["-asb-test-notification"] + (fixture.map { [$0] } ?? [])
         app.launch()
 
         // The notification permission alert (a fresh simulator asks once).
@@ -29,10 +39,9 @@ final class ExpandedNotificationUITests: XCTestCase {
         keep("banner")
         banner.press(forDuration: 1.5)
 
-        // The card's own text: the request the notification carries (the app's Debug fixture, a remote command),
-        // shown ready with the card's buttons.
-        let card = springboard.descendants(matching: .any).matching(NSPredicate(
-            format: "label CONTAINS %@", "Restarts the nginx service")).firstMatch
+        // The card's own text, shown ready with the card's buttons.
+        let card = springboard.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text))
+            .firstMatch
         let shown = card.waitForExistence(timeout: 15)
         keep("expanded")
         if !shown {
@@ -45,6 +54,9 @@ final class ExpandedNotificationUITests: XCTestCase {
         XCTAssertTrue(card.exists, "the card went away after it was shown")
         XCTAssertTrue(springboard.buttons["Approve"].exists, "the card's Approve button is missing")
         XCTAssertTrue(springboard.buttons["More details"].exists, "the card's More details button is missing")
+        // Back to the Home Screen with nothing pending, for the next test.
+        XCUIDevice.shared.press(.home)
+        app.terminate()
     }
 
     private func keep(_ name: String) {
