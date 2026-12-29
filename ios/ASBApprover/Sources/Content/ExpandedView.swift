@@ -40,8 +40,8 @@ final class ExpandedModel: ObservableObject {
 }
 
 /// The expanded notification's content: the request in a compact card (what it is and how risky, what it does in
-/// the AI's words, who asks, then what exactly an approval is of) and a review's question, never cut while
-/// Approve is offered, with the buttons below it
+/// the AI's words, who asks, then what exactly an approval is of) under a review's question, which comes first
+/// and is never cut while Approve is offered, with the buttons below it
 /// always Approve, Decline and More details. The notification cannot scroll: when the card is too tall for the
 /// screen with its buttons (`ExpandedModel.maxHeight`) it shows what fits in that order, cuts the rest, and says
 /// More details has it. Every string from the broker is attacker-influenced plain text: shown with
@@ -54,10 +54,10 @@ struct ExpandedView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
             case .ready(let r, _), .confirming(let r, _), .sending(let r, _):
-                RequestCard(request: r)
                 if let line = ExpandedPrompt.questionLine(r), !model.questionTooTall {
-                    // The review's question, which approving answers: before anything else gets room, so it is
-                    // never cut while Approve is offered (`CardFit.questionFits`).
+                    // The review's question, which approving answers: first, and before anything else gets room,
+                    // so the card's top-aligned clip never cuts it while Approve is offered (`CardFit.questionFits`
+                    // measures exactly this, the padding and the "More details" line).
                     QuestionLine(text: line)
                         .layoutPriority(20)
                 } else if model.questionTooTall {
@@ -65,6 +65,7 @@ struct ExpandedView: View {
                                text: "No room here for the question approving answers: More details to decide.")
                         .layoutPriority(20)
                 }
+                RequestCard(request: r)
                 appReason(r)
                     .layoutPriority(10)
             case .failed(let r?, _):

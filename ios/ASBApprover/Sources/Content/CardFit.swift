@@ -62,8 +62,8 @@ enum CardFit {
     }
 
     /// Whether a review's question (`ExpandedPrompt.questionLine`) is on screen whole in a card held to `budget`:
-    /// the question gets its room before anything else in the card, so it fits when it, the card's padding and the
-    /// "More details" line it may show fit. No question: true.
+    /// the question is the card's first line and gets its room before anything else, so a top-aligned clip keeps it
+    /// whenever it, the card's padding and the "More details" line fit. No question: true.
     static func questionFits(_ r: PendingRequest, width: CGFloat, contentSize: UIContentSizeCategory,
                              budget: CGFloat) -> Bool {
         guard let line = ExpandedPrompt.questionLine(r) else { return true }
