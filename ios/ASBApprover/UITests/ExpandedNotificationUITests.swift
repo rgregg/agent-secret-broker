@@ -21,6 +21,11 @@ final class ExpandedNotificationUITests: XCTestCase {
         try showsTheCard(fixture: "exec-script", expect: "Does a thing")
     }
 
+    /// The same with an 80-line script: taller than the screen, so the card is cut to fit.
+    func testALongExecScriptShowsTheCardCut() throws {
+        try showsTheCard(fixture: "exec-script-long", expect: "Does a thing")
+    }
+
     private func showsTheCard(fixture: String?, expect text: String) throws {
         let app = XCUIApplication()
         app.launchArguments = ["-asb-test-notification"] + (fixture.map { [$0] } ?? [])

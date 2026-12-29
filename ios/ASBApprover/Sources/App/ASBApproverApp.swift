@@ -50,11 +50,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     static func testRequest() -> (id: String, json: String) {
         let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of: testNotificationArgument), i + 1 < args.count, args[i + 1] == "exec-script",
+        if let i = args.firstIndex(of: testNotificationArgument), i + 1 < args.count,
+           args[i + 1].hasPrefix("exec-script"),
            var view = try? JSONSerialization.jsonObject(with: Data(execScriptView.utf8)) as? [String: Any] {
             let now = Date().timeIntervalSince1970
             view["created"] = now - 5
             view["expires"] = now + 600
+            if args[i + 1] == "exec-script-long", var review = view["review"] as? [String: Any],
+               let text = review["text"] as? String {
+                // Taller than any screen: the card is cut to fit, with "More details shows all of it".
+                let lines = (1...80).map { "| echo step \($0)" }.joined(separator: "\n")
+                review["text"] = text.replacingOccurrences(of: "| echo done\n", with: lines + "\n| echo done\n")
+                view["review"] = review
+            }
             let data = (try? JSONSerialization.data(withJSONObject: view)) ?? Data()
             return (view["id"] as? String ?? "", String(data: data, encoding: .utf8) ?? "")
         }

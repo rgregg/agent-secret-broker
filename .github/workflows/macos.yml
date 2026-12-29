@@ -88,6 +88,17 @@ jobs:
           xcodebuild test -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
             -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build -resultBundlePath "$RUNNER_TEMP/app-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
+      # The UI test again at a large text size (and the largest the card follows), where more of a card is cut.
+      - name: UI test at large text sizes (simulator)
+        run: |
+          for SIZE in extra-extra-extra-large accessibility-extra-extra-extra-large; do
+            xcrun simctl ui "$SIM" content_size "$SIZE"
+            xcodebuild test-without-building -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
+              -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build -only-testing:ASBApproverUITests \
+              -resultBundlePath "$RUNNER_TEMP/ui-$SIZE.xcresult" CODE_SIGNING_ALLOWED=NO || FAILED=1
+          done
+          xcrun simctl ui "$SIM" content_size large
+          test -z "${FAILED:-}"
       # What iOS said about the Content extension (launch, crash, timeout), and the UI test's screenshots.
       - name: the Content extension's log and the UI test's screenshots
         if: always()
