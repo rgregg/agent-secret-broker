@@ -246,18 +246,22 @@ author). CI only proves the app builds.
    Sign out and sign in again with the approval site's address: the window shows the approval site
    first, then the provider, and the URL field ends up showing the client URL.
 2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner titled with
-   the credential, subtitled "Low risk · <machine>", with the description ("AI: ..." when a model
-   wrote it) appears with **Allow 30 min** (your last duration) and Deny (Approve and Deny against a
-   broker without timed approvals). Choose Allow on the banner: the agent gets its response, the row
-   leaves the popover, and the next request of that kind up to that rating goes through for 30 minutes
-   without asking. The row itself offers Deny, Once, **Allow 30 min** and For….
+   the credential, subtitled "Low risk · <machine>", appears with the description first ("AI: ..." when a
+   model wrote it), then the method and URL (macOS shows what fits; expand the banner for more). Its
+   buttons are **Approve**, **Decline** and **More details**. Choose Approve: Touch ID (or your password)
+   is asked for first; confirm it and the agent gets its response and the row leaves the popover. Cancel
+   it and nothing is sent: the popover opens on the request with "Not approved". More details opens the
+   popover on the request (where Once, the timed approvals and For… are).
 3. **Value entry.** Start an `asb request-credential ...` request. Its row shows Deny and
-   **Open to enter value** (which opens the page where you type the value), and so does its banner.
+   **Open to enter value** (which opens the page where you type the value); its banner has Open to enter
+   value, Decline and More details.
 4. **Reviewed kinds.** Start an `asb exec` (or a root command, a plan, a `request-credential --ws`
-   change, a rules proposal). Its banner shows **Review…** and Deny; Review… opens the popover on it.
-   The row's Approve button appears once the row is expanded and shows the exact text the approval
-   page shows; a root command, a changed host key, a high plan, a proposal and a widening WebSocket
-   setup ask once more. Approving runs it once. Deny on the banner denies it (the row leaves the popover).
+   change, a rules proposal). Its banner has Approve, Decline and More details, with the review's text
+   after the description, and for a root command, a changed host key, a high plan, a proposal or a
+   widening WebSocket setup, the question ("Approving answers yes"). A long script is cut on the banner
+   and still has Approve. Approve asks for Touch ID first and runs it once; Decline denies it (the row
+   leaves the popover). Quit and relaunch the app with the banner still up: its Approve opens the popover
+   on the request instead of approving (the relaunched app does not know what that banner showed).
 5. **Decided elsewhere.** Approve or deny a pending request from a web push notification (or the
    dashboard): it disappears from the popover within a few seconds and its banner turns into
    "Approved elsewhere: ..." (or "Denied elsewhere: ..."), with no error. Let another request expire

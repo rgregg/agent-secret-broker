@@ -22,8 +22,12 @@ final class ExpandedModel: ObservableObject {
         didSet { onChange?() }
     }
     var onChange: (() -> Void)?
-    /// How much approval text the card shows whole (measured by the controller; the floor in the app's demo).
-    @Published var layout: CardLayout = .narrowest
+    /// The card's height when it is too tall for the screen with its buttons (set by the controller, `CardFit`):
+    /// it shows what fits, AI summary first, and says More details has the rest. Nil: all of it fits.
+    @Published var maxHeight: CGFloat?
+    /// The screen has no room for the review's question with the card's buttons (`CardFit.questionFits`): Approve
+    /// is withheld, since approving answers a question that would not be on screen.
+    @Published var questionTooTall = false
 
     /// The request on screen, if one is.
     var shownRequest: PendingRequest? {
@@ -35,10 +39,14 @@ final class ExpandedModel: ObservableObject {
     }
 }
 
-/// The expanded notification's content: everything about the request a decision needs, in the order the approval
-/// card has it (what it is and how risky, who asks, what exactly it does, how long it waits), then what the buttons
-/// below will do. Every string from the broker is attacker-influenced plain text: shown with `Text(verbatim:)`
-/// only, never Markdown. Compiled into the extension and, for its demo screen, into the app's Debug build.
+/// The expanded notification's content: the request in a compact card (what it is and how risky, what it does in
+/// the AI's words, who asks, then what exactly an approval is of) under a review's question, which comes first
+/// and is never cut while Approve is offered, with the buttons below it
+/// always Approve, Decline and More details. The notification cannot scroll: when the card is too tall for the
+/// screen with its buttons (`ExpandedModel.maxHeight`) it shows what fits in that order, cuts the rest, and says
+/// More details has it. Every string from the broker is attacker-influenced plain text: shown with
+/// `Text(verbatim:)` only, never Markdown. Compiled into the extension and, for its demo screen, into the app's
+/// Debug build.
 struct ExpandedView: View {
     @ObservedObject var model: ExpandedModel
 
@@ -46,19 +54,41 @@ struct ExpandedView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
             case .ready(let r, _), .confirming(let r, _), .sending(let r, _):
-                RequestCard(request: r, layout: model.layout, showsChoices: true)
+                if let line = ExpandedPrompt.questionLine(r), !model.questionTooTall {
+                    // The review's question, which approving answers: first, and before anything else gets room,
+                    // so the card's top-aligned clip never cuts it while Approve is offered (`CardFit.questionFits`
+                    // measures exactly this, the padding and the "More details" line).
+                    QuestionLine(text: line)
+                        .layoutPriority(20)
+                } else if model.questionTooTall, ExpandedPrompt.questionLine(r) != nil {
+                    StatusLine(symbol: "arrow.up.forward.app", tint: .brand,
+                               text: "No room here for the question approving answers: More details to decide.")
+                        .layoutPriority(20)
+                }
+                RequestCard(request: r)
                 appReason(r)
+                    .layoutPriority(10)
             case .failed(let r?, _):
-                RequestCard(request: r, layout: model.layout)
+                RequestCard(request: r)
             default:
                 headerOnly
             }
+            if model.maxHeight != nil, model.shownRequest != nil {
+                // Cut to fit: the rest is a tap away.
+                StatusLine(symbol: "text.append", tint: .secondary, text: "More details shows all of it.")
+                    .foregroundStyle(.secondary)
+                    .layoutPriority(10)
+            }
             status
+                .layoutPriority(10)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: 680, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: model.maxHeight, alignment: .topLeading)
+        .clipped()
+        // Large text is followed, up to a size that still leaves room for more than a few words.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
     }
 
     /// The push's own text, while the request is not shown (loading, settled, signed out).
@@ -77,8 +107,8 @@ struct ExpandedView: View {
     }
 
     @ViewBuilder private func appReason(_ r: PendingRequest) -> some View {
-        if let reason = ExpandedPrompt.appReason(r, layout: model.layout) {
-            // Why Approve is Open in app here (the button under the card).
+        if let reason = ExpandedPrompt.appReason(r) {
+            // Why there is no Approve under this card (it is decided in the app: More details).
             StatusLine(symbol: "arrow.up.forward.app", tint: .brand, text: reason)
         }
     }
@@ -102,7 +132,7 @@ struct ExpandedView: View {
         case .sending(_, let action):
             HStack(spacing: 8) {
                 ProgressView()
-                Text(verbatim: action.decision == .deny ? "Denying…" : "Sending \(action.title)…")
+                Text(verbatim: action.decision == .deny ? "Declining…" : "Approving…")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
         case .sent(let text):
@@ -122,19 +152,16 @@ struct ExpandedView: View {
     }
 }
 
-/// The request itself.
+/// The request itself, most important first. Held to less height than it needs, it keeps the first line, the
+/// credential and the AI's summary, and cuts who asks and then what is approved (the last
+/// to give way is the most important: SwiftUI gives the higher `layoutPriority` its room first).
 struct RequestCard: View {
     let request: PendingRequest
-    var layout: CardLayout = .narrowest
-    /// Show what each button covers (and a review's question), right under what is approved.
-    var showsChoices = false
     @Environment(\.dynamicTypeSize) private var typeSize
-
-    private var approvable: Bool { ExpandedPrompt.approvable(request, layout: layout) }
 
     var body: some View {
         let r = request
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 ExpandedChip(text: ExpandedPrompt.kindLabel(r.mode), tint: .brand)
                 if let level = r.prompt?.risk ?? r.risk?.level, !level.isEmpty {
@@ -143,34 +170,15 @@ struct RequestCard: View {
                 Spacer(minLength: 8)
                 Countdown(expires: r.expiresDate)
             }
+            .layoutPriority(5)
             Text(verbatim: r.prompt?.credential.isEmpty == false ? r.prompt!.credential
                  : (r.credentials.isEmpty ? ExpandedPrompt.kindLabel(r.mode) : r.credentials.joined(separator: ", ")))
                 .font(.title3.weight(.semibold))
-                .lineLimit(3)
+                .lineLimit(2)
                 .truncationMode(.middle)
-            if approvable, let text = ExpandedPrompt.approvalDisplay(r, layout: layout) {
-                // What an approval from here is of, whole (`ExpandedPrompt.approvable` checked it fits the measured
-                // layout): the review when there is one (it has the command and where it runs), else the target with
-                // an http request's headers and body. Already cut into the lines that were counted, in a fixed-size
-                // font they fit at, so nothing wraps again; right under the title, so it is on screen first.
-                CodeBox(label: r.review != nil ? "What you approve" : Self.targetLabel(r), text: text, lines: nil,
-                        fontSize: ExpandedPrompt.approvalFontSize)
-            }
-            if showsChoices {
-                // The review's question and what each timed or Always button covers: right under what is approved,
-                // so they are on screen with it (the controller checks the whole card fits before offering them).
-                let lines = ExpandedPrompt.explanations(for: r, layout: layout)
-                if !lines.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(lines, id: \.self) { line in
-                            Text(verbatim: line).font(.footnote).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            }
-            facts(r)
+                .layoutPriority(4)
             if let text = Self.description(r), !text.isEmpty {
+                // What it does, in the AI's words when a model wrote it: enough on its own, so first.
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if r.prompt?.ai ?? (r.summarySource == "model") {
                         Text("AI")
@@ -180,17 +188,27 @@ struct RequestCard: View {
                             .foregroundStyle(Color.brand)
                             .accessibilityLabel("Written by AI, not verified")
                     }
-                    Text(verbatim: text).font(.subheadline).lineLimit(approvable ? 3 : 5)
+                    Text(verbatim: text).font(.subheadline)
                 }
+                .layoutPriority(3)
             }
-            if !approvable, let review = r.review?.text, !review.isEmpty {
-                // Not approvable here: the start of what an approval is of (a script's own lines, not just "a
-                // script"), to read whole in the app.
-                CodeBox(label: "What you would approve (start)", text: review, lines: 10, truncation: .tail)
-            } else if !approvable, let target = r.target, !target.isEmpty {
-                CodeBox(label: Self.targetLabel(r), text: target, lines: 6)
+            facts(r)
+                .layoutPriority(1)
+            if let text = Self.codeText(r) {
+                // What an approval is of: the review when there is one (it has the command and where it runs), else
+                // the target with an http request's headers and body. Cut at the end when the card is full.
+                CodeBox(label: ExpandedPrompt.approvable(r) ? (r.review != nil ? "What you approve" : Self.targetLabel(r))
+                            : "What it would approve", text: text)
             }
         }
+    }
+
+    /// The text in the card's box: what an approval is of, else (not approvable) the review or the target as
+    /// the broker sent it.
+    static func codeText(_ r: PendingRequest) -> String? {
+        let text = ExpandedPrompt.approvalText(r) ?? r.target
+        guard let text, !text.isEmpty else { return nil }
+        return text
     }
 
     @ViewBuilder private func facts(_ r: PendingRequest) -> some View {
@@ -204,7 +222,7 @@ struct RequestCard: View {
                 ForEach(rows, id: \.0) { row in
                     VStack(alignment: .leading, spacing: 0) {
                         Text(verbatim: row.0).font(.caption).foregroundStyle(.secondary)
-                        Text(verbatim: row.1).font(.subheadline).lineLimit(3)
+                        Text(verbatim: row.1).font(.subheadline).lineLimit(2).truncationMode(.middle)
                     }
                 }
             }
@@ -276,27 +294,20 @@ struct Countdown: View {
     }
 }
 
-/// Monospaced text in a box, with a label (a command, a URL, a review).
+/// Monospaced text in a box, with a label (a command, a URL, a review). It follows the text size, and is cut at
+/// the end when the card has no more room.
 struct CodeBox: View {
     let label: String
     let text: String
-    /// nil: every line.
-    let lines: Int?
-    /// A font size that does not follow Dynamic Type (text already cut into lines that fit at it), else footnote.
-    var fontSize: Double?
-    var truncation: Text.TruncationMode = .middle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             Text(verbatim: text)
-                .font(fontSize.map { Font.system(size: CGFloat($0), design: .monospaced) }
-                      ?? Font.system(.footnote, design: .monospaced))
-                .lineLimit(lines)
-                .truncationMode(truncation)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.system(.footnote, design: .monospaced))
+                .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
+                .padding(8)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
         }
     }
@@ -317,6 +328,16 @@ struct ExpandedChip: View {
             .padding(.vertical, 3)
             .foregroundStyle(filled ? Color.white : tint)
             .background(Capsule().fill(filled ? tint : tint.opacity(0.15)))
+    }
+}
+
+/// A review's question, which approving answers.
+struct QuestionLine: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text).font(.footnote.weight(.medium))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

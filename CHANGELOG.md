@@ -66,6 +66,19 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **The approval card is always Approve, Decline and More details, on the iPhone and the Mac.** TestFlight 1801
+  still hid Approve on cards that did not fit the screen. The expanded iPhone notification now shows a compact card
+  (the AI summary first, then a review's question, who asks, and what is approved) and cuts what does not fit,
+  saying More details shows all of it, on an iPhone or an iPad, upright or on its side, at large text sizes too. Its
+  buttons are always Approve, Decline and More details (the app, on the request); the card's length, the screen and
+  the text size never take Approve away. Timed and Always approvals are chosen in the app. The Mac's banner does the
+  same: the card's text as its body (macOS shows what fits) and the same three buttons, and its Approve asks for
+  Touch ID or the password first and is sent only if the request is still as the banner showed it. A request that
+  is the app's for what it is (a value to type, a broker hold, a target the broker did not send whole, text that is
+  not plain ASCII) still has no Approve on either, with a line saying why. A review's question, which approving
+  answers, is never cut: on a screen with no room for it whole (an accessibility text size on a phone on its side),
+  the card offers Decline and More details instead.
+
 - **The expanded iPhone notification approves short scripts and long commands it used to send to the app.** A
   four-line `asb exec --script` showed only "a script" and "does not fit". The card's budget assumed far more
   space around it than iOS takes, and counted each "Allow this host" button as a full row. It is now measured
