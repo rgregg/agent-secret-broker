@@ -81,10 +81,31 @@ jobs:
           grep -q "set ASC_KEY_PATH" "$RUNNER_TEMP/asc-ids.err"
       - name: generate the Xcode project
         run: xcodegen --spec ios/ASBApprover/project.yml
-      - name: app unit tests (simulator)
+      # The app's unit tests, and its UI test: the expanded notification (Content extension) really shows.
+      - name: app unit and UI tests (simulator)
         run: |
+          rm -rf "$RUNNER_TEMP/app-tests.xcresult"
           xcodebuild test -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
-            -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
+            -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build -resultBundlePath "$RUNNER_TEMP/app-tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+      # What iOS said about the Content extension (launch, crash, timeout), and the UI test's screenshots.
+      - name: the Content extension's log and the UI test's screenshots
+        if: always()
+        run: |
+          xcrun simctl spawn "$SIM" log show --last 15m --style compact --info --debug --predicate \
+            'process CONTAINS "ASBApproverContent" OR eventMessage CONTAINS[c] "ASBApproverContent" OR eventMessage CONTAINS[c] "asb-approver.ios.content" OR (process == "SpringBoard" AND (category CONTAINS[c] "Notification" OR eventMessage CONTAINS[c] "extension")) OR process == "pkd"' \
+            2>&1 | tail -n 600 || true
+          mkdir -p "$RUNNER_TEMP/ui-shots"
+          xcrun xcresulttool export attachments --path "$RUNNER_TEMP/app-tests.xcresult" \
+            --output-path "$RUNNER_TEMP/ui-shots" 2>&1 | tail -n 5 || true
+          ls -l "$RUNNER_TEMP/ui-shots" || true
+      - name: keep the UI test's screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-ui-test-screenshots
+          path: ${{ runner.temp }}/ui-shots
+          if-no-files-found: ignore
       - name: device build (unsigned)
         run: |
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \

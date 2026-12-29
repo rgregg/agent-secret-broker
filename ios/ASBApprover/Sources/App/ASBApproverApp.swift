@@ -33,8 +33,34 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AppModel.shared.launch()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains(Self.testNotificationArgument) {
+            Self.postTestNotification()
+        }
+        #endif
         return true
     }
+
+    #if DEBUG
+    /// The UI tests' launch argument: post a prompt notification a few seconds later, so the test can open it from
+    /// the Home Screen and check that the expanded notification (the Content extension) shows.
+    static let testNotificationArgument = "-asb-test-notification"
+
+    static func postTestNotification() {
+        Task {
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "UI test prompt"
+            content.body = "Waiting for your approval"
+            content.categoryIdentifier = PromptCategory.review
+            content.userInfo = ["asb": ["v": 1, "id": "uitest-1", "dev": "uitest-device",
+                                        "rc": "uitest-nonce-0123456789"]]
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 4, repeats: false)
+            try? await center.add(UNNotificationRequest(identifier: "asb-uitest", content: content, trigger: trigger))
+        }
+    }
+    #endif
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         AppModel.shared.didRegisterForPush(token: deviceToken)

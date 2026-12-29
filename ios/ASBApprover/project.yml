@@ -278,6 +278,23 @@ targets:
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/ASBApprover.app/ASBApprover
         BUNDLE_LOADER: $(TEST_HOST)
 
+  # The expanded notification on a simulator: the app posts a prompt, the test long-presses it on the Home Screen and
+  # checks that the Content extension's card shows (not iOS's plain notification).
+  ASBApproverUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: ASBApprover
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ASB_IOS_BUNDLE_ID).uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        TEST_TARGET_NAME: ASBApprover
+
 schemes:
   ASBApprover:
     build:
@@ -289,6 +306,7 @@ schemes:
       config: Debug
       targets:
         - ASBApproverTests
+        - ASBApproverUITests
     run:
       config: Debug
     archive:
