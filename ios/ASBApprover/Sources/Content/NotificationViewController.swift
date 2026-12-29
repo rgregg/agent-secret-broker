@@ -44,6 +44,11 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// The width and screen size last measured for (a rotation keeps the notification's width but not the
     /// screen's height).
     private var lastGeometry: (width: CGFloat, screen: CGSize) = (0, .zero)
+    #if DEBUG
+    /// Debug builds only: the request a UI test's notification carries (as JSON under `asb-uitest-request`), shown
+    /// as if the broker had sent it, so the test sees the card ready with its buttons without a session.
+    private var testRequest: PendingRequest?
+    #endif
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -152,6 +157,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
             model.state = .failed(nil, "")      // not a prompt: just its text
             return
         }
+        #if DEBUG
+        testRequest = (content.userInfo["asb-uitest-request"] as? String).flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder().decode(PendingRequest.self, from: $0) }
+        #endif
         if prompt.requestID != requestID {
             requestID = prompt.requestID
             model.questionTooTall = false       // worked out again for this request (`resize`)
@@ -227,6 +236,12 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         // (a resend) must never put buttons back while Face ID is asked or the decision is sent.
         guard !model.state.decisionUnderway else { return }
         loadTask?.cancel()
+        #if DEBUG
+        if let r = testRequest, r.id == id {
+            model.state = .ready(r, offered(for: r))
+            return
+        }
+        #endif
         if case .ready = model.state {} else { model.state = .loading }
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }

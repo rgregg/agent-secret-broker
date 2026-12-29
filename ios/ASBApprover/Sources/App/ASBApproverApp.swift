@@ -45,6 +45,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// The UI tests' launch argument: post a prompt notification a few seconds later, so the test can open it from
     /// the Home Screen and check that the expanded notification (the Content extension) shows.
     static let testNotificationArgument = "-asb-test-notification"
+    /// Debug builds only: the request a UI test's notification carries (`NotificationViewController.testRequest`).
+    static let testRequestKey = "asb-uitest-request"
 
     static func postTestNotification() {
         Task {
@@ -54,8 +56,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             content.title = "UI test prompt"
             content.body = "Waiting for your approval"
             content.categoryIdentifier = PromptCategory.review
-            content.userInfo = ["asb": ["v": 1, "id": "uitest-1", "dev": "uitest-device",
-                                        "rc": "uitest-nonce-0123456789"]]
+            // The request itself, so the Content extension shows it ready (with its buttons) without a session.
+            let r = Demo.execRequest
+            let json = (try? JSONEncoder().encode(r)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            content.userInfo = ["asb": ["v": 1, "id": r.id, "dev": "uitest-device", "rc": "uitest-nonce-0123456789"],
+                                Self.testRequestKey: json]
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 4, repeats: false)
             try? await center.add(UNNotificationRequest(identifier: "asb-uitest", content: content, trigger: trigger))
         }

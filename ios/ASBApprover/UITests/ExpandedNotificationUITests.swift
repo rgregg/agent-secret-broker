@@ -29,9 +29,10 @@ final class ExpandedNotificationUITests: XCTestCase {
         keep("banner")
         banner.press(forDuration: 1.5)
 
-        // The card's own text: "Loading the request…" first, then (no session in a test) the sign-in line.
+        // The card's own text: the request the notification carries (the app's Debug fixture, a remote command),
+        // shown ready with the card's buttons.
         let card = springboard.descendants(matching: .any).matching(NSPredicate(
-            format: "label CONTAINS %@ OR label CONTAINS %@", "Loading the request", "Open ASB Approver to show")).firstMatch
+            format: "label CONTAINS %@", "Restarts the nginx service")).firstMatch
         let shown = card.waitForExistence(timeout: 15)
         keep("expanded")
         if !shown {
@@ -42,6 +43,8 @@ final class ExpandedNotificationUITests: XCTestCase {
         sleep(3)
         keep("expanded-later")
         XCTAssertTrue(card.exists, "the card went away after it was shown")
+        XCTAssertTrue(springboard.buttons["Approve"].exists, "the card's Approve button is missing")
+        XCTAssertTrue(springboard.buttons["More details"].exists, "the card's More details button is missing")
     }
 
     private func keep(_ name: String) {
