@@ -88,6 +88,11 @@ final class ContentExtensionTests: XCTestCase {
             XCTAssertLessThan(settledAt, 20, "\(name): measured \(settledAt) times")
             XCTAssertGreaterThan(vc.preferredContentSize.height, 40, "\(name): \(vc.preferredContentSize)")
             XCTAssertEqual(vc.preferredContentSize.width, 370, name)
+            // Never taller than its budget (the screen less the buttons): a card too tall for it is cut.
+            XCTAssertLessThanOrEqual(vc.preferredContentSize.height, vc.cardBudget + 1, "\(name): \(vc.preferredContentSize)")
+            if name == "long" {
+                XCTAssertNotNil(vc.model.maxHeight, "the 200-line script was not cut to fit")
+            }
             XCTAssertLessThan(host.sizes.count, 20, "\(name): asked for \(host.sizes.count) sizes: \(host.sizes.suffix(6))")
             window.isHidden = true
         }

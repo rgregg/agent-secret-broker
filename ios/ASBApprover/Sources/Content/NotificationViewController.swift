@@ -4,6 +4,10 @@ import UIKit
 import UserNotifications
 import UserNotificationsUI
 import ASBApproverKit
+#if ASB_APP_TESTS
+// Compiled into the app's tests too (ContentExtensionTests hosts it), where the card's view is the app's.
+@testable import ASBApprover
+#endif
 
 /// The expanded approval notification (a long press, or pulling the banner down): it fetches the request from the
 /// broker, shows as much of it as fits (`ExpandedView`, AI summary first), and replaces the banner's buttons with
@@ -159,7 +163,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         }
         #if DEBUG
         testRequest = (content.userInfo["asb-uitest-request"] as? String).flatMap { $0.data(using: .utf8) }
-            .flatMap { try? JSONDecoder().decode(PendingRequest.self, from: $0) }
+            .flatMap { try? JSONDecoder.approverAPI().decode(PendingRequest.self, from: $0) }
         #endif
         if prompt.requestID != requestID {
             requestID = prompt.requestID
@@ -172,7 +176,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     // MARK: - Buttons for a request
 
     /// The card's height budget on this screen, leaving room for its three button rows (`CardFit`).
-    private var cardBudget: CGFloat {
+    var cardBudget: CGFloat {
         let available = CardFit.availableHeight(screen: screenSize, insets: view.window?.safeAreaInsets ?? .zero,
                                                 idiom: traitCollection.userInterfaceIdiom)
         return CardFit.cardBudget(available: available, buttons: CardFit.buttonRows,

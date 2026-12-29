@@ -85,7 +85,7 @@ are generated, never checked in.
 CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests, the app's unit tests and its UI tests on an iOS
 simulator, and builds the app for a device without signing. The UI tests (`UITests/`) long-press a prompt
 notification the app posts (Debug builds only: `-asb-test-notification`, optionally `exec-script` or
-`exec-script-long`) and check that the expanded notification's card shows with Approve and More details. They run at
+`exec-script-long`) and check that the expanded notification's card shows with Approve, Decline and More details. They run at
 the default text size, XXXL and accessibility XXXL. `.github/workflows/testflight.yml` signs and uploads it (see Install).
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and

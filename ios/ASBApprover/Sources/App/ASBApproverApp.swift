@@ -42,8 +42,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     #if DEBUG
-    /// The UI tests' launch argument: post a prompt notification a few seconds later, so the test can open it from
-    /// the Home Screen and check that the expanded notification (the Content extension) shows.
+    /// The UI tests' launch argument: post a prompt notification once the app is in the background (the test pressed
+    /// Home), so the test can open it from the Home Screen and check that the expanded notification (the Content
+    /// extension) shows.
     static let testNotificationArgument = "-asb-test-notification"
     /// Debug builds only: the request a UI test's notification carries (`NotificationViewController.testRequest`).
     static let testRequestKey = "asb-uitest-request"
@@ -67,7 +68,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             return (view["id"] as? String ?? "", String(data: data, encoding: .utf8) ?? "")
         }
         let r = Demo.execRequest
-        return (r.id, (try? JSONEncoder().encode(r)).flatMap { String(data: $0, encoding: .utf8) } ?? "")
+        // snake_case keys, as the broker sends them (the extension decodes with `JSONDecoder.approverAPI()`).
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return (r.id, (try? encoder.encode(r)).flatMap { String(data: $0, encoding: .utf8) } ?? "")
     }
 
     /// The broker's view of an `asb exec --script` request (secret_broker/approver_api.py `request_view`, from its
@@ -79,7 +83,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     static func postTestNotification() {
         Task {
             let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["asb-uitest"])
+            center.removeDeliveredNotifications(withIdentifiers: ["asb-uitest"])
             guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            // Shown on the Home Screen: only once the test has left the app.
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification) {
+                break
+            }
             let content = UNMutableNotificationContent()
             content.title = "UI test prompt"
             content.body = "Waiting for your approval"
@@ -90,7 +100,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             let (id, json) = Self.testRequest()
             content.userInfo = ["asb": ["v": 1, "id": id, "dev": "uitest-device", "rc": "uitest-nonce-0123456789"],
                                 Self.testRequestKey: json]
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 4, repeats: false)
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
             try? await center.add(UNNotificationRequest(identifier: "asb-uitest", content: content, trigger: trigger))
         }
     }

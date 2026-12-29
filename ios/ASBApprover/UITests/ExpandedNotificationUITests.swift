@@ -7,8 +7,17 @@ import XCTest
 final class ExpandedNotificationUITests: XCTestCase {
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
+    private var app: XCUIApplication?
+
     override func setUp() {
         continueAfterFailure = false
+    }
+
+    /// Back to the Home Screen with the app gone, whatever the test did, so the next one starts clean.
+    override func tearDown() {
+        XCUIDevice.shared.press(.home)
+        app?.terminate()
+        app = nil
     }
 
     func testTheExpandedNotificationShowsTheCard() throws {
@@ -23,17 +32,19 @@ final class ExpandedNotificationUITests: XCTestCase {
 
     /// The same with an 80-line script: taller than the screen, so the card is cut to fit.
     func testALongExecScriptShowsTheCardCut() throws {
-        try showsTheCard(fixture: "exec-script-long", expect: "Does a thing")
+        try showsTheCard(fixture: "exec-script-long", expect: "Does a thing", cut: true)
     }
 
-    private func showsTheCard(fixture: String?, expect text: String) throws {
+    private func showsTheCard(fixture: String?, expect text: String, cut: Bool = false) throws {
         let app = XCUIApplication()
+        self.app = app
         app.launchArguments = ["-asb-test-notification"] + (fixture.map { [$0] } ?? [])
         app.launch()
 
-        // The notification permission alert (a fresh simulator asks once).
+        // The notification permission alert (a fresh simulator asks once). The app posts the notification only
+        // once it is in the background, so this wait never races it.
         let allow = springboard.alerts.buttons["Allow"]
-        if allow.waitForExistence(timeout: 8) {
+        if allow.waitForExistence(timeout: 5) {
             allow.tap()
         }
         XCUIDevice.shared.press(.home)
@@ -57,11 +68,17 @@ final class ExpandedNotificationUITests: XCTestCase {
         sleep(3)
         keep("expanded-later")
         XCTAssertTrue(card.exists, "the card went away after it was shown")
-        XCTAssertTrue(springboard.buttons["Approve"].exists, "the card's Approve button is missing")
-        XCTAssertTrue(springboard.buttons["More details"].exists, "the card's More details button is missing")
-        // Back to the Home Screen with nothing pending, for the next test.
-        XCUIDevice.shared.press(.home)
-        app.terminate()
+        // The card's three buttons, on screen (not pushed off it by a card too tall for its budget).
+        for title in ["Approve", "Decline", "More details"] {
+            let button = springboard.buttons[title]
+            XCTAssertTrue(button.exists, "the card's \(title) button is missing")
+            XCTAssertTrue(button.isHittable, "the card's \(title) button is not on screen")
+        }
+        if cut {
+            let more = springboard.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", "More details shows all of it")).firstMatch
+            XCTAssertTrue(more.exists, "the long card was not cut to fit (no \"More details shows all of it\")")
+        }
     }
 
     private func keep(_ name: String) {
