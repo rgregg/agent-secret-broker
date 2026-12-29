@@ -68,9 +68,11 @@ Its endpoints:
 | `POST /v1/push` | the broker | `Authorization: Bearer <push_secret>`, body `{handle, kind, expires_at, collapse, ct}` (3.5 for limits). The relay builds the APNs request itself and answers with a small status (3.8) |
 | `GET /v1/health` | anyone | Up or not, the relay's version, the oldest broker protocol it accepts |
 
-The relay builds the `aps` envelope itself; the broker cannot put any text in the clear part. `kind` is one of:
+The relay builds the `aps` envelope itself; the broker cannot put any text in the clear part. `kind` is one of
+two values; whether an alert is a prompt or a notice is only inside the ciphertext, so the relay cannot tell them
+apart:
 
-- `prompt` and `notice`: an alert push, identical in the clear for both:
+- `alert` (prompts and notices):
 
       {"aps": {"alert": {"title": "Approval request", "body": "Open ASB Approver to review it"},
                "mutable-content": 1, "interruption-level": "time-sensitive", "thread-id": "asb",
@@ -90,7 +92,11 @@ The relay is open source in this repo (`relay/`), so anyone can read what it doe
 simply reuse `H2Sender` from `secret_broker/apns.py`: that client serializes every push to a host behind one lock,
 which is right for one broker and wrong for a relay shared by everyone (one slow answer from Apple would hold up
 every user). The relay needs one long-lived HTTP/2 connection (or a small pool) with many concurrent streams: Go's
-`net/http`, or Python `httpx` with HTTP/2. `ProviderToken`'s renewal rules carry over as they are.
+`net/http`, or Python `httpx` with HTTP/2. `ProviderToken`'s renewal rules carry over, with one change: today the
+signed token lives only in the broker's memory, and Apple refuses a new one more often than every 20 minutes
+(`TooManyProviderTokenUpdates`, `TOKEN_RENEW_MIN_S`). A relay process that restarts, cold-starts or runs as two
+instances would mint a new token each time. So the relay stores the current token and when it was signed in its
+database, and every process uses that one until it is 50 minutes old (one process renews it, under a lock).
 
 ### 3.2 App Attest, registration and the handle's life
 
@@ -141,12 +147,13 @@ learns the device's APNs token.
   broker, or the device itself) can make one the device accepts. Plain base mode would let anyone who learned the
   public key forge prompts; PSK mode stops that, and stops the relay inventing content.
 - **Wire format** of `e`: base64 of `version (1 byte, 0x01) || enc (32 bytes) || ciphertext`. `info` is
-  `"asb-push/1" || kind || handle`, so a ciphertext made for one kind or one device is refused as any other. No
-  separate AAD.
-- **Plaintext**, by kind:
-  - `prompt`: `{"v": 2, "mid", "exp", "alert": {title, subtitle, body}, "category", "asb": {id, dev, rc, risk,
-    gone}}`, the content `apns.py` sends today.
-  - `notice`: `{"v": 2, "mid", "exp", "alert": {title, body}, "asb": {"notice": true}}`.
+  `"asb-push/1" || kind || handle` with `kind` the relay's `alert` or `clean`, which the receiver knows before
+  decrypting (an alert reaches the service extension, a background push the app), so a ciphertext made for one kind
+  or one device is refused as any other. No separate AAD.
+- **Plaintext**, by `t` (inside the ciphertext only):
+  - `alert` with `"t": "prompt"`: `{"v": 2, "t", "mid", "exp", "alert": {title, subtitle, body}, "category",
+    "asb": {id, dev, rc, risk, gone}}`, the content `apns.py` sends today.
+  - `alert` with `"t": "notice"`: `{"v": 2, "t", "mid", "exp", "alert": {title, body}, "asb": {"notice": true}}`.
   - `clean`: `{"v": 2, "mid", "exp", "resolved": [id, ...], "gone": [...]}`.
 - **Freshness.** `mid` is a random 96-bit message id, new for every push, including the watchdog's resend of the
   same prompt (re-encrypted with a fresh `enc`; same request id and receipt nonce, as today). `exp` is the broker's
@@ -173,7 +180,8 @@ so the app and the extension share it.
    buttons show), and replace `userInfo` with `{"asb": <decrypted asb>}` (no `e`), so the tap and button handler,
    the content extension and both `removeDelivered` scans read it as they read a clear push today, with
    `PushPayload` accepting `v: 2`.
-2. Then, for a prompt, clear stale prompts and post the receipt as today. A notice gets neither.
+2. Then, for a prompt, clear stale prompts and post the receipt as today. A notice gets neither, and its
+   category is set to `ASB_NONE` (no buttons), so it never keeps `ASB_ENCRYPTED`.
 3. Check on a device early that a category set by the service extension picks that category's buttons. If not,
    the category goes in the clear part instead (it reveals only which set of buttons a prompt has) and the privacy
    policy says so (decision 9).
@@ -203,14 +211,15 @@ in v1. Development builds use the APNs sandbox; the relay serves both environmen
 The threat is someone using our relay to push to phones, or to make Apple throttle our key.
 
 - **Who can push**: only a holder of a handle's `push_secret`, which is only the broker it was given to. A wrong
-  secret is a 403; repeated 403s from one IP trip a per-IP block. All pushes from one IP: at most 3,000 an hour.
+  secret is a 403, an unknown or deleted handle a 410; both count toward a per-IP block, so guessing handles is
+  throttled too. All pushes from one IP: at most 3,000 an hour.
 - **Who can register**: only our app, checked with App Attest. New handles: at most 5 a day per App Attest key and
   50 a day per IP. Refreshes: at most 10 a day per handle (the app sends about one a week). Attestations: 10 a day
   per IP.
 - **How much per handle**: 60 pushes in 10 minutes and 1,000 a day (a busy day for Ryan is well under 200);
   `clean` pushes count half. Over the limit, 429 with `retry-after`; the broker audits `relay_rate_limited` and
   falls back to its other transports.
-- **What**: `kind` is one of three values; `ct` at most 3840 characters; `collapse` at most 64 ASCII characters;
+- **What**: `kind` is `alert` or `clean`; `ct` at most 3840 characters; `collapse` at most 64 ASCII characters;
   the clear text is fixed by the relay. A compromised broker can only push encrypted prompts to its own paired
   devices, which it can do anyway.
 - **Apple pushing back**: on Apple's 429 or 503 the relay slows down for everyone (a shared back-off) and answers
@@ -356,7 +365,10 @@ push key, a new handle):
    broker announced (3.2).
 2. It posts `{handle, push_secret, enc_public_key, features}` to `POST /v1/approver/devices`, authenticated with
    the device key or the OIDC token. `features` carries `grant` as today, for the "Allow N min" categories.
-3. The broker answers with the device id, `psk` and `psk_id` (3.3).
+3. The broker answers with the device id, `psk` and `psk_id` (3.3). For a paired device, the registration is
+   attached to its existing device record from pairing (the device id in the signed token), not a second record, so
+   Settings shows one entry and revoking it stops both its requests and its pushes. An OIDC sign-in gets a device
+   record here, as today.
 
 So Ryan's OIDC-signed-in iPhone moves to the relay without pairing, and a user who never allows notifications still
 has a working app.
@@ -372,8 +384,15 @@ and see the audit log. Two options for a built-in sign-in, so the proxy becomes 
 - **Approve web sign-ins from the app** (recommended for v1). The sign-in page shows a two-digit number; the paired
   app shows a sign-in request with three numbers and the browser's address, and the user taps the matching one. A
   wrong pick refuses that sign-in. Number matching stops someone who can open the sign-in page from getting in by
-  sending prompts until the user taps yes. The session is a cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), 12
-  hours, renewed while in use, revocable on the Settings page.
+  sending prompts until the user taps yes. The session is a cookie (`Secure`, `HttpOnly`, `SameSite=Lax`), 12
+  hours, renewed while in use, revocable on the Settings page. `Lax`, not `Strict`: an OAuth provider sends the
+  browser back to `/oauth2/callback` from its own site (credential sign-in, `oauth2login.py`), and a link from
+  another app or a notification must open signed in; `Strict` would drop the session on both. Changes stay
+  protected by the existing `SameSite=Strict` CSRF cookie and the `Origin` checks on every POST.
+- **From the paired app**, no sign-in page at all: when the app opens the broker's site (**Open broker**, **Open to
+  enter value**), it first asks `POST /v1/approver/web-session` (signed with the device key) for a one-time link,
+  valid 60 seconds, which sets the session cookie and redirects to the page. This avoids the sign-in page asking
+  the user to approve it in the very app that is showing it.
 
 When built-in sign-in is on, the broker ignores `identity_header` entirely (no proxy trust at all), so the two
 cannot be mixed by mistake. Behind Home Assistant ingress, ingress plays the proxy's part (section 7.2).
@@ -392,8 +411,9 @@ the device. What that needs, beyond turning the demo on in Release:
 - **Notification buttons.** `AppModel.decideFromNotification` today needs a broker session and otherwise posts "Sign
   in to ASB Approver to decide". In demo mode it decides the demo request locally and shows the result.
 - **Expanded card.** The content extension loads the request from the broker and, with no session, shows "Signed
-  out". Demo notifications carry a `demo` flag in `userInfo`; the extension then reads the demo request from the app
-  group instead of the network.
+  out". Demo notifications carry a `demo` flag in `userInfo`, and the extension shows the demo request from the app
+  group only when the app group also says demo mode is on (set by **Try the demo**, never while a real broker is
+  set up). A `demo` flag alone, say in a forged push, does nothing.
 - **Isolation.** The demo writes nothing to the real Keychain items or settings; leaving it (**Exit demo**) clears
   its notifications and returns to the first screen.
 - **Without notifications.** If the reviewer declines, the demo still shows the list, details and decisions in the
@@ -417,7 +437,7 @@ small VM and conflicts mildly with "we host nothing", so only if rejected.
 | Privacy policy URL | `https://agentsecretbroker.com/privacy`: what the relay stores (3.6), retention, that we never see secrets or requests, that the broker is the user's, the phone's and broker's IP addresses the relay (and Cloudflare) see in passing |
 | Support URL | `https://agentsecretbroker.com/support`, linking GitHub issues and an email |
 | Privacy labels ("nutrition") | **Identifiers: Device ID** (the APNs token, held by the relay) for App Functionality, not linked to identity, not tracking. Data sent only to the user's own broker is not collected by us; say so in the policy. No analytics, no crash reporting beyond Apple's |
-| Export compliance | The app uses encryption beyond Apple's HTTPS: HPKE (CryptoKit) for push payloads and P-256 signatures for requests. Being Apple's standard algorithms does not by itself make that exempt. The likely grounds: mass-market encryption (ECCN 5D992.c), and the code being publicly available open source (EAR 740.13(e) / 742.15(b): a one-time notification email to BIS and the NSA naming the public repository, sent before release). Answer Apple's questionnaire on that basis rather than setting `ITSAppUsesNonExemptEncryption` to `false` by reflex, and check France's declaration rule before offering it there. Ryan's call, decision 11 |
+| Export compliance | The app uses encryption beyond Apple's HTTPS: HPKE (CryptoKit) for push payloads and P-256 signatures for requests. Being Apple's standard algorithms does not by itself make that exempt. The likely grounds: mass-market encryption (ECCN 5D992.c), and the code being publicly available open source (EAR 740.13(e) / 742.15(b): a one-time notification email to BIS and the NSA naming the public repository, sent before release). Answer Apple's questionnaire on that basis rather than setting `ITSAppUsesNonExemptEncryption` to `false` by reflex, and check France's declaration rule before offering it there. Today `project.yml` sets it to `false` and `testflight.yml`'s check asserts that; if decision 11 lands on a non-exempt answer, both change with it. Ryan's call, decision 11 |
 | Account deletion | Not needed: the app creates no account with us. Still, **Remove this device** unregisters from the relay and the broker, and the policy says so |
 | Age rating | 4+ (no user content shared with others) |
 | Usage strings | Camera (QR scan) is new; Local Network exists (`NSLocalNetworkUsageDescription` in `project.yml`) |
@@ -485,7 +505,10 @@ What it takes beyond the flag, from the current code:
   a full-screen certificate warning for a self-signed broker. Either open those pages in an in-app web view that
   checks the pinned fingerprint, or have the docs offer installing the broker's certificate as a trusted profile,
   or recommend a real certificate (Tailscale's HTTPS certificates, a Cloudflare Tunnel, or a reverse proxy with
-  Let's Encrypt). Recommended: the in-app web view for those two pages, and docs recommending a real certificate.
+  Let's Encrypt). Recommended: the in-app web view for those two pages, signed in through the one-time link of 4.4,
+  and docs recommending a real certificate. Caveat: Google and other large providers refuse OAuth sign-in inside an
+  embedded web view (`disallowed_useragent`), so signing in to an `oauth2` credential on a self-signed broker must
+  happen in a desktop browser, or the broker needs a real certificate.
 
 ### 7.2 Home Assistant add-on
 
@@ -543,13 +566,13 @@ Sizes are rough: S is a day or two, M a week, L two to three weeks, of focused w
 | # | Phase | Size | Depends on |
 | --- | --- | --- | --- |
 | 0 | Decisions (section 10), DNS for `agentsecretbroker.com` and `relay.`, App Store name check, new relay APNs key, App Attest capability on the App ID | S | |
-| 1 | **Relay service** in `relay/`: challenge, attest, register, refresh, unregister, push (all three kinds), App Attest verification, rate limits and back-off, storage, a concurrent HTTP/2 client, tests, deployed at `relay.agentsecretbroker.com`; check Cloudflare Container start-up time | L | 0 |
+| 1 | **Relay service** in `relay/`: challenge, attest, register, refresh, unregister, push (all three kinds), App Attest verification, rate limits and back-off, storage (including the shared APNs provider token), a concurrent HTTP/2 client, tests, deployed at `relay.agentsecretbroker.com`; check Cloudflare Container start-up time | L | 0 |
 | 2 | **Broker**: `relay` transport, HPKE PSK mode (RFC vectors, CryptoKit cross-test), padding, `DeviceStore` transport field, `/devices` with either transport, `/v1/approver/config` `auth` and `relay`, hidden audit events | M | 1 |
 | 3 | **App**: attest and relay registration, push key and `psk` in the group Keychain, decryption in the service extension (content, category, `userInfo`, notices), cleanup decryption in the app, `PushPayload` v2, replay ring, placeholder fallback, on-device category check | M | 1, 2 |
 | 4 | **QR pairing** separate from push registration, device-signed requests (app, content extension, Mac), confirmation screen, Secure Enclave fallback, revoke, pairing rate limits | L | |
 | 5 | **App Review readiness**: release demo mode (notification buttons, expanded card, isolation, neutral fixtures), privacy manifests, camera string, App Attest entitlement checks in CI, privacy policy, support page, labels, export answers (and the BIS/NSA notice if that is the basis), review notes, screenshots | M | 3, 4 |
 | 6 | **TestFlight external beta** (Beta App Review), a few outside testers | S | 5 |
-| 7 | **Broker quick start**: `--quickstart`, the TLS listener and certificate, `asb` broker pinning, `/data` ownership in the image, web sign-in with number matching, the in-app web view for pinned pages, `deploy/quickstart.yaml` | L | 4 |
+| 7 | **Broker quick start**: `--quickstart`, the TLS listener and certificate, `asb` broker pinning, `/data` ownership in the image, web sign-in with number matching (`SameSite=Lax` session), the app's one-time web-session link, the in-app web view for pinned pages, `deploy/quickstart.yaml` | L | 4 |
 | 8 | **App Store release** (iOS and iPadOS) | S | 6, 7 |
 | 9 | **Home Assistant add-on**, with ingress path and origin support in the approval site | M | 7 |
 | 10 | `asb` in the apt repository; docs site | S | |
