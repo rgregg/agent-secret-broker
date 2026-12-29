@@ -96,7 +96,10 @@ every user). The relay needs one long-lived HTTP/2 connection (or a small pool) 
 signed token lives only in the broker's memory, and Apple refuses a new one more often than every 20 minutes
 (`TooManyProviderTokenUpdates`, `TOKEN_RENEW_MIN_S`). A relay process that restarts, cold-starts or runs as two
 instances would mint a new token each time. So the relay stores the current token and when it was signed in its
-database, and every process uses that one until it is 50 minutes old (one process renews it, under a lock).
+database, and every process uses that one until it is 50 minutes old (one process renews it, under a lock). The
+stored token is encrypted (ChaCha20-Poly1305) under a key kept outside the database, a relay secret next to the
+`.p8`: a signed token alone lets anyone push through Apple for up to an hour, so a database dump must not hand one
+out.
 
 ### 3.2 App Attest, registration and the handle's life
 
@@ -287,7 +290,7 @@ too large; `429` this handle's limit; `503` relay or Apple overloaded (`retry-af
 | Relay rate limit, or Apple overloaded | 429 or 503; the broker falls back as above and does not retry before `retry-after` |
 | Apple rejects our token | The relay renews it (same rules as `ProviderToken.renew`); a bad key pages us |
 | **APNs key leaked** | Whoever has the key **and** device tokens (from a relay database leak) can talk to Apple directly. Then they can leave out `mutable-content`, so the service extension never runs, and show **any text they like**, time-sensitive, looking like it comes from ASB Approver: a phishing risk. They cannot read real prompts, and cannot approve anything: a decision goes from the app to the broker with the app's own credential, and the app checks the request id against the broker's pending list first. Response: revoke the key in the developer portal at once (Apple stops accepting it), deploy a new one to the relay, tell users. The app's help says a prompt that does not match the app's pending list is not real. Keep the key only as a relay secret; nobody else holds it |
-| Relay database leaked | APNs tokens, App Attest public keys, hashed push secrets; tokens matter only together with our APNs key (above) |
+| Relay database leaked | APNs tokens, App Attest public keys, hashed push secrets, and the provider token encrypted under a key the database does not hold; device tokens matter only together with our APNs key or a valid provider token (above) |
 | Device key lost (reinstall, new phone) | Placeholder notifications; the app offers to register for notifications again |
 | Phone restarted, not unlocked yet | Placeholder until the first unlock |
 | Broker offline | No prompts: nothing is pending anyway |
@@ -566,7 +569,7 @@ Sizes are rough: S is a day or two, M a week, L two to three weeks, of focused w
 | # | Phase | Size | Depends on |
 | --- | --- | --- | --- |
 | 0 | Decisions (section 10), DNS for `agentsecretbroker.com` and `relay.`, App Store name check, new relay APNs key, App Attest capability on the App ID | S | |
-| 1 | **Relay service** in `relay/`: challenge, attest, register, refresh, unregister, push (all three kinds), App Attest verification, rate limits and back-off, storage (including the shared APNs provider token), a concurrent HTTP/2 client, tests, deployed at `relay.agentsecretbroker.com`; check Cloudflare Container start-up time | L | 0 |
+| 1 | **Relay service** in `relay/`: challenge, attest, register, refresh, unregister, push (`alert` and `clean`), App Attest verification, rate limits and back-off, storage (including the shared APNs provider token), a concurrent HTTP/2 client, tests, deployed at `relay.agentsecretbroker.com`; check Cloudflare Container start-up time | L | 0 |
 | 2 | **Broker**: `relay` transport, HPKE PSK mode (RFC vectors, CryptoKit cross-test), padding, `DeviceStore` transport field, `/devices` with either transport, `/v1/approver/config` `auth` and `relay`, hidden audit events | M | 1 |
 | 3 | **App**: attest and relay registration, push key and `psk` in the group Keychain, decryption in the service extension (content, category, `userInfo`, notices), cleanup decryption in the app, `PushPayload` v2, replay ring, placeholder fallback, on-device category check | M | 1, 2 |
 | 4 | **QR pairing** separate from push registration, device-signed requests (app, content extension, Mac), confirmation screen, Secure Enclave fallback, revoke, pairing rate limits | L | |
