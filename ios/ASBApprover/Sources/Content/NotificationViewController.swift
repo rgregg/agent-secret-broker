@@ -102,7 +102,12 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         let contentSize = traitCollection.preferredContentSizeCategory
         let budget = cardBudget
         lastGeometry = (width, screenSize)
-        // The question approving answers must be on screen whole while Approve is offered.
+        // The question approving answers must be on screen whole while Approve is offered. Worked out for the
+        // request shown now: another request (or none) starts from false.
+        let shownWithQuestion = model.shownRequest.flatMap { ExpandedPrompt.questionLine($0) != nil ? $0 : nil }
+        if shownWithQuestion == nil, model.questionTooTall {
+            model.questionTooTall = false
+        }
         if case .ready(let r, let buttons) = model.state {
             let tooTall = !CardFit.questionFits(r, width: width, contentSize: contentSize, budget: budget)
             if model.questionTooTall != tooTall {
@@ -145,6 +150,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         }
         if prompt.requestID != requestID {
             requestID = prompt.requestID
+            model.questionTooTall = false       // worked out again for this request (`resize`)
             model.state = .loading              // never another request's card and buttons under this one's id
         }
         load()

@@ -60,7 +60,7 @@ struct ExpandedView: View {
                     // measures exactly this, the padding and the "More details" line).
                     QuestionLine(text: line)
                         .layoutPriority(20)
-                } else if model.questionTooTall {
+                } else if model.questionTooTall, ExpandedPrompt.questionLine(r) != nil {
                     StatusLine(symbol: "arrow.up.forward.app", tint: .brand,
                                text: "No room here for the question approving answers: More details to decide.")
                         .layoutPriority(20)

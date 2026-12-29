@@ -529,12 +529,16 @@ final class AppModel {
             ?? "approve " + ExpandedPrompt.subject(shown)
         Task { [weak self] in
             let check = await Self.confirmOwner(reason: reason)
-            guard let self else { return }
+            // Signed out, or signed in again (here or at another broker), while Touch ID was up: this approval
+            // belonged to that session; never send it, or act on its errors, under the new one.
+            guard let self, self.feed === feed else { return }
             let fresh: PendingRequest?
             if check == .confirmed {
                 do {
                     fresh = try await feed.fetchNow().requests.first(where: { $0.id == id })
+                    guard self.feed === feed else { return }
                 } catch {
+                    guard self.feed === feed else { return }
                     if (error as? OIDCError) == .signInRequired {
                         self.handle(.signInRequired)
                     } else {
