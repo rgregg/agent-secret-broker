@@ -81,10 +81,49 @@ jobs:
           grep -q "set ASC_KEY_PATH" "$RUNNER_TEMP/asc-ids.err"
       - name: generate the Xcode project
         run: xcodegen --spec ios/ASBApprover/project.yml
-      - name: app unit tests (simulator)
+      # The app's unit tests, and its UI tests: the expanded notification (Content extension) really shows. The
+      # self-hosted simulator keeps its settings between runs: start from the default text size.
+      - name: app unit and UI tests (simulator)
         run: |
+          xcrun simctl boot "$SIM" 2>/dev/null || true
+          xcrun simctl ui "$SIM" content_size large
+          rm -rf "$RUNNER_TEMP/app-tests.xcresult"
           xcodebuild test -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
-            -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build CODE_SIGNING_ALLOWED=NO
+            -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build -resultBundlePath "$RUNNER_TEMP/app-tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+      # The UI tests again at a large text size (and the largest the card follows), where more of a card is cut.
+      - name: UI tests at large text sizes (simulator)
+        run: |
+          for SIZE in extra-extra-extra-large accessibility-extra-extra-extra-large; do
+            xcrun simctl ui "$SIM" content_size "$SIZE"
+            rm -rf "$RUNNER_TEMP/ui-$SIZE.xcresult"
+            xcodebuild test-without-building -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
+              -destination "id=$SIM" -derivedDataPath ios/ASBApprover/build -only-testing:ASBApproverUITests \
+              -resultBundlePath "$RUNNER_TEMP/ui-$SIZE.xcresult" CODE_SIGNING_ALLOWED=NO || FAILED=1
+          done
+          test -z "${FAILED:-}"
+      # The default text size back on the simulator, even after a failed or cancelled run, and the UI tests'
+      # screenshots (the long-pressed notification) from every run, to see what a failing one showed.
+      - name: reset the simulator and keep the UI tests' screenshots
+        if: always()
+        run: |
+          xcrun simctl ui "$SIM" content_size large 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/ui-shots" && mkdir -p "$RUNNER_TEMP/ui-shots"
+          for R in app-tests ui-extra-extra-extra-large ui-accessibility-extra-extra-extra-large; do
+            test -d "$RUNNER_TEMP/$R.xcresult" || continue
+            mkdir -p "$RUNNER_TEMP/ui-shots/$R"
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/$R.xcresult" \
+              --output-path "$RUNNER_TEMP/ui-shots/$R" 2>&1 | tail -n 5 || true
+          done
+          ls -lR "$RUNNER_TEMP/ui-shots" | tail -n 20 || true
+      - name: keep the UI tests' screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-ui-test-screenshots
+          path: ${{ runner.temp }}/ui-shots
+          if-no-files-found: ignore
+          retention-days: 14
       - name: device build (unsigned)
         run: |
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \
@@ -107,6 +146,11 @@ jobs:
           done
           test "$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionUserInteractionEnabled raw -o - "$C")" = false
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
+          # Face ID is the extension's (it declares NSFaceIDUsageDescription); the app itself must not link
+          # LocalAuthentication, or App Store Connect asks for the purpose string (ITMS-90683).
+          if otool -L "$APP/ASBApprover" | grep -q LocalAuthentication; then
+            echo "the app links LocalAuthentication but declares no NSFaceIDUsageDescription"; exit 1
+          fi
       # What testflight.yml does before its cloud-signed export: an unsigned archive, signed ad hoc with the app's
       # and the extension's entitlements (push, time-sensitive, the app group, the ids). No secrets needed.
       - name: archive unsigned and sign it ad hoc (as testflight.yml)

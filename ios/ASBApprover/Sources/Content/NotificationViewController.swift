@@ -4,6 +4,10 @@ import UIKit
 import UserNotifications
 import UserNotificationsUI
 import ASBApproverKit
+#if ASB_APP_TESTS
+// Compiled into the app's tests too (ContentExtensionTests hosts it), where the card's view is the app's.
+@testable import ASBApprover
+#endif
 
 /// The expanded approval notification (a long press, or pulling the banner down): it fetches the request from the
 /// broker, shows as much of it as fits (`ExpandedView`, AI summary first), and replaces the banner's buttons with
@@ -19,7 +23,10 @@ import ASBApproverKit
 /// handler, which checks the request itself (and posts "Not sent" when the broker is out of reach). Tapping the
 /// notification's body opens the app on the request, as before (the view takes no touches).
 final class NotificationViewController: UIViewController, UNNotificationContentExtension {
-    private let model = ExpandedModel()
+    /// The view's state (internal: the app's tests host this controller and set it).
+    let model = ExpandedModel()
+    /// How many times the card was measured (`resize`): the app's tests check it settles.
+    private(set) var resizes = 0
     private var host: UIHostingController<ExpandedView>?
     private var requestID: String?
     /// The category's buttons, put back when the expanded ones cannot be offered.
@@ -41,6 +48,11 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// The width and screen size last measured for (a rotation keeps the notification's width but not the
     /// screen's height).
     private var lastGeometry: (width: CGFloat, screen: CGSize) = (0, .zero)
+    #if DEBUG
+    /// Debug builds only: the request a UI test's notification carries (as JSON under `asb-uitest-request`), shown
+    /// as if the broker had sent it, so the test sees the card ready with its buttons without a session.
+    private var testRequest: PendingRequest?
+    #endif
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -98,6 +110,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// screen (`CardFit.cardBudget`), and the view cuts the rest (`ExpandedModel.maxHeight`).
     private func resize() {
         guard host != nil, view.bounds.width > 0 else { return }
+        resizes += 1
         let width = view.bounds.width
         let contentSize = traitCollection.preferredContentSizeCategory
         let budget = cardBudget
@@ -148,6 +161,10 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
             model.state = .failed(nil, "")      // not a prompt: just its text
             return
         }
+        #if DEBUG
+        testRequest = (content.userInfo["asb-uitest-request"] as? String).flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder.approverAPI().decode(PendingRequest.self, from: $0) }
+        #endif
         if prompt.requestID != requestID {
             requestID = prompt.requestID
             model.questionTooTall = false       // worked out again for this request (`resize`)
@@ -159,7 +176,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     // MARK: - Buttons for a request
 
     /// The card's height budget on this screen, leaving room for its three button rows (`CardFit`).
-    private var cardBudget: CGFloat {
+    var cardBudget: CGFloat {
         let available = CardFit.availableHeight(screen: screenSize, insets: view.window?.safeAreaInsets ?? .zero,
                                                 idiom: traitCollection.userInterfaceIdiom)
         return CardFit.cardBudget(available: available, buttons: CardFit.buttonRows,
@@ -223,6 +240,12 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         // (a resend) must never put buttons back while Face ID is asked or the decision is sent.
         guard !model.state.decisionUnderway else { return }
         loadTask?.cancel()
+        #if DEBUG
+        if let r = testRequest, r.id == id {
+            model.state = .ready(r, offered(for: r))
+            return
+        }
+        #endif
         if case .ready = model.state {} else { model.state = .loading }
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }

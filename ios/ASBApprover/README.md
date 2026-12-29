@@ -82,8 +82,11 @@ are generated, never checked in.
     xcodegen --spec ios/ASBApprover/project.yml
     open ios/ASBApprover/ASBApprover.xcodeproj
 
-CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests and the app's unit tests on an iOS simulator and
-builds the app for a device without signing. `.github/workflows/testflight.yml` signs and uploads it (see Install).
+CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests, the app's unit tests and its UI tests on an iOS
+simulator, and builds the app for a device without signing. The UI tests (`UITests/`) long-press a prompt
+notification the app posts (Debug builds only: `-asb-test-notification`, optionally `exec-script` or
+`exec-script-long`) and check that the expanded notification's card shows with Approve, Decline and More details. They run at
+the default text size, XXXL and accessibility XXXL. `.github/workflows/testflight.yml` signs and uploads it (see Install).
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
 `ASB_IOS_ID_PREFIX` (`com.ryangregg.asb-approver`): the iPhone app is `$(ASB_IOS_ID_PREFIX).ios`, its extensions
