@@ -142,6 +142,21 @@ final class CardFitTests: XCTestCase {
         }
     }
 
+    /// A review's question, which approving answers, fits the usual screens; where it cannot be shown whole (a
+    /// budget smaller than the question), the controller withholds Approve.
+    func testTheQuestionFitsOrApproveIsWithheld() {
+        let sudo = usualKinds().first { $0.mode == "sudo" }!
+        XCTAssertNotNil(ExpandedPrompt.questionLine(sudo))
+        for d in [Self.iPhone16Pro, Self.iPhone16ProLandscape, Self.iPhoneSE, Self.iPadPro, Self.iPadProLandscape] {
+            let budget = CardFit.cardBudget(available: available(on: d), buttons: CardFit.buttonRows, contentSize: .large)
+            XCTAssertTrue(CardFit.questionFits(sudo, width: d.width, contentSize: .large, budget: budget), d.name)
+        }
+        XCTAssertFalse(CardFit.questionFits(sudo, width: Self.iPhoneSE.width, contentSize: .large,
+                                            budget: CardFit.minCardHeight))
+        // No question: nothing to fit.
+        XCTAssertTrue(CardFit.questionFits(shortScript(), width: 343, contentSize: .large, budget: 0))
+    }
+
     /// A short script fits an iPhone whole (nothing is cut); a 400-line one does not, on any device.
     func testShortFitsWholeLongIsCut() {
         let short = shortScript()

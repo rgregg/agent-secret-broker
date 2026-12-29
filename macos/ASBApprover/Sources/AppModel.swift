@@ -519,15 +519,34 @@ final class AppModel {
         }
     }
 
-    /// An Approve from a banner: Touch ID or the password first, then checked again against the list as it is now.
+    /// An Approve from a banner: Touch ID or the password first, then checked again against the broker's list
+    /// fetched now (never the list this app last heard, which can be a poll behind), failing closed: no answer
+    /// from the broker sends nothing and opens the popover.
     private func approveFromBanner(id: String, action: String, shown: PendingRequest) {
-        guard !busyIDs.contains(id) else { return }
-        let approve = ExpandedAction(kind: .decide(.approve), title: ExpandedPrompt.approveTitle)
-        let reason = "approve " + ExpandedPrompt.ownerReason(shown, approve)
+        guard !busyIDs.contains(id), let feed else { return }
+        // macOS shows it as "ASB Approver is trying to <reason>."
+        let reason = shown.review?.question.map { "approve this: " + $0 }
+            ?? "approve " + ExpandedPrompt.subject(shown)
         Task { [weak self] in
             let check = await Self.confirmOwner(reason: reason)
             guard let self else { return }
-            let fresh = self.requests.first(where: { $0.id == id })
+            let fresh: PendingRequest?
+            if check == .confirmed {
+                do {
+                    fresh = try await feed.fetchNow().requests.first(where: { $0.id == id })
+                } catch {
+                    if (error as? OIDCError) == .signInRequired {
+                        self.handle(.signInRequired)
+                    } else {
+                        self.decideError = "Not approved: the broker could not be asked whether the request is "
+                            + "unchanged. " + Self.describe(error)
+                        self.focus(id)
+                    }
+                    return
+                }
+            } else {
+                fresh = self.requests.first(where: { $0.id == id })
+            }
             switch ExpandedPrompt.resolve(actionID: action, shown: shown, fresh: fresh,
                                           ownerConfirmed: check == .confirmed) {
             case .send(let decision, let reviewed):
@@ -614,9 +633,11 @@ final class AppModel {
                     }
                 case .refused:
                     self.decideError = "The broker refused that decision (it no longer offers it)."
+                    if !fromPopover { self.focus(id) }      // a banner's: show why, it is gone from the screen
                 case .changed:
                     self.decideError = "This request changed after it was shown, or can no longer be approved "
                         + "here. Read it again."
+                    if !fromPopover { self.focus(id) }
                 }
             } catch {
                 guard let self else { return }
@@ -626,6 +647,7 @@ final class AppModel {
                     self.handle(.signInRequired)
                 } else {
                     self.decideError = "The decision may not have reached the broker: " + Self.describe(error)
+                    if !fromPopover { self.focus(id) }
                 }
             }
         }

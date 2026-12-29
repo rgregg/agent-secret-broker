@@ -38,7 +38,9 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     private var installed: [String]?
     /// Requests whose approval could not be confirmed here (no Face ID or passcode in this view): Approve goes.
     private var ownerUnavailable: Set<String> = []
-    private var lastWidth: CGFloat = 0
+    /// The width and screen size last measured for (a rotation keeps the notification's width but not the
+    /// screen's height).
+    private var lastGeometry: (width: CGFloat, screen: CGSize) = (0, .zero)
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -56,18 +58,30 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         host.didMove(toParent: self)
         self.host = host
         model.onChange = { [weak self] in self?.stateChanged() }
-        // A text size change while the card is open changes how much of it fits (never its buttons).
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _: UITraitCollection) in
+        // A text size change or a rotation while the card is open changes how much of it fits.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitVerticalSizeClass.self,
+                                 UITraitHorizontalSizeClass.self]) { (self: Self, _: UITraitCollection) in
             self.scheduleResize()
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if view.bounds.width != lastWidth {
-            lastWidth = view.bounds.width
+        let geometry = (width: view.bounds.width, screen: screenSize)
+        if geometry.width != lastGeometry.width || geometry.screen != lastGeometry.screen {
+            lastGeometry = geometry
             resize()
         }
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        // A rotation: the screen's height changes even where the notification's width does not.
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.scheduleResize() }
+    }
+
+    private var screenSize: CGSize {
+        view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
     }
 
     /// The notification's height follows its content: measured on the next turn of the run loop, once SwiftUI has
@@ -86,13 +100,24 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
         guard host != nil, view.bounds.width > 0 else { return }
         let width = view.bounds.width
         let contentSize = traitCollection.preferredContentSizeCategory
+        let budget = cardBudget
+        lastGeometry = (width, screenSize)
+        // The question approving answers must be on screen whole while Approve is offered.
+        if case .ready(let r, let buttons) = model.state {
+            let tooTall = !CardFit.questionFits(r, width: width, contentSize: contentSize, budget: budget)
+            if model.questionTooTall != tooTall {
+                model.questionTooTall = tooTall
+            }
+            let now = offered(for: r)
+            if now != buttons {
+                let notice = model.notice
+                model.state = .ready(r, now)        // its onChange measures again
+                model.notice = notice
+                return
+            }
+        }
         let natural = CardFit.height(of: model.state, notice: model.notice, header: model.header, width: width,
-                                     contentSize: contentSize)
-        let screen = view.window?.windowScene?.screen.bounds.size ?? UIScreen.main.bounds.size
-        let available = CardFit.availableHeight(screen: screen, insets: view.window?.safeAreaInsets ?? .zero,
-                                                idiom: traitCollection.userInterfaceIdiom)
-        let buttons = extensionContext?.notificationActions.count ?? 3
-        let budget = CardFit.cardBudget(available: available, buttons: buttons, contentSize: contentSize)
+                                     contentSize: contentSize, questionTooTall: model.questionTooTall)
         let cap: CGFloat? = natural > budget ? budget : nil
         if model.maxHeight != cap {
             model.maxHeight = cap
@@ -127,9 +152,30 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     // MARK: - Buttons for a request
 
-    /// The buttons for `r`: Decline and More details only when the owner's check cannot run here.
+    /// The card's height budget on this screen, leaving room for its three button rows (`CardFit`).
+    private var cardBudget: CGFloat {
+        let available = CardFit.availableHeight(screen: screenSize, insets: view.window?.safeAreaInsets ?? .zero,
+                                                idiom: traitCollection.userInterfaceIdiom)
+        return CardFit.cardBudget(available: available, buttons: CardFit.buttonRows,
+                                  contentSize: traitCollection.preferredContentSizeCategory)
+    }
+
+    /// The buttons for `r`: Decline and More details only when the owner's check cannot run here, or when this
+    /// screen has no room for the review's question that approving answers (`CardFit.questionFits`; nothing
+    /// measured yet counts as no room).
     private func offered(for r: PendingRequest) -> [ExpandedAction] {
-        ownerUnavailable.contains(r.id) ? ExpandedPrompt.openInAppActions(for: r) : ExpandedPrompt.actions(for: r)
+        if ownerUnavailable.contains(r.id) {
+            return ExpandedPrompt.openInAppActions(for: r)
+        }
+        if ExpandedPrompt.questionLine(r) != nil {
+            let width = view.bounds.width
+            guard width > 0, CardFit.questionFits(r, width: width,
+                                                  contentSize: traitCollection.preferredContentSizeCategory,
+                                                  budget: cardBudget) else {
+                return ExpandedPrompt.openInAppActions(for: r)
+            }
+        }
+        return ExpandedPrompt.actions(for: r)
     }
 
     /// The state for a fresh page: `id`'s card with its buttons, or settled.

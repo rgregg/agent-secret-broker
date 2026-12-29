@@ -137,6 +137,8 @@ final class ExpandedPromptTests: XCTestCase {
         let approve = ExpandedAction(kind: .decide(.approve), title: "Approve")
         XCTAssertEqual(ExpandedPrompt.ownerReason(sudo, approve), "Run this command as root on laptop?")
         XCTAssertEqual(ExpandedPrompt.ownerReason(http(["deny", "approve"]), approve), "Approve: github-pat")
+        XCTAssertEqual(ExpandedPrompt.subject(http(["deny", "approve"])), "github-pat")
+        XCTAssertEqual(ExpandedPrompt.subject(sudo), "Root command (sudo)")
         // An empty question is no question (on the card and in the prompt).
         var blank = sudo
         blank.review?.confirm = ""
@@ -401,6 +403,9 @@ final class ExpandedPromptTests: XCTestCase {
                        .changed(resummarized))
         // Deny goes through whatever changed.
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.deny", shown: shown, fresh: rerated), .send(.deny, nil))
+        // Known to have changed before the owner is asked: shown again, no Touch ID or Face ID for it.
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: shown, fresh: rerated), .changed(rerated))
+        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: shown, fresh: shown), .unconfirmed)
     }
 
     func testResolveSendsTheReviewThatWasShown() {

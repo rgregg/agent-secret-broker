@@ -129,7 +129,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         switch p.risk?.lowercased() {
         case "low": risk = "Low risk"
         case "medium": risk = "Medium risk"
-        case "high", "critical": risk = "High risk"
+        case "high": risk = "High risk"
+        case "critical": risk = "Critical risk"
         default: risk = "Unrated"
         }
         return p.machine.isEmpty ? risk : risk + " · " + p.machine
@@ -173,6 +174,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                 self.shown[id] = request
                 self.center.add(note) { error in
                     if let error {
+                        Task { @MainActor [weak self] in
+                            if self?.shown[id] == request { self?.shown[id] = nil }
+                        }
                         appLog.error("banner for \(id, privacy: .public) not posted: \(error.localizedDescription, privacy: .public)")
                     }
                     // not posted: no ack, so the broker sends the push
@@ -189,6 +193,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     /// ended ("Expired: ...", "Approved elsewhere: ..."): no buttons, no sound, not time-sensitive. Clicking it
     /// opens the popover, where an expired one is listed under Missed.
     func postSettled(_ banner: SettledBanner) {
+        shown[banner.id] = nil          // nothing to approve from it any more
         let content = UNMutableNotificationContent()
         content.title = banner.title
         content.body = banner.body

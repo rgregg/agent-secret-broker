@@ -343,8 +343,9 @@ public enum ExpandedPrompt {
         if decision == .deny {
             return .send(.deny, nil)
         }
-        guard ownerConfirmed else { return .unconfirmed }
+        // Changed first: never ask the owner to confirm what is already known to be stale.
         guard sameFacts(shown, fresh) else { return .changed(fresh) }
+        guard ownerConfirmed else { return .unconfirmed }
         return .send(decision, fresh.reviewed(for: decision, confirmed: true))
     }
 
@@ -363,9 +364,13 @@ public enum ExpandedPrompt {
         if let q = r.review?.question {
             return q
         }
-        let what = r.prompt.map(\.credential).flatMap { $0.isEmpty ? nil : $0 }
+        return "\(action.title): \(subject(r))"
+    }
+
+    /// What a request is for, in a few words: its credential, else its credentials, else its kind.
+    public static func subject(_ r: PendingRequest) -> String {
+        r.prompt.map(\.credential).flatMap { $0.isEmpty ? nil : $0 }
             ?? (r.credentials.isEmpty ? kindLabel(r.mode) : r.credentials.joined(separator: ", "))
-        return "\(action.title): \(what)"
     }
 
     /// The line the card shows when the owner's check did not confirm an approval (nil: it did; send it).

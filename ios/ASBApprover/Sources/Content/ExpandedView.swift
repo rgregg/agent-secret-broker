@@ -25,6 +25,9 @@ final class ExpandedModel: ObservableObject {
     /// The card's height when it is too tall for the screen with its buttons (set by the controller, `CardFit`):
     /// it shows what fits, AI summary first, and says More details has the rest. Nil: all of it fits.
     @Published var maxHeight: CGFloat?
+    /// The screen has no room for the review's question with the card's buttons (`CardFit.questionFits`): Approve
+    /// is withheld, since approving answers a question that would not be on screen.
+    @Published var questionTooTall = false
 
     /// The request on screen, if one is.
     var shownRequest: PendingRequest? {
@@ -37,7 +40,8 @@ final class ExpandedModel: ObservableObject {
 }
 
 /// The expanded notification's content: the request in a compact card (what it is and how risky, what it does in
-/// the AI's words, a review's question, who asks, then what exactly an approval is of), with the buttons below it
+/// the AI's words, who asks, then what exactly an approval is of) and a review's question, never cut while
+/// Approve is offered, with the buttons below it
 /// always Approve, Decline and More details. The notification cannot scroll: when the card is too tall for the
 /// screen with its buttons (`ExpandedModel.maxHeight`) it shows what fits in that order, cuts the rest, and says
 /// More details has it. Every string from the broker is attacker-influenced plain text: shown with
@@ -50,7 +54,17 @@ struct ExpandedView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
             case .ready(let r, _), .confirming(let r, _), .sending(let r, _):
-                RequestCard(request: r, showsQuestion: true)
+                RequestCard(request: r)
+                if let line = ExpandedPrompt.questionLine(r), !model.questionTooTall {
+                    // The review's question, which approving answers: before anything else gets room, so it is
+                    // never cut while Approve is offered (`CardFit.questionFits`).
+                    QuestionLine(text: line)
+                        .layoutPriority(20)
+                } else if model.questionTooTall {
+                    StatusLine(symbol: "arrow.up.forward.app", tint: .brand,
+                               text: "No room here for the question approving answers: More details to decide.")
+                        .layoutPriority(20)
+                }
                 appReason(r)
                     .layoutPriority(10)
             case .failed(let r?, _):
@@ -92,7 +106,7 @@ struct ExpandedView: View {
     }
 
     @ViewBuilder private func appReason(_ r: PendingRequest) -> some View {
-        if r.actions.contains(.approve) || r.entryUrl != nil, let reason = ExpandedPrompt.appReason(r) {
+        if let reason = ExpandedPrompt.appReason(r) {
             // Why there is no Approve under this card (it is decided in the app: More details).
             StatusLine(symbol: "arrow.up.forward.app", tint: .brand, text: reason)
         }
@@ -138,12 +152,10 @@ struct ExpandedView: View {
 }
 
 /// The request itself, most important first. Held to less height than it needs, it keeps the first line, the
-/// credential, the AI's summary and a review's question, and cuts who asks and then what is approved (the last
+/// credential and the AI's summary, and cuts who asks and then what is approved (the last
 /// to give way is the most important: SwiftUI gives the higher `layoutPriority` its room first).
 struct RequestCard: View {
     let request: PendingRequest
-    /// Show a review's question (approving answers it), with the request's own buttons under the card.
-    var showsQuestion = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -178,11 +190,6 @@ struct RequestCard: View {
                     Text(verbatim: text).font(.subheadline)
                 }
                 .layoutPriority(3)
-            }
-            if showsQuestion, let line = ExpandedPrompt.questionLine(r) {
-                // The review's question: approving answers it (Face ID or the passcode confirms it first).
-                Text(verbatim: line).font(.footnote.weight(.medium))
-                    .layoutPriority(3)
             }
             facts(r)
                 .layoutPriority(1)
@@ -320,6 +327,16 @@ struct ExpandedChip: View {
             .padding(.vertical, 3)
             .foregroundStyle(filled ? Color.white : tint)
             .background(Capsule().fill(filled ? tint : tint.opacity(0.15)))
+    }
+}
+
+/// A review's question, which approving answers.
+struct QuestionLine: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text).font(.footnote.weight(.medium))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

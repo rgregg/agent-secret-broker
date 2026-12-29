@@ -75,7 +75,9 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   same: the card's text as its body (macOS shows what fits) and the same three buttons, and its Approve asks for
   Touch ID or the password first and is sent only if the request is still as the banner showed it. A request that
   is the app's for what it is (a value to type, a broker hold, a target the broker did not send whole, text that is
-  not plain ASCII) still has no Approve on either, with a line saying why.
+  not plain ASCII) still has no Approve on either, with a line saying why. A review's question, which approving
+  answers, is never cut: on a screen with no room for it whole (an accessibility text size on a phone on its side),
+  the card offers Decline and More details instead.
 
 - **The expanded iPhone notification approves short scripts and long commands it used to send to the app.** A
   four-line `asb exec --script` showed only "a script" and "does not fit". The card's budget assumed far more
