@@ -19,7 +19,10 @@ import ASBApproverKit
 /// handler, which checks the request itself (and posts "Not sent" when the broker is out of reach). Tapping the
 /// notification's body opens the app on the request, as before (the view takes no touches).
 final class NotificationViewController: UIViewController, UNNotificationContentExtension {
-    private let model = ExpandedModel()
+    /// The view's state (internal: the app's tests host this controller and set it).
+    let model = ExpandedModel()
+    /// How many times the card was measured (`resize`): the app's tests check it settles.
+    private(set) var resizes = 0
     private var host: UIHostingController<ExpandedView>?
     private var requestID: String?
     /// The category's buttons, put back when the expanded ones cannot be offered.
@@ -98,6 +101,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     /// screen (`CardFit.cardBudget`), and the view cuts the rest (`ExpandedModel.maxHeight`).
     private func resize() {
         guard host != nil, view.bounds.width > 0 else { return }
+        resizes += 1
         let width = view.bounds.width
         let contentSize = traitCollection.preferredContentSizeCategory
         let budget = cardBudget
