@@ -1,0 +1,31 @@
+// Cloudflare Containers: a Worker (src/index.js) in front of the relay image built from relay/Dockerfile.
+// Not deployed by CI. See relay/README.md "Deploy: Cloudflare Containers".
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "asb-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-17",
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "relay.agentsecretbroker.com", "custom_domain": true }],
+  "containers": [
+    {
+      "class_name": "Relay",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": { "dockerfile": "../../Dockerfile", "build_context": "../.." }
+      }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "RELAY", "class_name": "Relay" }] },
+  "exports": { "Relay": { "type": "durable-object", "storage": "sqlite" } },
+  // Workers rate limiting: 600 requests a minute per client IP, all endpoints together (the relay's own
+  // per-IP, per-handle and per-key limits are finer). Remove to rely on the relay alone.
+  "ratelimits": [{ "name": "EDGE_LIMIT", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } }],
+  "vars": {
+    "RELAY_APP_IDS": "2J65944APQ.com.ryangregg.asb-approver.ios",
+    "RELAY_APNS_TEAM_ID": "2J65944APQ",
+    "RELAY_ENVIRONMENTS": "production,sandbox",
+    "RELAY_LOG_LEVEL": "info"
+  }
+  // Secrets (wrangler secret put ...): RELAY_DATABASE_URL, RELAY_APNS_KEY_ID, RELAY_APNS_KEY, RELAY_TOKEN_KEY
+}

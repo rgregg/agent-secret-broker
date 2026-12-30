@@ -7,6 +7,14 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **The push relay service (`relay/`), not yet deployed.** Phase 1 of the App Store plan: a container that holds
+  the APNs key and forwards end-to-end encrypted pushes from brokers to the app. App Attest registration
+  (challenge, attestation, assertions, refresh, unregister), handles with a push secret per broker, only `alert`
+  and `clean` pushes with a fixed clear text, rate limits and per-IP blocks, a kill switch, APNs over HTTP/2 with
+  the provider token shared by every instance and sealed under a relay secret, and nothing logged but route,
+  status and handle. Postgres (or SQLite for one instance). One image for Cloud Run and Cloudflare Containers;
+  a compose stack with a fake APNs for development. The broker and the app do not use it yet.
+
 - **A self-hosted quick start.** `deploy/quickstart/compose.yaml` runs the broker with the encrypted local store
   behind a bundled Caddy (HTTPS from Let's Encrypt for a public name, or Caddy's own CA on a LAN; the approval
   site behind a generated password): `docker compose run --rm broker setup` once (prints the password and the

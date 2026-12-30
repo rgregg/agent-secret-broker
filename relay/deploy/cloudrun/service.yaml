@@ -1,0 +1,52 @@
+# Google Cloud Run (Knative service spec): gcloud run services replace service.yaml --region REGION
+# Not deployed by CI. Replace PROJECT, REGION and the image; see relay/README.md "Deploy: Cloud Run".
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: asb-relay
+  annotations:
+    # all: Google's front end is the only proxy, so RELAY_CLIENT_IP stays xff:1. Never switch to
+    # header:cf-connecting-ip with ingress all: anyone can call *.run.app directly and set that header (README).
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"     # one warm instance: no cold start before a prompt
+        autoscaling.knative.dev/maxScale: "4"
+        run.googleapis.com/cpu-throttling: "false" # keep the APNs connection and the sweeper alive between requests
+        run.googleapis.com/startup-cpu-boost: "true"
+        # Cloud SQL (optional; any Postgres URL works): run.googleapis.com/cloudsql-instances: PROJECT:REGION:INSTANCE
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 30
+      serviceAccountName: asb-relay@PROJECT.iam.gserviceaccount.com
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT/asb/asb-relay:SHA
+          ports: [{containerPort: 8080}]
+          resources: {limits: {cpu: "1", memory: 512Mi}}
+          env:
+            - {name: RELAY_APP_IDS, value: 2J65944APQ.com.ryangregg.asb-approver.ios}
+            - {name: RELAY_APNS_TEAM_ID, value: 2J65944APQ}
+            - {name: RELAY_CLIENT_IP, value: "xff:1"}   # the address Google's front end appended; check on first deploy
+            - name: RELAY_APNS_KEY_ID
+              valueFrom: {secretKeyRef: {name: relay-apns-key-id, key: latest}}
+            - name: RELAY_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: relay-database-url, key: latest}}
+            - name: RELAY_TOKEN_KEY
+              valueFrom: {secretKeyRef: {name: relay-token-key, key: latest}}
+            - {name: RELAY_APNS_KEY_FILE, value: /secrets/apns/key.p8}
+          volumeMounts:
+            - {name: apns-key, mountPath: /secrets/apns, readOnly: true}
+          startupProbe:
+            httpGet: {path: /v1/health, port: 8080}
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /v1/health, port: 8080}
+            periodSeconds: 30
+      volumes:
+        - name: apns-key
+          secret:
+            secretName: relay-apns-key
+            items: [{key: latest, path: key.p8}]

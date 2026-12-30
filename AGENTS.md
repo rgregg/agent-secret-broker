@@ -19,6 +19,7 @@ and unrelated to this file.)
 | `tools/` | Generators and checks (`sync_cli_text.py`, `gen_cli_golden.py`, `mutation_check.py`, `run_tests_against_rust_cli.py`) |
 | `docs/` | `reference.md` (behavior and threat model), `setup.md`, `cli.md`, `deploy.md`, `proposals/` |
 | `deploy/` | Example compose and config |
+| `relay/` | The push relay for the App Store app (its own service, image, tests and CI job): `relay/README.md` |
 
 ## Commands
 
