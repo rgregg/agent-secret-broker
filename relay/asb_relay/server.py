@@ -21,7 +21,7 @@ from aiohttp import web
 from . import MIN_BROKER_PROTOCOL, PROTOCOL, VERSION, appattest
 from .apns import MAX_PAYLOAD, TOKEN_REASONS
 from .config import parse_client_ip
-from .limits import IpLimiter, in_networks
+from .limits import IpLimiter, client_key, in_networks
 
 log = logging.getLogger("asb_relay")
 
@@ -111,13 +111,16 @@ class Relay:
     def client_ip(self, request):
         kind, arg = self._ip_mode
         if kind == "header":
-            ip = request.headers.get(arg, "").strip()
+            values = request.headers.getall(arg, [])
+            ip = values[0].strip() if len(values) == 1 else ""     # a repeated header is not trusted
         elif kind == "xff":
-            parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+            # Every X-Forwarded-For line, in order: a client sending its own extra line must not shift the count.
+            joined = ",".join(request.headers.getall("x-forwarded-for", []))
+            parts = [p.strip() for p in joined.split(",") if p.strip()]
             ip = parts[-arg] if len(parts) >= arg else ""
         else:
             ip = request.remote or ""
-        return ip or "unknown"
+        return ip if client_key(ip) is not None else "unknown"
 
     def ip_limit(self, ip, bucket, limit_window, cost=1.0):
         limit, window = limit_window
@@ -279,8 +282,12 @@ class Relay:
         version = self._app_version(body)
         if await self.store.is_blocked(app_version=version, handle=handle):
             raise Refused(403, "blocked")
-        await self.db_limit(f"hr:{handle}", HANDLE_REFRESHES)
         request[LOG_HANDLE] = handle
+        # Ownership before the counter: another install must not use up this handle's refreshes.
+        h = await self.store.get_handle(handle)
+        if h is None or h["key_id"] != key["key_id"]:
+            raise Refused(410, "handle_gone")
+        await self.db_limit(f"hr:{handle}", HANDLE_REFRESHES)
         if not await self.store.refresh_handle(handle, key["key_id"], token, version):
             raise Refused(410, "handle_gone")
         return web.json_response({"status": "refreshed"})

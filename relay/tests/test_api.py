@@ -164,6 +164,17 @@ class Register(RelayCase):
         r = await self.app_call("/v1/refresh", device, body)
         self.assertEqual((r.status, (await r.json())["error"]), (429, "rate_limited"))
 
+    async def test_another_key_cannot_use_up_a_handles_refreshes(self):
+        device, handle, _s, _t = await self.register()
+        other = await self.attest()
+        body = {"handle": handle, "apns_token": "cd" * 32, "environment": "sandbox", "app_version": "1.1"}
+        for _ in range(server.HANDLE_REFRESHES[0] + 2):
+            r = await self.app_call("/v1/refresh", other, body)
+            self.assertEqual((r.status, (await r.json())["error"]), (410, "handle_gone"))
+        self.assertEqual((await self.store.get_handle(handle))["apns_token"], _t)
+        r = await self.app_call("/v1/refresh", device, body)
+        self.assertEqual(r.status, 200)
+
     async def test_unregister_then_push_is_gone(self):
         device, handle, secret, _t = await self.register()
         r = await self.app_call("/v1/unregister", device, {"handle": handle})
@@ -430,6 +441,34 @@ class ClientIp(RelayCase):
         r = await self.client.get("/v1/challenge", headers={"x-relay-client-ip": "198.51.100.7"})
         self.assertEqual((r.status, (await r.json())["error"]), (429, "ip_blocked"))
         r = await self.client.get("/v1/challenge", headers={"x-relay-client-ip": "198.51.100.8"})
+        self.assertEqual(r.status, 200)
+
+    async def test_header_mode_distrusts_a_repeated_or_unparsable_header(self):
+        from asb_relay.config import parse_client_ip
+        self.relay._ip_mode = parse_client_ip("header:x-relay-client-ip")
+        req = self.client.session.post
+        url = self.client.make_url("/v1/push")
+        r = await req(url, json={}, headers=[("x-relay-client-ip", "198.51.100.7"),
+                                             ("x-relay-client-ip", "198.51.100.8")])
+        self.assertEqual(r.status, 401)
+        # The failure is charged to "unknown", not to the first address a client could put there.
+        self.assertGreater(self.relay.ips.over("fail", "unknown", 1, server.IP_FAILURES[1]), 0)
+        self.assertEqual(self.relay.ips.over("fail", "198.51.100.7", 1, server.IP_FAILURES[1]), 0)
+        r = await req(url, json={}, headers={"x-relay-client-ip": "not-an-address"})
+        self.assertEqual(r.status, 401)
+        self.assertGreater(self.relay.ips.over("fail", "unknown", 2, server.IP_FAILURES[1]), 0)
+
+    async def test_xff_lines_are_joined_before_counting_from_the_right(self):
+        from asb_relay.config import parse_client_ip
+        self.relay._ip_mode = parse_client_ip("xff:1")
+        url = self.client.make_url("/v1/push")
+        for i in range(server.IP_FAILURES[0]):
+            # The platform appends its own line; a second client-sent line must not become "the last one".
+            await self.client.session.post(url, json={}, headers=[("x-forwarded-for", f"10.0.0.{i}"),
+                                                                  ("x-forwarded-for", "203.0.113.9")])
+        r = await self.client.get("/v1/challenge", headers={"x-forwarded-for": "203.0.113.9"})
+        self.assertEqual((r.status, (await r.json())["error"]), (429, "ip_blocked"))
+        r = await self.client.get("/v1/challenge", headers={"x-forwarded-for": "10.0.0.1"})
         self.assertEqual(r.status, 200)
 
     async def test_xff_mode_takes_the_address_the_platform_appended(self):

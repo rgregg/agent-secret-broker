@@ -62,6 +62,16 @@ export class Relay extends DurableObject {
   }
 }
 
+// An IPv6 client usually holds a whole /64: count the /64, or it could rotate addresses past the limit.
+function limitKey(ip) {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const full = ip.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+  return `${full.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
 function refuse(status, error, headers = {}) {
   return Response.json({ error }, { status, headers: { "cache-control": "no-store", ...headers } });
 }
@@ -75,7 +85,7 @@ export default {
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
     // Coarse per-IP limit at the edge (each container instance also counts on its own).
     if (env.EDGE_LIMIT) {
-      const { success } = await env.EDGE_LIMIT.limit({ key: ip });
+      const { success } = await env.EDGE_LIMIT.limit({ key: limitKey(ip) });
       if (!success) return refuse(429, "rate_limited", { "retry-after": "60" });
     }
     const headers = new Headers(request.headers);

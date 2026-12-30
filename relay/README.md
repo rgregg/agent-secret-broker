@@ -102,7 +102,9 @@ the nonce (a double hash), as the app's CryptoKit code will produce.
 | stale handles | deleted after 180 days without a refresh | database (sweep every ~10 min) |
 
 Per-IP counts are in memory by design (no IP address ever reaches the database or the logs), held as a keyed hash,
-only for the current window. With N instances each counts on its own, so the per-IP limits are effectively N
+only for the current window. An IPv6 client counts as its /64, an IPv4-mapped address as the IPv4 one, and an
+address that does not parse (or a repeated client-IP header) as one shared `unknown` client. The failure counter
+behind the per-IP block has its own table, so a flood of other requests cannot evict it. With N instances each counts on its own, so the per-IP limits are effectively N
 times looser: the Cloudflare Worker adds an edge limit for that reason, and on Cloud Run put Cloud Armor or
 Cloudflare's proxy in front if abuse shows up.
 
