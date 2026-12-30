@@ -1,0 +1,67 @@
+# The relay for local development: Postgres, a fake APNs (HTTP/2 over TLS) and a fake App Attest root, so the whole
+# path (attest, register, push) runs without an iPhone or Apple. Never point this at real APNs.
+#
+#   docker compose -f relay/compose.yaml up -d --build --wait
+#   docker compose -f relay/compose.yaml run --rm tools python devtools/fake_device.py register --relay http://relay:8080 --state /devstate
+#   docker compose -f relay/compose.yaml run --rm tools python devtools/fake_device.py push --relay http://relay:8080 --state /devstate
+#   docker compose -f relay/compose.yaml exec fake-apns python -c "import urllib.request,ssl;print(urllib.request.urlopen('https://localhost:8443/pushes',context=ssl._create_unverified_context()).read().decode())"
+#
+# (relay/devtools/smoke.sh runs exactly that and checks the result; CI runs it.)
+name: asb-relay-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay-dev-only
+      POSTGRES_DB: relay
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "relay", "-d", "relay"]
+      interval: 2s
+      retries: 30
+
+  # One-shot: the test root CA, a throwaway APNs key and a relay secret, in the devstate volume.
+  init:
+    build: {context: ., target: fake-apns}
+    command: ["python", "devtools/fake_device.py", "init", "--state", "/devstate"]
+    volumes: [devstate:/devstate]
+
+  fake-apns:
+    build: {context: ., target: fake-apns}
+    volumes: [certs:/certs]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys; sys.exit(not os.path.exists('/certs/fake-apns.pem'))"]
+      interval: 2s
+      retries: 30
+
+  relay:
+    build: {context: ., target: relay}
+    ports: ["8080:8080"]
+    environment:
+      RELAY_DATABASE_URL: postgresql://relay:relay-dev-only@postgres:5432/relay
+      RELAY_APP_IDS: ABCDE12345.com.example.asb-approver
+      RELAY_APNS_TEAM_ID: ABCDE12345
+      RELAY_APNS_KEY_ID: DEVKEY0001
+      RELAY_APNS_KEY_FILE: /devstate/apns-dev.p8
+      RELAY_TOKEN_KEY_FILE: /devstate/token.key
+      RELAY_DEV_MODE: "1"
+      RELAY_DEV_APPATTEST_ROOT_FILE: /devstate/root.pem
+      RELAY_APNS_PRODUCTION_URL: https://fake-apns:8443
+      RELAY_APNS_SANDBOX_URL: https://fake-apns:8443
+      RELAY_APNS_CA_FILE: /certs/fake-apns.pem
+    volumes: [certs:/certs:ro, devstate:/devstate:ro]
+    depends_on:
+      postgres: {condition: service_healthy}
+      fake-apns: {condition: service_healthy}
+      init: {condition: service_completed_successfully}
+
+  # The fake device and broker (devtools/fake_device.py), on the same network.
+  tools:
+    build: {context: ., target: fake-apns}
+    volumes: [devstate:/devstate]
+    profiles: [tools]
+
+volumes:
+  certs:
+  devstate:
