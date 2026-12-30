@@ -60,7 +60,9 @@ push notification or the dashboard.
 
 ## Quick start
 
-1. **Run the broker** (Docker, a vault account, an SSO proxy): [docs/setup.md](docs/setup.md).
+1. **Run the broker**: on any machine with Docker, the [quick start](docs/quickstart.md) is one compose file and
+   two commands (encrypted local store, HTTPS and sign-in included). With Bitwarden or Vaultwarden and your own
+   SSO proxy: [docs/setup.md](docs/setup.md).
 2. **Install the CLI** on the agent's machine and enroll it with the broker:
    [docs/install.md](docs/install.md) (Homebrew or the release archive; also the optional root helper and the macOS
    and Linux approver apps).
@@ -98,7 +100,8 @@ Agents can't turn it on or tell that it is on. See [YOLO mode](docs/reference.md
 | | |
 |---|---|
 | [docs/install.md](docs/install.md) | What each release file is and how to install it: broker image, `asb`, the root helper, the macOS app |
-| [docs/setup.md](docs/setup.md) | Install and configure the broker, step by step |
+| [docs/quickstart.md](docs/quickstart.md) | Run your own broker in a few minutes: one compose file, HTTPS, backups and upgrades |
+| [docs/setup.md](docs/setup.md) | Install and configure the broker, step by step (vault, SSO proxy) |
 | [docs/deploy.md](docs/deploy.md) | Deploy through Komodo's API and verify with `asb status`, no host shell needed |
 | [docs/cli.md](docs/cli.md) | Install `asb`, use it, and set up agents; exit codes; troubleshooting |
 | [docs/guidance.md](docs/guidance.md) | Per-credential risk guidance: how it works and starter texts for common services |

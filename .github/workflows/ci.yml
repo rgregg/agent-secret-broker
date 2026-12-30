@@ -215,9 +215,9 @@ jobs:
         run: relay/devtools/smoke.sh
 
   # The single check to require in branch protection: it keeps the name "test" and is green only when
-  # every shard and the Rust job are.
+  # every shard and the Rust job are. image-check runs on pull requests only, so elsewhere it is skipped.
   test:
-    needs: [shard, rust, root-e2e, remote-exec-e2e, rust-cli-parity, relay]
+    needs: [shard, rust, root-e2e, remote-exec-e2e, rust-cli-parity, relay, image-check]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -228,6 +228,7 @@ jobs:
           test "${{ needs.remote-exec-e2e.result }}" = "success" || { echo "remote-exec-e2e: ${{ needs.remote-exec-e2e.result }}"; exit 1; }
           test "${{ needs.rust-cli-parity.result }}" = "success" || { echo "rust-cli-parity: ${{ needs.rust-cli-parity.result }}"; exit 1; }
           test "${{ needs.relay.result }}" = "success" || { echo "relay: ${{ needs.relay.result }}"; exit 1; }
+          case "${{ needs.image-check.result }}" in success|skipped) ;; *) echo "image-check: ${{ needs.image-check.result }}"; exit 1 ;; esac
 
   # A pushed v* tag publishes the GitHub release, and this is the only job that writes to it. It waits for the macos
   # and linux workflows' runs for the same tag, takes their artifacts (the Mac app and its appcast; the .debs and the
@@ -313,6 +314,45 @@ jobs:
           git add Formula/asb.rb
           git diff --cached --quiet || { git commit -m "asb ${TAG}" && git push; }
 
+  # Pull requests: build the image for both architectures without pushing, smoke-test the quick start on amd64
+  # (tools/quickstart_smoke.sh: setup, the proxy's sign-in, both sites, a restart) and start the arm64 build under
+  # QEMU (its Bitwarden CLI and the quick-start module), so neither is first tried on main.
+  image-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: asb-local:amd64
+          cache-from: type=gha
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: asb-local:arm64
+          cache-from: type=gha
+      - name: arm64 image starts
+        run: >
+          docker run --rm --platform linux/arm64 -e HOME=/tmp --entrypoint sh asb-local:arm64 -c
+          'uname -m && bw --version && python -m secret_broker.quickstart --help > /dev/null'
+      - name: quick start smoke test (amd64)
+        run: tools/quickstart_smoke.sh asb-local:amd64
+
+  # The broker image, for linux/amd64 and linux/arm64 (arm64 through QEMU: the build only installs wheels and
+  # unpacks the per-arch Bitwarden CLI, so emulation is fast enough). Tags: `latest` and `sha-<short>` from main
+  # (what the maintainer's own deploy follows), and from a vX.Y.Z tag `X.Y.Z`, `X.Y` and `stable` (not from a
+  # pre-release tag such as v1.2.0-rc1), which the
+  # self-hosted quick start (deploy/quickstart/compose.yaml) uses.
   image:
     needs: test
     # main and v* tags publish on push; any branch can be built on demand with
@@ -324,6 +364,9 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -340,11 +383,13 @@ jobs:
             type=ref,event=branch,enable=${{ github.event_name == 'workflow_dispatch' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
       - id: built
         run: echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           build-args: |
             GIT_SHA=${{ github.sha }}
             BUILD_TIME=${{ steps.built.outputs.time }}

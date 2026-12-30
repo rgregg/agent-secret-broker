@@ -1,0 +1,140 @@
+# Agent Secret Broker: self-hosted quick start. One file, nothing to edit. See docs/quickstart.md.
+#
+#   docker compose run --rm broker setup     # once: prints the approver password and the store recovery key
+#   docker compose up -d
+#
+# Optional settings, in a .env file next to this one or in the environment:
+#   ASB_HOST        the name or address you will open in a browser (default localhost). A public DNS name gets a
+#                   Let's Encrypt certificate (ports 80 and 443 must reach this host); localhost, an IP address
+#                   or a .lan/.local/.home.arpa name gets Caddy's own CA, which browsers warn about.
+#   ASB_TLS         internal or public, to override that choice
+#   ASB_HTTPS_PORT  host port of the approval site (default 443)
+#   ASB_API_PORT    host port of the client API that agents use (default 8443)
+#   ASB_HTTP_PORT   host port for Let's Encrypt's HTTP check and the redirect to https (default 80)
+#   ASB_IMAGE       the broker image (default the latest release)
+#   ASB_ADMIN_USER  the approver's user name (default admin; read by setup only)
+#   ASB_SUBNET, ASB_PROXY_IP  the quick start's own network (default 172.31.240.0/24) and the proxy's fixed address
+#                   on it (default 172.31.240.10); change both only if that range is already in use here
+#   ASB_RELAY_URL   reserved for the push relay (relay.agentsecretbroker.com); leave unset for now
+#
+# Two volumes: asb-data is everything to back up; asb-proxy holds the login hash, the proxy secret and Caddy's
+# certificates (all of which can be made again: `docker compose run --rm broker reset-password`).
+name: asb
+
+services:
+  broker:
+    image: ${ASB_IMAGE:-ghcr.io/rgregg/agent-secret-broker:stable}
+    entrypoint: ["python", "-m", "secret_broker.quickstart"]
+    command: ["start"]
+    restart: unless-stopped
+    environment:
+      HOME: /tmp
+      ASB_HOST: ${ASB_HOST:-localhost}
+      ASB_TLS: ${ASB_TLS:-}
+      ASB_HTTPS_PORT: ${ASB_HTTPS_PORT:-443}
+      ASB_API_PORT: ${ASB_API_PORT:-8443}
+      ASB_RELAY_URL: ${ASB_RELAY_URL:-}
+      ASB_ADMIN_USER: ${ASB_ADMIN_USER:-admin}
+      # the broker believes X-Forwarded-For from this address only (per-source limits, audit, enrollment cards)
+      ASB_PROXY_IP: ${ASB_PROXY_IP:-172.31.240.10}
+    networks: [asb]
+    volumes:
+      - asb-data:/data
+      - asb-proxy:/proxy
+    ports:
+      # The client API, plain HTTP, for agents on this Docker host only (asb enroll --url http://127.0.0.1:8800).
+      # Never publish 8801 (the approval site): it believes the user name the proxy sends.
+      - "127.0.0.1:8800:8800"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # the image's healthcheck: GET /healthz on loopback
+    deploy:
+      resources:
+        limits: {memory: 512M}
+
+  # TLS for both sites, and the approver's sign-in (HTTP basic auth over HTTPS, password made by `setup`).
+  proxy:
+    image: caddy:2.11
+    user: "65534:65534"              # the same uid as the broker: reads the login files, needs no capability
+    restart: unless-stopped
+    depends_on:
+      broker: {condition: service_healthy}
+    environment:
+      XDG_DATA_HOME: /proxy           # certificates in /proxy/caddy
+      XDG_CONFIG_HOME: /tmp
+      # Not read by Caddy: the broker writes the TLS choice to /proxy/auth/tls.caddy. Listed so that changing
+      # ASB_TLS and running `docker compose up -d` recreates the proxy too, after the broker has rewritten it.
+      ASB_TLS_CHOICE: ${ASB_TLS:-auto}
+    networks:
+      asb: {ipv4_address: "${ASB_PROXY_IP:-172.31.240.10}"}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - asb-proxy:/proxy
+    ports:
+      - "${ASB_HTTP_PORT:-80}:8080"
+      - "${ASB_HTTPS_PORT:-443}:8443"
+      - "${ASB_API_PORT:-8443}:9443"
+    # not read_only: Compose writes the inline Caddyfile below into the container (it refuses to for a read-only one)
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # each sign-in attempt costs an argon2id hash (about 46 MiB): a flood of bad attempts is held to this, and
+    # Caddy restarts instead of starving the host
+    deploy:
+      resources:
+        limits: {memory: 256M}
+
+networks:
+  asb:
+    ipam:
+      config:
+        - subnet: ${ASB_SUBNET:-172.31.240.0/24}
+
+volumes:
+  asb-data:
+  asb-proxy:
+
+configs:
+  caddyfile:
+    content: |
+      {
+      	admin off
+      	# unprivileged ports inside the container; the ports: list above maps them to 80, 443 and 8443
+      	http_port 8080
+      	https_port 8443
+      	auto_https disable_redirects
+      	skip_install_trust
+      }
+
+      # http:// to https:// (the automatic redirect would name the inside port). Let's Encrypt's HTTP check is
+      # answered on this listener too.
+      http://${ASB_HOST:-localhost} {
+      	redir https://${ASB_HOST:-localhost}:${ASB_HTTPS_PORT:-443}{uri} permanent
+      }
+
+      # The approval site. Only a signed-in approver reaches the broker, which also checks the proxy secret, so
+      # nothing else on the network can claim to be the approver.
+      ${ASB_HOST:-localhost} {
+      	import /proxy/auth/tls.caddy
+      	basic_auth argon2id {
+      		{file./proxy/auth/admin.user} {file./proxy/auth/admin.hash}
+      	}
+      	reverse_proxy broker:8801 {
+      		header_up -Authorization
+      		header_up X-ASB-User {http.auth.user.id}
+      		header_up X-ASB-Proxy-Secret {file./proxy/auth/proxy_secret}
+      	}
+      }
+
+      # The client API. Each agent machine has its own key (asb enroll); every use still needs your approval.
+      ${ASB_HOST:-localhost}:9443 {
+      	import /proxy/auth/tls.caddy
+      	reverse_proxy broker:8800 {
+      		header_up -X-ASB-User
+      		header_up -X-ASB-Proxy-Secret
+      		flush_interval -1
+      	}
+      }

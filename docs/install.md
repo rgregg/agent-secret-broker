@@ -35,10 +35,14 @@ The broker runs from the container image. A release publishes it under these tag
 |---|---|---|
 | `X.Y.Z` | `0.6.1` | Exactly this release (recommended) |
 | `X.Y` | `0.6` | The newest release in that line |
+| `stable` | | The newest release (what the [quick start](quickstart.md) uses) |
 | `sha-<commit>` | `sha-3b7adf5` | One exact commit; every push to `main` gets one too |
 | `latest` | | The newest commit on `main`, released or not |
 
-Set-up, step by step (vault, config, SSO proxy, notifications): [setup.md](setup.md). Use
+Every tag is built for `linux/amd64` and `linux/arm64` (from the release after 0.14.0).
+
+The fastest way to run it is the [quick start](quickstart.md): one compose file, the encrypted local store, HTTPS
+and sign-in from a bundled Caddy. Set-up with a vault and your own SSO proxy, step by step: [setup.md](setup.md). Use
 `image: ghcr.io/rgregg/agent-secret-broker:0.6.1` in its compose file. To upgrade, change the tag and recreate the
 container, then check that `asb status` shows the new `version` ([setup.md](setup.md#upgrading),
 [deploy.md](deploy.md)). Compose only notices a new image if the tag changed, so pulling an unchanged tag

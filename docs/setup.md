@@ -2,6 +2,8 @@
 
 This page takes you from nothing to a running broker with one working
 credential. About 30 minutes if you already have a vault and an SSO proxy.
+No vault and no SSO proxy? The [quick start](quickstart.md) runs one in a few
+minutes with nothing to configure.
 How the pieces behave in detail is in [reference.md](reference.md); installing
 the command line for agents is in [cli.md](cli.md).
 
