@@ -33,6 +33,17 @@ class ChallengeAndAttest(RelayCase):
                                                            "attestation": att, "challenge": spelling})
             self.assertEqual(r.status, status, spelling)
 
+    async def test_challenge_from_a_clock_too_far_ahead_is_refused(self):
+        limit = self.relay.now() + server.CHALLENGE_TTL + server.CLOCK_SKEW_S
+        for exp, status in ((limit, 201), (limit + 1, 401)):
+            head = exp.to_bytes(8, "big") + os.urandom(16)
+            c = base64.urlsafe_b64encode(head + self.relay._challenge_tag(head)).rstrip(b"=").decode()
+            device = self.ca.new_device(APP_ID, "development")
+            att = base64.b64encode(device.attestation(hashlib.sha256(c.encode()).digest())).decode()
+            r = await self.client.post("/v1/attest", json={"key_id": base64.b64encode(device.key_id).decode(),
+                                                           "attestation": att, "challenge": c})
+            self.assertEqual(r.status, status, exp)
+
     async def test_getting_a_challenge_writes_nothing(self):
         for _ in range(5):
             await self.challenge()

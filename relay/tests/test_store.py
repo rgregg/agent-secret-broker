@@ -6,7 +6,7 @@ import unittest
 
 from helpers import Clock, fresh_database
 
-from asb_relay.store import Store
+from asb_relay.store import CLOCK_SKEW_S, SPENT_CHALLENGE_GRACE, Store
 
 
 class Atomic(unittest.IsolatedAsyncioTestCase):
@@ -23,6 +23,19 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
     async def test_challenge_taken_once_even_concurrently(self):
         got = await asyncio.gather(*(self.store.spend_challenge("c" * 54, self.clock() + 300) for _ in range(10)))
         self.assertEqual(got.count(True), 1)
+
+    async def test_a_spent_challenge_outlives_its_expiry_by_more_than_the_clock_skew(self):
+        self.assertGreater(SPENT_CHALLENGE_GRACE, CLOCK_SKEW_S)
+        exp = self.clock() + 300
+        self.assertTrue(await self.store.spend_challenge("c" * 54, exp))
+        # A sweeper whose clock runs CLOCK_SKEW_S ahead, while an instance behind it still takes the challenge as
+        # unexpired: the row must still be there, so the second spend fails.
+        self.clock.t = exp + CLOCK_SKEW_S + 1
+        await self.store.sweep(10**9)
+        self.assertFalse(await self.store.spend_challenge("c" * 54, exp))
+        self.clock.t = exp + SPENT_CHALLENGE_GRACE + 1            # positive control: past the grace it is swept
+        await self.store.sweep(10**9)
+        self.assertEqual(await self.db.fetchall("SELECT * FROM spent_challenges"), [])
 
     async def test_counter_compare_and_set(self):
         self.assertTrue(await self.store.add_key("k", b"pub", "A.b.c", "production"))

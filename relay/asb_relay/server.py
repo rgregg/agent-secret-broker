@@ -23,6 +23,7 @@ from . import MIN_BROKER_PROTOCOL, PROTOCOL, VERSION, appattest
 from .apns import MAX_PAYLOAD, TOKEN_REASONS
 from .config import parse_client_ip
 from .limits import IpLimiter, client_key, in_networks
+from .store import CLOCK_SKEW_S
 
 log = logging.getLogger("asb_relay")
 
@@ -203,7 +204,11 @@ class Relay:
                 or not hmac.compare_digest(raw[24:], self._challenge_tag(raw[:24])):
             raise Refused(401, "challenge_invalid", failure=True)
         exp = int.from_bytes(raw[:8], "big")
-        if exp < self.now() or not await self.store.spend_challenge(c, exp):
+        now = self.now()
+        # Expired, or minted by a clock further ahead than CLOCK_SKEW_S: the sweep keeps spent challenges only
+        # SPENT_CHALLENGE_GRACE past expiry, which covers the skew allowed here and no more.
+        if exp < now or exp > now + CHALLENGE_TTL + CLOCK_SKEW_S \
+                or not await self.store.spend_challenge(c, exp):
             raise Refused(401, "challenge_invalid", failure=True)
 
     async def attest(self, request):

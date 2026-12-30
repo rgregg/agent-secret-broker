@@ -46,7 +46,7 @@ All bodies are JSON. Errors are `{"error": "<label>"}` from a fixed set, with `r
 | Endpoint | Caller | Auth | Body | Answer |
 | --- | --- | --- | --- | --- |
 | `GET /v1/health` | anyone | none | | `{status, version, protocol, min_broker_protocol, git_sha}`; 503 while shutting down |
-| `GET /v1/challenge` | app | none | | `{challenge, expires_in: 300}`; single use, any instance. Stateless: an expiry, a nonce and an HMAC tag (under a key derived from `RELAY_TOKEN_KEY`), so handing one out writes nothing; only a challenge that is used is recorded, until it expires |
+| `GET /v1/challenge` | app | none | | `{challenge, expires_in: 300}`; single use, any instance. Stateless: an expiry, a nonce and an HMAC tag (under a key derived from `RELAY_TOKEN_KEY`), so handing one out writes nothing; only a challenge that is used is recorded, until 2 minutes after it expires (more than the 60 s clock difference allowed between instances; a challenge dated further ahead than that is refused) |
 | `POST /v1/attest` | app, once per install | the attestation | `{key_id, attestation, challenge}` (standard base64; `clientDataHash` = SHA-256 of the challenge string's UTF-8 bytes) | 201 `{status, environment}` |
 | `POST /v1/register` | app | assertion | `{apns_token (hex), environment: sandbox\|production, app_version}` | 201 `{handle, push_secret}` |
 | `POST /v1/refresh` | app | assertion | `{handle, apns_token, environment, app_version}` | 200; handle and secret unchanged |

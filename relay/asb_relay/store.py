@@ -15,6 +15,9 @@ import time
 
 SCHEMA_VERSION = 1
 
+CLOCK_SKEW_S = 60                        # the most two instances' clocks may differ (challenges)
+SPENT_CHALLENGE_GRACE = 2 * CLOCK_SKEW_S  # kept this long past expiry: more than any accepted skew
+
 _TABLES = [
     """CREATE TABLE IF NOT EXISTS attested_keys (
         key_id TEXT PRIMARY KEY, public_key {blob} NOT NULL, app_id TEXT NOT NULL, environment TEXT NOT NULL,
@@ -319,6 +322,8 @@ class Store:
         """Drop expired challenges, old rate windows, and handles not refreshed for `handle_max_age` seconds.
         Safe to run on every instance at once."""
         now = self.now()
-        await self.db.execute("DELETE FROM spent_challenges WHERE expires < ?", (now,))
+        # Keep a spent challenge past its expiry by more than any clock difference between instances: one whose
+        # clock is behind still takes the challenge as unexpired, and must still find it spent.
+        await self.db.execute("DELETE FROM spent_challenges WHERE expires < ?", (now - SPENT_CHALLENGE_GRACE,))
         await self.db.execute("DELETE FROM rate_counters WHERE win_start < ?", (now - 2 * 86400,))
         return await self.db.execute("DELETE FROM handles WHERE refreshed < ?", (now - handle_max_age,))
