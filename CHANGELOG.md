@@ -7,6 +7,17 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **A self-hosted quick start.** `deploy/quickstart/compose.yaml` runs the broker with the encrypted local store
+  behind a bundled Caddy (HTTPS from Let's Encrypt for a public name, or Caddy's own CA on a LAN; the approval
+  site behind a generated password): `docker compose run --rm broker setup` once (prints the password and the
+  store recovery key to your terminal only), then `docker compose up -d`. Nothing to edit; settings are a few
+  `ASB_*` variables; all state in one volume. New `python -m secret_broker.quickstart` (`setup`, `start`,
+  `reset-password`, `config`). See docs/quickstart.md, including HTTPS, exposure, upgrades and backups.
+
+- **The broker image is multi-arch (linux/amd64 and linux/arm64)**, with the matching native Bitwarden CLI for
+  each, and a release also publishes the tag `stable`. The image now has a built-in health check (`/healthz`) and
+  creates `/data` owned by uid 65534, so a fresh named volume is writable (a bind mount keeps its own ownership).
+
 - **OAuth sign-in for any OAuth 2.0 / OpenID Connect provider.** `asb request-credential NAME --kind oauth2`
   (with `--auth-url`/`--token-url` or `--issuer`, `--scope`, `--resource`, `--audience`) asks the human to sign in;
   on the approval page they enter the client ID and secret and sign in at the provider, and the broker's callback
