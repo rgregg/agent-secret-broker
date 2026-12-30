@@ -21,6 +21,18 @@ class ChallengeAndAttest(RelayCase):
         r = await self.client.post("/v1/attest", json=body)
         self.assertEqual((r.status, (await r.json())["error"]), (401, "challenge_invalid"))
 
+    async def test_another_spelling_of_a_used_challenge_is_refused(self):
+        abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        c = await self.challenge()
+        alt = c[:-1] + abc[abc.index(c[-1]) ^ 1]          # flips one of the 2 unused bits in the last character
+        self.assertEqual(base64.urlsafe_b64decode(alt + "=="), base64.urlsafe_b64decode(c + "=="))
+        for spelling, status in ((c, 201), (alt, 401)):
+            device = self.ca.new_device(APP_ID, "development")
+            att = base64.b64encode(device.attestation(hashlib.sha256(spelling.encode()).digest())).decode()
+            r = await self.client.post("/v1/attest", json={"key_id": base64.b64encode(device.key_id).decode(),
+                                                           "attestation": att, "challenge": spelling})
+            self.assertEqual(r.status, status, spelling)
+
     async def test_getting_a_challenge_writes_nothing(self):
         for _ in range(5):
             await self.challenge()

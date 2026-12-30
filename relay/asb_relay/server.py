@@ -197,7 +197,10 @@ class Relay:
                 raw = _b64d(c, urlsafe=True)
             except ValueError:
                 raw = None
-        if raw is None or len(raw) != 40 or not hmac.compare_digest(raw[24:], self._challenge_tag(raw[:24])):
+        # Only the canonical spelling: the last base64url character carries 2 unused bits, so one challenge has
+        # several spellings that decode alike, and each would otherwise be a fresh key for spend_challenge.
+        if raw is None or len(raw) != 40 or _b64url(raw) != c \
+                or not hmac.compare_digest(raw[24:], self._challenge_tag(raw[:24])):
             raise Refused(401, "challenge_invalid", failure=True)
         exp = int.from_bytes(raw[:8], "big")
         if exp < self.now() or not await self.store.spend_challenge(c, exp):
