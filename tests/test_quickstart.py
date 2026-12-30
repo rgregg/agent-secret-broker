@@ -207,7 +207,7 @@ class Config(Base):
         from secret_broker.broker import parse_trusted_proxies
         parse_trusted_proxies(cfg)
         parse_trusted_proxies(cfg, "approval_trusted_proxies")
-        for bad in ("nope", "127.0.0.1", "0.0.0.0"):
+        for bad in ("nope", "127.0.0.1", "0.0.0.0", "fd00::10", "2001:db8::1", "::ffff:172.31.240.10"):
             os.environ["ASB_PROXY_IP"] = bad
             with self.assertRaises(qs.SetupError, msg=bad):
                 qs.build_config()

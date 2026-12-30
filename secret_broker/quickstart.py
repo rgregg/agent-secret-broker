@@ -112,6 +112,8 @@ def proxy_ip():
         ip = ipaddress.ip_address(raw)
     except ValueError:
         raise SetupError(f"ASB_PROXY_IP must be an IP address, not {raw!r}") from None
+    if ip.version != 4:     # the quick start's network is IPv4; "/32" on an IPv6 address would trust a huge range
+        raise SetupError(f"ASB_PROXY_IP must be an IPv4 address (the quick start's network is IPv4), not {raw!r}")
     if ip.is_loopback or ip.is_unspecified:
         raise SetupError("ASB_PROXY_IP must be the proxy container's address on the compose network")
     return str(ip)
