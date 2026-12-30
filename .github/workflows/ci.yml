@@ -305,7 +305,7 @@ jobs:
           cache-from: type=gha
       - name: arm64 image starts
         run: >
-          docker run --rm --platform linux/arm64 --entrypoint sh asb-local:arm64 -c
+          docker run --rm --platform linux/arm64 -e HOME=/tmp --entrypoint sh asb-local:arm64 -c
           'uname -m && bw --version && python -m secret_broker.quickstart --help > /dev/null'
       - name: quick start smoke test (amd64)
         run: tools/quickstart_smoke.sh asb-local:amd64
