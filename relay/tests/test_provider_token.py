@@ -56,21 +56,22 @@ class SharedToken(unittest.IsolatedAsyncioTestCase):
     async def test_database_holds_only_ciphertext(self):
         a = self.instance()
         token, _ = await a.get()
-        _kid, _at, sealed = await self.store.get_provider_token()
+        _v, _at, sealed = await self.store.get_provider_token("KEY1234567")
         self.assertGreater(len(sealed), len(token))
         self.assertNotIn(token.encode(), sealed)
         self.assertNotIn(token.split(".")[2].encode(), sealed)
-        # Without the relay secret the row is useless: another secret cannot read it (and makes its own).
-        self.assertIsNone(a._unseal(_kid, _at, sealed[:-1] + bytes([sealed[-1] ^ 1])))
-        self.assertEqual(self.instance(token_key=self.token_key)._unseal(_kid, _at, sealed), token)
-        self.assertIsNone(self.instance(token_key=os.urandom(32))._unseal(_kid, _at, sealed))
+        # Without the relay secret the row is useless: another secret cannot read it.
+        self.assertIsNone(a._unseal(_at, sealed[:-1] + bytes([sealed[-1] ^ 1])))
+        self.assertEqual(self.instance(token_key=self.token_key)._unseal(_at, sealed), token)
+        self.assertIsNone(self.instance(token_key=os.urandom(32))._unseal(_at, sealed))
+        self.assertIsNone(self.instance(key_id="OTHERKEY12")._unseal(_at, sealed))   # bound to its key id
 
     async def test_sealed_token_is_bound_to_its_issue_time(self):
         a = self.instance()
         token, at = await a.get()
-        kid, _, sealed = await self.store.get_provider_token()
-        self.assertEqual(a._unseal(kid, at, sealed), token)
-        self.assertIsNone(a._unseal(kid, at + 600, sealed))
+        _v, _, sealed = await self.store.get_provider_token("KEY1234567")
+        self.assertEqual(a._unseal(at, sealed), token)
+        self.assertIsNone(a._unseal(at + 600, sealed))
 
     async def test_refused_young_token_is_not_renewed(self):
         a = self.instance()
@@ -93,10 +94,50 @@ class SharedToken(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await b.get())[0], new_a)
         self.assertEqual(a.minted + b.minted, 2)
 
-    async def test_new_key_id_replaces_the_stored_token(self):
-        old = self.instance()
-        token, _ = await old.get()
-        new = self.instance(key_id="NEWKEY1234")
-        other, _ = await new.get()
-        self.assertNotEqual(other, token)
-        self.assertEqual((await self.store.get_provider_token())[0], "NEWKEY1234")
+    async def test_rolling_key_rotation_keeps_one_token_per_key(self):
+        # Old and new instances side by side, taking turns: each key keeps its own row, nobody re-mints.
+        old_a, old_b = self.instance(), self.instance()
+        new_a, new_b = self.instance(key_id="NEWKEY1234"), self.instance(key_id="NEWKEY1234")
+        seen = {}
+        for _ in range(3):
+            for inst in (old_a, new_a, old_b, new_b):
+                inst._token = None                    # read from the database every time
+                seen.setdefault(inst.key_id, set()).add((await inst.get())[0])
+        self.assertEqual({k: len(v) for k, v in seen.items()}, {"KEY1234567": 1, "NEWKEY1234": 1})
+        self.assertEqual(old_a.minted + old_b.minted, 1)
+        self.assertEqual(new_a.minted + new_b.minted, 1)
+
+    async def test_same_second_writers_cannot_both_win(self):
+        a, b = self.instance(), self.instance()
+        await a.get()
+        self.clock.advance(JWT_MAX_AGE_S)
+        # Both read the same stale row, then both try to replace it in the same second.
+        _t, _at, version = await a._load()
+        won = [await a._mint(version, int(self.clock())), await b._mint(version, int(self.clock()))]
+        self.assertEqual(a.minted + b.minted, 2)       # the first mint, and exactly one of these two
+        self.assertEqual(won[0], won[1])               # the loser took the winner's token
+
+    async def test_unreadable_young_token_is_an_error_not_a_crash_or_a_renewal(self):
+        from asb_relay.apns import ProviderTokenError
+        await self.instance(token_key=os.urandom(32)).get()    # an instance with another relay secret
+        wrong = self.instance()
+        with self.assertRaises(ProviderTokenError):
+            await wrong.get()
+        self.assertEqual(wrong.minted, 0)
+        self.clock.advance(TOKEN_RENEW_MIN_S)
+        self.assertTrue((await wrong.get())[0])        # old enough: replacing it is a normal renewal
+        self.assertEqual(wrong.minted, 1)
+
+    async def test_renew_waits_for_the_stored_token_too(self):
+        # Apple refuses an old token, but a younger row (one this instance cannot read) was stored a minute ago:
+        # replacing that one now would be a renewal under 20 minutes.
+        self.clock.advance(60)
+        await self.instance(token_key=os.urandom(32)).get()
+        self.clock.advance(60)
+        reader = self.instance()
+        self.assertFalse(await reader.renew(int(self.clock()) - 3600))
+        self.assertEqual(reader.minted, 0)
+        # Positive control: with nothing stored, the same refusal renews.
+        await self.store.db.execute("DELETE FROM provider_token")
+        self.assertTrue(await reader.renew(int(self.clock()) - 3600))
+        self.assertEqual(reader.minted, 1)

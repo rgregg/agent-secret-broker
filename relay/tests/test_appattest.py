@@ -119,6 +119,33 @@ class FakeDevice(unittest.TestCase):
         self.assertEqual(self.refused(self.dev.attestation(self.cdh, nonce=b"n" * 32)), "nonce_mismatch")
         self.assertEqual(self.refused(self.dev.attestation(self.cdh, expired=True)), "certificate_expired")
 
+    def test_attested_credential_flag_is_required(self):
+        self.assertEqual(self.refused(self.dev.attestation(self.cdh, flags=0x00)), "malformed")
+
+    def test_a_leaf_that_is_a_ca_is_refused(self):
+        self.assertEqual(self.refused(self.dev.attestation(self.cdh, leaf_ca=True)), "chain_invalid")
+
+    def test_path_length_zero_forbids_a_sub_ca(self):
+        # Apple's intermediate has path_length=0, as the fake one does: nothing may sit below it but the leaf.
+        sub = self.ca.make_ca("Sneaky sub-CA")
+        self.assertEqual(self.refused(self.dev.attestation(self.cdh, sub_ca=sub)), "chain_invalid")
+        lenient = self.ca.make_ca("Lenient CA", issuer=(self.ca.root, self.ca.root_key), path_length=1)
+        sub = self.ca.make_ca("Sub-CA", issuer=lenient)
+        self.assertEqual(self.verify(self.dev.attestation(self.cdh, intermediate=lenient, sub_ca=sub)).environment,
+                         "production")
+
+    def test_a_ca_without_key_cert_sign_is_refused(self):
+        ca = self.ca.make_ca("No keyCertSign", issuer=(self.ca.root, self.ca.root_key), path_length=0,
+                             key_usage=False)
+        self.assertEqual(self.refused(self.dev.attestation(self.cdh, intermediate=ca)), "chain_invalid")
+
+    def test_unparsable_extension_is_a_refusal_not_a_crash(self):
+        from cryptography import x509
+        bad = x509.UnrecognizedExtension(x509.oid.ExtensionOID.KEY_USAGE, b"\x00garbage")
+        ca = self.ca.make_ca("Broken KeyUsage", issuer=(self.ca.root, self.ca.root_key), path_length=0,
+                             key_usage=False, extensions=[bad])
+        self.assertEqual(self.refused(self.dev.attestation(self.cdh, intermediate=ca)), "chain_invalid")
+
     def test_a_chain_from_an_untrusted_ca_is_refused(self):
         other = FakeAppAttest(now=self.now).new_device(APP_ID, "production")
         other.key, other.key_id = self.dev.key, self.dev.key_id

@@ -26,12 +26,24 @@ export class Relay extends DurableObject {
   }
 
   async fetch(request) {
-    this.starting ??= this.startAndWait().finally(() => { this.starting = undefined; });
-    await this.starting;
+    // Start (and probe /v1/health) only when this instance has not seen the container ready: a warm container takes
+    // each request straight through, with no extra health request in front of it.
+    if (!this.ready || !this.ctx.container.running) {
+      this.ready = false;
+      this.starting ??= this.startAndWait()
+        .then(() => { this.ready = true; })
+        .finally(() => { this.starting = undefined; });
+      await this.starting;
+    }
     const url = new URL(request.url);
     url.protocol = "http:";
     url.host = "container";
-    return this.ctx.container.getTcpPort(PORT).fetch(new Request(url, request));
+    try {
+      return await this.ctx.container.getTcpPort(PORT).fetch(new Request(url, request));
+    } catch (e) {
+      this.ready = false;        // the container stopped or went away: check it again on the next request
+      throw e;
+    }
   }
 
   async startAndWait() {
@@ -48,14 +60,19 @@ export class Relay extends DurableObject {
     const port = container.getTcpPort(PORT);
     let last;
     for (let i = 0; i < 100; i++) {
+      let status = 0;
       try {
         const r = await port.fetch("http://container/v1/health", { signal: AbortSignal.timeout(1000) });
         await r.body?.cancel();
-        if (r.ok) return;
-        last = new Error(`health ${r.status}`);
+        status = r.status;
+        last = new Error(`health ${status}`);
       } catch (e) {
-        last = e;
+        last = e;                // not listening yet
       }
+      if (status === 200) return;
+      // 503 is a relay shutting down (SIGTERM): fail now, so the Worker answers 503 and the caller retries,
+      // rather than holding the request for the whole start-up wait.
+      if (status === 503) throw new Error("relay container is stopping", { cause: last });
       await scheduler.wait(200);
     }
     throw new Error("relay container did not become ready", { cause: last });
@@ -65,6 +82,8 @@ export class Relay extends DurableObject {
 // An IPv6 client usually holds a whole /64: count the /64, or it could rotate addresses past the limit.
 function limitKey(ip) {
   if (!ip.includes(":")) return ip;
+  const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mapped) return mapped[1];                  // IPv4-mapped: the IPv4 client
   const [head, tail = ""] = ip.split("::");
   const h = head ? head.split(":") : [];
   const t = tail ? tail.split(":") : [];

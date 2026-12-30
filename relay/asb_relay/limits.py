@@ -13,7 +13,9 @@ import os
 import time
 
 MAX_ENTRIES = 200_000
-PROTECTED = ("fail",)      # the block counter lives in its own table, so floods of other buckets cannot evict it
+# Each class of bucket has its own table, so a flood of one cannot evict another: the failure counter behind IP
+# blocks, and the day-long quotas (an hour-long flood would otherwise push them out first).
+TABLE_OF = {"fail": "fail", "attest": "daily", "new_handle": "daily"}
 
 
 def client_key(ip):
@@ -36,11 +38,11 @@ class _Table:
         self.counts = {}        # (bucket, id, window start, window) -> count
 
     def prune(self, now):
-        # Expired windows first; if still full, drop the oldest tenth in one pass (not one at a time).
+        # Expired windows first; if still full, drop the tenth that ends soonest, in one pass.
         for k in [k for k in self.counts if k[2] + k[3] <= now]:
             del self.counts[k]
         if len(self.counts) >= self.max:
-            for k in heapq.nsmallest(max(1, self.max // 10), self.counts, key=lambda k: k[2]):
+            for k in heapq.nsmallest(max(1, self.max // 10), self.counts, key=lambda k: k[2] + k[3]):
                 del self.counts[k]
 
 
@@ -48,14 +50,14 @@ class IpLimiter:
     def __init__(self, clock=time.time, max_entries=MAX_ENTRIES):
         self._key = os.urandom(32)
         self._clock = clock
-        self._tables = {"protected": _Table(max_entries), "other": _Table(max_entries)}
+        self._tables = {name: _Table(max_entries) for name in ("fail", "daily", "other")}
 
     def _id(self, ip):
         unit = client_key(ip) or "unknown"
         return hmac.new(self._key, unit.encode(), hashlib.sha256).digest()[:16]
 
     def _table(self, bucket):
-        return self._tables["protected" if bucket in PROTECTED else "other"]
+        return self._tables[TABLE_OF.get(bucket, "other")]
 
     def hit(self, bucket, ip, limit, window, cost=1.0):
         """Count one use. Returns 0 if within `limit` for this window, else the seconds until it ends."""
@@ -90,4 +92,6 @@ def in_networks(ip, networks):
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped        # ::ffff:198.51.100.7 is 198.51.100.7 for RELAY_BLOCKED_IPS too
     return any(addr in n for n in networks)

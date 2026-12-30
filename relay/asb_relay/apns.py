@@ -20,6 +20,7 @@ import os
 import ssl
 import time
 
+import certifi
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -43,6 +44,12 @@ TOKEN_RENEW_MIN_S = 20 * 60
 CLOCK_SKEW_S = 60
 SEND_TIMEOUT_S = 10
 TOKEN_REASONS = ("ExpiredProviderToken", "InvalidProviderToken")
+# Keep idle APNs connections open (httpx's default closes them after 5 s, so nearly every push would open a new
+# TLS connection, which Apple treats as a reason to throttle). Apple closes idle ones itself; see RETRY_ERRORS.
+KEEPALIVE_S = 3600.0
+# Failures before Apple took the request, as on a kept-open connection Apple has since closed: retried once on a new
+# connection (as the broker's H2Sender does). Never a timeout or a read error: Apple may have taken the push.
+RETRY_ERRORS = (httpx.RemoteProtocolError, httpx.WriteError, httpx.ConnectError)
 MAX_PAYLOAD = 4096
 
 
@@ -65,7 +72,15 @@ def make_jwt(team_id, key_id, key, iat):
     return f"{head}.{body}.{_b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
 
 
+class ProviderTokenError(Exception):
+    """No usable provider token right now (unreadable stored token too young to replace, or a lost race whose
+    winner cannot be read): the push answers 503, and an operator should look (logged as an error)."""
+
+
 class SharedProviderToken:
+    """One stored token per APNs key id (so a rolling key rotation runs both keys side by side, each with its own
+    row), replaced only by a compare-and-set on the row's version."""
+
     def __init__(self, store, team_id, key_id, signing_key, token_key, clock=time.time):
         self.store, self.team_id, self.key_id = store, team_id, key_id
         self._key, self._aead, self._clock = signing_key, ChaCha20Poly1305(token_key), clock
@@ -73,16 +88,16 @@ class SharedProviderToken:
         self._token, self._at = None, 0
         self.minted = 0           # tokens this instance stored (tests and logs)
 
-    def _aad(self, key_id, issued_at):
-        return f"asb-relay/provider-token/1|{self.team_id}|{key_id}|{int(issued_at)}".encode()
+    def _aad(self, issued_at):
+        return f"asb-relay/provider-token/1|{self.team_id}|{self.key_id}|{int(issued_at)}".encode()
 
     def seal(self, token, issued_at):
         nonce = os.urandom(12)
-        return nonce + self._aead.encrypt(nonce, token.encode(), self._aad(self.key_id, issued_at))
+        return nonce + self._aead.encrypt(nonce, token.encode(), self._aad(issued_at))
 
-    def _unseal(self, key_id, issued_at, sealed):
+    def _unseal(self, issued_at, sealed):
         try:
-            return self._aead.decrypt(sealed[:12], sealed[12:], self._aad(key_id, issued_at)).decode()
+            return self._aead.decrypt(sealed[:12], sealed[12:], self._aad(issued_at)).decode()
         except Exception:   # noqa: BLE001 -- a wrong relay secret or a tampered row: treat as no token
             return None
 
@@ -90,16 +105,15 @@ class SharedProviderToken:
         return at - CLOCK_SKEW_S <= now and now - at < JWT_MAX_AGE_S
 
     async def _load(self):
-        """(token or None, the stored row's issued_at or None)."""
-        row = await self.store.get_provider_token()
+        """(token or None, issued_at or None, version or None) of this key id's stored row."""
+        row = await self.store.get_provider_token(self.key_id)
         if row is None:
-            return None, None
-        key_id, at, sealed = row
-        token = self._unseal(key_id, at, sealed) if key_id == self.key_id else None
-        return token, at
+            return None, None, None
+        version, at, sealed = row
+        return self._unseal(at, sealed), at, version
 
     async def get(self):
-        """(token, issued_at)."""
+        """(token, issued_at). Raises ProviderTokenError."""
         now = int(self._clock())
         if self._token is not None and self._fresh(self._at, now):
             return self._token, self._at
@@ -107,41 +121,51 @@ class SharedProviderToken:
             now = int(self._clock())
             if self._token is not None and self._fresh(self._at, now):
                 return self._token, self._at
-            token, at = await self._load()
+            token, at, version = await self._load()
             if token is not None and self._fresh(at, now):
                 self._token, self._at = token, at
                 return token, at
-            return await self._mint(expected=at, now=now)
+            if token is None and at is not None and now - at < TOKEN_RENEW_MIN_S:
+                # Someone stored a token we cannot read, minutes ago. Replacing it would be a renewal Apple
+                # refuses as too frequent, for every instance in turn: stop and say so.
+                log.error("stored provider token unreadable: is RELAY_TOKEN_KEY the same on every instance?")
+                raise ProviderTokenError()
+            return await self._mint(version, now)
 
-    async def _mint(self, expected, now):
+    async def _mint(self, version, now):
         token = make_jwt(self.team_id, self.key_id, self._key, now)
-        if await self.store.swap_provider_token(expected, self.key_id, now, self.seal(token, now)):
+        if await self.store.swap_provider_token(self.key_id, version, now, self.seal(token, now)):
             self.minted += 1
             log.info("provider token renewed")
             self._token, self._at = token, now
             return token, now
         # Another instance renewed first: use its token, never ours.
-        token, at = await self._load()
-        if token is None:
-            raise RuntimeError("provider token unreadable (is RELAY_TOKEN_KEY the same on every instance?)")
+        token, at, _v = await self._load()
+        if token is None or not self._fresh(at, now):
+            log.error("provider token race lost and the winner is unreadable: is RELAY_TOKEN_KEY the same everywhere?")
+            raise ProviderTokenError()
         self._token, self._at = token, at
         return token, at
 
     async def renew(self, refused_at):
-        """Apple refused the token issued at `refused_at`. Renew it unless it is younger than TOKEN_RENEW_MIN_S
-        (a new one would be refused as too frequent, and a wrong key id fails every time). True if the next `get`
-        gives a different token."""
+        """Apple refused the token issued at `refused_at`. Renew it unless the newest token we know of (that one,
+        or a stored one) is younger than TOKEN_RENEW_MIN_S: a new one would be refused as too frequent, and a wrong
+        key id fails every time. True if the next `get` gives a different token."""
         async with self._lock:
             now = int(self._clock())
-            token, at = await self._load()
+            token, at, version = await self._load()
             if at is not None and at != refused_at and token is not None and self._fresh(at, now):
                 self._token, self._at = token, at     # someone already renewed it
                 return True
-            if now - refused_at < TOKEN_RENEW_MIN_S:
+            newest = max(refused_at or 0, at or 0)
+            if now - newest < TOKEN_RENEW_MIN_S:
                 log.error("apns refused a provider token younger than 20 minutes: check the APNs key and key id")
                 return False
             self._token = None
-            await self._mint(expected=at, now=now)
+            try:
+                await self._mint(version, now)
+            except ProviderTokenError:
+                return False
             return True
 
 
@@ -159,16 +183,15 @@ class ApnsResult:
 class ApnsClient:
     def __init__(self, urls, provider, ca_file=None, transport=None, timeout=SEND_TIMEOUT_S):
         self.urls, self.provider = urls, provider
-        if ca_file:
-            verify = ssl.create_default_context(cafile=ca_file)
-        else:
-            verify = ssl.create_default_context()
+        # certifi's roots, not ones named by SSL_CERT_FILE or SSL_CERT_DIR (trust_env=False covers proxies only).
+        verify = ssl.create_default_context(cafile=ca_file or certifi.where())
         self._clients = {}
         for env, url in urls.items():
             kw = {"transport": transport} if transport is not None else {"verify": verify}
             self._clients[env] = httpx.AsyncClient(
                 base_url=url, http1=False, http2=True, trust_env=False, follow_redirects=False,
-                timeout=timeout, limits=httpx.Limits(max_connections=4, max_keepalive_connections=4), **kw)
+                timeout=timeout, limits=httpx.Limits(max_connections=4, max_keepalive_connections=4,
+                                                     keepalive_expiry=KEEPALIVE_S), **kw)
 
     async def close(self):
         for c in self._clients.values():
@@ -182,13 +205,21 @@ class ApnsClient:
         return res
 
     async def _send_once(self, env, token, topic, push_type, priority, expiration, collapse, body):
-        jwt, issued_at = await self.provider.get()
+        try:
+            jwt, issued_at = await self.provider.get()
+        except ProviderTokenError:
+            return ApnsResult(0, "provider_token")
         headers = {"authorization": f"bearer {jwt}", "apns-topic": topic, "apns-push-type": push_type,
                    "apns-priority": str(priority), "apns-expiration": str(int(expiration))}
         if collapse:
             headers["apns-collapse-id"] = collapse
+        client = self._clients[env]
         try:
-            r = await self._clients[env].post(f"/3/device/{token}", headers=headers, content=body)
+            try:
+                r = await client.post(f"/3/device/{token}", headers=headers, content=body)
+            except RETRY_ERRORS as e:
+                log.info("apns connection dropped (%s): retrying once", type(e).__name__)
+                r = await client.post(f"/3/device/{token}", headers=headers, content=body)
         except httpx.TimeoutException:
             return ApnsResult(0, "timeout")
         except httpx.HTTPError as e:

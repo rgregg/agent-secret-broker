@@ -4,6 +4,7 @@ headers and error bodies. It keeps what it received in memory; GET /pushes lists
 Answers by device token prefix, so a test can pick a failure:
     dead...  410 Unregistered (timestamp now)      baad...  400 BadDeviceToken
     1111...  429 TooManyRequests                   5050...  503 ServiceUnavailable
+    2222...  429 TooManyProviderTokenUpdates
     7777...  403 ExpiredProviderToken (once per token, then 200)
 anything else 200, with an apns-id.
 
@@ -99,6 +100,8 @@ class FakeApns:
             return await self._reply(send, 400, {"reason": "BadDeviceToken"})
         if token.startswith("1111"):
             return await self._reply(send, 429, {"reason": "TooManyRequests"})
+        if token.startswith("2222"):
+            return await self._reply(send, 429, {"reason": "TooManyProviderTokenUpdates"})
         if token.startswith("5050"):
             return await self._reply(send, 503, {"reason": "ServiceUnavailable"}, {"retry-after": "7"})
         if token.startswith("7777") and token not in self.expired_once:

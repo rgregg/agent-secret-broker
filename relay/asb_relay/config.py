@@ -9,6 +9,7 @@ import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 APPLE_HOSTS = {"production": "https://api.push.apple.com", "sandbox": "https://api.sandbox.push.apple.com"}
 APP_ID_RE = re.compile(r"[A-Z0-9]{10}\.[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
@@ -35,6 +36,14 @@ def _secret(env, name, required=True):
     if required:
         raise ConfigError(f"{name} or {name}_FILE is required")
     return None
+
+
+def database_url(env):
+    """RELAY_DATABASE_URL or RELAY_DATABASE_URL_FILE (a Postgres URL carries its password, so it can be a secret)."""
+    db = (_secret(env, "RELAY_DATABASE_URL", required=False) or "").strip()
+    if not db.startswith(("postgres://", "postgresql://", "sqlite:///")):
+        raise ConfigError("RELAY_DATABASE_URL must be postgres://... or sqlite:///path")
+    return db
 
 
 def _token_key(raw):
@@ -64,15 +73,14 @@ class Config:
     blocked_networks: list = field(default_factory=list)
     attest_roots: list = field(default_factory=lambda: [APPLE_ROOT])
     dev_mode: bool = False
+    git_sha: str = "unknown"          # RELAY_GIT_SHA, baked into the image at build time
     log_level: str = "info"
     shutdown_timeout: float = 8.0     # Cloud Run gives 10 s after SIGTERM
 
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
-        db = env.get("RELAY_DATABASE_URL", "")
-        if not db.startswith(("postgres://", "postgresql://", "sqlite:///")):
-            raise ConfigError("RELAY_DATABASE_URL must be postgres://... or sqlite:///path")
+        db = database_url(env)
         app_ids = [a.strip() for a in env.get("RELAY_APP_IDS", "").split(",") if a.strip()]
         if not app_ids or not all(APP_ID_RE.fullmatch(a) for a in app_ids):
             raise ConfigError("RELAY_APP_IDS must list TEAMID.bundle.id values, comma separated")
@@ -86,10 +94,15 @@ class Config:
             cfg.port = int(env.get("PORT", "8080"))
         except ValueError:
             raise ConfigError("PORT must be a number") from None
+        overridden = False
         for envname in APPLE_HOSTS:
             url = env.get(f"RELAY_APNS_{envname.upper()}_URL")
             if url:
+                parts = urlparse(url)
+                if parts.scheme != "https" or not parts.hostname or parts.path.strip("/") or parts.query:
+                    raise ConfigError(f"RELAY_APNS_{envname.upper()}_URL must be https://host[:port]")
                 cfg.apns_urls[envname] = url.rstrip("/")
+                overridden = True
         cfg.apns_ca_file = env.get("RELAY_APNS_CA_FILE") or None
         envs = tuple(e.strip() for e in env.get("RELAY_ENVIRONMENTS", "production,sandbox").split(",") if e.strip())
         if not envs or any(e not in APPLE_HOSTS for e in envs):
@@ -104,13 +117,17 @@ class Config:
             raise ConfigError("RELAY_BLOCKED_IPS must be IP addresses or CIDR networks") from None
         cfg.log_level = env.get("RELAY_LOG_LEVEL", "info").lower()
         cfg.dev_mode = env.get("RELAY_DEV_MODE") == "1"
+        cfg.git_sha = env.get("RELAY_GIT_SHA") or "unknown"
         dev_root = env.get("RELAY_DEV_APPATTEST_ROOT_FILE")
-        if dev_root or cfg.apns_ca_file:
-            # A test root or a private CA for APNs exists only for a local stack with a fake APNs. Never let either
-            # reach a relay that talks to Apple: a trusted test root would let anyone register.
-            if not cfg.dev_mode:
-                raise ConfigError("RELAY_DEV_APPATTEST_ROOT_FILE and RELAY_APNS_CA_FILE need RELAY_DEV_MODE=1")
-            if any(u.rstrip("/") in APPLE_HOSTS.values() for u in cfg.apns_urls.values()):
+        if (dev_root or cfg.apns_ca_file or overridden) and not cfg.dev_mode:
+            # A test root, a private CA or another APNs host exists only for a local stack with a fake APNs.
+            raise ConfigError("RELAY_DEV_APPATTEST_ROOT_FILE, RELAY_APNS_CA_FILE and RELAY_APNS_*_URL "
+                              "need RELAY_DEV_MODE=1")
+        if cfg.dev_mode:
+            # Never let dev mode reach a relay that talks to Apple: a trusted test root would let anyone register.
+            # Compare hostnames, so case, a port or a trailing dot cannot slip an Apple host past the check.
+            apple = {urlparse(u).hostname for u in APPLE_HOSTS.values()}
+            if any((urlparse(u).hostname or "").rstrip(".").lower() in apple for u in cfg.apns_urls.values()):
                 raise ConfigError("RELAY_DEV_MODE needs fake APNs URLs (RELAY_APNS_PRODUCTION_URL, _SANDBOX_URL)")
         if dev_root:
             cfg.attest_roots = [dev_root]

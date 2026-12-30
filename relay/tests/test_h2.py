@@ -77,3 +77,62 @@ class RealHttp2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((res.status, res.reason), (0, "network"))
         self.assertTrue(logs.output)
         self.assertNotIn("ab" * 32, "\n".join(logs.output))
+
+
+class KeepAliveAndRetry(unittest.IsolatedAsyncioTestCase):
+    """Idle connections stay open, and a dropped kept-open connection is retried once (never a timeout)."""
+
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = await fresh_database(self._tmp.name)
+        store = Store(self.db, clock=Clock(time.time()))
+        self.provider = SharedProviderToken(store, "ABCDE12345", "KEY1234567", load_signing_key(apns_key()),
+                                            os.urandom(32))
+        self.calls = 0
+        self.fail_with = []
+
+    async def asyncTearDown(self):
+        await self.db.close()
+        self._tmp.cleanup()
+
+    def client(self):
+        import httpx
+
+        def handler(request):
+            self.calls += 1
+            if self.fail_with:
+                raise self.fail_with.pop(0)("simulated", request=request)
+            return httpx.Response(200)
+        return ApnsClient({"sandbox": "https://apns.invalid"}, self.provider, transport=httpx.MockTransport(handler))
+
+    async def send(self, client):
+        try:
+            return await client.send("sandbox", "ab" * 32, "com.example.app", "alert", 10, 0, None, b"{}")
+        finally:
+            await client.close()
+
+    def test_idle_connections_are_kept_an_hour(self):
+        from asb_relay.apns import KEEPALIVE_S
+        client = ApnsClient({"sandbox": "https://apns.invalid"}, self.provider)
+        pool = client._clients["sandbox"]._transport._pool
+        self.assertEqual(pool._keepalive_expiry, KEEPALIVE_S)
+        self.assertGreaterEqual(KEEPALIVE_S, 3600)
+
+    async def test_a_dropped_connection_is_retried_once(self):
+        import httpx
+        self.fail_with = [httpx.RemoteProtocolError]
+        self.assertEqual((await self.send(self.client())).status, 200)
+        self.assertEqual(self.calls, 2)
+
+    async def test_retried_only_once(self):
+        import httpx
+        self.fail_with = [httpx.WriteError, httpx.RemoteProtocolError]
+        res = await self.send(self.client())
+        self.assertEqual((res.status, res.reason, self.calls), (0, "network", 2))
+
+    async def test_timeouts_and_read_errors_are_not_retried(self):
+        import httpx
+        for exc, reason in ((httpx.ReadTimeout, "timeout"), (httpx.ReadError, "network")):
+            self.calls, self.fail_with = 0, [exc]
+            res = await self.send(self.client())
+            self.assertEqual((res.status, res.reason, self.calls), (0, reason, 1))

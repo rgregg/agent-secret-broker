@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 
-from helpers import APP_ID, RelayCase
+from helpers import APP_ID, RelayCase, client_data
 
 from asb_relay import server
 
@@ -20,6 +20,29 @@ class ChallengeAndAttest(RelayCase):
         self.assertEqual(r.status, 201)
         r = await self.client.post("/v1/attest", json=body)
         self.assertEqual((r.status, (await r.json())["error"]), (401, "challenge_invalid"))
+
+    async def test_getting_a_challenge_writes_nothing(self):
+        for _ in range(5):
+            await self.challenge()
+        self.assertEqual(await self.db.fetchall("SELECT * FROM spent_challenges"), [])
+        await self.attest()                                   # positive control: a used one is recorded
+        self.assertEqual(len(await self.db.fetchall("SELECT * FROM spent_challenges")), 1)
+
+    async def test_forged_or_foreign_challenge_is_refused(self):
+        device = self.ca.new_device(APP_ID, "development")
+        real = await self.challenge()
+        raw = base64.urlsafe_b64decode(real + "==")
+        forged = base64.urlsafe_b64encode(raw[:8] + os.urandom(16) + raw[24:]).rstrip(b"=").decode()
+        other_relay = self.make_relay(self.cfg.__class__(**{**self.cfg.__dict__, "token_key": os.urandom(32)}))
+        head = raw[:24]                                       # same expiry and nonce, another relay's key
+        foreign = base64.urlsafe_b64encode(head + other_relay._challenge_tag(head)).rstrip(b"=").decode()
+        await other_relay.apns.close()
+        for c in (forged, foreign, "A" * 54):
+            att = device.attestation(hashlib.sha256(c.encode()).digest())
+            r = await self.client.post("/v1/attest", json={"key_id": base64.b64encode(device.key_id).decode(),
+                                                           "attestation": base64.b64encode(att).decode(),
+                                                           "challenge": c})
+            self.assertEqual((r.status, (await r.json())["error"]), (401, "challenge_invalid"))
 
     async def test_challenge_expires_after_five_minutes(self):
         device = self.ca.new_device(APP_ID, "development")
@@ -101,7 +124,7 @@ class Register(RelayCase):
         device = await self.attest()
         body = json.dumps({"apns_token": "ab" * 32, "environment": "sandbox", "app_version": "1.0"}).encode()
         c = await self.challenge()
-        assertion = device.assertion(c.encode() + body)
+        assertion = device.assertion(client_data("POST", "/v1/register", c, body))
         r = await self.app_call("/v1/register", device, body, challenge=c, assertion=assertion)
         self.assertEqual(r.status, 201)
         # Same assertion (so same counter) over a new challenge: the signature no longer matches.
@@ -110,14 +133,46 @@ class Register(RelayCase):
         # A correctly signed assertion that reuses an old counter.
         c = await self.challenge()
         r = await self.app_call("/v1/register", device, body, challenge=c,
-                                assertion=device.assertion(c.encode() + body, counter=1))
+                                assertion=device.assertion(client_data("POST", "/v1/register", c, body), counter=1))
         self.assertEqual((r.status, (await r.json())["error"]), (401, "assertion_invalid"))
+
+    async def test_assertion_for_one_endpoint_is_refused_by_the_others(self):
+        device, handle, _s, _t = await self.register()
+        body = json.dumps({"handle": handle, "apns_token": "cd" * 32, "environment": "sandbox",
+                           "app_version": "1.1"}).encode()
+        c = await self.challenge()
+        refresh_assertion = device.assertion(client_data("POST", "/v1/refresh", c, body))
+        # Replayed as is at unregister: refresh's fields are not unregister's.
+        r = await self.app_call("/v1/unregister", device, body, challenge=c, assertion=refresh_assertion)
+        self.assertEqual(r.status, 400)
+        # A body that fits the other endpoint, under an assertion made for refresh: refused at unregister and
+        # register alike, and nothing changes.
+        c2 = await self.challenge()
+        unreg = json.dumps({"handle": handle}).encode()
+        r = await self.app_call("/v1/unregister", device, unreg, challenge=c2,
+                                assertion=device.assertion(client_data("POST", "/v1/refresh", c2, unreg)))
+        self.assertEqual((r.status, (await r.json())["error"]), (401, "assertion_invalid"))
+        self.assertIsNotNone(await self.store.get_handle(handle))
+        c3 = await self.challenge()
+        reg = json.dumps({"apns_token": "cd" * 32, "environment": "sandbox", "app_version": "1.1"}).encode()
+        r = await self.app_call("/v1/register", device, reg, challenge=c3,
+                                assertion=device.assertion(client_data("POST", "/v1/refresh", c3, reg)))
+        self.assertEqual((r.status, (await r.json())["error"]), (401, "assertion_invalid"))
+        # The same body signed for its own endpoint works (positive control).
+        r = await self.app_call("/v1/unregister", device, unreg)
+        self.assertEqual(r.status, 200)
+
+    async def test_unknown_body_fields_are_refused(self):
+        device = await self.attest()
+        r = await self.app_call("/v1/register", device, {"apns_token": "ab" * 32, "environment": "sandbox",
+                                                         "app_version": "1.0", "handle": "A" * 22})
+        self.assertEqual((r.status, (await r.json())["error"]), (400, "bad_request"))
 
     async def test_assertion_binds_the_body(self):
         device = await self.attest()
         body = json.dumps({"apns_token": "ab" * 32, "environment": "sandbox", "app_version": "1.0"}).encode()
         c = await self.challenge()
-        signed_for_other = device.assertion(c.encode() + body.replace(b"ab", b"cd"))
+        signed_for_other = device.assertion(client_data("POST", "/v1/register", c, body).replace(b"ab", b"cd"))
         r = await self.app_call("/v1/register", device, body, challenge=c, assertion=signed_for_other)
         self.assertEqual((r.status, (await r.json())["error"]), (401, "assertion_invalid"))
 
@@ -327,6 +382,18 @@ class Push(RelayCase):
         self.assertEqual((await self.push(other, other_secret)).status, 200)
         self.assertEqual(len(self.fake.pushes), sent + 1)
 
+    async def test_too_many_provider_token_updates_backs_off_everyone_not_the_handle(self):
+        _d, h, sec, _t = await self.register(token="2222" + "0" * 60)
+        _d, other, other_secret, _t = await self.register()
+        r = await self.push(h, sec)
+        self.assertEqual((r.status, (await r.json())["error"]), (503, "apns_unavailable"))
+        self.assertEqual(r.headers["retry-after"], str(server.TOKEN_UPDATES_BACKOFF))
+        self.assertEqual((await self.store.get_handle(h))["backoff_until"], 0)
+        self.assertTrue(any("TooManyProviderTokenUpdates" in line for line in self.logs))
+        r = await self.push(other, other_secret)        # everyone waits: it is our key, not that device
+        self.assertEqual((r.status, (await r.json())["error"]), (503, "apns_unavailable"))
+        self.assertEqual(self.fake.pushes, [])
+
     async def test_apple_503_backs_off_every_instance(self):
         _d, h503, s503, _t = await self.register(token="5050" + "0" * 60)
         _d, handle, secret, _t = await self.register()
@@ -376,15 +443,47 @@ class Push(RelayCase):
         self.assertEqual(await self.store.sweep(server.HANDLE_MAX_AGE), 1)
         self.assertIsNone(await self.store.get_handle(handle))
 
-    async def test_kill_switch_on_handle_and_app_version(self):
-        _d, handle, secret, _t = await self.register(version="1.0 (1)")
+    async def test_kill_switch_is_403_and_keeps_the_handle(self):
+        # Blocks can be lifted, so they must not tell the broker to drop the device (that is what 410 means).
+        device, handle, secret, _t = await self.register(version="1.0 (1)")
         await self.store.block("handle", handle)
         r = await self.push(handle, secret)
-        self.assertEqual((r.status, (await r.json())["error"]), (410, "handle_gone"))
+        self.assertEqual((r.status, (await r.json())["error"]), (403, "blocked"))
+        self.assertIsNotNone(await self.store.get_handle(handle))
         await self.store.unblock("handle", handle)
         self.assertEqual((await self.push(handle, secret)).status, 200)
         await self.store.block("app_version", "1.0 (1)")
-        self.assertEqual((await self.push(handle, secret)).status, 410)
+        r = await self.push(handle, secret)
+        self.assertEqual((r.status, (await r.json())["error"]), (403, "blocked"))
+        # The user updates the app: its refresh carries the new version, and the same handle works again.
+        r = await self.app_call("/v1/refresh", device, {"handle": handle, "apns_token": _t, "environment": "sandbox",
+                                                        "app_version": "1.0 (2)"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual((await self.push(handle, secret)).status, 200)
+
+    async def test_refresh_does_not_reveal_another_keys_handle_block(self):
+        _d, handle, _s, _t = await self.register()
+        await self.store.block("handle", handle)
+        other = await self.attest()
+        r = await self.app_call("/v1/refresh", other, {"handle": handle, "apns_token": "cd" * 32,
+                                                       "environment": "sandbox", "app_version": "1.1"})
+        self.assertEqual((r.status, (await r.json())["error"]), (410, "handle_gone"))   # same as no handle at all
+
+    async def test_unregistered_for_an_old_token_never_deletes_a_refreshed_handle(self):
+        device, handle, secret, old = await self.register(token="dead" + "2" * 60)
+        new = "cd" * 32
+
+        real_send = self.relay.apns.send
+
+        async def send_then_refresh(*a, **kw):
+            res = await real_send(*a, **kw)                          # Apple: 410 for the old token...
+            await self.store.refresh_handle(handle, base64.b64encode(device.key_id).decode(), new, "1.0")
+            return res                                               # ...answered after the app refreshed
+        self.relay.apns.send = send_then_refresh
+        self.clock.advance(5)
+        r = await self.push(handle, secret)
+        self.assertEqual((r.status, (await r.json())["error"]), (503, "retry"))
+        self.assertEqual((await self.store.get_handle(handle))["apns_token"], new)
 
     async def test_blocked_network_from_config(self):
         import ipaddress
@@ -457,6 +556,16 @@ class ClientIp(RelayCase):
         r = await req(url, json={}, headers={"x-relay-client-ip": "not-an-address"})
         self.assertEqual(r.status, 401)
         self.assertGreater(self.relay.ips.over("fail", "unknown", 2, server.IP_FAILURES[1]), 0)
+
+    async def test_ipv4_mapped_client_hits_the_ipv4_block(self):
+        import ipaddress
+        from asb_relay.config import parse_client_ip
+        self.relay._ip_mode = parse_client_ip("header:x-relay-client-ip")
+        self.relay.cfg.blocked_networks = [ipaddress.ip_network("198.51.100.0/24")]
+        r = await self.client.get("/v1/challenge", headers={"x-relay-client-ip": "::ffff:198.51.100.7"})
+        self.assertEqual((r.status, (await r.json())["error"]), (403, "blocked"))
+        r = await self.client.get("/v1/challenge", headers={"x-relay-client-ip": "::ffff:203.0.113.7"})
+        self.assertEqual(r.status, 200)
 
     async def test_xff_lines_are_joined_before_counting_from_the_right(self):
         from asb_relay.config import parse_client_ip

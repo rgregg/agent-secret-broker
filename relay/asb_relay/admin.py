@@ -15,12 +15,13 @@ import base64
 import os
 import sys
 
+from .config import ConfigError, database_url
 from .server import HANDLE_MAX_AGE
 from .store import BLOCK_KINDS, Store, open_database
 
 
 async def _run(argv):
-    db = await open_database(os.environ.get("RELAY_DATABASE_URL", ""))
+    db = await open_database(database_url(os.environ))
     store = Store(db)
     try:
         cmd = argv[0]
@@ -56,7 +57,11 @@ def main(argv=None):
     if not argv:
         print(__doc__, file=sys.stderr)
         return 2
-    return asyncio.run(_run(argv))
+    try:
+        return asyncio.run(_run(argv))
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

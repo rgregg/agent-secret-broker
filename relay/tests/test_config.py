@@ -59,3 +59,50 @@ class FromEnv(unittest.TestCase):
                                   RELAY_APNS_SANDBOX_URL="https://fake-apns:8443",
                                   RELAY_APNS_PRODUCTION_URL="https://fake-apns:8443"))
         self.assertEqual(cfg.attest_roots, ["/tmp/root.pem"])
+
+    def test_apns_url_override_needs_dev_mode(self):
+        fake = {"RELAY_APNS_PRODUCTION_URL": "https://fake-apns:8443", "RELAY_APNS_SANDBOX_URL": "https://fake-apns:8443"}
+        self.assertIn("RELAY_DEV_MODE", self.refused(**fake))
+        self.assertEqual(Config.from_env(env(RELAY_DEV_MODE="1", **fake)).apns_urls["sandbox"], "https://fake-apns:8443")
+
+    def test_apns_urls_must_be_https_hosts(self):
+        for bad in ("http://fake-apns:8443", "fake-apns:8443", "https://", "https://fake-apns/3/device"):
+            self.assertIn("https://host", self.refused(RELAY_DEV_MODE="1", RELAY_APNS_SANDBOX_URL=bad), bad)
+
+    def test_dev_mode_sees_through_apple_host_spellings(self):
+        fake = "https://fake-apns:8443"
+        for apple in ("https://API.push.apple.com", "https://api.push.apple.com:443", "https://api.push.apple.com.",
+                      "https://api.sandbox.push.apple.com:2197/"):
+            msg = self.refused(RELAY_DEV_MODE="1", RELAY_APNS_PRODUCTION_URL=apple, RELAY_APNS_SANDBOX_URL=fake)
+            self.assertIn("fake APNs", msg, apple)
+
+
+class AdminDatabaseUrl(unittest.TestCase):
+    def test_admin_reads_the_url_from_a_file_and_refuses_none(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+
+        from asb_relay import admin
+        with tempfile.TemporaryDirectory() as tmp:
+            url_file = os.path.join(tmp, "url")
+            with open(url_file, "w") as f:
+                f.write(f"sqlite:///{tmp}/relay.db\n")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"RELAY_DATABASE_URL_FILE": url_file}, clear=True), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(admin.main(["stats"]), 0)
+            self.assertIn("attested keys: 0", out.getvalue())
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(err):
+                self.assertEqual(admin.main(["stats"]), 2)
+            self.assertIn("RELAY_DATABASE_URL", err.getvalue())
+
+    def test_relay_reads_the_url_from_a_file(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("sqlite:///tmp/from-file.db\n")
+            f.flush()
+            cfg = Config.from_env(env(RELAY_DATABASE_URL=None, RELAY_DATABASE_URL_FILE=f.name))
+        self.assertEqual(cfg.database_url, "sqlite:///tmp/from-file.db")

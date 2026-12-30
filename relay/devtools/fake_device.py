@@ -78,7 +78,8 @@ def main():
                            "app_version": "0.0-dev"}).encode()
         s, r = _call(a.relay, "POST", "/v1/register", body, {
             "x-asb-key-id": base64.b64encode(dev.key_id).decode(), "x-asb-challenge": c["challenge"],
-            "x-asb-assertion": base64.b64encode(dev.assertion(c["challenge"].encode() + body)).decode()})
+            "x-asb-assertion": base64.b64encode(dev.assertion(
+                f"POST /v1/register\n{c['challenge']}\n".encode() + body)).decode()})
         print("register:", s, {"handle": r.get("handle")} if s == 201 else r)
         if s == 201:
             with open(state_file, "w") as f:

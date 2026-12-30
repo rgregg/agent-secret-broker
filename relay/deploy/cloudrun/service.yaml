@@ -5,6 +5,8 @@ kind: Service
 metadata:
   name: asb-relay
   annotations:
+    # all: Google's front end is the only proxy, so RELAY_CLIENT_IP stays xff:1. Never switch to
+    # header:cf-connecting-ip with ingress all: anyone can call *.run.app directly and set that header (README).
     run.googleapis.com/ingress: all
 spec:
   template:

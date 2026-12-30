@@ -5,7 +5,8 @@ set -eu
 cd "$(dirname "$0")/.."
 dc() { docker compose -f compose.yaml "$@"; }
 trap 'dc down -v >/dev/null 2>&1 || true' EXIT
-dc up -d --build --wait
+dc --profile tools build    # up --build skips the tools service (it has a profile), so build it too
+dc up -d --wait
 dc run --rm tools python devtools/fake_device.py register --relay http://relay:8080 --state /devstate
 dc run --rm tools python devtools/fake_device.py push --relay http://relay:8080 --state /devstate
 dc run --rm tools python devtools/fake_device.py push --relay http://relay:8080 --state /devstate --kind clean

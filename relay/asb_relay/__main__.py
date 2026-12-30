@@ -15,6 +15,10 @@ from .server import Relay, make_app
 from .store import Store, open_database
 
 
+def _utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
 class JsonFormatter(logging.Formatter):
     """One JSON object per line (Cloud Run and Cloudflare both parse these). Messages are fixed text from this
     code; exception tracebacks are left out, since their text can carry request data."""
@@ -23,11 +27,12 @@ class JsonFormatter(logging.Formatter):
         msg = record.getMessage()
         if record.name == "asb_relay.access":
             try:
-                return json.dumps({"severity": record.levelname, **json.loads(msg)}, separators=(",", ":"))
+                return json.dumps({"severity": record.levelname, "time": _utc(record.created), **json.loads(msg)},
+                                  separators=(",", ":"))
             except ValueError:
                 pass
         return json.dumps({"severity": record.levelname, "logger": record.name, "message": msg,
-                           "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(record.created))},
+                           "time": _utc(record.created)},
                           separators=(",", ":"))
 
 
@@ -55,7 +60,10 @@ async def build(cfg):
         relay.stopping = True
 
     async def on_cleanup(_app):
-        relay.sweep_task.cancel()
+        task = getattr(relay, "sweep_task", None)
+        if task:
+            task.cancel()     # then wait, so a sweep mid-query is done before the pool closes
+            await asyncio.gather(task, return_exceptions=True)
         await apns.close()
         await db.close()
 

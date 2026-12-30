@@ -20,11 +20,17 @@ def _name(cn):
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
 
 
-def _cert(subject, issuer, pub, signer, ca, not_before, days, extensions=()):
+def _cert(subject, issuer, pub, signer, ca, not_before, days, extensions=(), path_length=None, key_usage=True):
+    """Shaped like Apple's: basicConstraints, and keyCertSign on CAs (`key_usage=False` leaves it out)."""
     b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(pub)
          .serial_number(x509.random_serial_number()).not_valid_before(not_before)
          .not_valid_after(not_before + datetime.timedelta(days=days))
-         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+         .add_extension(x509.BasicConstraints(ca=ca, path_length=path_length if ca else None), critical=True))
+    if key_usage:
+        b = b.add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False,
+                                          key_encipherment=False, data_encipherment=False, key_agreement=False,
+                                          key_cert_sign=ca, crl_sign=ca, encipher_only=False,
+                                          decipher_only=False), critical=True)
     for ext in extensions:
         b = b.add_extension(ext, critical=False)
     return b.sign(signer, hashes.SHA256())
@@ -39,7 +45,14 @@ class FakeAppAttest:
                           self.root_key.public_key(), self.root_key, True, start, 3650)
         self.ca_key = ec.generate_private_key(ec.SECP384R1())
         self.ca = _cert(_name("Fake App Attestation CA 1"), self.root.subject, self.ca_key.public_key(),
-                        self.root_key, True, start, 3650)
+                        self.root_key, True, start, 3650, path_length=0)
+
+    def make_ca(self, name, issuer=None, **kw):
+        """Another CA certificate (cert, key) under `issuer` (cert, key; default the fake intermediate)."""
+        cert, key = issuer or (self.ca, self.ca_key)
+        sub_key = ec.generate_private_key(ec.SECP384R1())
+        return _cert(_name(name), cert.subject, sub_key.public_key(), key, True,
+                     self.now - datetime.timedelta(days=1), 365, **kw), sub_key
 
     def root_pem(self):
         return self.root.public_bytes(serialization.Encoding.PEM)
@@ -85,18 +98,22 @@ class FakeDevice:
         self.counter = 0
 
     def attestation(self, client_data_hash, *, aaguid=None, counter=0, app_id=None, key_id=None, nonce=None,
-                    expired=False):
-        """An attestation object; the keyword arguments make one wrong thing for tests."""
+                    expired=False, flags=0x40, leaf_ca=False, intermediate=None, sub_ca=None):
+        """An attestation object; the keyword arguments make one wrong thing for tests. `intermediate` replaces
+        the CA certificate (cert, key); `sub_ca` (cert, key) is put between it and the leaf."""
         rp = hashlib.sha256((app_id or self.app_id).encode()).digest()
         cred = key_id or self.key_id
-        auth = (rp + b"\x40" + counter.to_bytes(4, "big") + (aaguid or AAGUID[self.environment]) +
+        auth = (rp + bytes([flags]) + counter.to_bytes(4, "big") + (aaguid or AAGUID[self.environment]) +
                 len(cred).to_bytes(2, "big") + cred + b"\xa0")
         nonce = nonce or hashlib.sha256(auth + client_data_hash).digest()
         ext = x509.UnrecognizedExtension(NONCE_OID, b"\x30\x24\xa1\x22\x04\x20" + nonce)
         start = self.ca.now - (datetime.timedelta(days=30) if expired else datetime.timedelta(hours=1))
-        leaf = _cert(_name(cred.hex()), self.ca.ca.subject, self.key.public_key(), self.ca.ca_key, False, start, 3,
+        ca, ca_key = intermediate or (self.ca.ca, self.ca.ca_key)
+        issuer, issuer_key = sub_ca or (ca, ca_key)
+        leaf = _cert(_name(cred.hex()), issuer.subject, self.key.public_key(), issuer_key, leaf_ca, start, 3,
                      extensions=[ext])
-        x5c = [leaf.public_bytes(serialization.Encoding.DER), self.ca.ca.public_bytes(serialization.Encoding.DER)]
+        chain = [leaf] + ([sub_ca[0]] if sub_ca else []) + [ca]
+        x5c = [c.public_bytes(serialization.Encoding.DER) for c in chain]
         return cbor2.dumps({"fmt": "apple-appattest", "attStmt": {"x5c": x5c, "receipt": b""}, "authData": auth})
 
     def assertion(self, client_data, *, counter=None, app_id=None, key=None):

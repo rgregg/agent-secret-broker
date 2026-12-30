@@ -21,8 +21,7 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def test_challenge_taken_once_even_concurrently(self):
-        await self.store.add_challenge("c" * 43, 300)
-        got = await asyncio.gather(*(self.store.take_challenge("c" * 43) for _ in range(10)))
+        got = await asyncio.gather(*(self.store.spend_challenge("c" * 54, self.clock() + 300) for _ in range(10)))
         self.assertEqual(got.count(True), 1)
 
     async def test_counter_compare_and_set(self):
@@ -47,11 +46,14 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(c for c, _ in got), [float(i) for i in range(1, 21)])
 
     async def test_provider_token_swap(self):
-        self.assertTrue(await self.store.swap_provider_token(None, "K", 100, b"one"))
-        self.assertFalse(await self.store.swap_provider_token(None, "K", 101, b"two"))
-        self.assertFalse(await self.store.swap_provider_token(99, "K", 102, b"three"))
-        self.assertTrue(await self.store.swap_provider_token(100, "K", 103, b"four"))
-        self.assertEqual(await self.store.get_provider_token(), ("K", 103, b"four"))
+        self.assertTrue(await self.store.swap_provider_token("K", None, 100, b"one"))
+        self.assertFalse(await self.store.swap_provider_token("K", None, 101, b"two"))
+        self.assertFalse(await self.store.swap_provider_token("K", 7, 102, b"three"))
+        self.assertTrue(await self.store.swap_provider_token("K", 1, 100, b"four"))     # same second, new version
+        self.assertFalse(await self.store.swap_provider_token("K", 1, 100, b"five"))    # the stale version loses
+        self.assertEqual(await self.store.get_provider_token("K"), (2, 100, b"four"))
+        self.assertTrue(await self.store.swap_provider_token("OTHER", None, 100, b"other key"))
+        self.assertEqual(await self.store.get_provider_token("K"), (2, 100, b"four"))
 
     async def test_raise_state_only_raises(self):
         await self.store.raise_state("x", 10)
@@ -62,8 +64,9 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
 
     async def test_delete_if_stale(self):
         await self.store.add_handle("h" * 22, "k", "ab" * 32, "sandbox", "t.o.p", b"hash", "1.0")
-        self.assertFalse(await self.store.delete_if_stale("h" * 22, self.clock() - 1))
-        self.assertTrue(await self.store.delete_if_stale("h" * 22, self.clock()))
+        self.assertFalse(await self.store.delete_if_stale("h" * 22, "ab" * 32, self.clock() - 1))
+        self.assertFalse(await self.store.delete_if_stale("h" * 22, "cd" * 32, self.clock()))  # another token
+        self.assertTrue(await self.store.delete_if_stale("h" * 22, "ab" * 32, self.clock()))
         self.assertIsNone(await self.store.get_handle("h" * 22))
 
     async def test_refresh_moves_token_changed_only_on_a_new_token(self):
@@ -77,6 +80,21 @@ class Atomic(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.store.refresh_handle("h" * 22, "k", "cd" * 32, "1.1"))
         self.assertEqual((await self.store.get_handle("h" * 22))["token_changed"], t0 + 200)
         self.assertFalse(await self.store.refresh_handle("h" * 22, "other-key", "cd" * 32, "1.1"))
+
+    async def test_trim_keeps_the_new_handle_and_the_newest_others(self):
+        for i in range(7):
+            await self.store.add_handle(f"{i}" * 22, "k", "ab" * 32, "sandbox", "t.o.p", b"hash", "1.0")
+            self.clock.advance(1)
+        await self.store.add_handle("x" * 22, "other", "ab" * 32, "sandbox", "t.o.p", b"hash", "1.0")
+        await self.store.trim_handles("k", "0" * 22, 4)       # "0..." is the oldest, but it is the one to keep
+        left = sorted(h["handle"][0] for h in await self.store.handles_of_key("k"))
+        self.assertEqual(left, ["0", "3", "4", "5", "6"])
+        self.assertIsNotNone(await self.store.get_handle("x" * 22))   # another key untouched
+
+    async def test_schema_version_is_one_row_however_often_migrated(self):
+        await self.db.migrate()
+        await self.db.migrate()
+        self.assertEqual(await self.db.fetchall("SELECT id, version FROM schema_version"), [(1, 1)])
 
     async def test_backend_is_the_one_asked_for(self):
         import os

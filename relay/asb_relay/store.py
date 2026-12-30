@@ -5,7 +5,7 @@ Every write that more than one instance may race on is one atomic statement: an 
 `%s` for psycopg) and no multi-statement transactions.
 
 What is stored: App Attest public keys and counters, handles (APNs token, environment, topic, a SHA-256 of the push
-secret, times, counters), one-time challenges, rate-limit counters keyed by handle or key id (never an IP), the
+secret, times, counters), spent challenges, rate-limit counters keyed by handle or key id (never an IP), the
 encrypted provider token, a shared APNs back-off time, and kill-switch entries. No payload is ever stored.
 """
 
@@ -26,16 +26,20 @@ _TABLES = [
         pushes BIGINT NOT NULL DEFAULT 0)""",
     "CREATE INDEX IF NOT EXISTS handles_key ON handles (key_id)",
     "CREATE INDEX IF NOT EXISTS handles_refreshed ON handles (refreshed)",
-    "CREATE TABLE IF NOT EXISTS challenges (challenge TEXT PRIMARY KEY, expires BIGINT NOT NULL)",
+    # Challenges are stateless (signed, server.py); only a used one is written, until it would have expired.
+    "CREATE TABLE IF NOT EXISTS spent_challenges (challenge TEXT PRIMARY KEY, expires BIGINT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS spent_challenges_expires ON spent_challenges (expires)",
     """CREATE TABLE IF NOT EXISTS rate_counters (
         bucket TEXT NOT NULL, win_start BIGINT NOT NULL, count {real} NOT NULL, PRIMARY KEY (bucket, win_start))""",
+    "CREATE INDEX IF NOT EXISTS rate_counters_win_start ON rate_counters (win_start)",
     """CREATE TABLE IF NOT EXISTS provider_token (
-        id INTEGER PRIMARY KEY, key_id TEXT NOT NULL, issued_at BIGINT NOT NULL, sealed {blob} NOT NULL)""",
+        key_id TEXT PRIMARY KEY, version BIGINT NOT NULL, issued_at BIGINT NOT NULL, sealed {blob} NOT NULL)""",
     "CREATE TABLE IF NOT EXISTS relay_state (name TEXT PRIMARY KEY, value BIGINT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS blocks (
         kind TEXT NOT NULL, value TEXT NOT NULL, created BIGINT NOT NULL, note TEXT NOT NULL,
         PRIMARY KEY (kind, value))""",
-    "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)",
+    "INSERT INTO schema_version (id, version) VALUES (1, {version}) ON CONFLICT (id) DO NOTHING",
 ]
 BLOCK_KINDS = ("handle", "key", "app_version")
 HANDLE_COLS = ("handle, key_id, apns_token, apns_env, topic, secret_hash, app_version, created, refreshed, "
@@ -84,7 +88,7 @@ class SqliteDatabase(Database):
 
     async def migrate(self):
         for t in _TABLES:
-            await self.execute(t.format(blob="BLOB", real="REAL"))
+            await self.execute(t.format(blob="BLOB", real="REAL", version=SCHEMA_VERSION))
 
     async def close(self):
         await self._run(self._conn.close)
@@ -96,8 +100,12 @@ class PostgresDatabase(Database):
 
     def __init__(self, url, min_size=1, max_size=10):
         from psycopg_pool import AsyncConnectionPool
+        # Managed Postgres (Neon, Supabase, Cloud SQL) drops idle connections: check each one on checkout, recycle
+        # idle and old ones, and keep TCP keepalives on.
         self._pool = AsyncConnectionPool(url, min_size=min_size, max_size=max_size, open=False,
-                                         kwargs={"autocommit": True})
+                                         check=AsyncConnectionPool.check_connection, max_idle=60, max_lifetime=1800,
+                                         kwargs={"autocommit": True, "keepalives": 1, "keepalives_idle": 30,
+                                                 "keepalives_interval": 10, "keepalives_count": 3})
 
     async def open(self):
         await self._pool.open(wait=True, timeout=30)
@@ -126,7 +134,7 @@ class PostgresDatabase(Database):
             await conn.execute("SELECT pg_advisory_lock(%s)", (self.MIGRATE_LOCK,))
             try:
                 for t in _TABLES:
-                    await conn.execute(t.format(blob="BYTEA", real="DOUBLE PRECISION"))
+                    await conn.execute(t.format(blob="BYTEA", real="DOUBLE PRECISION", version=SCHEMA_VERSION))
             finally:
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (self.MIGRATE_LOCK,))
 
@@ -140,9 +148,7 @@ async def open_database(url):
     else:
         db = PostgresDatabase(url)
         await db.open()
-    await db.migrate()
-    if await db.fetchone("SELECT version FROM schema_version") is None:
-        await db.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+    await db.migrate()      # creates the tables and the one schema_version row, under Postgres's advisory lock
     return db
 
 
@@ -156,14 +162,11 @@ class Store:
         return int(self.clock())
 
     # -- challenges ------------------------------------------------------------------------------------------
-    async def add_challenge(self, challenge, ttl):
-        await self.db.execute("INSERT INTO challenges (challenge, expires) VALUES (?, ?)",
-                              (challenge, self.now() + ttl))
-
-    async def take_challenge(self, challenge):
-        """True once for a live challenge; it is gone afterwards (whichever instance asks)."""
-        row = await self.db.fetchone("DELETE FROM challenges WHERE challenge = ? RETURNING expires", (challenge,))
-        return row is not None and row[0] >= self.now()
+    async def spend_challenge(self, challenge, expires):
+        """True the first time any instance spends this (already verified) challenge."""
+        return await self.db.execute(
+            "INSERT INTO spent_challenges (challenge, expires) VALUES (?, ?) ON CONFLICT (challenge) DO NOTHING",
+            (challenge, int(expires))) == 1
 
     # -- attested keys ---------------------------------------------------------------------------------------
     async def add_key(self, key_id, public_key, app_id, environment):
@@ -224,11 +227,21 @@ class Store:
             return await self.db.execute("DELETE FROM handles WHERE handle = ?", (handle,)) == 1
         return await self.db.execute("DELETE FROM handles WHERE handle = ? AND key_id = ?", (handle, key_id)) == 1
 
-    async def delete_if_stale(self, handle, gone_at):
-        """Apple said the token is gone since `gone_at` (seconds): delete the handle unless its token changed
-        after that (the same rule as the broker's DeviceStore.remove_if_stale)."""
-        return await self.db.execute("DELETE FROM handles WHERE handle = ? AND token_changed <= ?",
-                                     (handle, int(gone_at))) == 1
+    async def delete_if_stale(self, handle, token, gone_at):
+        """Apple said `token` is gone since `gone_at` (seconds): delete the handle if it still has that token and
+        it did not change after that (the broker's DeviceStore.remove_if_stale rule). A handle refreshed to a new
+        token meanwhile is never deleted by an answer about the old one."""
+        return await self.db.execute(
+            "DELETE FROM handles WHERE handle = ? AND apns_token = ? AND token_changed <= ?",
+            (handle, token, int(gone_at))) == 1
+
+    async def trim_handles(self, key_id, keep, others):
+        """Keep `keep` and the `others` newest other handles of `key_id`; delete the rest. One statement, run after
+        the insert, so concurrent registrations cannot leave more than the cap."""
+        return await self.db.execute(
+            "DELETE FROM handles WHERE key_id = ? AND handle <> ? AND handle NOT IN ("
+            "SELECT handle FROM handles WHERE key_id = ? AND handle <> ? ORDER BY created DESC, handle DESC LIMIT ?)",
+            (key_id, keep, key_id, keep, others))
 
     async def set_handle_backoff(self, handle, until):
         await self.db.execute("UPDATE handles SET backoff_until = ? WHERE handle = ?", (int(until), handle))
@@ -261,21 +274,24 @@ class Store:
             (name, int(value)))
 
     # -- provider token --------------------------------------------------------------------------------------
-    async def get_provider_token(self):
-        row = await self.db.fetchone("SELECT key_id, issued_at, sealed FROM provider_token WHERE id = 1")
+    async def get_provider_token(self, key_id):
+        """(version, issued_at, sealed) of this APNs key id's token, or None."""
+        row = await self.db.fetchone("SELECT version, issued_at, sealed FROM provider_token WHERE key_id = ?",
+                                     (key_id,))
         return None if row is None else (row[0], row[1], bytes(row[2]))
 
-    async def swap_provider_token(self, expected_issued_at, key_id, issued_at, sealed):
-        """Compare-and-set: store the new token only if the stored one is still the one this instance saw
-        (`expected_issued_at`, or None for no row). True if this instance's token won."""
-        if expected_issued_at is None:
+    async def swap_provider_token(self, key_id, expected_version, issued_at, sealed):
+        """Compare-and-set on the row's version: store the new token only if the row is still the one this instance
+        read (`expected_version`, or None for no row). Each swap bumps the version, so two instances writing in the
+        same second cannot both win. True if this instance's token won."""
+        if expected_version is None:
             n = await self.db.execute(
-                "INSERT INTO provider_token (id, key_id, issued_at, sealed) VALUES (1, ?, ?, ?) "
-                "ON CONFLICT (id) DO NOTHING", (key_id, issued_at, sealed))
+                "INSERT INTO provider_token (key_id, version, issued_at, sealed) VALUES (?, 1, ?, ?) "
+                "ON CONFLICT (key_id) DO NOTHING", (key_id, issued_at, sealed))
         else:
             n = await self.db.execute(
-                "UPDATE provider_token SET key_id = ?, issued_at = ?, sealed = ? WHERE id = 1 AND issued_at = ?",
-                (key_id, issued_at, sealed, expected_issued_at))
+                "UPDATE provider_token SET version = version + 1, issued_at = ?, sealed = ? "
+                "WHERE key_id = ? AND version = ?", (issued_at, sealed, key_id, expected_version))
         return n == 1
 
     # -- kill switch -----------------------------------------------------------------------------------------
@@ -303,6 +319,6 @@ class Store:
         """Drop expired challenges, old rate windows, and handles not refreshed for `handle_max_age` seconds.
         Safe to run on every instance at once."""
         now = self.now()
-        await self.db.execute("DELETE FROM challenges WHERE expires < ?", (now,))
+        await self.db.execute("DELETE FROM spent_challenges WHERE expires < ?", (now,))
         await self.db.execute("DELETE FROM rate_counters WHERE win_start < ?", (now - 2 * 86400,))
         return await self.db.execute("DELETE FROM handles WHERE refreshed < ?", (now - handle_max_age,))

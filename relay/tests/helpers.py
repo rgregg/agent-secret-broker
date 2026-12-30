@@ -22,13 +22,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "devtools"))
 
 from asb_relay.apns import ApnsClient, SharedProviderToken  # noqa: E402
 from asb_relay.config import Config  # noqa: E402
-from asb_relay.server import Relay, make_app  # noqa: E402
+from asb_relay.server import Relay, client_data, make_app  # noqa: E402
 from asb_relay.store import Store, open_database  # noqa: E402
 from fake_apns import FakeApns  # noqa: E402
 from fakeattest import FakeAppAttest  # noqa: E402
 
 APP_ID = "ABCDE12345.com.example.asb-approver"
-TABLES = ("attested_keys", "handles", "challenges", "rate_counters", "provider_token", "relay_state", "blocks")
+TABLES = ("attested_keys", "handles", "spent_challenges", "rate_counters", "provider_token", "relay_state", "blocks")
 T0 = 1_900_000_000
 
 
@@ -133,7 +133,7 @@ class RelayCase(unittest.IsolatedAsyncioTestCase):
     async def app_call(self, path, device, body, challenge=None, assertion=None):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         c = challenge or await self.challenge()
-        a = assertion or device.assertion(c.encode() + raw)
+        a = assertion or device.assertion(client_data("POST", path, c, raw))
         return await self.client.post(path, data=raw, headers={
             "content-type": "application/json", "x-asb-key-id": base64.b64encode(device.key_id).decode(),
             "x-asb-challenge": c, "x-asb-assertion": base64.b64encode(a).decode()})

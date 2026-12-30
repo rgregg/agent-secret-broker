@@ -69,51 +69,67 @@ def _der_len(buf, i):
 
 
 def _nonce_from_extension(der):
-    """The extension is SEQUENCE { [1] EXPLICIT OCTET STRING nonce }."""
+    """The extension is exactly SEQUENCE { [1] EXPLICIT OCTET STRING (32 bytes) }: every length must match and
+    nothing may follow."""
     try:
         if der[0] != 0x30:
             raise AttestError("malformed")
         n, i = _der_len(der, 1)
         if i + n != len(der) or der[i] != 0xA1:
             raise AttestError("malformed")
-        n, i = _der_len(der, i + 1)
-        if der[i] != 0x04:
+        n, j = _der_len(der, i + 1)
+        if j + n != len(der) or der[j] != 0x04:
             raise AttestError("malformed")
-        n, i = _der_len(der, i + 1)
-        if n != 32 or i + n > len(der):
+        n, k = _der_len(der, j + 1)
+        if n != 32 or k + n != len(der):
             raise AttestError("malformed")
-        return der[i:i + n]
+        return der[k:k + n]
     except IndexError:
         raise AttestError("malformed") from None
 
 
+# Anything cryptography raises while parsing an attacker's certificate (malformed, duplicate or unsupported
+# extensions) is the same refusal as a bad chain, never a 500.
+_X509_ERRORS = (ValueError, TypeError, x509.ExtensionNotFound, x509.DuplicateExtension,
+                x509.UnsupportedGeneralNameType, InvalidSignature)
+
+
+def _basic_constraints(cert):
+    return cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+
+
 def _verify_chain(certs, roots, now):
-    """certs = [leaf, intermediate, ...] up to one of `roots`, each valid at `now` (a timezone-aware datetime)."""
+    """certs = [leaf, CA, ...] up to one of `roots`, each valid at `now` (a timezone-aware datetime). Signatures are
+    checked from the root down before any other extension is read; then RFC 5280's CA rules: the leaf is not a CA,
+    each CA has basicConstraints ca=True with a path length that allows the CAs below it, and keyCertSign."""
     chain = list(certs)
     for cert in chain:
         if not cert.not_valid_before_utc <= now <= cert.not_valid_after_utc:
             raise AttestError("certificate_expired")
-    for child, parent in zip(chain, chain[1:], strict=False):
-        try:
-            bc = parent.extensions.get_extension_for_class(x509.BasicConstraints).value
-        except x509.ExtensionNotFound:
-            raise AttestError("chain_invalid") from None
-        if not bc.ca:
-            raise AttestError("chain_invalid")
-        try:
-            child.verify_directly_issued_by(parent)
-        except (ValueError, TypeError, InvalidSignature):
-            raise AttestError("chain_invalid") from None
     top = chain[-1]
     for root in roots:
         if not root.not_valid_before_utc <= now <= root.not_valid_after_utc:
             continue
         try:
             top.verify_directly_issued_by(root)
-            return
-        except (ValueError, TypeError, InvalidSignature):
+            break
+        except _X509_ERRORS:
             continue
-    raise AttestError("chain_invalid")
+    else:
+        raise AttestError("chain_invalid")
+    try:
+        for child, parent in zip(chain, chain[1:], strict=False):
+            child.verify_directly_issued_by(parent)
+        if _basic_constraints(chain[0]).ca:
+            raise AttestError("chain_invalid")
+        for depth, ca in enumerate(chain[1:]):     # depth = CA certificates below this one
+            bc = _basic_constraints(ca)
+            if not bc.ca or (bc.path_length is not None and bc.path_length < depth):
+                raise AttestError("chain_invalid")
+            if not ca.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+                raise AttestError("chain_invalid")
+    except _X509_ERRORS:
+        raise AttestError("chain_invalid") from None
 
 
 def _auth_data(auth, app_ids):
@@ -130,6 +146,15 @@ def _auth_data(auth, app_ids):
 def verify_attestation(attestation, client_data_hash, key_id, app_ids, roots, now):
     """Verify an attestation object (bytes) for `key_id` (bytes) over `client_data_hash` (SHA-256 of the
     challenge). Returns an AttestedKey."""
+    try:
+        return _verify_attestation(attestation, client_data_hash, key_id, app_ids, roots, now)
+    except AttestError:
+        raise
+    except _X509_ERRORS:
+        raise AttestError("malformed") from None
+
+
+def _verify_attestation(attestation, client_data_hash, key_id, app_ids, roots, now):
     obj = _cbor_map(attestation, MAX_ATTESTATION)
     stmt, auth = obj.get("attStmt"), obj.get("authData")
     if obj.get("fmt") != "apple-appattest" or not isinstance(stmt, dict):
@@ -163,14 +188,14 @@ def verify_attestation(attestation, client_data_hash, key_id, app_ids, roots, no
     # 7. A new key's counter is 0. 8. The AAGUID says development or production.
     if counter != 0:
         raise AttestError("counter_invalid")
-    if len(auth) < 55:
+    if len(auth) < 55 or not auth[32] & 0x40:       # AT flag: attested credential data present
         raise AttestError("malformed")
     environment = AAGUIDS.get(auth[37:53])
     if environment is None:
         raise AttestError("aaguid_invalid")
     # 9. The credential id is the key id.
     n = int.from_bytes(auth[53:55], "big")
-    if auth[55:55 + n] != key_id:
+    if n != len(key_id) or len(auth) < 55 + n or auth[55:55 + n] != key_id:
         raise AttestError("key_mismatch")
     der = pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     return AttestedKey(key_id=bytes(key_id), public_key=der, app_id=app_id, environment=environment, counter=0)
