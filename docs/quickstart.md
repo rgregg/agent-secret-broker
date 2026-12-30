@@ -75,6 +75,7 @@ Settings, in `.env` next to `compose.yaml` (or the environment); restart with `d
 | `ASB_HTTP_PORT` | `80` | Host port for Let's Encrypt's HTTP check and the redirect |
 | `ASB_IMAGE` | `ghcr.io/rgregg/agent-secret-broker:stable` | The broker image; pin a release with `:X.Y.Z` |
 | `ASB_ADMIN_USER` | `admin` | The approver's user name; read by `setup` only |
+| `ASB_SUBNET`, `ASB_PROXY_IP` | `172.31.240.0/24`, `172.31.240.10` | The quick start's own Docker network and the proxy's fixed address on it. The broker believes `X-Forwarded-For` from that address only, so its per-machine limits, enrollment cards and audit log show each real client. Change both together, and only if that range is already in use on this host |
 | `ASB_RELAY_URL` | unset | Reserved for the push relay (`relay.agentsecretbroker.com`) that the App Store app will use. Leave it unset: the broker does not have the relay transport yet |
 
 Other broker settings (all of [config.example.json](../deploy/config.example.json)) go in an optional
@@ -91,10 +92,11 @@ picks the certificate from `ASB_HOST`:
 
 - **A public DNS name** (`asb.example.com`): a Let's Encrypt certificate, renewed by Caddy. The name must resolve to
   this host and ports 80 and 443 must reach it from the internet while the certificate is issued and renewed (a
-  port forward on your router). This is the setup where everything works: browsers, Web Push, the iPhone and Mac
-  apps, and `asb` on every machine. Read "Exposing it" first.
+  port forward on your router). This is the setup where everything works: browsers, Web Push and `asb` on
+  every machine (the iPhone and Mac apps too, once QR pairing lands; see the end of this page). Read "Exposing it"
+  first.
 - **`localhost`, an IP address, or a private name** (no dot, or ending in `.lan`, `.local`, `.home`,
-  `.home.arpa`, `.internal`, `.test`): Caddy's own certificate authority, made on first start. Browsers warn until
+  `.home.arpa`, `.internal`, `.test`, or a Tailscale `.ts.net` name): Caddy's own certificate authority, made on first start. Browsers warn until
   you trust its root certificate:
 
       docker compose exec proxy cat /proxy/caddy/pki/authorities/local/root.crt > asb-root.crt
@@ -108,8 +110,10 @@ picks the certificate from `ASB_HOST`:
   use the full [setup](setup.md). It must sign you in and send your user name in a header, and the approval port
   (8801) must reach nothing but that proxy.
 
-Over Tailscale, open the Docker host by its tailnet address or MagicDNS name as `ASB_HOST`; that is a private
-name, so the internal certificate above applies.
+Over Tailscale, set `ASB_HOST` to the Docker host's tailnet address or MagicDNS name (`host.tailnet-name.ts.net`).
+Those resolve only inside the tailnet, so the quick start uses the internal certificate above for them (it cannot
+get a Let's Encrypt one, and Tailscale's own `.ts.net` certificates need the Tailscale daemon, which Caddy here does
+not talk to).
 
 ## Exposing it
 
@@ -121,6 +125,9 @@ If you do publish it:
 - Publish only what the proxy serves (80, 443, 8443). Never publish 8801, and keep `127.0.0.1:` on 8800.
 - The password `setup` makes is about 99 bits of randomness; keep that one (there is no way to choose a weaker one),
   and reset it if it may have leaked. Basic sign-in has no lockout, so its strength is the protection.
+- Each sign-in attempt makes Caddy compute a deliberately slow, memory-hard hash (about 46 MiB). A flood of bad
+  attempts cannot take the whole host: the proxy is limited to 256 MB and restarts, but the site is unavailable
+  meanwhile. A VPN or a firewall rule in front avoids this.
 - Consider not exposing the client API (8443) at all: agents on your LAN or tailnet reach it directly.
 - An agent's machine key only lets it *ask*: every use still needs your approval (or a rule you made).
 
@@ -147,13 +154,16 @@ Back up the `asb-data` volume. It holds the store **and** its key, so treat the 
 (encrypt it, keep it off the same disk). With the stack stopped, so the files are consistent:
 
     docker compose stop broker
-    docker run --rm -v asb_asb-data:/data:ro -v "$PWD":/backup alpine tar -czf /backup/asb-data.tgz -C /data .
+    (umask 077 && docker run --rm -v asb_asb-data:/data:ro alpine tar -czf - -C /data . > asb-data.tgz)
     docker compose start broker
+
+The archive is written by your own shell, so it is yours and mode 600 (`umask 077`): anyone who can read it can open
+every credential in it.
 
 (`asb_` is the Compose project name from `compose.yaml`.) To restore onto a fresh install, before `setup`:
 
-    docker volume create asb_asb-data
-    docker run --rm -v asb_asb-data:/data -v "$PWD":/backup alpine sh -c 'tar -xzf /backup/asb-data.tgz -C /data && chown -R 65534:65534 /data'
+    docker compose create broker              # makes the (empty) volumes, labelled as Compose expects
+    docker run --rm -i -v asb_asb-data:/data alpine sh -c 'tar -xzf - -C /data && chown -R 65534:65534 /data && chmod 700 /data' < asb-data.tgz
     docker compose run --rm broker setup      # finds the store, changes nothing, remakes the proxy files
     docker compose run --rm broker reset-password
     docker compose up -d

@@ -42,6 +42,11 @@ page=$(curl -s --cacert "$ca" -u "admin:$pw" "https://localhost:$ASB_HTTPS_PORT/
 grep -q "class=who>admin<" <<<"$page" || fail "signed-in page does not show the approver"
 [ "$(code "https://localhost:$ASB_API_PORT/v1/status")" = 401 ] || fail "client API through the proxy"
 [ "$(code "http://127.0.0.1:8800/v1/status")" = 401 ] || fail "client API on loopback"
+# through the proxy the broker sees the real client (X-Forwarded-For from the proxy's fixed address), not the proxy
+audit=$(dc exec -T broker cat /data/audit.jsonl)
+grep -q '"effective": "[0-9.]*", "event": "client_peer_observed", "gated": false, "in_trusted_proxies": true' <<<"$audit" \
+  || fail "no request through the proxy was attributed to its real client"
+grep -q '"effective": "172.31.240.10"' <<<"$audit" && fail "a request was attributed to the proxy itself"
 [ "$(code "http://localhost:$ASB_HTTP_PORT/")" = 301 ] || fail "no http -> https redirect"
 
 dc restart broker >/dev/null && dc up -d --wait --wait-timeout 120 >/dev/null || fail "restart"

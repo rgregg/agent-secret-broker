@@ -179,9 +179,9 @@ jobs:
       - run: python tools/run_tests_against_rust_cli.py
 
   # The single check to require in branch protection: it keeps the name "test" and is green only when
-  # every shard and the Rust job are.
+  # every shard and the Rust job are. image-check runs on pull requests only, so elsewhere it is skipped.
   test:
-    needs: [shard, rust, root-e2e, remote-exec-e2e, rust-cli-parity]
+    needs: [shard, rust, root-e2e, remote-exec-e2e, rust-cli-parity, image-check]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -191,6 +191,7 @@ jobs:
           test "${{ needs.root-e2e.result }}" = "success" || { echo "root-e2e: ${{ needs.root-e2e.result }}"; exit 1; }
           test "${{ needs.remote-exec-e2e.result }}" = "success" || { echo "remote-exec-e2e: ${{ needs.remote-exec-e2e.result }}"; exit 1; }
           test "${{ needs.rust-cli-parity.result }}" = "success" || { echo "rust-cli-parity: ${{ needs.rust-cli-parity.result }}"; exit 1; }
+          case "${{ needs.image-check.result }}" in success|skipped) ;; *) echo "image-check: ${{ needs.image-check.result }}"; exit 1 ;; esac
 
   # A pushed v* tag publishes the GitHub release, and this is the only job that writes to it. It waits for the macos
   # and linux workflows' runs for the same tag, takes their artifacts (the Mac app and its appcast; the .debs and the
@@ -312,7 +313,8 @@ jobs:
 
   # The broker image, for linux/amd64 and linux/arm64 (arm64 through QEMU: the build only installs wheels and
   # unpacks the per-arch Bitwarden CLI, so emulation is fast enough). Tags: `latest` and `sha-<short>` from main
-  # (what the maintainer's own deploy follows), and from a vX.Y.Z tag `X.Y.Z`, `X.Y` and `stable`, which the
+  # (what the maintainer's own deploy follows), and from a vX.Y.Z tag `X.Y.Z`, `X.Y` and `stable` (not from a
+  # pre-release tag such as v1.2.0-rc1), which the
   # self-hosted quick start (deploy/quickstart/compose.yaml) uses.
   image:
     needs: test
@@ -344,7 +346,7 @@ jobs:
             type=ref,event=branch,enable=${{ github.event_name == 'workflow_dispatch' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
       - id: built
         run: echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7

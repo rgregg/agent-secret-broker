@@ -12,6 +12,9 @@
 #   ASB_API_PORT    host port of the client API that agents use (default 8443)
 #   ASB_HTTP_PORT   host port for Let's Encrypt's HTTP check and the redirect to https (default 80)
 #   ASB_IMAGE       the broker image (default the latest release)
+#   ASB_ADMIN_USER  the approver's user name (default admin; read by setup only)
+#   ASB_SUBNET, ASB_PROXY_IP  the quick start's own network (default 172.31.240.0/24) and the proxy's fixed address
+#                   on it (default 172.31.240.10); change both only if that range is already in use here
 #   ASB_RELAY_URL   reserved for the push relay (relay.agentsecretbroker.com); leave unset for now
 #
 # Two volumes: asb-data is everything to back up; asb-proxy holds the login hash, the proxy secret and Caddy's
@@ -31,6 +34,10 @@ services:
       ASB_HTTPS_PORT: ${ASB_HTTPS_PORT:-443}
       ASB_API_PORT: ${ASB_API_PORT:-8443}
       ASB_RELAY_URL: ${ASB_RELAY_URL:-}
+      ASB_ADMIN_USER: ${ASB_ADMIN_USER:-admin}
+      # the broker believes X-Forwarded-For from this address only (per-source limits, audit, enrollment cards)
+      ASB_PROXY_IP: ${ASB_PROXY_IP:-172.31.240.10}
+    networks: [asb]
     volumes:
       - asb-data:/data
       - asb-proxy:/proxy
@@ -57,6 +64,11 @@ services:
     environment:
       XDG_DATA_HOME: /proxy           # certificates in /proxy/caddy
       XDG_CONFIG_HOME: /tmp
+      # Not read by Caddy: the broker writes the TLS choice to /proxy/auth/tls.caddy. Listed so that changing
+      # ASB_TLS and running `docker compose up -d` recreates the proxy too, after the broker has rewritten it.
+      ASB_TLS_CHOICE: ${ASB_TLS:-auto}
+    networks:
+      asb: {ipv4_address: "${ASB_PROXY_IP:-172.31.240.10}"}
     configs:
       - source: caddyfile
         target: /etc/caddy/Caddyfile
@@ -69,6 +81,17 @@ services:
     # not read_only: Compose writes the inline Caddyfile below into the container (it refuses to for a read-only one)
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # each sign-in attempt costs an argon2id hash (about 46 MiB): a flood of bad attempts is held to this, and
+    # Caddy restarts instead of starving the host
+    deploy:
+      resources:
+        limits: {memory: 256M}
+
+networks:
+  asb:
+    ipam:
+      config:
+        - subnet: ${ASB_SUBNET:-172.31.240.0/24}
 
 volumes:
   asb-data:
@@ -100,6 +123,7 @@ configs:
       		{file./proxy/auth/admin.user} {file./proxy/auth/admin.hash}
       	}
       	reverse_proxy broker:8801 {
+      		header_up -Authorization
       		header_up X-ASB-User {http.auth.user.id}
       		header_up X-ASB-Proxy-Secret {file./proxy/auth/proxy_secret}
       	}

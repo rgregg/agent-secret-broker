@@ -81,7 +81,8 @@ def _url(port):
     return f"https://{host()}" + ("" if port == 443 else f":{port}")
 
 
-_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".test")
+# .ts.net: Tailscale MagicDNS names resolve only inside the tailnet, so no public ACME check can reach them
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".test", ".ts.net")
 
 
 def internal_ca():
@@ -97,6 +98,23 @@ def internal_ca():
     h = host()
     return (h == "localhost" or re.fullmatch(r"[0-9.]+", h) is not None or "." not in h
             or h.endswith(_LOCAL_SUFFIXES))
+
+
+def proxy_ip():
+    """The bundled proxy's fixed address on the quick start's own network (ASB_PROXY_IP, set by compose.yaml), or
+    None outside the quick start's compose file. The broker trusts X-Forwarded-For from it only, so per-source limits
+    (enrollment) and the audit log see each real client instead of one proxy address."""
+    raw = os.environ.get("ASB_PROXY_IP", "").strip()
+    if not raw:
+        return None
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        raise SetupError(f"ASB_PROXY_IP must be an IP address, not {raw!r}") from None
+    if ip.is_loopback or ip.is_unspecified:
+        raise SetupError("ASB_PROXY_IP must be the proxy container's address on the compose network")
+    return str(ip)
 
 
 def approve_url():
@@ -150,21 +168,25 @@ def new_password():
     return "-".join(s[i:i + 5] for i in range(0, 20, 5))
 
 
+def _ensure_dirs(p):
+    _ensure_dir(p["proxy"], 0o755)
+    _ensure_dir(p["auth"], 0o700)
+
+
 def ensure_proxy_files(p):
     """What Caddy reads besides the login: the token it adds as X-ASB-Proxy-Secret (machine to machine, made
     silently whenever it is missing) and its TLS choice for ASB_HOST (rewritten on every start, so changing
     ASB_HOST or ASB_TLS needs only a restart of both containers)."""
-    _ensure_dir(p["proxy"], 0o755)
-    _ensure_dir(p["auth"], 0o750)
+    _ensure_dirs(p)
     if not os.path.exists(p["proxy_secret"]):
         _write_new(p["proxy_secret"], secrets.token_hex(32))
-    _replace(p["tls"], "tls internal\n" if internal_ca() else "# a public certificate (ACME)\n", 0o640)
+    _replace(p["tls"], "tls internal\n" if internal_ca() else "# a public certificate (ACME)\n")
 
 
 def set_password(p, user):
     password = new_password()
-    _replace(p["user"], user, 0o640)
-    _replace(p["hash"], hash_password(password), 0o640)
+    _replace(p["user"], user)
+    _replace(p["hash"], hash_password(password))
     return password
 
 
@@ -182,6 +204,8 @@ def cmd_setup(args, out=print):
     if not _USER_RE.match(user):
         raise SetupError("ASB_ADMIN_USER may use letters, digits, '.', '_' and '-' (at most 64)")
     approve, api = approve_url(), api_url()
+    internal_ca()                   # a bad ASB_TLS fails here, before anything is made
+    _ensure_dirs(p)                 # and an unwritable /proxy too: the recovery key below is shown only once
     if is_set_up(p):
         ensure_proxy_files(p)
         out("Already set up: nothing was changed.")
@@ -265,6 +289,15 @@ def build_config(p=None):
         "audit_log": p["audit"],
         "notify": _notify(),
     }
+    pip = proxy_ip()
+    if pip:
+        cidr = [pip + "/32"]
+        cfg.update({
+            "trusted_proxies": cidr,            # the client API: the real client from X-Forwarded-For
+            "client_api_allow_direct": True,    # and still 127.0.0.1:8800 for agents on the Docker host
+            "approval_trusted_proxies": cidr,
+            "approval_trusted_peers": cidr,     # the approval site: only the proxy, and it must send the secret
+        })
     if os.path.exists(p["overrides"]):
         try:
             with open(p["overrides"]) as f:

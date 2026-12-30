@@ -16,7 +16,8 @@ from secret_broker.__main__ import build_backend  # noqa: E402
 from secret_broker.localstore import FileKeySource, LocalStore  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
-_ENV = ("ASB_HOST", "ASB_TLS", "ASB_HTTPS_PORT", "ASB_API_PORT", "ASB_ADMIN_USER", "ASB_RELAY_URL", "BROKER_CONFIG")
+_ENV = ("ASB_HOST", "ASB_TLS", "ASB_HTTPS_PORT", "ASB_API_PORT", "ASB_ADMIN_USER", "ASB_RELAY_URL", "ASB_PROXY_IP",
+        "BROKER_CONFIG")
 
 
 def _mode(path):
@@ -52,7 +53,9 @@ class Setup(Base):
         for k in ("store", "key"):
             self.assertEqual(_mode(p[k]), 0o600, k)
         self.assertEqual(_mode(p["data"]), 0o700)
-        self.assertEqual(_mode(p["proxy_secret"]), 0o600)
+        for k in ("proxy_secret", "user", "hash", "tls"):
+            self.assertEqual(_mode(p[k]), 0o600, k)
+        self.assertEqual(_mode(p["auth"]), 0o700)
         self.assertEqual(qs._read(p["user"]), "admin")
         self.assertGreaterEqual(len(qs._read(p["proxy_secret"])), 64)
         # Caddy's {file.*} reads these as is: no trailing newline
@@ -113,6 +116,23 @@ class Setup(Base):
         with self.assertRaises(qs.SetupError):
             qs.cmd_reset_password(None, out=self.say)
 
+    def test_an_unwritable_proxy_dir_fails_before_the_store_is_made(self):
+        p = qs.paths()
+        os.makedirs(p["proxy"])
+        os.chmod(p["proxy"], 0o500)
+        self.addCleanup(os.chmod, p["proxy"], 0o700)
+        if os.access(p["proxy"], os.W_OK):
+            self.skipTest("running as root")
+        with self.assertRaises(qs.SetupError):
+            qs.cmd_setup(None, out=self.say)
+        self.assertFalse(os.path.exists(p["store"]) or os.path.exists(p["key"]))    # the recovery key is not lost
+
+    def test_a_bad_tls_choice_fails_before_the_store_is_made(self):
+        os.environ["ASB_TLS"] = "letsencrypt"
+        with self.assertRaises(qs.SetupError):
+            qs.cmd_setup(None, out=self.say)
+        self.assertFalse(qs.is_set_up())
+
     def test_admin_user_is_validated(self):
         os.environ["ASB_ADMIN_USER"] = "bad user"
         with self.assertRaises(qs.SetupError):
@@ -139,10 +159,11 @@ class Environment(Base):
                 qs.approve_url()
 
     def test_internal_ca_choice(self):
-        for h in ("localhost", "192.168.1.10", "nas", "asb.lan", "asb.local", "asb.home.arpa", "x.internal"):
+        for h in ("localhost", "192.168.1.10", "nas", "asb.lan", "asb.local", "asb.home.arpa", "x.internal",
+                  "broker.tail1234.ts.net"):
             os.environ["ASB_HOST"] = h
             self.assertTrue(qs.internal_ca(), h)
-        for h in ("asb.example.com", "broker.tail1234.ts.net"):
+        for h in ("asb.example.com", "ts.net.example.com"):
             os.environ["ASB_HOST"] = h
             self.assertFalse(qs.internal_ca(), h)
         os.environ.update(ASB_HOST="asb.example.com", ASB_TLS="internal")
@@ -174,6 +195,22 @@ class Config(Base):
         for k in ("key", "proxy_secret", "hash"):
             self.assertNotIn(qs._read(p[k]), text, k)
         build_backend(cfg)          # the backend block validates
+
+    def test_the_proxy_address_is_trusted_for_forwarded_for_and_as_the_only_approval_peer(self):
+        self.setup_once()
+        self.assertNotIn("trusted_proxies", qs.build_config())
+        os.environ["ASB_PROXY_IP"] = "172.31.240.10"
+        cfg = qs.build_config()
+        for k in ("trusted_proxies", "approval_trusted_proxies", "approval_trusted_peers"):
+            self.assertEqual(cfg[k], ["172.31.240.10/32"], k)
+        self.assertIs(cfg["client_api_allow_direct"], True)
+        from secret_broker.broker import parse_trusted_proxies
+        parse_trusted_proxies(cfg)
+        parse_trusted_proxies(cfg, "approval_trusted_proxies")
+        for bad in ("nope", "127.0.0.1", "0.0.0.0"):
+            os.environ["ASB_PROXY_IP"] = bad
+            with self.assertRaises(qs.SetupError, msg=bad):
+                qs.build_config()
 
     def test_overrides_file_then_broker_config_win(self):
         p = self.setup_once()
@@ -233,6 +270,18 @@ class Files(unittest.TestCase):
         self.assertIn('"secret_broker.quickstart"', c)
         self.assertNotRegex(c, r"[\"' ]8801:8801", "the approval port must never be published")
         self.assertIn('"127.0.0.1:8800:8800"', c)
+        self.assertIn("header_up -Authorization", c)       # the password never reaches the broker
+
+    def test_every_documented_setting_reaches_its_container(self):
+        c = self.read("deploy", "quickstart", "compose.yaml")
+        broker = c[c.index("  broker:"):c.index("  proxy:")]
+        for var in ("ASB_HOST", "ASB_TLS", "ASB_HTTPS_PORT", "ASB_API_PORT", "ASB_RELAY_URL", "ASB_ADMIN_USER",
+                    "ASB_PROXY_IP"):
+            self.assertRegex(broker, rf"\n      {var}: \$\{{{var}", var)
+        self.assertIn("${ASB_TLS:-auto}", c[c.index("  proxy:"):])  # a TLS change recreates the proxy
+        doc = self.read("docs", "quickstart.md")
+        for var in set(re.findall(r"`(ASB_[A-Z_]+)`", doc)) - {"ASB_DATA_DIR"}:
+            self.assertIn("${" + var, c, var)
 
     def test_dockerfile_owns_data_and_pins_bw_per_arch(self):
         d = self.read("Dockerfile")
