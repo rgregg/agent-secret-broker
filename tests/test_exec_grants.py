@@ -170,7 +170,9 @@ class Coverage(ExecGrantBase):
         req = self.broker._by_id[rid]
         self.assertEqual(self.broker.grant_kinds(req)[0], ["risk", "any"])
         self.assertEqual(self.broker.always_kinds(req)[0], ["risk", "any"])
-        req.risk = None
+        req.risk = {k: v for k, v in __import__("secret_broker.risk", fromlist=["x"]).assess(req.mode, req.names, req.spec).items()
+                    if k in ("level", "model", "reasons")}     # what no model verdict gives: "treated as high"
+        self.assertEqual(req.risk["level"], "high")
         self.assertEqual(self.broker.grant_kinds(req)[0], ["any"])
         self.assertEqual(self.broker.always_kinds(req)[0], ["any"])
 

@@ -685,7 +685,9 @@ class ApprovalOptions(Base):
         self.assertEqual([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")],
                          [])                                     # an older app's one-tap Allow: never at high
         self.assertIsNone(v["default_grant"])
-        req.risk = None                                          # unrated: everything only, at any level
+        req.risk = {k: v for k, v in __import__("secret_broker.risk", fromlist=["x"]).assess(req.mode, req.names, req.spec).items()
+                    if k in ("level", "model", "reasons")}     # what no model verdict gives: "treated as high"
+        self.assertEqual(req.risk["level"], "high")              # unrated: everything only, at any level
         self.assertEqual(sorted({a.split(":")[1] for a in approver_api.offered_actions(self.broker, req, 4)
                                  if ":" in a}), ["any"])
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])

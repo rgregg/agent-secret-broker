@@ -217,7 +217,8 @@ class AlwaysScope(Base):
         rid = self.http(path="/off")
         page = self.card(rid)
         self.assertIn("Always not offered: auto-approve is off (risk.auto_approve_max none)", page)
-        self.assertNotIn("value=approve_always", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")
+        self.assertIn("approve_grant_risk_client_15", page)                  # control: the card has its choices
 
 
 class AlwaysAtHighRisk(Base):
@@ -691,10 +692,19 @@ class AutoModes(Base):
     def test_credential_auto_modes_blocks_env_chip_and_use(self):
         self.broker.cfg["secrets"]["svc"]["auto_modes"] = ["http"]
         rid = self.env()
-        self.assertNotIn("value=approve_always", self.card(rid))
+        card = self.card(rid)
+        self.assertNotRegex(card, r"approve_always|_client_always")
+        self.assertIn("approve_grant_risk_client_15", card)                  # control: timed is still offered
+        self.assertIn("auto_modes", self.broker.always_kinds(self.broker._by_id[rid])[1])
         ok, why = self.broker.always_allow_eligibility(self.broker._by_id[rid])
         self.assertFalse(ok)
         self.assertIn("auto_modes", why)
+        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", always_kind="risk")[0], 200)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker.active_grants(), [])                    # approved once, no Always made
+        self.assertIn("auto_modes", self.broker._by_id[rid].always)
+        self.assertEqual(self.events("grant_refused")[-1]["kind"], "always")
+        rid = self.env()
         self.broker.decide_via("dashboard", rid, "approve", "alice", always=True)
         self.assertEqual(self.standing(), [])
         # web is still offered

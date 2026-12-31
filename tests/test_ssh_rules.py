@@ -23,6 +23,7 @@ import test_e2e as t  # noqa: E402
 from _pagetext import unshield  # noqa: E402
 import test_ssh as ts  # noqa: E402
 import test_ssh_host as th  # noqa: E402
+from secret_broker import grants as grants_mod  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import audit_api, sshkey, sshrules  # noqa: E402
@@ -159,6 +160,18 @@ KNOWN = {"known_hosts": [HOST.line("web.example.com,10.0.0.5")]}
 # ------------------------------------------------------------------ creation from the card
 class CardChip(Base):
     ssh_hosts = KNOWN
+
+    def test_host_not_on_allowed_list_no_always(self):
+        rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
+        self.assertIn("approve_grant_risk_client_always", self.link_page(rid))          # control
+        self.broker.cfg["secrets"]["deploy"]["ssh_hosts"]["allowed"] = [OTHER.fp]   # edited meanwhile
+        page = self.link_page(rid)
+        self.assertNotIn("_client_always", page)
+        self.assertIn("Always not offered: this server is not on the key&#x27;s allowed hosts", page)
+        code, _ = self.broker.decide_via("dashboard", rid, "approve", "alice", always_kind="risk")
+        self.assertEqual(code, 200)                                     # approved once; no dormant Always
+        self.r(rid).done.wait(10)
+        self.assertEqual([g for g in self.broker.active_grants() if grants_mod.is_always(g)], [])
 
     def test_chip_and_confirm_markup_on_card_and_dashboard(self):
         # the SSH host rule chip is gone: Always is a grant pinned to the verified server and account

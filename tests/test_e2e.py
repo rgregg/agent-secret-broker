@@ -2838,7 +2838,7 @@ class StoreFlow(Harness):
         self.assertNotIn(self.NEW, page)
         self.assertIn("never displayed", page)
         self.assertNotIn(self.NEW, json.dumps(self.notifier.sent))
-        self.assertNotIn("approve_always", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")
         self.decision = "approve"
         urllib.request.urlopen(urllib.request.Request(
             self.abase + f"/a/{req_.nonce}", data=b"decision=approve",

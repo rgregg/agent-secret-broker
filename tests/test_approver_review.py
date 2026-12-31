@@ -78,12 +78,16 @@ class AppMixin:
         return v
 
     def assert_no_grant_without_review(self, rid):
-        """Review M1: a level-3 grant_kind never stands in for the `reviewed` digest."""
-        offered = [a for a in self.view(rid, 3)["actions"] if a.startswith("grant:")]
+        """Review M1: a level-3 or level-4 grant_kind, or an Always, never stands in for the `reviewed` digest."""
+        offered = {a for api in (3, 4) for a in self.view(rid, api)["actions"] if a.startswith(("grant:", "always:"))}
         self.assertTrue(offered)                                    # it is offered, with a review
-        for a in offered:
-            _, kind, m = a.split(":")
-            body = {"decision": "approve", "grant_minutes": int(m), "grant_kind": kind}
+        self.assertTrue([a for a in offered if a.startswith("always:")])
+        for a in sorted(offered):
+            if a.startswith("always:"):
+                body = {"decision": "approve", "always": True, "grant_kind": a.split(":")[1]}
+            else:
+                _, kind, m = a.split(":")
+                body = {"decision": "approve", "grant_minutes": int(m), "grant_kind": kind}
             self.assertEqual(self.app(rid, body), (400, {"ok": False}), body)
         self.assertEqual(self.req_(rid).status, "pending")
         self.assertEqual(self.broker.active_grants(), [])
@@ -214,6 +218,10 @@ class Exec(AppMixin, bare(tu.Unpinned)):
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.req_(rid).done.wait(10)
         self.assertEqual(self.ran, [rid])
+
+    def test_a_plain_command_grant_or_always_needs_the_review(self):
+        rid = self.pending()                                       # a short pinned command: level 1 may approve it
+        self.assert_no_grant_without_review(rid)
 
     def test_a_script_grant_needs_the_review(self):
         rid = self.pending(command=None, script={"interpreter": "sh", "text": "#!/bin/sh\necho hi\n"})

@@ -175,6 +175,53 @@ class Creation(Base):
         self.assertEqual(self.events("grant_created")[0]["channel"], "link")
         self.assertEqual([(g["minutes"], g["kind"]) for g in self.broker.active_grants()], [(30, "risk")])
 
+    def link_text(self, rid, decision):
+        nonce = self.broker._by_id[rid].nonce
+        r = urllib.request.Request(self.abase + f"/a/{nonce}", headers=H, method="POST",
+                                   data=urllib.parse.urlencode({"decision": decision}).encode())
+        try:
+            got = urllib.request.urlopen(r, timeout=10)
+            return got.status, got.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def test_the_link_page_says_what_an_always_covers(self):
+        rid = self.http()                                         # a GET: an older standing Always was reads only
+        code, body = self.link_text(rid, "approve_grant_any_client_always")
+        self.assertEqual(code, 200)
+        self.assertIn("Always: everything with this credential, whatever its risk rating: web calls", body)
+        self.assertNotIn("Always allow saved", body)              # not the older standing approval's words
+        self.assertNotIn("reads only", body)
+
+    def test_an_old_or_unknown_approve_value_on_the_link_page_is_refused_not_denied(self):
+        rid = self.http()
+        for old in ("approve_grant_ceiling_client_30", "approve_grant_exact_client_15", "approve_grant_root_client_5",
+                    "approve_whatever"):
+            code, body = self.link_text(rid, old)
+            self.assertEqual(code, 400, old)
+            self.assertIn("The request is still waiting", body)
+            self.assertEqual(self.status_of(rid), "pending", old)
+        self.assertEqual(self.link_text(rid, "approve")[0], 200)     # control: a current value decides it
+        self.assertEqual(self.result(rid)["status"], "approved")
+
+    def test_revoke_all_counts_timed_grants_only(self):
+        self.grant_it(minutes="always", kind="risk")
+        body = self.get("/policies")[1]
+        self.assertTrue(self.broker.active_grants())                 # the premise: an Always grant is active
+        self.assertNotIn("Revoke all", body)                         # it does not revoke an Always: nothing to count
+        self.broker.summarizer = _Stub("x", "medium")
+        self.grant_it(minutes=15, kind="risk")
+        self.assertIn("Revoke all 1 timed grant<", self.get("/policies")[1])
+        self.assertEqual(self.broker.credential_bindings("svc")["timed_grants"], 1)
+        self.assertEqual(self.broker.credential_bindings("svc")["always"], 1)
+
+    def test_the_env_release_note_shows_when_only_always_is_offered(self):
+        self.broker.grants_cfg = {**self.broker.grants_cfg, "enabled": False}
+        self.create_env()
+        page = self.get("/")[1]
+        self.assertIn("approve_grant_risk_client_always", page)      # the premise: Always is offered
+        self.assertIn("releases the secret value to the requesting machine without asking", page)
+
     def test_csrf_required(self):
         rid = self.http()
         self.assertEqual(self.decide(rid, "approve_grant_15", csrf="bad")[0], 403)
@@ -403,6 +450,14 @@ class Using(Base):
         with self.assertRaises(ValueError):                       # nor can the store hold one
             self.broker.grants.add(["deploy"], 5, "risk", "*", "alice", "dashboard", rid, client=r.client["id"],
                                    origin="ssh_sign", max_risk="high")
+        with self.assertRaises(ValueError):                       # nor a host-less SSH Always of either kind
+            self.broker.grants.add(["deploy"], None, "any", "*", "alice", "dashboard", rid, client=r.client["id"],
+                                   origin="ssh_sign")
+        with self.assertRaises(ValueError):                       # the store checks the loaded form the same way
+            self.broker.grants._parse_new({"id": "0123abcd", "secrets": ["deploy"], "mode": "*", "kind": "any",
+                                           "client": r.client["id"], "origin": "ssh_sign", "minutes": None,
+                                           "created_at": 1.0, "expires_at": None, "created_by": "a",
+                                           "channel": "dashboard", "request_id": rid})
         rid = self.sign()
         self.assertEqual(self.decide(rid, "approve_grant_any_client_5")[1], "/?note=grant")
         self.broker._by_id[rid].done.wait(10)
@@ -1039,10 +1094,13 @@ class CardLayout(Base):
             self.assertEqual(g["client"], self.broker._by_id[rid].client["id"], kind)
 
     def test_a_wider_who_than_the_kind_allows_is_refused(self):
-        # options 3 and 4 are this client only; no card shows such a button, and the server never reads one
+        # every lasting choice is this client only; no card shows such a button, and the server never reads one
         rid = self.http()
-        for bad in ("approve_grant_ceiling_any_15", "approve_grant_any_any_15", "approve_grant_exact_all_15",
-                    "approve_grant_exact_client_7", "approve_grant_bogus_client_15", "approve_grant_exact_client_"):
+        for bad in ("approve_grant_risk_any_15", "approve_grant_risk_any_always", "approve_grant_any_any_always",
+                    "approve_grant_any_any_15", "approve_grant_risk_all_15", "approve_grant_risk_client_7",
+                    "approve_grant_ceiling_client_15", "approve_grant_exact_client_15", "approve_grant_host_client_15",
+                    "approve_grant_root_client_15", "approve_grant_bogus_client_15", "approve_grant_risk_client_",
+                    "approve_grant_risk_client_forever"):
             self.assertIn(self.decide(rid, bad, form_extra={"rule_scope": "any"})[1], ("/?note=stale", "/?note=bad"), bad)
             self.assertEqual(self.broker._by_id[rid].status, "pending", bad)
         self.assertEqual(self.broker.active_grants(), [])

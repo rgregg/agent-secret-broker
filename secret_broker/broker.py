@@ -258,6 +258,7 @@ class Request:
         self.late_seq = 0           # bumps when a late description or rating arrives (card refresh)
         self.risk = None          # {"level","model","reasons"}
         self.always = None        # outcome of an "always allow" click, if any
+        self.always_grant = None  # the covers words of an Always grant this request's approval made, if one
         self.session_rule_name = None  # the session rule an Always on a session card stored or found
         self.ssh_rule = None      # outcome of an "Always: this host" click: created|exists|refused|...
         self.approver = None
@@ -2022,8 +2023,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             pending = sum(1 for r in self._by_id.values()
                           if r.status in ("pending", "deciding", "running") and name in r.names)
         sc = self.cfg["secrets"].get(name) or {}
-        return {"timed_grants": sum(1 for g in self.active_grants() if name in g["secrets"]),
-                "always": len(sc.get("standing") or []),
+        grants = [g for g in self.active_grants() if name in g["secrets"]]
+        return {"timed_grants": sum(not grants_mod.is_always(g) for g in grants),
+                "always": len(sc.get("standing") or []) + sum(grants_mod.is_always(g) for g in grants),
                 "plans": sum(1 for p in self.active_plans() if name in p["names"]),
                 "sessions": sum(1 for x in self.active_sessions() if x["cred"] == name),
                 "pending": pending}
@@ -6069,7 +6071,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         """([Always kinds a card for `req` offers], reason when none): the same two kinds as the timed ones, without
         an expiry, for the requesting client. Not on a root command, not on a script the broker cannot read, and only
         while risk.auto_approve_max (this client's) is not `none`; a web call or run-with-secret only in a mode the
-        credential's auto_modes enable."""
+        credential's auto_modes enable; a remote command or SSH login only on a pinned or verified host (an SSH login
+        also only to a server on the key's allowed hosts)."""
         if req.mode == "sudo":
             return [], "no standing approval can cover a root command"
         why = self._lasting_problem(req)
@@ -6090,6 +6093,12 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if req.mode in grants_mod.HOST_MODES and self.grant_target(req) is None:
             return [], ("this login's server is not verified, so an Always could not be pinned to it"
                         if req.mode == "ssh_sign" else "the host key is not pinned for this host")
+        if req.mode == "ssh_sign":
+            fp = sshrules_mod.identity(req.spec)[0]
+            with self._cfg_lock:
+                barred = [n for n in req.names if not self._host_allowed_now(self.cfg["secrets"].get(n) or {}, fp)]
+            if barred:      # as for an SSH host rule: never a dormant Always for a server the key may not use now
+                return [], "this server is not on the key's allowed hosts"
         out = self._lasting_kinds(req, list(grants_mod.OFFERED_KINDS))
         if not out:
             return [], "no Always can be made from this request"
@@ -6490,6 +6499,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             extra["grant_covers_hidden_scripts"] = True     # a timed `any` covers env scripts the broker cannot read
         if always:
             req.always = "applied"
+            req.always_grant = self.grant_covers_label(g)
         elif channel in ("dashboard", "link", "app", "push", "telegram", "ha"):
             # keyed on the approver identity (allowed_user) whatever the channel: the app's actor is "app:<user>",
             # and every reader (web push, the card, the apps' default_minutes) asks for allowed_user
@@ -9400,7 +9410,7 @@ def _decision_controls(broker, req):
             "root command from this machine until it expires, and nothing else; each one is still recorded in "
             "the audit log. No Always can cover a root command.</small></p>"))
     after = ""
-    if req.mode == "env" and broker.grant_kinds(req)[0] and broker.grant_durations():
+    if req.mode == "env" and ((broker.grant_kinds(req)[0] and broker.grant_durations()) or broker.always_kinds(req)[0]):
         after = (f"<p class=scope><small class=muted>{credlinks_mod.links(req.names)}: a timed or Always approval on "
                  "a run-with-secret request releases the secret value to the requesting machine without asking."
                  "</small></p>")
@@ -11193,8 +11203,7 @@ def approval_handler(broker):
             body += _servers_section(broker.servers.entries(), self._tok(user))
             if not broker.grants_cfg["enabled"]:
                 body += "<p><small class=muted>Time-boxed grants are turned off.</small></p>"
-            elif broker.active_grants():                    # the panic button (design 7.2)
-                n = len(broker.active_grants())
+            elif n := sum(not grants_mod.is_always(g) for g in broker.active_grants()):   # the panic button (7.2)
                 body += ("<div class=card><form method=post action='/grants/revoke_all' class=inline>"
                          f"<input type=hidden name=csrf value='{html.escape(self._tok(user), quote=True)}'>"
                          f"<button class='btn deny'>Revoke all {n} timed grant{'' if n == 1 else 's'}</button>"
@@ -12016,8 +12025,12 @@ def approval_handler(broker):
             decision = form.get("decision", [""])[0]
             rule = sshrules_mod.parse_decision(decision, form)
             exec_host = _exec_host_choice(decision)
-            parsed = (("approve", False, None) if rule or exec_host else
-                      _parse_decision(decision) or ("deny", False, None))
+            parsed = (("approve", False, None) if rule or exec_host else _parse_decision(decision))
+            if parsed is None and decision.startswith("approve") and rule is not False:   # (False: a bad SSH rule, 404)
+                # an approve value no current card sends (an older kind or a forged one): refused, never read as Deny
+                return _page(self, 400, "<h1>That choice is not available</h1><p>Go back and use one of the "
+                             "buttons on the card. The request is still waiting.</p>")
+            parsed = parsed or ("deny", False, None)
             approve = parsed[0] == "approve"
             code, req = (broker.decide_via("link", None, parsed[0], user, nonce=nonce,
                                            always=parsed[1], grant_minutes=parsed[2],
@@ -12055,13 +12068,15 @@ def approval_handler(broker):
                 return _page(self, 404, "<h1>Request not found or already handled</h1>")
             named = broker.apply_server_name(req, _server_name_choice(form), user, "link")
             named = _SNAME_NOTES.get(named, "")
+            granted = (f"<p>Always: {html.escape(req.always_grant)}. Revoke it on {_revoke_where(req.names)}.</p>"
+                       if approve and req.always_grant else "")
             if req.mode == "session":
-                note = ""
-                if approve and req.always in ("applied", "exists"):
+                note = granted
+                if not granted and approve and req.always in ("applied", "exists"):
                     note = (f"<p>Later sessions like this one open without asking (rule "
                             f"<b>{html.escape(req.session_rule_name or '')}</b>). Revoke it on "
                             f"{_revoke_where(req.names)}.</p>")
-                elif approve and req.always:
+                elif not granted and approve and req.always:
                     note = f"<p><small>Always {html.escape(req.always)}.</small></p>"
                 return _page(self, 200, "<h1>Denied</h1>" if not approve else
                              "<h1>Session approved</h1><p>The clock started now and cannot be extended. "
@@ -12073,11 +12088,11 @@ def approval_handler(broker):
                              "denied. Applied rules show on each credential's Policies page. You can close this "
                              "page.</p>")
             if req.mode == "ws_message":
-                note = ""
-                if approve and req.always in ("applied", "exists"):
+                note = granted
+                if not granted and approve and req.always in ("applied", "exists"):
                     note = (f"<p><code>{html.escape(req.spec['type'])}</code> is on the allow list now: later messages "
                             f"of that type are sent without asking. Remove it on {_revoke_where(req.names)}.</p>")
-                elif approve and req.always:
+                elif not granted and approve and req.always:
                     note = f"<p><small>Always {html.escape(req.always)}.</small></p>"
                 return _page(self, 200, "<h1>Denied</h1><p>The message was not sent.</p>" if not approve else
                              "<h1>Message approved</h1><p>It is being sent on the agent's session.</p>" + note)
@@ -12089,12 +12104,12 @@ def approval_handler(broker):
                              "tick were denied. You can close this page.</p>")
             if not approve:
                 return _page(self, 200, "<h1>Denied</h1>" + named)
-            extra = named
-            if req.always in ("applied", "exists"):
+            extra = named + granted
+            if not granted and req.always in ("applied", "exists"):
                 what = standing_mod.scope_phrase(req.mode, grants_mod.scope_for(req.mode, req.spec))
                 extra += (f"<p>Always allow saved for <b>{credlinks_mod.link(req.names[0], tab='policies')}</b> ({html.escape(what)}). "
                          f"Revoke it on {_revoke_where(req.names)}.</p>")
-            elif req.always:
+            elif not granted and req.always:
                 extra += f"<p><small>Always allow {html.escape(req.always)}.</small></p>"
             if req.ssh_rule in ("created", "exists"):
                 extra += ("<p>Always approved for this account on this server with this key. Revoke it on "

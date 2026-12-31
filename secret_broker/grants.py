@@ -346,8 +346,8 @@ class GrantStore:
             g["methods"] = list(raw_g["methods"])
         if (mode == "exec" or g["origin"] == "exec") and not g.get("target"):
             raise ValueError("an exec grant needs a target")      # made on a remote command: pinned to its host
-        if g["kind"] == RISK_KIND and g["origin"] == "ssh_sign" and not g.get("target"):
-            raise ValueError("an ssh risk grant needs a target")   # only `any` may be made on an unverified login
+        if (g["kind"] == RISK_KIND or is_always(g)) and g["origin"] == "ssh_sign" and not g.get("target"):
+            raise ValueError("an ssh risk or Always grant needs a target")   # only a timed `any`: unverified login
         return g
 
     def load(self):
@@ -475,8 +475,8 @@ class GrantStore:
             raise ValueError("an Always grant is of an offered kind, for one client")
         if (mode == "exec" or origin == "exec") and not target:
             raise ValueError("an exec grant needs a target")
-        if kind == RISK_KIND and origin == "ssh_sign" and not target:
-            raise ValueError("an ssh risk grant needs a target")
+        if (kind == RISK_KIND or minutes is None) and (origin or mode) == "ssh_sign" and not target:
+            raise ValueError("an ssh risk or Always grant needs a target")
         now = self._clock()
         minutes = None if minutes is None else min(int(minutes), self._cap_s(kind) // 60)
         g = {"id": secrets.token_hex(4), "kind": kind, "secrets": sorted(frozenset(names)), "mode": mode,

@@ -455,6 +455,15 @@ class Grants(Base):
         self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": "00000000"}, token=None)[0], 401)
         self.assertEqual(self.app("GET", P + "/grants/revoke")[0], 405)
 
+    def test_history_says_which_always_it_was(self):
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        self.assertEqual(self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "always": True,
+                                                         "grant_kind": "any"})[:3:2], (200, {"ok": True}))
+        self.assertEqual(self.result(rid)["status"], "approved")
+        code, _, got = self.app("GET", P + "/history/request?id=" + rid)      # through the folded history
+        self.assertEqual((code, got["scope"]), (200, "always: everything on this credential"))
+
     def test_an_older_standing_always_is_neither_listed_nor_revoked_here(self):
         rid = self.ask()
         self.broker.flush_notifications(10)

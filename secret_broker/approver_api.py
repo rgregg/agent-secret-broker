@@ -457,6 +457,8 @@ def offered_actions(broker, req, api=1, rv=None, reviewed=True):
     review offers Approve only while the review has text (`rv`: its Review, computed when not given).
     `reviewed` False: a decision that sent no `reviewed` digest, so a kind with a review is held to level 1 (a
     level-3 `grant_kind` never stands in for the review; security review M1)."""
+    if not reviewed and req.mode in review_mod.KINDS:
+        api = 1                 # held to level 1: no grant_kind or Always stands in for the review (M1)
     if api >= 2 and reviewed and req.mode in review_mod.KINDS:
         rv = review_mod.review(broker, req) if rv is None else rv
         if rv is None or rv.text is None:

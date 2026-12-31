@@ -244,7 +244,7 @@ class AlwaysChip(EnvAutoBase):
                       "(the value is released to this machine)", html.unescape(page))
         self.assertIn("releases the secret value to the requesting machine without asking", page)
         body = self.post_decision(r, "approve_grant_risk_client_always")
-        self.assertIn("Always allow saved", body)
+        self.assertIn("Always: anything with this credential rated low or lower", html.unescape(body))
         r.done.wait(10)
         sc = self.broker.cfg["secrets"]["svc"]
         self.assertEqual(sc["approval"], "prompt")           # narrow: not credential-wide

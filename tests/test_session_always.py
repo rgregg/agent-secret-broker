@@ -159,7 +159,7 @@ class HttpAlways(AlwaysMixin, SBase):
         with mock.patch.object(type(self.broker), "client_never_auto", lambda s, c: True):
             _, page, _ = self.get("/")
         self.assertIn("Always not offered: this client is set to never auto-approve", page)
-        self.assertNotIn("value=approve_always", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")
 
     def test_dashboard_post_with_shortened_minutes_stores_them(self):
         r, req = self.asked()
