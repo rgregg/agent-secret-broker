@@ -211,21 +211,23 @@ impl ChoicePicks {
     }
 
     /// The questions to ask before approving with these picks: the review's own, except that replacing a pinned
-    /// key asks `replace_confirm` and picking only some entries asks `apply_confirm` in its place (`confirmed: true`
-    /// answers either, as on the page).
+    /// key asks `replace_confirm` and picking only some entries asks `apply_confirm` in its place (both, should both
+    /// apply; `confirmed: true` answers either, as on the page).
     pub fn questions(&self, c: Option<&PageChoices>, review: Option<&Review>) -> Vec<String> {
-        let mut base = review.and_then(|r| r.confirm.clone());
+        let mut asked = Vec::new();
         if let Some(c) = c {
             if self.replacing(c) {
-                base = c.exec_host.as_ref().and_then(|e| e.replace_confirm.clone());
+                asked.extend(c.exec_host.as_ref().and_then(|e| e.replace_confirm.clone()));
             }
             if self.partial(c) {
-                if let Some(q) = c.apply_confirm.clone().filter(|q| !q.is_empty()) {
-                    base = Some(q);
-                }
+                asked.extend(c.apply_confirm.clone().filter(|q| !q.is_empty()));
             }
         }
-        base.into_iter().filter(|q| !q.is_empty()).collect()
+        if asked.is_empty() {
+            asked.extend(review.and_then(|r| r.confirm.clone()));
+        }
+        asked.retain(|q| !q.is_empty());
+        asked
     }
 
     /// The Approve button's title for these picks: the host-key option's own words ("Approve and remember"), or
@@ -400,6 +402,22 @@ mod tests {
         );
         assert_eq!(p.approve_label(None, "Approve"), "Approve");
         assert!(ChoicePicks::new(None).questions(None, None).is_empty());
+        // a replace and some entries at once (no broker sends that today): both are asked
+        let mut both = c.clone();
+        both.exec_host = Some(ExecHost {
+            options: vec![ChoiceOption {
+                value: "replace".into(),
+                label: "Replace".into(),
+            }],
+            not_offered: None,
+            replace_confirm: Some("Replace it?".into()),
+        });
+        p.exec_host = "replace".into();
+        p.apply = [1].into();
+        assert_eq!(
+            p.questions(Some(&both), Some(&review)),
+            vec!["Replace it?", "Only these?"]
+        );
     }
 
     #[test]
