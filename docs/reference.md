@@ -1695,7 +1695,7 @@ Which buttons a request gets is decided centrally:
 - `approve_max_risk`: `none|low|medium|high` (default `high`); Approve is offered
   when the request risk is at or below it (no verdict counts as high).
 - `deny` (default `true`).
-- **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
+- **Allow for N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
   button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
   rating). Its kind is `risk` (up to this request's rating) where the card offers it and may be a one-tap choice
   (`Broker.quick_grant_ok`: not on a root command, not on a request rated high); never `any`, which needs the card's
@@ -2044,7 +2044,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `GET /v1/approver/history?limit=<n>` | bearer token | The approval site's History as JSON: `{"requests": [...], "total": n}`, the newest `n` finished requests (default 20, at most 100), newest first. Each has `id`, `mode`, `mode_label`, `credentials`, `what` (the History line: method and URL without its query string, the command, the host), `outcome`, `error`, `risk`, `client`, `summary`, `requested` and `decided` (epoch seconds), `decided_by` (a person, a rule, a grant, YOLO mode; null when nobody), `channel` (where the person decided) and `scope` (what the approval covered: `once`, `for 15 min: this exact request`, `always (a standing rule)`, `denied`, ...). 400 for a bad `limit` |
 | `GET /v1/approver/history/request?id=<id>` | bearer token | One finished request as the History pop-over shows it: the row above plus `fields` (`[{"label", "value", "code"?}]`, plain text; never a value, a query string or a purpose), `details` (the retained request details in the pending list's `details` shape, null when none are kept), `details_note` and `timeline` (`[{"event", "ts"}]`). 404 unknown, 409 still pending, 400 bad id. Audited as `request_detail_viewed` (`channel: app`) |
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "features", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
-| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval may be a one-tap choice (not on a root command or a high request) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`. `quick` = the app has the quick prompt's categories: every prompt gets the main button, then Deny, then More options (`ASB_Q_GRANT_<N>` "Allow for N min", `ASB_Q_APPROVE`, `ASB_Q_ENTER` "Open to enter value", `ASB_Q_NONE` no main button; each with a `_ND` twin without Deny), and the push's `asb.q` is the main button's action id (the row's `quick.primary.action`), which the app sends as it is; it takes precedence over `grant`; 400 bad body, 409 over 10 devices |
+| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval may be a one-tap choice (not on a root command or a high request) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`. `quick` = the app has the quick prompt's categories: every prompt gets the main button, then Deny, then More options (`ASB_Q_GRANT_<N>` "Allow for N min", `ASB_Q_APPROVE`, `ASB_Q_ENTER` "Open to enter value", `ASB_Q_NONE` no main button; each with a `_ND` twin without Deny), and the push's `asb.q` is the main button: `{"a": <action id>}` (the row's `quick.primary.action`, which the app sends as it is), with `"r"` (the review's digest, sent as `reviewed`) and `"c"` (send `confirmed: true`) for a kind with a review; it takes precedence over `grant`; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
 | `GET /v1/approver/machines` | bearer token | `{"machines": [{"name", "addresses", "fingerprints", "note", "source", "updated_by", "updated_at"}], "proposals": [...]}`, the [machine list](#machine-names-the-machine-list) and the agents' waiting proposals |
 | `POST /v1/approver/machines` | bearer token | save one machine: `{"name", "addresses": [...], "fingerprints"?, "note"?, "replace_from"?}` (exactly these addresses; `replace_from` renames) or, with `"add": true` and one address, add it to the machine (made if missing): **Name this machine**. -> `{"ok": true, "machine": {...}}`; 400 with `error` for a bad name or address |
@@ -2128,10 +2128,12 @@ level 3 `grant:ceiling:<m>` or `grant:root:<m>`, or null).
 Level 4 rows also carry `quick`, the quick prompt (see Notifications) the app shows on its banner and expanded card,
 decided by the broker so every app shows the same: `{"primary": {"action", "label"} | null, "deny": "Deny" | null,
 "more": "More options"}`. `primary.action` is the level-4 action id the main button sends as it is
-(`grant:risk:<m>` with label "Allow for N min", or `approve` with "Approve"; for a kind with a `review`, with its
-`digest` as `reviewed`), or `enter` ("Open to enter value": open `entry_url`). `primary` is null where the banner's
-policy (`approver_api.actions`, else `notify_actions`) or the request does not allow an approval there; `deny` is null
-when the policy turns Deny off. "More options" opens the app's full view of the request.
+(`grant:risk:<m>` with label "Allow for N min", or `approve` with "Approve"), or `enter` ("Open to enter value": open `entry_url`). `primary` is null where the banner's
+policy (`approver_api.actions`, else `notify_actions`) or the request does not allow an approval there (a held
+review too); `deny` is null when the policy turns Deny off. For a kind with a `review`, `primary` also has `reviewed`
+(the digest to send) and `confirm` (the review's second question, or null): the tap answers the review, so the app
+sends `reviewed` and, when `confirm` is set, `confirmed: true`; the quick place shows the four facts and, where
+there is one, that question. "More options" opens the app's full view of the request.
 
 `banner_actions` (for the apps before `quick`) never includes `approve` for a row with a `review`, or for a kind a
 notification button cannot decide: a banner cannot show the review. It does include `deny` for every kind when
@@ -2290,7 +2292,8 @@ Create an OAuth2/OpenID provider (placeholders; adapt names to your install):
 
 ### Telegram action buttons (`allowed_users`)
 
-Deny and Approve buttons on the Telegram message. The broker long-polls
+The quick prompt's buttons on the Telegram message (Notifications): **Allow for N min** or **Approve**, then
+**Deny**, then the **More options** link (**Open to enter value** first for a value typed on the page). The broker long-polls
 `getUpdates` (only `callback_query` updates) over an outbound connection, so
 nothing listens for Telegram and no path is opened through the SSO proxy. The bot
 must not have a webhook set (Telegram then answers `getUpdates` with 409, logged
@@ -2305,10 +2308,11 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
   would never match).
 - Buttons follow the usual action policy; a per-entry `actions` object narrows
   Telegram alone, e.g. `{"approve_max_risk": "medium"}` for Deny only on high risk.
-  Requests that never get buttons on any channel (credential entry, plans,
-  guidance proposals, sessions, root commands) get none here, and no tap can create
-  an Always, timed approval or SSH rule.
-- Button data is `ASB|<approve|deny>|<rid>|<token>` with the same single-use
+  The kinds no notification approves (root commands, plans, proposals, held
+  WebSocket messages, credential entry, remote scripts and long command lines, a
+  host key to compare) get Deny only. A tap never creates an Always or SSH rule;
+  **Allow for N min** makes exactly the timed approval the broker put on the message.
+- Button data is `ASB|<grant|approve|deny>|<rid>|<token>` with the same single-use
   token as Web Push and the HA hook (at most 64 bytes; if it would be longer the
   message is sent with the link only).
 - A tap counts only if it comes from a listed user, in the configured chat, on the
@@ -2321,7 +2325,7 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
   10 such lines a minute, the rest counted as `suppressed` on the next one. A wrong
   token is logged once, by `decide_via`, with `status: 403`. The token and button
   data are never logged.
-- The tap is answered with a fixed toast: Approved, Denied, Already decided or
+- The tap is answered with a fixed toast: Allowed, Approved, Denied, Already decided or
   Not allowed.
 - Poll failures back off (1 s doubling to 60 s) and are logged as
   `telegram_poll_error` with a fixed `error` (`unauthorized`, `conflict`, `http`,
@@ -2331,8 +2335,8 @@ Security: whoever controls a listed Telegram account can approve any request tha
 gets buttons, without the SSO session the approval page needs. Bot chats are not
 end-to-end encrypted, so the request text (secret names, method, URL, summary)
 is stored on Telegram's servers, as it already is for the link-only message.
-Telegram cannot approve credential entry, plans, guidance, sessions, root
-commands, Always or timed approvals. Buttons from before a broker restart are
+Telegram cannot approve the kinds above (it may deny them), create an Always, or
+make any timed approval but the one on the message. Buttons from before a broker restart are
 refused (`message`).
 
 Messages cross whatever service carries them and include secret names, the
@@ -2693,7 +2697,7 @@ as every other POST there; the worker's fetch sends the SSO session cookie).
 It requires `X-Requested-With: asb`, `Content-Type: application/json` and a
 same-origin request; no CSRF form token, since the single-use token plays that
 role. Body (max 2 KB): `{"rid": "...", "token": "...", "decision": "approve"|"deny"|"grant"}` (`grant`: the
-notification's **Allow N min** button; its kind and minutes are the ones the broker put on the notification)
+notification's **Allow for N min** button; its kind and minutes are the ones the broker put on the notification)
 (`rid` optional; without it the token alone selects the pending request).
 
 | Status | Meaning |
@@ -3341,7 +3345,7 @@ Choosing one approves the current request as usual and creates the approval. Bot
 
 **Root commands** (`sudo`): the `risk` kind is the root grant (stored as kind `root`): every root command from that
 machine for N minutes, offered beside Approve once when `root` is in `timed_grants.kinds` (see Root commands), never
-the default pick and never a notification's **Allow N min**. A root command is rated high by code, so "up to its
+the default pick and never a notification's **Allow for N min**. A root command is rated high by code, so "up to its
 rating" is every root command; there is no `any` and no Always for one.
 
 **Always** is the same shape with no expiry. It is offered for web calls, run-with-secret, remote commands, SSH
@@ -3378,7 +3382,7 @@ and the note are under a collapsed **Advanced**.
   are picked; with Always, the note under the chips says what it covers until revoked.
 - **Default pick:** where a timed `risk` grant is offered and may be a one-tap choice (not a root command, not a
   request rated high: there "up to this rating" covers nearly everything on the credential), the approver's last duration (the same remembered value the
-  notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
+  notifications' **Allow for N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
 
 Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
 spells out the result ("Approve once", "Allow for 30 min" with a subtitle saying what it covers, "Approve everything
@@ -3464,7 +3468,7 @@ lock, so a human decision and a standing approval never both act. A request rele
 ### Creating and revoking
 
 - **Only an explicit human choice creates one**, on the dashboard card, the approval-link page or an approver app,
-  with the same SSO, CSRF and same-origin checks as the other buttons. A notification's **Allow N min** makes a timed
+  with the same SSO, CSRF and same-origin checks as the other buttons. A notification's **Allow for N min** makes a timed
   `risk` grant (see Notifications); no notification makes an Always. A denied or already decided request creates
   nothing.
 - **Duplicates.** A grant with the same set, kind, mode, client, server and ceiling replaces (and, timed, restarts)
@@ -3742,11 +3746,11 @@ All of this is enforced in code (tests/test_guidance_proposals.py):
   `_auto_allowed`, the standing-approval claim (Always, timed grants), SSH rules or
   `approval: allow` / `risk.auto_approve_max high` / `auto_modes`. `_release` raises for
   the mode as a last guard. The card has no Always or Approve-for-a-while chips.
-- **Notification buttons cannot decide it.** The notification carries no action buttons
-  and no action token on any transport, and `decide_via` refuses the `push` and `ha`
-  channels for the mode (403, nothing spent). Only the dashboard (`POST /decide`) and the
-  link page (`POST /a/<nonce>`) can decide, with the same SSO, CSRF, Origin and
-  trusted-peer guards, after you viewed the text.
+- **Notification buttons cannot approve it.** The notification carries Deny (and More
+  options) only, and `decide_via` refuses an approve from the `push`, `ha` and `telegram`
+  channels for the mode (403, nothing spent). Only the dashboard (`POST /decide`), the
+  link page (`POST /a/<nonce>`, with the same SSO, CSRF, Origin and trusted-peer guards)
+  and an approver app that shows its review can approve, after you viewed the text.
 - **Presence hold.** The notification is held while a page is open and released on the
   fallback like any other. The text is the same names-only line either way:
   `Guidance change proposed for N credentials`, with no guidance text.
@@ -3865,8 +3869,9 @@ The file is one JSON object; any of the three lists may be missing, not all:
 **The card.** Always HIGH by code with no model call; never auto-approved by `approval: allow`, a timed grant,
 Always, any rule or `auto_approve_max`; the notification carries counts only ("Policy change proposed: 65 rules,
 10 read-only commands, 1 guidance entry") and no Approve button (Deny and More options only), and no token channel
-(push, Home Assistant, Telegram) can approve it: only the dashboard, the approval link or an approver app's full
-view, after you have seen it. Every entry is
+(push, Home Assistant, Telegram) can approve it: only the dashboard, the approval link or an approver app that
+shows its review (its full view, or its quick prompt, whose tap answers the review's question), after you have seen
+it. Every entry is
 listed with:
 
 - for a rule: the credential, mode and name; its **full scope** in the words of the Policies table
@@ -4658,9 +4663,9 @@ vault is seen within `CATALOG_TTL` (60 s); changes made through the broker apply
 
 ### Notifications
 
-Push, Home Assistant, Telegram and ticker carry **no Approve or Deny**: the text is
+Push, Home Assistant, Telegram and ticker carry **no Approve**, only Deny and More options: the text is
 `Plan requested: <client name>, <n> rule(s): <secret names>` plus a link to the card. Every token channel
-refuses mode `plan`.
+refuses to approve mode `plan`.
 
 ### Audit and History
 

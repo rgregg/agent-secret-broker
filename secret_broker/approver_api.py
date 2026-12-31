@@ -506,12 +506,13 @@ def app_policy(broker):
     return broker.action_policy or notify.DEFAULT_POLICY
 
 
-def quick_view(broker, req, actions=None, policy=None):
+def quick_view(broker, req, actions=None, policy=None, rv=None):
     """The quick prompt (quickprompt) an approver app shows for `req` on its banner and expanded card: its main button's
     `action` is a level-4 action id the app sends as it is (`grant:risk:<minutes>`, `approve`), or `enter` (open
     `entry_url`). `actions`: offered_actions at level 4 (computed when not given); `policy`: the banner's action
     policy (app_policy when not given). A kind with a review offers its main button only while the review has text;
-    the tap answers that review (the app sends its digest as `reviewed`)."""
+    the tap answers that review: `primary` then also has `reviewed` (the digest the app sends) and `confirm` (the
+    review's second question, or None; the app sends `confirmed: true` when it is set, the tap being its answer)."""
     actions = offered_actions(broker, req, API_LEVELS[-1]) if actions is None else actions
     pol = policy or app_policy(broker)
     risk = req.risk.get("level") if req.risk and req.mode != "plan" else None
@@ -520,20 +521,37 @@ def quick_view(broker, req, actions=None, policy=None):
     mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
     g = broker._notify_grant(req, mins) if may else None
     gm = g[1] if g and f"grant:{g[0]}:{g[1]}" in actions else None
-    return quick_mod.view(may_approve=may, deny="deny" in allowed and "deny" in actions,
-                          entry=quick_mod.needs_value(req), grant_minutes=gm, place="app")
+    q = quick_mod.view(may_approve=may, deny="deny" in allowed and "deny" in actions,
+                       entry=quick_mod.needs_value(req), grant_minutes=gm, place="app")
+    if q["primary"] is not None and q["primary"]["action"] != "enter" and req.mode in review_mod.KINDS:
+        # the tap answers the review's question: the app sends this digest as `reviewed` (and `confirmed: true` when
+        # there is a `confirm`), so a review that changed since is a 409, never an approval of something unseen
+        rv = review_mod.review(broker, req) if rv is None else rv
+        if rv is None or rv.text is None:
+            q["primary"] = None
+        else:
+            q["primary"] = {**q["primary"], "reviewed": rv.digest, "confirm": rv.confirm}
+    return q
 
 
 def apns_quick(broker, rid, policy=None):
-    """(category, main action id or None) for an iPhone that registered the `quick` feature (apns.quick_category), or
-    None when the request is gone."""
+    """(category, main button or None) for an iPhone that registered the `quick` feature (apns.quick_category), or
+    None when the request is gone. The main button is {"a": the action id to send, and for a kind with a review "r":
+    its digest (`reviewed`) and "c": whether to send `confirmed: true`}; it is the push's `asb.q`."""
     with broker._lock:
         req = broker._by_id.get(rid)
     if req is None:
         return None
     q = quick_view(broker, req, policy=policy)
     p = q["primary"]
-    return apns_mod.quick_category(p and p["action"], deny=q["deny"] is not None), (p["action"] if p else None)
+    cat = apns_mod.quick_category(p and p["action"], deny=q["deny"] is not None)
+    if p is None:
+        return cat, None
+    # the button's title is the category's: a duration past what iOS has categories for falls back to Approve,
+    # and then the tap approves once, never the grant
+    action = "approve" if p["action"].startswith("grant:") and not cat.startswith(apns_mod.QUICK_PREFIX + "GRANT_") \
+        else p["action"]
+    return cat, {"a": action, **({"r": p["reviewed"], "c": bool(p["confirm"])} if p.get("reviewed") else {})}
 
 
 def _details(broker, req):
@@ -580,7 +598,7 @@ def request_view(broker, req, api=1):
         "browser_url": broker._approve_url(req),
         **(_grant_view(broker, req, actions, api) if api >= 3 else {}),
         **(_prompt_view(broker, req, actions, api) if api >= 3 else {}),
-        **({"quick": quick_view(broker, req, actions)} if api >= 4 else {}),
+        **({"quick": quick_view(broker, req, actions, rv=rv)} if api >= 4 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}

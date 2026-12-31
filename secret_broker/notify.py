@@ -347,14 +347,14 @@ class TickerNotifier:
         anything else (never expected) drops the buttons rather than risk a
         malformed id. The link (`URI`, "More options" or "Open to enter value") comes last, and first for a value
         typed on the page, whose decision buttons are Deny at most."""
-        if not self.supports_actions or not n.actions or not n.action_token:
+        if not self.supports_actions:
             return []
-        if not (_ID_RE.match(n.rid or "") and _ID_RE.match(n.action_token)):
-            return []
-        out = [{"action": f"ASB|{a.id}|{n.rid}|{n.action_token}",
-                "title": (n.grant_label or a.label) if a.id == "grant" else a.label}
-               for a in shown(n.actions) if a.id in self.supports_actions]
-        if out and n.url:
+        out = []
+        if n.actions and n.action_token and _ID_RE.match(n.rid or "") and _ID_RE.match(n.action_token):
+            out = [{"action": f"ASB|{a.id}|{n.rid}|{n.action_token}",
+                    "title": (n.grant_label or a.label) if a.id == "grant" else a.label}
+                   for a in shown(n.actions) if a.id in self.supports_actions]
+        if (out or n.entry) and n.url:
             link = {"action": "URI", "title": link_label(n), "uri": n.url}
             out = [link] + out if n.entry else out + [link]
         return out

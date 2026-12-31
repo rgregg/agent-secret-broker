@@ -569,7 +569,7 @@ class PushDecide(t.Dashboard):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
         self.assertEqual(sorted(d), ["actions", "body", "grant_label", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(d["actions"], ["deny", "grant"])     # an enrolled client: a timed grant is offered
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])   # an enrolled client: a timed grant (approve: for a SW before 17)
         self.assertEqual(d["rid"], rid)
         self.assertEqual(d["body"], "AI: Reads things From test-agent.")
         self.assertNotIn("SEKRIT", json.dumps(d))
@@ -581,7 +581,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.set_actions(deny=False)
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["grant"])     # the quick prompt: one main button
+        self.assertEqual(self.pushed(2)["actions"], ["grant", "approve"])     # approve: for a service worker before 17
 
     def test_risk_ordering_gates_approve(self):
         self.set_actions(approve_max_risk="low")
@@ -590,7 +590,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.broker.summarizer = t._Stub("Reads things", "low")
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant"])
+        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant", "approve"])   # approve: for a service worker before 17
 
     def test_no_actions_means_no_token_in_the_payload(self):
         self.set_actions(approve_max_risk="none", deny=False)
@@ -756,8 +756,8 @@ global.fetch=(u,o)=>{
 new Function(src).call(global);
 (async()=>{
   let p;
-  listeners.push({data:{json:()=>({title:'Secret request [LOW]',body:'svc',tag:'secret-abc',
-    actions:['deny','approve'],rid:'RID',token:'TOK'})},waitUntil:(x)=>{p=x;}});
+  listeners.push({data:{json:()=>(Object.assign({title:'Secret request [LOW]',body:'svc',tag:'secret-abc',
+    actions:['deny','approve'],rid:'RID',token:'TOK'},JSON.parse(process.env.EXTRA||'{}')))},waitUntil:(x)=>{p=x;}});
   await p;
   const first=shown[0];
   shown.length=0;fetches.length=0;
@@ -771,7 +771,7 @@ new Function(src).call(global);
 })();
 """
 
-    def run_worker(self, scenario, action, maxa=2, ua=""):
+    def run_worker(self, scenario, action, maxa=2, ua="", extra=None):
         import subprocess
         import shutil
         node = shutil.which("node")
@@ -786,7 +786,7 @@ new Function(src).call(global);
         self.assertEqual(chk.returncode, 0, chk.stderr)
         r = subprocess.run([node, os.path.join(d, "h.js"), os.path.join(d, "sw.js"), scenario, action],
                            capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "MAXA": str(maxa), "UA": ua})
+                           env={**os.environ, "MAXA": str(maxa), "UA": ua, "EXTRA": json.dumps(extra or {})})
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
@@ -804,10 +804,19 @@ new Function(src).call(global);
         self.assertEqual(out1["first"]["actions"], ["approve"])
         out3 = self.run_worker("ok", "open", maxa=3)
         self.assertEqual(out3["first"]["actions"], ["approve", "deny", "open"])     # then More options
-        js = broker_mod._SERVICE_WORKER
-        self.assertIn("title:'More options'", js)
-        self.assertIn("if(d.entry)acts.push({action:'open',title:'Open to enter value'})", js)
-        self.assertNotIn("title:'Review'", js)
+        self.assertNotIn("title:'Review'", broker_mod._SERVICE_WORKER)
+
+    def test_worker_shows_one_main_button_then_deny_then_more_options(self):
+        def titles(extra, maxa=3):
+            out = self.run_worker("ok", "open", maxa=maxa, extra=extra)
+            return [a for a in out["first"]["actions"]]
+        # the broker sends approve beside grant for a worker before 17; this one shows the grant only
+        out = self.run_worker("ok", "open", maxa=3, extra={"actions": ["deny", "grant", "approve"],
+                                                           "grant_label": "Allow for 30 min"})
+        self.assertEqual(out["first"]["actions"], ["grant", "deny", "open"])
+        self.assertEqual(titles({"actions": ["deny"]}), ["deny", "open"])
+        self.assertEqual(titles({"actions": ["deny"], "entry": True}), ["open", "deny"])     # Open to enter value
+        self.assertEqual(titles({"actions": [], "entry": True}), ["open"])
 
     MAC_CHROME = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")

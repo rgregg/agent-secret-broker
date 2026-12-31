@@ -4,17 +4,19 @@ The main button ("Allow for N min", "Approve" or "Open to enter value"), then De
 approver apps get it as `quick` (API level 4) and as an APNs category, the token notifications (web push, Home
 Assistant, Telegram) as their buttons. A token notification never approves a kind a banner cannot show."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
-import json
+import collections
 import os
 import sys
+import threading
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import test_e2e as t  # noqa: E402
 from test_approver_feed import Base  # noqa: E402
-from secret_broker import apns, approver_api, notify, quickprompt  # noqa: E402
+from secret_broker import apns, approver_api, approver_review, notify, quickprompt  # noqa: E402
 
 GRANT30 = {"action": "grant:risk:30", "label": "Allow for 30 min"}
 APPROVE = {"action": "approve", "label": "Approve"}
@@ -97,12 +99,28 @@ class AppQuick(Base):
         req = self.pushed("/z")
         self.assertEqual(self.quick(req)["primary"], APPROVE)
 
-    def test_a_root_command_gets_approve_once(self):
+    def test_a_root_command_gets_approve_once_answering_its_review(self):
         req = self.pushed()
         self.mutate(req, "sudo")
         acts = approver_api.offered_actions(self.broker, req, 4)
         self.assertIn("approve", acts)          # premise: the app may approve it (it shows the review)
-        self.assertEqual(self.quick(req), {"primary": APPROVE, "deny": "Deny", "more": "More options"})
+        rv = approver_review.review(self.broker, req)
+        q = self.quick(req)
+        self.assertEqual(q, {"primary": {**APPROVE, "reviewed": rv.digest, "confirm": rv.confirm}, "deny": "Deny",
+                             "more": "More options"})
+        self.assertTrue(rv.confirm)
+        # the tap is the decision the app sends: the action, the digest and the answer to the review's question
+        body = {"decision": "approve", "reviewed": q["primary"]["reviewed"], "confirmed": True}
+        self.assertEqual(approver_api.decide(self.broker, req.id, {**body, "confirmed": False}, "alice", "p", "j"),
+                         (400, {"ok": False}))
+        self.assertEqual(approver_api.decide(self.broker, req.id, {**body, "reviewed": "0" * 64}, "alice", "p", "j"),
+                         (409, {"ok": False}))
+        self.assertEqual(req.status, "pending")
+
+    def test_a_held_review_gets_no_main_button(self):
+        req = self.pushed()
+        self.mutate(req, "exec", probe="checking")
+        self.assertIsNone(self.quick(req)["primary"])
 
     def test_a_value_typed_on_the_page(self):
         req = self.pushed()
@@ -129,12 +147,43 @@ class AppQuick(Base):
 
     def test_apns_quick_matches_the_app(self):
         req = self.pushed()
-        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_GRANT_30", "grant:risk:30"))
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_GRANT_30", {"a": "grant:risk:30"}))
         self.mutate(req, "sudo")
-        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_APPROVE", "approve"))
+        rv = approver_review.review(self.broker, req)
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id),
+                         ("ASB_Q_APPROVE", {"a": "approve", "r": rv.digest, "c": True}))
         self.mutate(req, "credential")
-        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_ENTER", "enter"))
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_ENTER", {"a": "enter"}))
         self.assertIsNone(approver_api.apns_quick(self.broker, "gone"))
+
+    def test_an_approve_title_never_sends_a_grant(self):
+        req = self.pushed()
+        with mock.patch.object(apns, "GRANT_MINUTES_MAX", 15):     # 30 min has no category: the title is Approve
+            self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_APPROVE", {"a": "approve"}))
+
+    def test_apns_sends_the_quick_category_only_to_a_device_that_has_it(self):
+        import tempfile
+        import test_apns as ta
+        req = self.pushed()
+        store = apns.DeviceStore(os.path.join(tempfile.mkdtemp(), "d.json"))
+        apple = ta.FakeApple()
+        tr = apns.ApnsNotifier(store, ta.cfg(), sender=apple, autostart=False)
+        tr.category_for = lambda rid, ids: approver_api.apns_category(self.broker, rid, ids)
+        tr.quick_for = lambda rid: approver_api.apns_quick(self.broker, rid, None)
+        tr.is_request = lambda rid: True
+        devs = {"ab" * 32: ["grant", "quick"], "cd" * 32: ["grant"], "ef" * 32: []}
+        for tok, feats in devs.items():
+            store.add("alice", tok, "production", "iPhone", features=feats)
+        n = notify.make_notification(rid=req.id, tag="secret-x", title="T", text="x", names=["svc"], risk="low",
+                                     url="https://secrets.example/a/N", source="h", summary=None, expires_at=1e12,
+                                     transport=tr, grant_minutes=30)
+        tr.send(n.for_transport(tr))
+        got = {c["token"]: (c["body"]["aps"]["category"], c["body"]["asb"].get("q")) for c in apple.alerts()}
+        self.assertEqual(got["ab" * 32], ("ASB_Q_GRANT_30", {"a": "grant:risk:30"}))
+        self.assertEqual(got["cd" * 32], ("ASB_GRANT_DENY_30", None))
+        self.assertEqual(got["ef" * 32], ("ASB_APPROVE_DENY", None))
+        (w,) = [w for (rid, _), w in tr._waiting.items() if w["category"].startswith("ASB_Q_")]
+        self.assertEqual(w["q"], {"a": "grant:risk:30"})            # a resend repeats the same main button
 
 
 class TokenQuick(Base):
@@ -183,12 +232,32 @@ class TokenQuick(Base):
         # the token still denies it (the last one: a denial slows the client's next request)
         self.assertEqual(self.broker.decide_via("push", req.id, "deny", "alice", token=n.action_token)[0], 200)
 
+    def test_a_notification_denies_every_kind_it_may_not_approve(self):
+        kinds = (("sudo", {}), ("exec", {"host_state": "changed"}), ("exec", {"host_state": "new"}),  # credential: test_telegram_actions
+                 ("exec", {"script": {"text": "x\n", "interpreter": "/bin/sh"}}))
+        for i, (mode, extra) in enumerate(kinds):
+            req = self.pushed(f"/d{i}")
+            n = self.renotify(req, mode, **extra)
+            self.assertEqual([a.id for a in n.actions], ["deny"], (mode, extra))
+            self.assertEqual(self.broker.decide_via("ha", req.id, "approve", "ha:x", token=n.action_token)[0], 403)
+            code, _ = self.broker.decide_via("ha", req.id, "deny", "ha:x", token=n.action_token)
+            self.assertEqual((code, req.status), (200, "denied"), (mode, extra))
+            self.broker._denied_at.clear()          # the next request is not slowed by this denial
+
     def test_a_value_typed_on_the_page(self):
         req = self.pushed()
         n = self.renotify(req, "credential")
         self.assertTrue(n.entry)
         self.assertEqual([a.id for a in n.actions], ["deny"])
         self.assertEqual(notify.link_label(n), "Open to enter value")
+        tk = notify.TickerNotifier("http://ha.example", "tok", actions_enabled=True)
+        acts = tk.action_list(n.for_transport(self.fake))
+        self.assertEqual([a["title"] for a in acts], ["Open to enter value", "Deny"])
+        nodeny = notify.make_notification(rid="Rid_1", tag="t", title="T", text="x", names=["n"], risk="high",
+                                          url="https://secrets.example/a/N", source="h", summary=None, expires_at=1.0,
+                                          transport=tk, approvable=False, entry=True,
+                                          default_policy=notify.parse_action_policy({"deny": False}, "x"))
+        self.assertEqual([a["title"] for a in tk.action_list(nodeny.for_transport(tk))], ["Open to enter value"])
 
     def test_telegram_and_ha_render_the_quick_prompt(self):
         tg = notify.TelegramNotifier("123:abc", "42", allowed_users=(7,))

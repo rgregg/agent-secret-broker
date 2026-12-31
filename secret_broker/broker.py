@@ -5734,7 +5734,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     # a host the key does not fully pin: a person on a web channel decides, once; the choice
                     # (once, remember, replace) is validated here against what the card could have offered
                     problem = self._exec_choice_problem(req, approve, exec_host, confirm_replace)
-                    if problem or ch.token_required:
+                    if problem or (approve and ch.token_required):     # a notification's Deny still denies it
                         req, code = None, 400
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing

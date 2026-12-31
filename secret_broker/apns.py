@@ -97,8 +97,9 @@ DEVICE_FEATURES = ("grant", "quick")
 # then "More options" (opens the app on the request), in one category each:
 #   ASB_Q_GRANT_<minutes>  "Allow for N min"        ASB_Q_APPROVE  "Approve"
 #   ASB_Q_ENTER            "Open to enter value"    ASB_Q_NONE     no main button
-# each with a `_ND` twin without Deny (the action policy turned Deny off). The push's `asb.q` is the main button's
-# action id (approver_api.quick_view): the app sends exactly that. A device without the feature gets the older
+# each with a `_ND` twin without Deny (the action policy turned Deny off). The push's `asb.q` is the main button
+# (approver_api.apns_quick): {"a": the action id the app sends as it is, and for a kind with a review "r": the digest
+# it sends as `reviewed`, "c": whether it sends `confirmed: true`}. A device without the feature gets the older
 # category for the same prompt (`downgrade`).
 QUICK_PREFIX = "ASB_Q_"
 
@@ -527,7 +528,8 @@ class ApnsNotifier:
         return category_for_buttons(ids)
 
     def quick(self, n):
-        """(category, main action id) of the quick prompt for `n`, or None (then every device gets `category`)."""
+        """(category, main button) of the quick prompt for `n` (approver_api.apns_quick), or None (then every device
+        gets `category`)."""
         if self.quick_for is None:
             return None
         try:

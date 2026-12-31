@@ -117,7 +117,7 @@ class Notified(t.Dashboard):
     def test_the_button_makes_exactly_the_offered_grant(self):
         rid = self.ask()
         d = self.pushed()
-        self.assertEqual(d["actions"], ["deny", "grant"])
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])   # approve: for a service worker before 17
         self.assertEqual(d["grant_label"], "Allow for 30 min")
         self.assertEqual(d["title"], "svc · Low risk")
         self.assertTrue(d["body"].startswith("AI: "))         # the model's text is marked next to the buttons
@@ -183,7 +183,7 @@ class Enrolled(t.Dashboard):
         self.ask()
         _fast.wait_until(lambda: sender.calls, 5, "the push")
         d = json.loads(sender.calls[0]["data"])
-        self.assertEqual(d["actions"], ["deny", "grant"])
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])   # approve: for a service worker before 17
         self.assertIn("grant_label", d)
 
 

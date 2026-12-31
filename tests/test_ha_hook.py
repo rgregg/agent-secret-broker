@@ -200,6 +200,18 @@ class HookEndpoint(Hook):
                          ("ha", "ha:phone-1", "user", "approve", False))
         self.assertEqual(self.events("policy_change"), [])
 
+    def test_the_allow_button_makes_exactly_the_offered_grant(self):
+        rid, n = self.asked()
+        self.assertEqual(self.hook(self.good(rid, n, "grant"))[0], 403)     # not offered here: refused, not spent
+        self.notifier.supports_actions = ("grant", "approve", "deny")
+        rid2, n2 = self.asked("/y")
+        self.assertEqual([a.id for a in n2.actions], ["deny", "grant"])
+        code, body = self.hook(self.good(rid2, n2, "grant"))
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True, "decision": "grant"}))
+        g = self.events("grant_created")[0]
+        self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("risk", 30, "ha"))
+        self.assertEqual(self.hook(self.good(rid, n))[0], 200)              # the first token was not spent
+
     def test_deny_and_unknown_device_label(self):
         rid, n = self.asked()
         g = self.good(rid, n, "deny")
