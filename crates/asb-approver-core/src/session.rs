@@ -333,19 +333,21 @@ impl Session {
         self.decide_confirmed(id, Decision::Approve, digest)
     }
 
-    /// `approve_confirmed` for any approving decision the request offers: a timed grant on a request whose review
-    /// asks a question (a root command's "every root command from this machine"), after the window asked both.
+    /// `approve_confirmed` for any approving decision the request offers on a request with a review, after the
+    /// window asked its question(s): sent with the digest the dialog was opened on, `confirmed` when that review
+    /// asks a question (the dialog asked it too). A review without one (a pinned remote command's For… or
+    /// Always…) is sent the same way, its digest pinned.
     pub fn decide_confirmed(&mut self, id: &str, d: Decision, digest: &str) -> Vec<Effect> {
-        match self.requests.iter().find(|r| r.id == id) {
-            Some(r)
-                if d != Decision::Deny
-                    && r.actions.contains(&d)
-                    && r.review.as_ref().is_some_and(|v| v.confirm.is_some()) => {}
+        let confirmed = match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if d != Decision::Deny && r.actions.contains(&d) => match &r.review {
+                Some(v) => v.confirm.is_some(),
+                None => return vec![],
+            },
             _ => return vec![],
-        }
+        };
         let reviewed = Some(Reviewed {
             digest: digest.to_string(),
-            confirmed: true,
+            confirmed,
         });
         self.send(id, d, true, reviewed)
     }
@@ -1084,11 +1086,30 @@ mod tests {
     }
 
     #[test]
-    fn approve_confirmed_needs_a_review_with_a_question() {
+    fn approve_confirmed_needs_a_review() {
         let mut s = ready();
         s.handle(page(&["a"]));
         assert_eq!(s.approve_confirmed("a", "d1"), vec![]);
         assert_eq!(s.approve_confirmed("zzz", "d1"), vec![]);
+        // A review without a question (a pinned remote command): the dialog's digest, not confirmed.
+        s.requests[0].review = Some(crate::models::Review {
+            text: "Run on h as ryan:\n\nuptime".into(),
+            approve_label: "Run".into(),
+            confirm: None,
+            digest: "d1".into(),
+        });
+        assert_eq!(
+            s.approve_confirmed("a", "d1"),
+            vec![Effect::Send {
+                id: "a".into(),
+                decision: Decision::Approve,
+                from_window: true,
+                reviewed: Some(Reviewed {
+                    digest: "d1".into(),
+                    confirmed: false
+                }),
+            }]
+        );
     }
 
     #[test]

@@ -173,10 +173,10 @@ impl PendingFeed {
     ) -> Result<DecideResult, Error> {
         let result = self.shared.api.decide(id, decision, device, reviewed)?;
         match result {
-            DecideResult::Refused => {}
-            // The review changed while it was shown: fetch the list now, so the new review (or its hold) shows
-            // without waiting for the long poll.
-            DecideResult::Changed => self.refresh_now(),
+            // The review changed while it was shown, or the broker no longer offers that decision: fetch the list
+            // now, so the request as it is now (its new review, hold or buttons) shows without waiting for the
+            // long poll.
+            DecideResult::Changed | DecideResult::Refused => self.refresh_now(),
             _ => self.remove(id),
         }
         Ok(result)

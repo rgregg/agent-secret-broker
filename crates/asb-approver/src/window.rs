@@ -988,13 +988,14 @@ fn confirm_grant(
     duration: &str,
     question: &str,
 ) {
+    // the digest shown now, whether or not the review asks a question of its own
     let review = r
         .review
         .as_ref()
-        .and_then(|v| v.confirm.clone().map(|q| (q, v.digest.clone())));
+        .map(|v| (v.confirm.clone(), v.digest.clone()));
     let message = match &review {
-        Some((q, _)) => format!("{q}\n\n{question}"),
-        None => question.to_string(),
+        Some((Some(q), _)) => format!("{q}\n\n{question}"),
+        _ => question.to_string(),
     };
     let dialog = adw::AlertDialog::new(Some(&format!("Approve for {duration}?")), Some(&message));
     dialog.add_response("cancel", "Cancel");
@@ -1022,13 +1023,14 @@ fn confirm_always(
     d: Decision,
     question: &str,
 ) {
+    // the digest shown now, whether or not the review asks a question of its own
     let review = r
         .review
         .as_ref()
-        .and_then(|v| v.confirm.clone().map(|q| (q, v.digest.clone())));
+        .map(|v| (v.confirm.clone(), v.digest.clone()));
     let message = match &review {
-        Some((q, _)) => format!("{q}\n\n{question}"),
-        None => question.to_string(),
+        Some((Some(q), _)) => format!("{q}\n\n{question}"),
+        _ => question.to_string(),
     };
     let dialog = adw::AlertDialog::new(Some("Always approve?"), Some(&message));
     dialog.add_response("cancel", "Cancel");
