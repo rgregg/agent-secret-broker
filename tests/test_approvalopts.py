@@ -246,16 +246,21 @@ class Any(unittest.TestCase):
 
 class Words(unittest.TestCase):
     def test_labels_never_name_the_credential(self):
-        self.assertEqual(ao.covers_label("exact", "http", ["svc"]), "this exact request again")
+        self.assertEqual(ao.covers_label("exact", "http", ["svc"]), "this exact request again")    # older grants
         self.assertEqual(ao.covers_label("ceiling", "http", ["svc"], level="medium"),
                          "web calls with this credential rated medium or lower")
-        self.assertEqual(ao.covers_label("ceiling", "exec", ["a", "b"], level=None, where="ryan@nas"),
-                         "remote commands with these credentials on ryan@nas rated high or lower")
-        self.assertIn("anything with this credential: web calls, run-with-secret", ao.covers_label("any", "http", ["s"]))
+        self.assertTrue(ao.covers_label("risk", "http", ["svc"], level="medium")
+                        .startswith("anything with this credential rated medium or lower: web calls, run-with-secret"))
+        self.assertEqual(ao.covers_label("risk", "exec", ["a", "b"], level=None, where="ryan@nas", is_ssh_key=True,
+                                         target=T),
+                         "anything with these credentials on ryan@nas rated high or lower: remote commands, SSH logins")
+        self.assertIn("everything with this credential, whatever its risk rating: web calls, run-with-secret",
+                      ao.covers_label("any", "http", ["s"]))
         self.assertEqual(ao.covers_label("any", "exec", ["k"], where="ryan@nas", is_ssh_key=True, target=T),
-                         "anything with this credential on ryan@nas: remote commands, SSH logins")
+                         "everything with this credential on ryan@nas, whatever its risk rating: remote commands, "
+                         "SSH logins")
         self.assertEqual(ao.covers_label("any", "ssh_sign", ["k"], is_ssh_key=True),
-                         "anything with this credential: SSH logins")
+                         "everything with this credential, whatever its risk rating: SSH logins")
 
     def test_option_4_confirmation(self):
         self.assertIsNone(ao.confirm_text("exact", "x", 15))

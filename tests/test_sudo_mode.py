@@ -151,8 +151,9 @@ class Sudo(SudoBase):
             self.decide(rid, decision)
             self.assertEqual(self.result_now(rid)["status"], "pending", decision)
         self.assertEqual(self.events("approved"), [])
-        # the only grant a root command offers is a root grant (tests/test_sudo_grants.py)
-        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["root"])
+        # the only grant a root command offers is a root grant, offered as the risk kind (tests/test_sudo_grants.py)
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["risk"])
+        self.assertEqual(self.broker.always_kinds(self.broker._by_id[rid])[0], [])
         self.assertFalse(self.broker.always_allow_eligibility(self.broker._by_id[rid])[0])
 
     def test_audit_keeps_the_command_words_only(self):
@@ -197,8 +198,9 @@ class Sudo(SudoBase):
             self.assertIn("&#x27;two words&#x27;", body)         # one argument, quoted: not two
             self.assertIn("&lt;U+00E9&gt;", body)               # non-ASCII is never shown as itself
             # only a root grant (every root command from this machine, tests/test_sudo_grants.py), never an Always
-            self.assertEqual(set(re.findall(r"approve_grant_([a-z]+)_", body)), {"root"})
+            self.assertEqual(set(re.findall(r"approve_grant_([a-z]+)_", body)), {"risk"})
             self.assertNotIn("approve_always", body)
+            self.assertNotIn("client_always", body)
         self.decide(rid, "approve")
         status, body = self.get("/?view=all")
         self.assertEqual(status, 200)

@@ -495,7 +495,7 @@ class WsMessage(AppMixin, bare(tws.AllowSend)):
         v = self.assert_reviewed_only(rid)
         self.assertIn('"service": "turn_on"', v["review"]["text"])
         self.assertEqual(v["review"]["approve_label"], "Send once")
-        self.assertEqual(v["actions"], ["deny", "approve"])                           # Always stays on the page
+        self.assertEqual(v["actions"], ["deny", "approve", "grant:5", "grant:15", "grant:30", "grant:60"])  # up to its rating
         self.assertEqual(self.app_approve(rid), (200, {"ok": True}))
         self.req_(rid).done.wait(10)
         self.assertEqual([d for op, d in self.stub.wait_frames(1) if op == tws.wsproto.OP_TEXT], [FRAME.encode()])

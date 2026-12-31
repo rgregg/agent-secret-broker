@@ -98,18 +98,19 @@ class Combined(Base):
         rid = json.loads(self.sign_to(HOST))["id"]
         _, page = self.get("/")
         self.assertIn("<span class=slbl>How long</span>", page)
-        self.assertIn("name=decision value=approve_grant_exact_client_15>", page)
-        self.assertEqual(self.approve(rid, "approve_grant_exact_client_15"), 303)
+        self.assertIn("name=decision value=approve_grant_risk_client_15>", page)
+        self.assertEqual(self.approve(rid, "approve_grant_risk_client_15"), 303)
         self.broker._by_id[rid].done.wait(10)
         g = self.broker.active_grants()
-        self.assertEqual((g[0]["kind"], g[0]["mode"]), ("exact", "ssh_sign"))   # option 2: this server and account
+        self.assertEqual((g[0]["kind"], g[0]["origin"]), ("risk", "ssh_sign"))
+        self.assertTrue(g[0]["target"])                                          # pinned to this server and account
         rid2 = json.loads(self.sign_to(HOST))["id"]
         self.assertEqual(self.broker._by_id[rid2].status, "approved")
         self.assertEqual(len(self.events("grant_used")), 1)
 
     def test_a_grant_never_overrides_the_allowed_hosts_refusals(self):
         rid = json.loads(self.sign_to(HOST))["id"]
-        self.assertEqual(self.approve(rid, "approve_grant_15"), 303)
+        self.assertEqual(self.approve(rid, "approve_grant_risk_client_15"), 303)
         self.broker._by_id[rid].done.wait(10)
         self.assertTrue(self.broker.active_grants())
         # wrong server, no bind at all, and forwarded use: each is refused despite the active grant

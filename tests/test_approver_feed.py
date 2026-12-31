@@ -333,43 +333,39 @@ class Views(Base):
                     req.spec.update(kind="ws", scheme="wss")
                 self.broker._push(req)
                 self.broker.flush_notifications(10)
-                with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (False, "x")):
-                    v = self.view(req)
-                self.assertEqual(v["actions"], ["deny", "approve"])     # not eligible: no Always, never a grant
+                v = self.view(req)
+                self.assertEqual(v["actions"], ["deny", "approve"])     # level 1: no lasting choice on a session
                 self.assertEqual(v["banner_actions"], ["deny", "approve"])
                 self.assertTrue(v["notified"])
-                with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (True, "")):
-                    v = self.view(req)
-                self.assertEqual(v["actions"], ["deny", "approve", "always"])   # a session rule, never a grant
+                acts = approver_api.offered_actions(self.broker, req, 4)
+                self.assertIn("grant:any:15", acts)
+                self.assertIn("always:any", acts)
                 self.assertEqual(v["banner_actions"], ["deny", "approve"])      # a notification never stores one
 
     def test_offered_actions_grants_and_always(self):
         req = self.pushed()
         acts = approver_api.offered_actions(self.broker, req)
-        self.assertEqual(acts[:2], ["deny", "approve"])
-        self.assertIn("grant:15", acts)
-        self.assertIn("grant:60", acts)
-        ok, _ = self.broker.always_allow_eligibility(req)
-        self.assertTrue(ok)
-        self.assertIn("always", acts)
-        self.assertNotIn("always_script", acts)                     # http: no script to bind
+        self.assertEqual(acts, ["deny", "approve", "grant:15", "grant:60"])   # level 1: grant:<m> is up to the rating
+        acts = approver_api.offered_actions(self.broker, req, 4)
+        for a in ("grant:risk:15", "grant:any:60", "always:risk", "always:any"):
+            self.assertIn(a, acts)
+        self.assertNotIn("always", acts)                            # the older standing Always: never now
+        self.assertNotIn("always_script", acts)
         self.broker.summarizer = t._Stub("Deletes things", "high")
         high = self.pushed("/y")
         self.assertEqual(high.risk["level"], "high")
-        self.assertEqual(self.broker.always_allow_eligibility(high), (True, ""))  # a human may choose it at any risk
-        self.assertIn("always", approver_api.offered_actions(self.broker, high))
-        # grant:<m> means option 3 (up to this rating), which a high request never offers
-        self.assertFalse([a for a in approver_api.offered_actions(self.broker, high) if a.startswith("grant:")])
+        self.assertIn("always:risk", approver_api.offered_actions(self.broker, high, 4))   # a human may at any risk
+        self.assertIn("grant:15", approver_api.offered_actions(self.broker, high))
         self.broker.grants_cfg["enabled"] = False
-        self.assertFalse([a for a in approver_api.offered_actions(self.broker, req) if a.startswith("grant:")])
+        self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 4) if a.startswith("grant:")])
+        self.assertIn("always:risk", approver_api.offered_actions(self.broker, req, 4))   # Always does not need them
 
     def test_view_shape(self):
         req = self.pushed()
         v = self.view(req)
         self.assertEqual(set(v), {"id", "mode", "created", "expires", "credentials", "client", "summary",
                                   "summary_source", "risk", "target", "details", "notified", "banner_actions",
-                                  "actions", "browser_url", "always_scope", "target_complete"})
-        self.assertIsNone(v["always_scope"])                        # only a session's Always has one
+                                  "actions", "browser_url", "target_complete"})
         self.assertEqual((v["id"], v["mode"], v["credentials"]), (req.id, "http", ["svc"]))
         self.assertEqual(v["client"], {"name": req.client["name"], "id": req.client["id"]})
         self.assertEqual(v["target"], self.broker._what(req))
@@ -544,37 +540,43 @@ class Decide(Base):
     def test_decide_grant_and_always(self):
         req, req2 = self.pushed(), self.pushed("/other")         # both pending before either is decided
         self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 15}), (200, {"ok": True}))
-        self.assertEqual(self.decide(req2.id, {"decision": "approve", "always": True, "rule_scope": "any"}),
-                         (200, {"ok": True}))
+        self.assertEqual(self.decide(req2.id, {"decision": "approve", "always": True, "grant_kind": "any",
+                                               "rule_scope": "any"}), (200, {"ok": True}))
         self.result(req.id)
         self.result(req2.id)
         g, a = self.events("decided")
         self.assertEqual((g["grant_minutes"], g["channel"]), (15, "app"))
         self.assertTrue(a["always_requested"])
-        made = self.events("grant_created")[0]
-        self.assertEqual((made["grant_kind"], made["grant_max_risk"]), ("ceiling", "low"))   # option 3 for API 1-2
+        made = self.events("grant_created")
+        self.assertEqual((made[0]["grant_kind"], made[0]["grant_max_risk"]), ("risk", "low"))   # grant:<m>, API 1-2
+        self.assertEqual((made[1]["kind"], made[1]["rule_client"]), ("always", req2.client["id"]))  # never any client
         self.assertEqual(req2.always, "applied")
 
     def test_always_on_fresh_request(self):
         req = self.pushed()
-        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True}), (200, {"ok": True}))
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True}), (400, {"ok": False}))
+        self.assertEqual(req.status, "pending")                 # the older standing Always is no longer offered
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True, "grant_kind": "any"}),
+                         (200, {"ok": True}))
         self.result(req.id)
         self.assertEqual(req.always, "applied")
         self.assertTrue(self.events("decided")[0]["always_requested"])
+        self.assertEqual(self.events("decided")[0]["always_kind"], "any")
 
     def test_always_on_a_high_request_from_the_app(self):
         self.broker.summarizer = t._Stub("Deletes things", "high")
         req = self.pushed()
         self.assertEqual(req.risk["level"], "high")
-        self.assertIn("always", approver_api.offered_actions(self.broker, req))
-        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True}), (200, {"ok": True}))
+        self.assertIn("always:risk", approver_api.offered_actions(self.broker, req, 4))
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "always": True, "grant_kind": "risk"}),
+                         (200, {"ok": True}))
         self.result(req.id)
         self.assertEqual(req.always, "applied")
-        (e,) = self.broker.cfg["secrets"]["svc"]["standing"]
-        self.assertEqual(e["max_risk"], "high")
+        (g,) = self.broker.active_grants()
+        self.assertEqual((g["kind"], g["max_risk"], g["expires_at"], g["channel"]), ("risk", "high", None, "app"))
         later = self.ask("/z")                                  # a later high request is released by it
         self.assertEqual(self.result(later)["status"], "approved")
-        self.assertEqual(self.events("grant_used")[-1]["grant_id"], e["id"])
+        self.assertEqual(self.events("grant_used")[-1]["grant_id"], g["id"])
 
     def test_decide_refuses_unoffered(self):
         code, text = self.api("POST", "/v1/requests", {"mode": "credential", "names": ["newapi"], "kind": "token",
@@ -655,55 +657,70 @@ class ApprovalOptions(Base):
 
     def test_level_3_offers_each_kind_with_its_words(self):
         req = self.pushed()
-        v = approver_api.request_view(self.broker, req, api=3)
-        grants = [a for a in v["actions"] if a.startswith("grant:")]
-        self.assertEqual(grants, ["grant:exact:15", "grant:exact:60", "grant:ceiling:15", "grant:ceiling:60",
-                                  "grant:any:15", "grant:any:60"])
-        self.assertEqual(v["grant_labels"], {"exact": "this exact request again",
-                                             "ceiling": "web calls with this credential rated low or lower",
-                                             "any": v["grant_labels"]["any"]})
-        self.assertTrue(v["grant_labels"]["any"].startswith("anything with this credential: web calls"))
+        v = approver_api.request_view(self.broker, req, api=4)
+        grants = [a for a in v["actions"] if a.startswith(("grant:", "always:"))]
+        self.assertEqual(grants, ["grant:risk:15", "grant:risk:60", "grant:any:15", "grant:any:60",
+                                  "always:risk", "always:any"])
+        self.assertTrue(v["grant_labels"]["risk"].startswith("anything with this credential rated low or lower: "
+                                                             "web calls"))
+        self.assertTrue(v["grant_labels"]["any"].startswith("everything with this credential, whatever its risk "
+                                                            "rating: web calls"))
+        self.assertEqual(v["always_labels"], v["grant_labels"])
         self.assertEqual(set(v["grant_confirm"]), {"any"})
         self.assertIn("whatever its risk rating", v["grant_confirm"]["any"])
         self.assertIn("script the broker cannot read", v["grant_confirm"]["any"])    # S2: on a web call too
+        self.assertEqual(set(v["always_confirm"]), {"any"})
+        self.assertIn("until you revoke it", v["always_confirm"]["any"])
+        self.assertNotIn("script the broker cannot read", v["always_confirm"]["any"])   # an Always never covers one
         old = approver_api.request_view(self.broker, req, api=2)
         self.assertNotIn("grant_labels", old)
         self.assertEqual([a for a in old["actions"] if a.startswith("grant:")], ["grant:15", "grant:60"])
 
-    def test_a_high_request_offers_no_ceiling_and_old_apps_no_grant(self):
+    def test_a_high_request_offers_both_kinds(self):
         self.broker.summarizer = t._Stub("Deletes things", "high")
         req = self.pushed()
-        v = approver_api.request_view(self.broker, req, api=3)
-        self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["any", "exact"])
-        self.assertNotIn("ceiling", v["grant_labels"])
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["any", "risk"])
+        self.assertIn("rated high or lower", v["grant_labels"]["risk"])
+        self.assertEqual([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")],
+                         ["grant:15", "grant:60"])
+        req.risk = None                                          # unrated: everything only, at any level
+        self.assertEqual(sorted({a.split(":")[1] for a in approver_api.offered_actions(self.broker, req, 4)
+                                 if ":" in a}), ["any"])
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
 
     def test_decide_with_a_kind(self):
-        for kind in ("exact", "any"):
+        for kind, risk in (("risk", "low"), ("any", "medium")):
+            self.broker.summarizer = t._Stub("x", risk)
             req = self.pushed(f"/{kind}")
             self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 15, "grant_kind": kind}),
                              (200, {"ok": True}))
             self.result(req.id)
             self.assertEqual(self.events("grant_created")[-1]["grant_kind"], kind)
             self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
+        req = self.pushed("/exact")
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 15, "grant_kind": "exact"}),
+                         (400, {"ok": False}))                    # an old kind: refused, nothing claimed
 
     def test_an_app_grant_leads_the_next_offer(self):
         # #136 review S4: remembered under the approver identity, read back by the apps (not under "app:alice")
         req = self.pushed()
-        self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 60, "grant_kind": "ceiling"}),
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 60, "grant_kind": "risk"}),
                          (200, {"ok": True}))
         self.result(req.id)
         self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
         user = self.broker.cfg["allowed_user"]
         self.assertEqual(self.broker.grant_prefs.minutes(user, self.broker.grant_durations()), 60)
         self.assertEqual(self.broker.grant_prefs.minutes("app:" + user, ()), 30)     # nothing under the actor
+        self.broker.summarizer = t._Stub("x", "medium")          # above the first grant, so it asks
         nxt = self.pushed("/next")
-        self.assertEqual(approver_api.request_view(self.broker, nxt, api=3)["default_minutes"], 60)
+        self.assertEqual(approver_api.request_view(self.broker, nxt, api=4)["default_minutes"], 60)
 
     def test_a_kind_not_offered_or_malformed_is_400_and_claims_nothing(self):
         self.broker.summarizer = t._Stub("Deletes things", "high")
         req = self.pushed()
-        for body in ({"decision": "approve", "grant_minutes": 15, "grant_kind": "ceiling"},   # not on a high request
+        for body in ({"decision": "approve", "grant_minutes": 15, "grant_kind": "root"},      # root: a root command's
+                     {"decision": "approve", "always": True, "grant_kind": "ceiling"},     # no Always at level 3
                      {"decision": "approve", "grant_minutes": 15, "grant_kind": "everything"},
                      {"decision": "approve", "grant_kind": "exact"},                        # a kind needs minutes
                      {"decision": "approve", "grant_minutes": 7, "grant_kind": "exact"},
@@ -712,6 +729,28 @@ class ApprovalOptions(Base):
         self.assertEqual(req.status, "pending")
         self.assertEqual(self.broker.active_grants(), [])
 
+    def test_level_3_gets_the_risk_kind_under_its_old_id(self):
+        """An app of before 2026-12-30 (level 3) knows exact, ceiling, any, host and root: it gets `risk` as
+        `ceiling` (`root` on a root command) with the new words, `any`, and no Always; its decision makes a risk
+        grant."""
+        req = self.pushed()
+        v = approver_api.request_view(self.broker, req, api=3)
+        self.assertEqual([a for a in v["actions"] if ":" in a],
+                         ["grant:ceiling:15", "grant:ceiling:60", "grant:any:15", "grant:any:60"])
+        self.assertTrue(v["grant_labels"]["ceiling"].startswith("anything with this credential rated low or lower"))
+        self.assertEqual(set(v["grant_labels"]), {"ceiling", "any"})
+        self.assertNotIn("always_labels", v)
+        self.assertEqual(v["default_grant"], f"grant:ceiling:{v['default_minutes']}")
+        self.assertEqual(self.decide(req.id, {"decision": "approve", "grant_minutes": 15, "grant_kind": "ceiling"}),
+                         (200, {"ok": True}))
+        self.result(req.id)
+        (g,) = self.broker.active_grants()
+        self.assertEqual((g["kind"], g["max_risk"], g["minutes"]), ("risk", "low", 15))
+        self.broker.summarizer = t._Stub("x", "medium")          # above the grant, so it asks
+        new = approver_api.request_view(self.broker, self.pushed("/n"), api=4)
+        self.assertIn("grant:risk:15", new["actions"])                 # level 4: the new ids
+        self.assertNotIn("grant:ceiling:15", new["actions"])
+
     def test_a_session_gets_grants_only_at_level_3(self):
         self.broker.cfg["secrets"]["svc"]["allowed_hosts"] = ["127.0.0.1"]
         _, body = self.api("POST", "/v1/requests", {
@@ -719,7 +758,8 @@ class ApprovalOptions(Base):
             "source": "t@box"})
         req = self.broker._by_id[json.loads(body)["id"]]
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
-        acts = approver_api.offered_actions(self.broker, req, 3)
-        self.assertIn("grant:exact:15", acts)
+        acts = approver_api.offered_actions(self.broker, req, 4)
+        self.assertIn("grant:risk:15", acts)
         self.assertIn("grant:any:60", acts)
-        self.assertNotIn("grant:ceiling:15", acts)
+        self.assertIn("always:risk", acts)
+

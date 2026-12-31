@@ -383,8 +383,9 @@ allow` or a rule would each release a request, the audit shows the rule.
 Everything else (other servers, other accounts, other keys) still prompts or is
 released by grants / `auto_approve_max` as before.
 
-**Always, for one script (run-with-secret).** An env request that runs a readable
-script offers a second chip, "Always, this script", next to Always. Plain Always
+**Always, for one script (run-with-secret).** (No card offers this since 2026-12-30; approvals made before keep
+working, and an older page's post still makes one.) An env request that runs a readable
+script offered a second chip, "Always, this script", next to Always. Plain Always
 covers every command that uses the credential; the script-bound one stores
 `scripts: {sha256: [...], command: "sh"}` in the standing entry and covers a later
 env request only when it runs the same program (argv[0] base name) over exactly
@@ -394,7 +395,9 @@ readable script (`bash -c ...`) is not covered and asks again (audited as
 the credential's Policies page shows the program and the first 12 hex digits of the hash.
 Arguments to the script are not part of the binding.
 
-**Creating a rule from the approval card.** For a pending SSH login that is eligible
+**Creating a rule from the approval card.** (No card offers this since 2026-12-30: the card's **Always**, pinned to
+the server's host key and the account, replaces it; see Standing approvals. Rules made before keep working, and an
+older page's `approve_ssh_rule` post is still checked as below.) For a pending SSH login that is eligible
 (verified direct server with a fingerprint and a readable account, no forwarding, no
 invalid bind, a vault backend that can write metadata, fewer than 100 rules, and the
 server on `allowed_hosts` when that is set) the "Automatically approve..." row has an
@@ -1694,9 +1697,8 @@ Which buttons a request gets is decided centrally:
 - `deny` (default `true`).
 - **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
   button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
-  rating). Its kind is option 3 (`ceiling`:
-  this kind of request up to this rating) where the card offers it, else option 2 (`exact`: this request again);
-  never option 4 (`any`), which needs the card's second confirmation. Its minutes are the approver's last "Allow
+  rating). Its kind is `risk` (up to this request's rating; on a root command, the root grant) where the card offers
+  it; never `any`, which needs the card's second confirmation, and never an Always. Its minutes are the approver's last "Allow
   for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
   `timed_grants.durations`. The broker fixes both when it sends the notification (`req.notify_grant`): a token
   channel never picks either, and the button is refused (403, token not spent) where none was offered. No grant
@@ -2003,7 +2005,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 
 | Request | Auth | Answer |
 | --- | --- | --- |
-| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 5, "web_url", "apns_topic"}` (4: device `features`; 5: active timed grants on `/pending` and `POST /grants/revoke`), so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
+| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 6, "web_url", "apns_topic"}` (4: device `features`; 5: active timed grants on `/pending` and `POST /grants/revoke`; 6: the `risk` and `any` kinds, Always grants, `/pending?api=4` and `always_grants`), so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
 | `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "settled": [...], "yolo": null \| {"until", "remaining_s"}, "grants": [...]}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence). `settled` lists `{"id", "status"}` for requests the app was notified of that settled in the last 15 minutes (at most 50), so the apps can say how a banner's request ended (see "The app as a notification target"). `grants` lists the active [timed grants](#timed-grants-what-to-keep-approving), soonest to end first: `{"id", "kind", "covers", "credentials", "client", "client_name", "minutes", "until", "remaining_s"}` (`covers` is the Policies page's line; standing Always rules are not listed); the long poll wakes when one is made, revoked or ends |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
@@ -2013,7 +2015,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `GET /v1/approver/history?limit=<n>` | bearer token | The approval site's History as JSON: `{"requests": [...], "total": n}`, the newest `n` finished requests (default 20, at most 100), newest first. Each has `id`, `mode`, `mode_label`, `credentials`, `what` (the History line: method and URL without its query string, the command, the host), `outcome`, `error`, `risk`, `client`, `summary`, `requested` and `decided` (epoch seconds), `decided_by` (a person, a rule, a grant, YOLO mode; null when nobody), `channel` (where the person decided) and `scope` (what the approval covered: `once`, `for 15 min: this exact request`, `always (a standing rule)`, `denied`, ...). 400 for a bad `limit` |
 | `GET /v1/approver/history/request?id=<id>` | bearer token | One finished request as the History pop-over shows it: the row above plus `fields` (`[{"label", "value", "code"?}]`, plain text; never a value, a query string or a purpose), `details` (the retained request details in the pending list's `details` shape, null when none are kept), `details_note` and `timeline` (`[{"event", "ts"}]`). 404 unknown, 409 still pending, 400 bad id. Audited as `request_detail_viewed` (`channel: app`) |
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "features", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
-| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed approval (option 3, else 2) is offered and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`; 400 bad body, 409 over 10 devices |
+| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval is offered (never on a root command) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
 | `GET /v1/approver/machines` | bearer token | `{"machines": [{"name", "addresses", "fingerprints", "note", "source", "updated_by", "updated_at"}], "proposals": [...]}`, the [machine list](#machine-names-the-machine-list) and the agents' waiting proposals |
 | `POST /v1/approver/machines` | bearer token | save one machine: `{"name", "addresses": [...], "fingerprints"?, "note"?, "replace_from"?}` (exactly these addresses; `replace_from` renames) or, with `"add": true` and one address, add it to the machine (made if missing): **Name this machine**. -> `{"ok": true, "machine": {...}}`; 400 with `error` for a bad name or address |
@@ -2061,11 +2063,9 @@ expanded notification approves a request with no review only when it is true), `
 request-details view, or null),
 `notified` (true once a human is really being asked; before that the row is still being assessed),
 `banner_actions` (the action ids the banner offered), `actions` (the decisions the app may offer:
-`deny`, `approve`, `grant:<minutes>` for each offered duration (levels 1-2: approval option 3, "up to this
-rating", offered only where the card offers it) or `grant:<kind>:<minutes>` (level 3), `always`, `always_script`),
-`browser_url` and `always_scope` (for a session offering `always`: what the stored rule lets later sessions open, as
-the approval card says it, for example "WebSocket sessions on wss://ha.example:443/api and any path below it, without
-a query string"; otherwise null). Text fields are cleaned of control and invisible characters and capped (the summary
+`deny`, `approve`, `grant:<minutes>` for each offered duration (levels 1-2: the `risk` kind, "up to this rating",
+offered only where the card offers it) or `grant:<kind>:<minutes>` (levels 3 and 4) and `always:<kind>` (level 4)),
+and `browser_url`. The older `always`, `always_script` and `always_scope` are no longer sent. Text fields are cleaned of control and invisible characters and capped (the summary
 at 500 characters); no secret value is ever in a row.
 
 At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url` (or null):
@@ -2084,14 +2084,17 @@ At level 2 each row also has `review` (or null), `hold` (or null) and `entry_url
   `["deny"]`.
 - `entry_url`: for a credential request that needs its value, the approval page where it is typed.
 
-At level 3 (the approval options, "Standing approvals" below) a row offers each timed-grant kind the card offers as
-`grant:<kind>:<minutes>` (`exact`, `ceiling`, `any`; a session too), and carries `grant_labels` (`{kind: what it
-covers}`, the card's words, for example "web calls with this credential rated low or lower") and `grant_confirm`
-(`{kind: question}`, for `any`: the apps ask it before sending). The apps compose no policy wording of their own.
-Level 3 rows also carry `prompt` (`{"credential", "description", "short", "ai", "risk", "machine"}`: the four facts
-above; `ai` true when the description is the model's, unverified), `default_minutes` (the approver's last "Allow for"
-duration, or 30) and `default_grant` (the action id the main **Allow for** button sends: `grant:ceiling:<m>`, else
-`grant:exact:<m>`, or null).
+At level 4 (the approval options, "Standing approvals" below) a row offers each kind the card offers, timed as
+`grant:<kind>:<minutes>` and Always as `always:<kind>` (`risk` or `any`; a session too), and carries `grant_labels`
+and `always_labels` (`{kind: what it covers}`, the card's words, for example "anything with this credential rated low
+or lower: web calls, …") and `grant_confirm` and `always_confirm` (`{kind: question}`, for `any`: the apps ask it
+before sending). The apps compose no policy wording of their own. Level 3 (the apps of before 2026-12-30, which know
+the kinds `exact`, `ceiling`, `host`, `any` and `root`) gets the same timed offer with `risk` under the id it knows,
+`ceiling` (`root` on a root command), its labels keyed the same way, and no Always.
+Level 3 and 4 rows also carry `prompt` (`{"credential", "description", "short", "ai", "risk", "machine"}`: the four
+facts above; `ai` true when the description is the model's, unverified), `default_minutes` (the approver's last "Allow
+for" duration, or 30) and `default_grant` (the action id the main **Allow for** button sends: `grant:risk:<m>`, at
+level 3 `grant:ceiling:<m>` or `grant:root:<m>`, or null).
 
 `banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
 decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
@@ -2103,9 +2106,9 @@ A 409 (or a guidance change) wakes the long poll, and the apps fetch the list ag
 review or its `hold` shows right away. A confirmation dialog approves the review it was opened on: the app sends that
 review's `digest`, so a review that changed while the dialog was open is refused with 409.
 
-`decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes` with `grant_kind` (level 3;
-without it a grant is option 3), `always`
-(`true` or `"script"`), `rule_scope` (`client` or `any`), `device`, `reviewed` (the row's `review.digest`) and
+`decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes` with `grant_kind` (`risk` or
+`any`, level 4; `ceiling`, `root` or `any`, level 3; without it a grant is `risk`), `always: true` with `grant_kind`
+(an Always of that kind, level 4), `rule_scope` (ignored: every lasting choice is for this client), `device`, `reviewed` (the row's `review.digest`) and
 `confirmed` (`true` once the app asked the review's `confirm` question). Unknown keys, `grant_minutes`
 together with `always`, and any of them, `reviewed` or `confirmed` with `deny` are refused (400). An approval of a
 row with a review needs `reviewed`, and `confirmed` when the review has a question (400 otherwise); a `reviewed`
@@ -3202,8 +3205,11 @@ names: the agent audit API still hides `auto_rule_used` and shows no rule name. 
 
 ### Always on a session card
 
-The approval page's session card (HTTP and WebSocket) and the approver app offer **Always**. It approves the session
-and stores a stored session rule on the credential, exactly as the Policies form would, bounded by that card
+(No card or app offers this since 2026-12-30: a session card's **Always** is now an Always grant, see Standing
+approvals. Rules made before keep working, and an older page's `approve_always` post on a session card still makes
+one as described here.) The approval page's session card (HTTP and WebSocket) and the approver app offered **Always**.
+It approves the session and stores a stored session rule on the credential, exactly as the Policies form would,
+bounded by that card
 (code: `SessionsMixin._session_always_create` in `secret_broker/sessions.py`):
 
 - **HTTP:** the manifest's hosts as written and its methods. **WebSocket:** its scheme, host and port, the url's path as
@@ -3224,7 +3230,7 @@ and stores a stored session rule on the credential, exactly as the Policies form
 
 A session is high by code, so this Always is always made from a high request. A session rule ignores the risk rating by
 design: it bounds the window instead (hosts, methods or path, time and calls). (A single-call Always can be chosen on a
-high request too; it records the level, see "The two kinds and their ceilings".) Revoke it
+high request too; it records the level, see "Risk ceilings".) Revoke it
 on the credential's Policies page like any stored rule.
 
 **What this does not cover.** The rule does not pin the credential's WebSocket sign-in or blocked message types: those
@@ -3273,11 +3279,50 @@ else is plain text. Names inside a policy (standing approvals, rules, plans) lin
 Settings. Left as plain text on purpose: history rows (each is one button that opens the pop-over, whose title is
 linked), the detail timeline's raw audit fields, tooltips and `<option>` text, and the value-entry form's legend.
 
-## Standing approvals (Always and time-boxed)
+## Standing approvals (timed and Always)
 
-A **standing approval** lets later requests for a secret through without a tap. There are two kinds: **Always**
-(no expiry) and **timed grants** (at most 60 minutes). Choosing one approves the current request as usual and creates
-the approval.
+A **standing approval** lets later requests through without a tap. Since 2026-12-30 (see
+`docs/proposals/approval-options-inventory.md`) there are **two kinds**, each made for N minutes (a **timed grant**,
+at most 60) or **Always** (no expiry, until revoked):
+
+| Kind | `kind` | Covers | Offered when |
+| --- | --- | --- | --- |
+| Up to this risk level | `risk` | every use of this credential set by this client rated at or below this request's rating, whatever the method or kind of use (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands); never a script the broker cannot read, never an unrated request | the request has a risk rating and its script (if any) is visible |
+| Everything on this credential | `any` | every use of this credential set by this client, whatever its rating. A timed one also covers scripts the broker cannot read (its confirmation says so); an Always never does | always, never the default pick: a confirmation (and on the card a warning) first |
+
+Choosing one approves the current request as usual and creates the approval. Both kinds, timed or Always, are:
+
+- for exactly the same **set of secret names** (a subset or superset asks), and for the **requesting client only**
+  (no "any client" choice);
+- independent of the method or request type, except that a **remote command (`exec`) or SSH login (`ssh_sign`)**
+  grant is pinned to the server's verified **host key fingerprint and login account** (never a host name): another
+  server or account asks again. An SSH login whose server was not verified gets timed grants only, which then
+  cover SSH signing with that key only, and no Always;
+- never made on storing a credential (`store`, `http` with `store_as`), credential entry, plans, policy and guidance
+  proposals or enrollment.
+
+**Root commands** (`sudo`): the `risk` kind is the root grant (stored as kind `root`): every root command from that
+machine for N minutes, offered beside Approve once when `root` is in `timed_grants.kinds` (see Root commands), never
+the default pick and never a notification's **Allow N min**. A root command is rated high by code, so "up to its
+rating" is every root command; there is no `any` and no Always for one.
+
+**Always** is the same shape with no expiry. It is offered for web calls, run-with-secret, remote commands, SSH
+logins, sessions, held WebSocket messages and requests for several credentials, and replaces the SSH host rule chip
+as the card's and the apps' way to say Always for a host. It is **not offered** (the card's disabled Always chip says
+why) on an internal credential, an SSH key set to `ssh_agent: ask`, a request a grant can never cover (above), a
+client set to never auto-approve or whose `risk.auto_approve_max` is `none`, an env request whose script is not
+visible, an `http`/`env` request whose mode is not in the credential's effective `auto_modes`, a root command, and a
+remote command or SSH login whose host key is not pinned (or whose server is not verified). An unrated request is
+offered `any` only. An Always is used only while the same holds for the request it covers (`auto_approve_max` not
+`none` for that client; the mode in `auto_modes` for http and env); the operator cap `timed_grants.max_risk` and
+`timed_grants.enabled` apply to timed grants only.
+
+**Older kinds keep working.** Grants of the kinds offered before (`exact`: this request again; `ceiling`: up to the
+rating within one kind of use; `host`: every command or login on a host) still load and match until they expire, and
+the older Always approvals (a credential's `standing` vault metadata, session rules made by a session card's Always,
+WebSocket allow-list additions, SSH host rules) keep working until revoked. Nothing offers them any more; a cached page
+that still posts `approve_always`, `approve_always_script` or `approve_ssh_rule` makes one, and one that posts
+`approve_grant_<minutes>` (an older timed kind) is refused (`note=bad`) and the request stays pending.
 
 **The card leads with what to decide on.** The credential is the card's heading; below it are the risk (a solid
 badge), the description (marked **AI** when a model wrote it from the request, which the agent can influence) and the
@@ -3287,246 +3332,148 @@ and the note are under a collapsed **Advanced**.
 
 **Then settings, then one action.** Settings are outlined chips in labelled rows, never buttons:
 
-- **How long:** **Once**, the timed durations (5 / 15 / 30 min, 1 hr), and each Always the card offers
-  (**Always**; **Always, this script** for an env request over a verified script; **Always: this host** for an SSH
-  login to a pinned server). An Always that is not offered shows as a disabled chip whose tooltip says why.
-- **Covers** (timed only): **This request**, **Up to <rating>**, **Anything on this credential**. Option 4 is never
-  the default pick, and its short warning shows while it is picked.
-- **Default pick:** where a timed approval is offered, the approver's last duration (the same remembered value the
-  notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>** (or **This request** at high risk,
-  where option 3 is not offered). Otherwise **Once**.
-- **Who** (option 2 and Always only, when offered): **This client only** (default) / **Any client**. Options 3 and 4
-  are always this client only.
-- **Expires** (Always: this host only): Never / 30 days / 90 days.
+- **How long:** **Once**, the timed durations (5 / 15 / 30 min, 1 hr) and **Always**. An Always that is not offered
+  shows as a disabled chip whose tooltip says why.
+- **Covers** (timed and Always): **Up to <rating>** (on a root command, **Every root command**) and **Everything on
+  this credential**. Everything is never the default pick, and its short warning shows while a timed duration and it
+  are picked; with Always, the note under the chips says what it covers until revoked.
+- **Default pick:** where a timed `risk` grant is offered (not a root grant), the approver's last duration (the same remembered value the
+  notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
 
 Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
-spells out the result ("Approve once", "Allow for 30 min, this client only" (option 3, its subtitle saying what it
-covers), "Approve this request for 15 min, any client", "Always approve reads only (GET, HEAD, OPTIONS), rated low or
-lower, this client only"), and a secondary outlined **Deny** on its left.
+spells out the result ("Approve once", "Allow for 30 min" with a subtitle saying what it covers, "Approve everything
+for 15 min", "Always allow", "Always approve everything"), and a secondary outlined **Deny** on its left. The note
+under the card says a timed or Always approval is for this machine only and where to revoke it.
 
-The chips are radios the server never reads for a standing approval: every reachable combination has its own submit
-button whose value carries all of it, and per-card CSS shows only the button for the checked chips (no script), so
-what is made is always what the pressed button said. Values: `approve` (once), `approve_grant_<kind>_<who>_<minutes>`
-(`kind` = `exact`, `ceiling` or `any`; `who` = `client`, or `any` for `exact` only), `approve_always_<who>`,
-`approve_always_script_<who>`, `approve_ssh_rule_<never|30|90>_<who>`, and `deny`. A wider who than the kind allows,
-or an expiry or minutes not offered, is refused. Pages from before still send `approve_grant_<minutes>` (with the
-`grant_kind` radio; missing means `exact`), `approve_grant_any_<minutes>`, `approve_always`, `approve_always_script`
-and `approve_ssh_rule` (with `ssh_rule_expiry`), with `rule_scope` from the form; all are still accepted. The design and its reasoning are in `docs/proposals/approval-options.md`.
+The chips are radios the server never reads: every reachable combination has its own submit button whose value
+carries all of it, and per-card CSS shows only the button for the checked chips (no script), so what is made is
+always what the pressed button said. Values: `approve` (once), `approve_grant_<kind>_client_<minutes>` and
+`approve_grant_<kind>_client_always` (`kind` = `risk` or `any`), and `deny`. A kind, duration or Always not offered
+for this request is refused (400 from `decide_via`; the request stays pending).
 
-### Timed grants: what to keep approving
-
-The card offers, for 5 / 15 / 30 / 60 minutes (`timed_grants.durations`):
-
-| Option | `kind` | Covers until the deadline | Offered when |
-| --- | --- | --- | --- |
-| 2. This exact request | `exact` | the same request again: a fingerprint of what the card showed (http: method, URL, headers, body; env: argv, cwd and the scripts the broker verified; exec: host key, account and the exact command or script; a held WebSocket message: its type and bytes, in any session). A session: one within this request's hosts, methods and limits | the request has a fingerprint (not an env command reading code from stdin) |
-| 3. Up to this rating | `ceiling` | any request of the same kind of use (web calls, run-with-secret or remote commands) rated at or below this request's rating; never a script the broker cannot read | `http`, `env` or `exec`, rated low or medium, script visible |
-| Host grant: every command (or login) here | `host` | every remote command (`exec`) this client sends with this credential set to this server's verified host key as this account, whatever the command or its risk rating; made on an SSH login, every SSH login to that server as that account. Never another client, server, account or kind of use | `exec` on a pinned host with a risk rating, or `ssh_sign` with a verified server; its own durations (`timed_grants.host_durations`, default 15 min, 1 h, 4 h); never the default pick: a confirmation and a warning first |
-| 4. Anything with this credential | `any` | every kind of use of this credential set (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands on this server), at any risk, including scripts the broker cannot read (its warning says so) | always, never the default pick: its chip, then a button whose text names everything it covers |
-
-- **Every kind** is for exactly the same set of secret names and is pinned for `exec` and `ssh_sign` to the server's
-  verified **host key fingerprint and login account** (never a host name): another server or account asks again. An
-  SSH login whose server was not verified can make only option 4, and it then covers SSH signing for that key only.
-- **Client.** Options 3 and 4 are for the requesting client only. Option 2 follows the card's "Applies to" choice
-  (this client or any client); the select shows only when option 2, an Always or an SSH rule is on the card.
 - **Revoke all.** The Policies tab has **Revoke all N timed grants**, and a client's rules dialog on the Clients tab
   **Revoke all N timed approvals for <client>** (`POST /grants/revoke_all`, CSRF and sign-in guarded; audited
-  `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`).
-- **Host grants** (kind `host`) are the timed allow for remote commands and SSH logins. The card shows them as the
-  **Every command here** (or **Every login here**) chip, for each of `timed_grants.host_durations` (1-6 distinct whole
-  minutes, at most 480; default `[15, 60, 240]`): a duration only a host grant has hides the other chips, since the
-  other kinds stay at 60 minutes at most. The button says "Approve every command on this host for 4 hr, this client
-  only" and a warning names the server and account. The apps get `grant:host:<minutes>` with its words and question
-  (API level 3); it is never the default "Allow N min".
-  - It is pinned to the requesting client (never any client), the credential set, the host key fingerprint and the
-    account. A command on another server or account, a changed host key, another client or an SSH login (for one
-    made on a remote command) asks.
-  - It covers a command whatever its risk rating, a high one or one with no rating included; the operator cap
-    `timed_grants.max_risk` still applies to each use.
-  - Every command it approves is audited `grant_used` with `grant_kind: host`, `grant_target`, and the command
-    (`command`, scrubbed of obvious secrets, with `command_chars` and `command_sha256` of that scrubbed text, never
-    of the text as sent) or, for a
-    script, `script_len`, `script_digest` and `interpreter` (the script's text is in the request's details). History
-    shows it as "standing approval (60 min, every remote command on this host)". `grant_created` carries
-    `grant_covers` (the scope, the host key, the client id and the deadline).
-  - It ends at its deadline; when revoked on the Policies page (one, or all) or the Clients tab; and, for good
-    (`grant_revoked` with `revoked_by: broker` and the reason), when its client is revoked, set to never auto-approve
-    or taken off `exec.clients`, when `exec.enabled` or `timed_grants.enabled` is turned off, or when `host` is
-    dropped from `timed_grants.kinds`. Turning a setting back on never revives one.
-  - There is still no Always for remote commands.
-- **Never covered by any kind:** storing a credential (`store`, `http` with `store_as`), root commands, plans, policy
-  and guidance proposals, enrollment.
-- **The operator cap** `timed_grants.max_risk` (default `high` = none) applies to every kind: a request rated above
-  it asks and is audited `grant_skipped` (`reason: risk`).
-- A choice the card did not offer for this request (for example option 3 on a high request) approves the request once
-  and is audited `grant_refused` (`reason: kind_not_offered`).
-- The ASB Approver apps (API levels 1-2) send `grant:<minutes>`, which means option 3, and is offered only where
-  option 3 is. At level 3 a `grant_kind` never stands in for the review: a kind with a review (a held WebSocket
-  message, a script or clipped remote command) needs `reviewed` for any approval, grant or not.
+  `grant_revoked` per grant with `revoke_all: true`, then `grants_revoked_all`). Always grants are revoked one by one.
+- **Remote commands and SSH logins:** every command or login a grant approves is audited `grant_used` with
+  `grant_target`, and for a command the command (`command`, scrubbed of obvious secrets, with `command_chars` and
+  `command_sha256` of that scrubbed text) or, for a script, `script_len`, `script_digest` and `interpreter`.
+  `grant_created` carries `grant_covers` (the scope, the host key, the client id and the deadline, or none).
+- **Ends for good** (`grant_revoked` with `revoked_by: broker` and the reason) when its client is revoked, and for a
+  root or older host grant also when the client is set to never auto-approve or taken off `exec.clients`, or
+  `exec.enabled` or `timed_grants.enabled` is turned off. Turning a setting back on never revives one.
+- **The operator cap** `timed_grants.max_risk` (default `high` = none) applies to every timed grant: a request rated
+  above it asks and is audited `grant_skipped` (`reason: risk`).
+- **The apps** get the same offer: API level 4 as `grant:<kind>:<minutes>` and `always:<kind>`; level 3 (the apps of
+  before) as `grant:ceiling:<minutes>` (`grant:root:<minutes>` on a root command) and `grant:any:<minutes>`, no
+  Always; levels 1-2 as `grant:<minutes>`, meaning `risk` (see Approver app API). A `grant_kind` never stands in for
+  a review: a kind with a review needs `reviewed` for any approval, grant or not.
 
 ### What a standing approval covers
 
-- **Exact secret set.** A grant covers a later request only when its set of
-  secret names *equals* the granted set (order does not matter); a subset or
-  superset prompts. Always is offered only for single-secret requests; timed
-  grants can cover a set.
-- **Mode and scope (Always).** `http` (web) or `env` (run-with-secret); an Always never crosses modes. Scope
-  `read` (made on a GET, HEAD or OPTIONS request: covers only those methods later; a mutating method falls through
-  and is audited `grant_skipped` with `reason: method`) or `any` (every method). Always is *narrow* (this secret,
-  this mode, this method class); it never turns on `approval: allow` for the whole credential. Timed grants: see the
-  table above.
-- **`store`** (create or update a credential) always asks; a standing choice on it is
-  refused and audited (`grant_refused`).
-- **env safeguard.** An env request whose script text is not visible
-  (`unreadable`/`stdin` markers, or cut off) is never covered by an Always or by timed option 3: it
-  prompts and is audited `grant_skipped` with `reason: script_not_visible`. Option 2 covers the same argv again
-  unless the code comes from stdin; option 4 covers it, and says so on its confirmation. A changed script is still caught
-  by the client's sha256 check (exit code 6). An env approval releases the
-  plaintext value to the requesting machine; the chip help and the Always
-  confirmation say so.
-- **SSH.** `ssh_sign` has timed grants only (pinned to the verified server and account, as above).
-  SSH keeps its own per-host rules (see "Standing SSH rules"); the SSH card has no
-  Always chip. A standing approval can never release anything an `ssh_hosts`
-  refusal blocks (those run before a request exists).
+- **Exact secret set.** A grant covers a later request only when its set of secret names *equals* the granted set
+  (order does not matter); a subset or superset prompts.
+- **`store`** (create or update a credential) always asks; a standing choice on it is refused and audited
+  (`grant_refused`).
+- **env safeguard.** An env request whose script text is not visible (`unreadable`/`stdin` markers, or cut off) is
+  never covered by an Always or by a `risk` grant: it prompts and is audited `grant_skipped` with
+  `reason: script_not_visible`. A timed `any` grant covers it, and says so on its confirmation. A changed script is
+  still caught by the client's sha256 check (exit code 6). An env approval releases the plaintext value to the
+  requesting machine; the card says so.
+- **SSH.** A standing approval can never release anything an `ssh_hosts` refusal blocks (those run before a request
+  exists). SSH host rules made before keep working (see "Standing SSH rules").
+- **Older Always approvals** in a credential's `standing` metadata cover one mode (`http` or `env`) and scope (`read`:
+  GET, HEAD, OPTIONS; or `any`), up to `risk.auto_approve_max` or their own recorded `max_risk`, and only for a mode
+  in the credential's effective `auto_modes` (else `grant_skipped`, `reason: auto_modes`, and "not active: mode not
+  enabled" on the Policies page).
 
-### The two kinds and their ceilings
+### Risk ceilings
 
-| | Always | Timed |
-| --- | --- | --- |
-| Expires | never (until revoked) | at an absolute deadline (using it does not extend it) |
-| Risk ceiling | `risk.auto_approve_max`, or the approval's own higher `max_risk` | none by default (`timed_grants.max_risk`, default `high`) |
-| Stored in | the credential's vault metadata (`standing`) | `grants.json` beside the audit log |
+| | Always (`risk` / `any`) | Timed (`risk` / `any`) | Older Always (`standing`) |
+| --- | --- | --- | --- |
+| Expires | never (until revoked) | at an absolute deadline (using it does not extend it) | never |
+| Risk ceiling | `risk`: the rating it was made at; `any`: none | the same, and `timed_grants.max_risk` | `risk.auto_approve_max`, or its own higher `max_risk` |
+| Stored in | `grants.json` beside the audit log | `grants.json` | the credential's vault metadata |
 
-- **Always can be chosen at any risk level.** The human approving is the trust
-  boundary, so the chip (and the app's Always) is offered on a request rated
-  medium or high, or above `auto_approve_max`, like any other. Its confirmation
-  says what the approval will cover ("at any risk level", or "when the request is
-  rated medium or lower"), and on a request rated high it adds: "This request is
-  rated high risk: later matching requests will be approved without asking even
-  when they are rated high too." The apps' confirmation carries the same line.
-- **Always is checked against a ceiling**: `risk.auto_approve_max`, or the
-  approval's own `max_risk` when that is higher. An Always made on a request rated
-  above `auto_approve_max` records that level as `max_risk` (a request with no
-  verdict counts as high), so later requests rated up to it are released; one made
-  at or below `auto_approve_max` records nothing and follows `auto_approve_max`
-  as before (so approvals made before this field existed keep their meaning, and
-  their vault shape). A request rated above the ceiling prompts as usual and is
-  audited `grant_skipped` (`kind: always`, `reason: risk`, `risk_level`,
-  `max_risk`: the ceiling used). A missing model verdict counts as high for this
-  check only. A new Always replaces only the same client's Always approvals it
-  fully covers (scope, ceiling and script binding); any other is kept beside it and
-  never merged, so no approval becomes broader than what a human confirmed (a
-  reads-only Always at high and an any-method one at low can coexist; a request uses
-  whichever covers it). An any-client Always's own `max_risk` does not lift a client
-  that has its own `auto_approve_max` override: that client stays capped by it
-  (choose "only this client" on that client's card to go above). With `auto_approve_max` `none` (globally, or a client's own) an Always is
-  never used and not offered ("auto-approve is off").
-- **The automatic ceiling is unchanged.** `risk.auto_approve_max` still caps what
-  the broker releases with no human rule at all (`approval: allow` secrets and
-  credential creation); only a human's explicit Always can go above it.
-- **Timed grants have no operator ceiling by default.** Options 2 and 4 release at any risk level, including HIGH
-  (every `ssh_sign` is rated high) and with no model verdict; option 3 carries its own ceiling (the rating it was
-  made on). `timed_grants.max_risk` (`none|low|medium|high`, default `high` = no ceiling) caps every kind: a request
-  rated above it prompts and is audited `grant_skipped` (`kind: timed`, `reason: risk`), and `none` means timed
-  grants are never used. Nothing changes unless an operator opts in.
-- **Always respects mode restrictions.** An Always approval is used (and its chip
-  offered) only for a mode that is in the credential's effective auto modes: its own
-  `auto_modes` metadata, else `risk.auto_modes` (SSH keys default to
-  `["ssh_sign"]`). With `auto_modes: ["http"]` there is no env Always chip, and an
-  existing env Always entry is skipped (`grant_skipped`, `reason: auto_modes`) and
-  shown on the credential's Policies page as "not active: mode not enabled". Timed grants are
-  explicit human choices and are not subject to `auto_modes`.
+- **Either kind can be chosen at any risk level.** The human approving is the trust boundary, so a `risk` grant made
+  on a high request covers later high ones too; its words say "rated high or lower".
+- **The automatic ceiling is unchanged.** `risk.auto_approve_max` still caps what the broker releases with no human
+  rule at all (`approval: allow` secrets and credential creation); with it `none` for a client, no Always (new or
+  older) is used for that client or offered.
 
 ### Evaluation order
 
 For each new request, after assessment, after an SSH host rule claim and after the `auto_approve`
 configuration rules (next section):
 
-1. The legacy credential-wide `approval: allow` policy (see
-   "What `approval: allow` covers"): `auto_modes` / `risk.auto_modes`, with the
-   `auto_approve_max` ceiling and the script safeguard, exactly as before.
-2. An Always standing approval (mode, exact set and scope; effective `auto_modes`;
-   `auto_approve_max` ceiling or its own higher `max_risk`; script safeguard for env). One that does not apply is audited
-   `grant_skipped` and evaluation continues.
-3. A timed grant, narrowest first (exact, then ceiling, then host, then any; this client's own before any-client ones):
-   exact set, client, kind rules above, server pin, `timed_grants.max_risk`. One that does not apply is audited
-   `grant_skipped` with its `grant_kind` and `reason` (`fingerprint`, `bounds`, `target`, `mode`, `method`,
+1. The legacy credential-wide `approval: allow` policy (see "What `approval: allow` covers"): `auto_modes` /
+   `risk.auto_modes`, with the `auto_approve_max` ceiling and the script safeguard, exactly as before.
+2. An older Always standing approval (mode, exact set and scope; effective `auto_modes`; `auto_approve_max` ceiling or
+   its own higher `max_risk`; script safeguard for env). One that does not apply is audited `grant_skipped` and
+   evaluation continues.
+3. A grant from `grants.json`, timed or Always, narrowest first (exact, ceiling, risk, host, then any; this client's
+   own before any-client ones): exact set, client, kind rules above, server pin, and for a timed grant
+   `timed_grants.enabled` and `timed_grants.max_risk`. One that does not apply is audited `grant_skipped` with its
+   `kind` (`timed` or `always`), `grant_kind` and `reason` (`fingerprint`, `bounds`, `target`, `mode`, `method`,
    `script_not_visible`, `risk`). Sessions and held WebSocket messages are checked here too (after a session rule).
 4. Otherwise the request prompts (or escalates) as before.
 
-A request that step 1 escalated because of risk can still be released by step 2
-or 3. Checks run under the decision lock, so a human decision and a standing
-approval never both act. A request released by a standing approval ends
+A request that step 1 escalated because of risk can still be released by step 2 or 3. Checks run under the decision
+lock, so a human decision and a standing approval never both act. A request released by a standing approval ends
 `approved` with `via: policy` and a `grant_id`.
 
 ### Creating and revoking
 
-- **Only an explicit human choice creates one**, on the dashboard card or the
-  approval-link page, with the same SSO, CSRF and same-origin checks as the other
-  buttons. Notification buttons (`push`, `ha`) stay plain Approve/Deny and never
-  create one. A denied or already decided request creates nothing.
-- **Duplicates are a no-op that still approves.** Choosing Always when a covering
-  Always exists approves and changes nothing. A broader Always (any method)
-  replaces a narrower one (reads only) for the same secret and mode. A timed
-  grant with the same set, kind, mode, client, server and fingerprint replaces (and restarts) the old one; a
-  wider grant does not remove a narrower one.
-- **Cap:** 50 Always approvals per credential; 20 active timed grants per credential set and 50 per client
-  (`grant_refused`, `reason: cap`; the request is still approved).
-- **Revoking.** A credential's **Policies** page lists its standing approvals (timed grants and Always
+- **Only an explicit human choice creates one**, on the dashboard card, the approval-link page or an approver app,
+  with the same SSO, CSRF and same-origin checks as the other buttons. A notification's **Allow N min** makes a timed
+  `risk` grant (see Notifications); no notification makes an Always. A denied or already decided request creates
+  nothing.
+- **Duplicates.** A grant with the same set, kind, mode, client, server and ceiling replaces (and, timed, restarts)
+  the old one; a wider grant does not remove a narrower one.
+- **Cap:** 20 active grants per credential set and 50 per client, timed and Always together (`grant_refused`,
+  `reason: cap`; the request is still approved); 50 older Always approvals per credential.
+- **Revoking.** A credential's **Policies** page lists its standing approvals (timed and Always grants and older Always
   approvals for that credential alone; `approval: allow` is a read-only line pointing at Settings), and the
-  **Policies** tab lists the timed grants that cover several credentials or name one that no longer exists.
-  Each table has Covers (for Always: web reads only / web any method / run-with-secret; for a timed grant the
-  same words as its card choice, e.g. "web calls with this credential rated low or lower"),
-  Expires ("never" or a live countdown, "in 12 min"), who created it and when,
-  and **Revoke**. Timed and Always rows `POST /grants/revoke` (CSRF-checked, with a hidden `back`: the
-  credential's name, or `policies`); a legacy `approval: allow` line ("whole credential, any method, any covered
-  mode") is changed under **Settings** (Approval); `POST /policies` still sets a credential back to `prompt`.
-  Programmatic: `Broker.revoke_grant(id, user)` returns True, False (not found) or
-  None (an Always could not be removed from the vault). The SSH host rules section
-  is separate.
+  **Policies** tab lists the grants that cover several credentials or name one that no longer exists. Each table has
+  Covers (the same words as the card's choice, e.g. "anything with this credential rated low or lower: web calls, …";
+  an Always grant adds "(Always: until revoked; never a script the broker cannot read)"), Expires ("never" or a live
+  countdown, "in 12 min"), who created it and when, and **Revoke** (`POST /grants/revoke`, CSRF-checked, with a
+  hidden `back`: the credential's name, or `policies`). The apps list timed grants as `grants` and Always grants as
+  `always_grants` and revoke either with `POST /v1/approver/grants/revoke`. Programmatic:
+  `Broker.revoke_grant(id, user)` returns True, False (not found) or None (an older Always could not be removed from
+  the vault). The SSH host rules section is separate.
 
 ### Storage
 
-- **Always** approvals live in the credential's vault item, in its `broker`
-  metadata field `standing` (written through the same path as `approval` and
-  `guidance`), so they survive restarts, redeploys and vault rebuilds, and the live
-  catalog entry is updated immediately. Format (a list, at most 50 entries per
-  credential; the validator names `standing[i].field`; unknown keys are refused and
-  an invalid list makes the credential invalid, like `ssh_rules`):
+- **Grants** (timed and Always) live in `grants.json` next to the audit log (atomic write, mode 0600; names, kind,
+  mode, client, server pin, fingerprint or session bounds, ceiling, times, id and creator; no values), format version
+  6 under the key `approval_grants`. An Always has `expires_at` and `minutes` null. A broker from before 2026-12-30
+  skips the `risk` and Always entries it cannot read (a downgrade drops them, never widens them). Reloaded once the
+  catalog has loaded; expired timed entries are dropped, a timed deadline past the grant's own length or 60 minutes is
+  cut back to it, and an entry created in the future is dropped; a corrupt file fails closed (`grants_file_corrupt`).
+  Grants saved in the older keys are converted once, never wider.
+- **Older Always** approvals live in the credential's vault item, in its `broker` metadata field `standing` (a list,
+  at most 50 entries per credential; the validator names `standing[i].field`; unknown keys are refused and an invalid
+  list makes the credential invalid, like `ssh_rules`):
 
   ```json
   "standing": [{"id": "9f2c41aa", "secrets": ["svc"], "mode": "http", "scope": "read",
                 "expires_at": null, "created_by": "alice", "created_at": "2026-10-19T12:00:00Z"}]
   ```
 
-  `secrets` (if present) must be exactly the credential's own name; `mode` is
-  `http` or `env`; `scope` is `read` or `any` (`any` for env); `expires_at` must be
-  null. `max_risk` (`low`, `medium` or `high`) is optional and written only for an Always chosen on a request
-  rated above `auto_approve_max`; a broker from before this field refuses it (unknown key), so after a downgrade
-  such a credential is invalid until that entry is revoked or the field removed. Writing also records
-  `standing_changed` ({by, at}). A failed write leaves
-  the live state unchanged, the request is still approved, and
-  `standing_change_failed` is audited.
-- **Timed** grants live in `grants.json` next to the audit log (atomic write, mode 0600; names, kind, mode, client,
-  server pin, fingerprint or session bounds, ceiling, times, id and creator; no values), format version 6 under the
-  key `approval_grants`, which an older broker does not read (a downgrade drops them, never widens them). Reloaded
-  once the catalog has loaded; expired entries are dropped, and a deadline past the grant's own length or 60 minutes
-  is cut back to it; a corrupt file fails closed (`grants_file_corrupt`). Grants saved in the older keys are
-  converted once, never wider: a reads-only web grant keeps covering GET/HEAD/OPTIONS only, a grant saved before
-  modes were recorded covers web and ssh only, and an old `exec` grant (pinned to a host name) is pinned to the host
-  key that host is pinned to now, or dropped (`grant_dropped`) when there is no single pinned key.
-- **Config** (`timed_grants`, validated at startup naming the field): `enabled`
-  (default `true`), `durations` (minutes offered; 1-6 distinct whole numbers > 0
-  and <= `max_minutes`; default `[5, 15, 30, 60]`), `max_minutes` (cap, default and at most 60; an older config's
-  larger value, up to 1440, still loads and is cut to 60, as are its longer durations), `kinds` (which options the
-  card offers, default `["exact", "ceiling", "any", "root", "host"]`; `root` is a root command's grant, see Root
-  commands; `host` a remote command's or SSH login's host grant), `host_durations` (a host grant's minutes; 1-6
-  distinct whole numbers from 1 to 480, default `[15, 60, 240]`; not capped by `max_minutes`) and `max_risk`
-  (`none|low|medium|high`, default `high` = no ceiling). `enabled: false` hides the timed block, rejects timed
-  choices and ignores persisted timed grants (and ends every root and host grant); Always is unaffected. Settings
-  shows "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants
-  15/60/240 min; Always up to low risk, or the level of the request it was chosen on" ("(up to medium risk)" when
-  `max_risk` is lowered).
+  `secrets` (if present) must be exactly the credential's own name; `mode` is `http` or `env`; `scope` is `read` or
+  `any` (`any` for env); `expires_at` must be null; `max_risk` is optional. A failed write leaves the live state
+  unchanged, the request is still approved, and `standing_change_failed` is audited.
+- **Config** (`timed_grants`, validated at startup naming the field): `enabled` (default `true`), `durations`
+  (minutes offered; 1-6 distinct whole numbers > 0 and <= `max_minutes`; default `[5, 15, 30, 60]`), `max_minutes`
+  (cap, default and at most 60; an older config's larger value, up to 1440, still loads and is cut to 60, as are its
+  longer durations), `kinds` (default `["exact", "ceiling", "risk", "any", "root", "host"]`: `risk` is offered while
+  `risk` or `ceiling` is listed, `any` while `any` is, `root` is a root command's grant; `exact` and `host` are kept
+  so older grants of those kinds keep working), `host_durations` (an older host grant's minutes; 1-6 distinct whole
+  numbers from 1 to 480, default `[15, 60, 240]`) and `max_risk` (`none|low|medium|high`, default `high` = no
+  ceiling). `enabled: false` hides the timed durations, rejects timed choices and ignores persisted timed grants (and
+  ends every root and host grant); Always is unaffected. Settings shows "Standing approvals: timed grants (no ceiling)
+  5/15/30/60 min (risk, any); Always on (risk, any; older standing approvals up to low risk, or the level of the
+  request each was chosen on)" ("(up to medium risk)" when `max_risk` is lowered).
 
 ### Legacy `approval: allow`
 
@@ -4126,7 +4073,7 @@ the whole result.
   shell-quoted, with every non-ASCII character as `<U+XXXX>`.
 - Timed approval for root ("root grant"). Where `timed_grants.enabled` and `sudo.timed_grants` (default true) are on,
   `timed_grants.kinds` lists `root` (it does by default) and `timed_grants.max_risk` is `high` (the default: a root
-  command is always rated high, so any lower cap offers none), the card and the approver apps (API level 3, action `grant:root:<minutes>`) offer, besides Approve once, "Approve
+  command is always rated high, so any lower cap offers none), the card and the approver apps (API level 4, action `grant:risk:<minutes>`; level 3, `grant:root:<minutes>`) offer, besides Approve once, "Approve
   every root command from this machine for N min" with the same duration chips as any timed approval (the approver's
   last duration is remembered for all of them). It is never the default pick: Approve once is, and the Covers chip
   "Every root command" must be picked, with a warning, before the button shows (the apps ask the `grant_confirm`
@@ -4390,14 +4337,12 @@ has finished and which has a rating. Every kind is pinned to the server's host k
 match the pin) and the login account, never a host name: another server, account or key asks again (`grant_skipped`,
 `reason: target`). A grant made on `nas.lan` therefore also covers `192.168.1.5` once that name is pinned to the same key,
 and covers nothing after a rekey, even under the same name, until a new grant is made. A host whose key is new or changed asks again (its card offers no grant; a grant asked for on one is
-refused with 400 and claims nothing). Option 2 covers exactly this command (or this script, by hash and interpreter)
-again; option 3 covers commands on that server rated at or below this one (no model verdict counts as high); option 4
-covers any command on that server and SSH logins to it, at any rating, so a grant made there covers anything on that
-host for its duration: choose it only for a server you would approve anything on anyway. The **host grant**
-(**Every command here**, kind `host`, 15 min, 1 h or 4 h by default: `timed_grants.host_durations`) covers every
-command this client sends with this key to that server as that account, whatever the command or its rating, and
-nothing else (not SSH logins); each one is still audited with its full command (`grant_used.command`, or a script's
-hash). See "Host grants" under Standing approvals. Token channels (push, Home
+refused with 400 and claims nothing). **Up to this rating** (`risk`) covers commands and SSH logins on that server as
+that account rated at or below this one; **Everything** (`any`) covers any command on that server and SSH logins to
+it, at any rating, so a grant made there covers anything on that host for its duration: choose it only for a server
+you would approve anything on anyway. Either can be an **Always**, pinned the same way. An unrated command is offered
+`any` only. Each command is still audited with its full command (`grant_used.command`, or a script's hash). Older
+`exact` and `host` grants keep working until they expire. Token channels (push, Home
 Assistant, Telegram) cannot create grants. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
 and `grant_max_risk`; grants are listed and revoked on the key's Policies page and the Clients tab ("remote commands with
 this credential on ryan@nas rated medium or lower").
@@ -4756,9 +4701,9 @@ lengthen them.
 
 **Opening needs a human, unless a session rule covers it.** The open request is high by code (no model sees it), never
 auto-approved by `approval: allow`, a single-call Always or SSH rules. A timed grant the human chose on a session card
-covers later sessions: option 2 one within this card's hosts, methods and limits (a longer time or more calls asked
-for is cut to the approved ones), option 4 any session with the credential, for the chosen minutes and this client
-only. Its **Always** chip is different: it stores a session rule bounded by the card (see
+covers later sessions: **Up to this rating** (`risk`; a session is rated high, so any session and any other use of the
+credential) or **Everything** (`any`), for the chosen minutes or Always, and this client only. The older session-card
+Always, which stored a session rule bounded by the card, is no longer offered (see
 [Always on a session card](#always-on-a-session-card)). A human decides it on the approval site, with a notification button (push, Home Assistant,
 Telegram; the usual `notify_actions` policy applies, and the request is always high) or in the approver app.
 A button or app Approve opens the session with the limits the agent asked for; only the approval site can shorten

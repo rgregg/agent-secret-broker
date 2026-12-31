@@ -896,7 +896,7 @@ class Held(ApiBase):
         """The Mac app is present, long-polling and showing the banner: the iPhone stays quiet until it goes away."""
         self.register()
         self.assertEqual(self.app("POST", P + "/presence", {"active": True, "device": self.MAC})[0], 200)
-        self.assertEqual(self.app("GET", P + "/pending?wait=0&api=3&device=" + urllib.parse.quote(self.MAC))[0], 200)
+        self.assertEqual(self.app("GET", P + "/pending?wait=0&api=4&device=" + urllib.parse.quote(self.MAC))[0], 200)
         rid = self.ask()
         self.broker.flush_notifications(10)
         self.assertEqual(self.apple.alerts(), [])
@@ -910,7 +910,7 @@ class Held(ApiBase):
     def test_without_a_display_ack_the_iphone_push_goes_after_ack_s(self):
         self.register()
         self.app("POST", P + "/presence", {"active": True, "device": self.MAC})
-        self.app("GET", P + "/pending?wait=0&api=3&device=" + urllib.parse.quote(self.MAC))
+        self.app("GET", P + "/pending?wait=0&api=4&device=" + urllib.parse.quote(self.MAC))
         self.ask()
         self.broker.flush_notifications(10)
         self.assertEqual(self.apple.alerts(), [])
@@ -950,8 +950,8 @@ class GrantPrompt(ApiBase):
         self.assertEqual(self.push()["aps"]["category"], "ASB_GRANT_DENY_30")       # 30 min with no history
         self.broker.grant_prefs.remember(self.broker.cfg.get("allowed_user"), 15)
         self.assertEqual(self.push()["aps"]["category"], "ASB_GRANT_DENY_15")      # the approver's last duration
-        page = self.app("GET", P + "/pending?wait=0&api=3")[2]["requests"][-1]
-        self.assertEqual(page["default_grant"], "grant:ceiling:15")                 # what the button sends
+        page = self.app("GET", P + "/pending?wait=0&api=4")[2]["requests"][-1]
+        self.assertEqual(page["default_grant"], "grant:risk:15")                 # what the button sends
 
     def test_an_older_app_keeps_approve_and_deny(self):
         self.assertEqual(self.register()[0], 200)

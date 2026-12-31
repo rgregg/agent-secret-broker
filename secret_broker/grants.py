@@ -1,31 +1,29 @@
-"""Time-boxed grants: approval options 2-4, "keep approving for the next N minutes".
+"""Lasting approvals made from a request's card or an app: "keep approving for the next N minutes", or Always.
 
-When the human approves a request on the dashboard or the approval link page they may also keep approving, for
-N minutes (at most 60), one of (docs/proposals/approval-options.md):
+Two kinds are offered (docs/proposals/approval-options-inventory.md, decided 2026-12-30), each for N minutes
+(`timed_grants.durations`, at most 60) or Always (no expiry, revoked by hand):
 
-- `exact`: this exact request again (a fingerprint of what the card showed; a session: within its bounds);
-- `ceiling`: any request of this kind of use (mode family) rated at or below this request's rating;
-- `any`: anything with this credential set, every kind of use (a separate, confirmed choice on the card);
-- `host`: on a remote command (or an SSH login), every remote command (or login) from this client to the same
-  verified host key as the same account, whatever its risk rating, for one of `timed_grants.host_durations`
-  (up to 8 hours; a separate, confirmed choice on the card).
+- `risk`: every use of this credential set by this client rated at or below the rating it was made at, whatever the
+  method or kind of use; never a script the broker cannot read; never an unrated request;
+- `any`: every use of this credential set by this client, whatever its rating (a separate, confirmed choice). A
+  timed one also covers a script the broker cannot read (its confirmation says so); an Always never does.
 
-Every kind is for exactly the same SET of secret names. Options 3 and 4 are for the requesting client only;
-option 2 may be for any client when the approver chooses that. A remote command (`exec`) or an SSH signature
-(`ssh_sign`) grant is pinned to the server's verified host key and the login account, never a host name. A grant
-never covers storing a credential, and options 2-3 never cover a script the broker cannot read (option 4 does,
-and its confirmation says so). Matching is approvalopts.covers.
+Both are for exactly the same SET of secret names and the requesting client only. A remote command (`exec`) or an SSH
+signature (`ssh_sign`) grant is pinned to the server's verified host key and the login account, never a host name. A
+grant never covers storing a credential. On a root command the `risk` kind is a root grant (kind `root`: every root
+command from this machine, timed only). Matching is approvalopts.covers.
 
-A grant expires at an absolute deadline (no sliding extension) and can be revoked early. Grants are persisted
-(names, times, the creator and a request fingerprint; no values, no tokens) under `approval_grants`, so a broker
-restart does not drop them and a broker from before this format ignores them. Grants saved in the older keys
-(`grants`, `client_grants`, `exec_grants`) are converted once on load, never wider: an old exec grant is pinned to
-the host key its host is pinned to now, or dropped.
+Grants of the older kinds (`exact`, `ceiling`, `host`) still load and match until they expire; nothing makes new ones.
 
-A timed grant has no risk ceiling by default (the human chose it explicitly for
-a short time; `timed_grants.max_risk` defaults to `high`, and an operator may set
-it lower to cap them); the no-expiry kind, "Always", lives in the credential's vault metadata
-and is checked against risk.auto_approve_max, or the higher level it was chosen at (see standing.py).
+A timed grant expires at an absolute deadline (no sliding extension); an Always has `expires_at` None. Either can be
+revoked early. Grants are persisted (names, times, the creator and a request fingerprint; no values, no tokens) under
+`approval_grants`, so a broker restart does not drop them and a broker from before this format ignores them. Grants
+saved in the older keys (`grants`, `client_grants`, `exec_grants`) are converted once on load, never wider: an old exec
+grant is pinned to the host key its host is pinned to now, or dropped.
+
+A timed grant is capped by `timed_grants.max_risk` (default `high`: no cap) and needs `timed_grants.enabled`. An Always
+needs `risk.auto_approve_max` other than `none` for its client. The older Always approvals in a credential's vault
+metadata (standing.py) keep working; no card makes new ones.
 
 This module holds the store, config validation and persistence. The decision
 hooks live in broker.py (`Broker._grant_create`, `Broker._grant_claim`, `Broker.decide_via`).
@@ -95,13 +93,18 @@ def covers(grant, mode, spec):
     if grant["scope"] == "any":
         return True
     return mode == "http" and str((spec or {}).get("method", "")).upper() in READ_METHODS
+# `kinds` lists the old kinds too (exact, ceiling, host): no card offers them, but a grant made before stays usable
+# until it expires while its kind is listed. `risk` is offered when `risk` or `ceiling` is listed (a config written
+# before 2026-12-30 that listed ceiling keeps "up to this rating").
 DEFAULTS = {"enabled": True, "durations": [5, 15, 30, 60], "max_minutes": 60, "max_risk": "high",
-            "kinds": ["exact", "ceiling", "any", "root", "host"], "host_durations": [15, 60, 240]}
+            "kinds": ["exact", "ceiling", "risk", "any", "root", "host"], "host_durations": [15, 60, 240]}
 MAX_DURATIONS = 6
 HARD_MAX_MINUTES = 60                       # the approval options' hard cap (decided: Q5)
 LEGACY_MAX_MINUTES = 24 * 60                # still accepted in the config, clipped to HARD_MAX_MINUTES
 RISK_CEILINGS = risk_mod.AUTO_MAX          # none|low|medium|high
 GRANT_KINDS = ("exact", "ceiling", "any")
+RISK_KIND = "risk"          # every use rated at or below a level (approvalopts.RISK)
+OFFERED_KINDS = (RISK_KIND, "any")
 # Root commands (`asb sudo`, mode sudo): their own kind, never one of the three above. A root grant names no
 # credential, is for exactly one enrolled client (the machine's sudo client, through its root helper) and covers only
 # root commands from it; nothing else covers a root command (approvalopts.covers, Broker._root_grant_claim).
@@ -115,9 +118,21 @@ ROOT_TARGET = ["root-helper", "root"]     # through the root helper, as root (su
 HOST_KIND = "host"
 HOST_MODES = ("exec", "ssh_sign")
 HOST_HARD_MAX_MINUTES = 8 * 60
-STORE_KINDS = GRANT_KINDS + (ROOT_KIND, HOST_KIND)
-# the order grants are tried in (narrowest first): a host grant is narrower than option 4
-CLAIM_ORDER = ("exact", "ceiling", HOST_KIND, "any", ROOT_KIND)
+STORE_KINDS = ("exact", "ceiling", RISK_KIND, "any", ROOT_KIND, HOST_KIND)
+# the order grants are tried in (narrowest first): a host grant is narrower than `any`
+CLAIM_ORDER = ("exact", "ceiling", RISK_KIND, HOST_KIND, "any", ROOT_KIND)
+
+
+def offered_kinds(cfg):
+    """The kinds a card may offer under `timed_grants` (`cfg`), in display order: `risk` when `risk` or the old
+    `ceiling` is listed, `any` when listed."""
+    k = cfg.get("kinds", ())
+    return [x for x in OFFERED_KINDS if x in k or (x == RISK_KIND and "ceiling" in k)]
+
+
+def is_always(g):
+    """An Always grant: no expiry."""
+    return g.get("expires_at") is None
 MAX_PER_SET = 20                            # active grants per credential set
 MAX_PER_CLIENT = 50                         # active grants per client
 
@@ -181,28 +196,31 @@ def describe(cfg, auto_max="low"):
         lim = ("(no ceiling)" if ceil == "high" else "(never used)" if ceil == "none"
                else f"(up to {ceil} risk)")
         timed = (f"timed grants {lim} " + "/".join(str(m) for m in cfg["durations"]) + " min ("
-                 + ", ".join(cfg.get("kinds", GRANT_KINDS)) + ")")
-        if HOST_KIND in cfg.get("kinds", ()) and cfg.get("host_durations"):
-            timed += "; host grants " + "/".join(str(m) for m in cfg["host_durations"]) + " min"
+                 + ", ".join(offered_kinds(cfg)) + ")")
     always = ("Always off (risk.auto_approve_max none)" if auto_max == "none"
-              else f"Always up to {auto_max} risk, or the level of the request it was chosen on")
+              else f"Always on (risk, any; older standing approvals up to {auto_max} risk, or the level of the "
+                   "request each was chosen on)")
     return f"Standing approvals: {timed}; {always}"
 
 
 def store_key(g):
-    """The store key of a grant: a grant made again with the same key replaces (and restarts) the old one."""
+    """The store key of a grant: a grant made again with the same key replaces (and restarts) the old one. Its
+    ceiling and whether it is an Always are part of it, so a timed grant never replaces an Always and a lower
+    ceiling never replaces a higher one (each is kept beside the other)."""
     t = tuple(g["target"]) if g.get("target") else None
     m = g.get("match")
     if m is None and g.get("bounds") is not None:     # exact session grants differ by their bounds
         m = "bounds:" + hashlib.sha256(json.dumps(g["bounds"], sort_keys=True).encode()).hexdigest()
-    return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, m)
+    return (frozenset(g["secrets"]), g["mode"], g["client"], g.get("kind", "any"), t, m, g.get("max_risk"),
+            is_always(g))
 
 
 FAMILIES = ("http", "env", "exec", "ssh_sign", "http_session", "ws_session", "ws_message", "*", LEGACY, ROOT_MODE)
 
 
 class GrantStore:
-    """Time-boxed grants (approval options 2-4: kinds exact, ceiling and any), mirrored to a small JSON file.
+    """Timed and Always grants (kinds risk and any; root; and the older exact, ceiling and host), mirrored to a small
+    JSON file.
 
     A grant: {id, kind, secrets (exact set), mode (a family, `*` for kind any, `legacy`), client (an id or `*`),
     target ([host key fp, account] for exec / ssh, else absent), match (exact: the request fingerprint), bounds
@@ -293,8 +311,10 @@ class GrantStore:
         GrantStore._check_root(names, kind, mode, clients_mod.parse_scope(raw_g.get("client")), raw_g.get("target"))
         GrantStore._check_host(names, kind, mode, clients_mod.parse_scope(raw_g.get("client")), raw_g.get("target"))
         g = {"id": str(raw_g["id"])[:16], "secrets": names, "kind": kind, "mode": mode,
-             "client": clients_mod.parse_scope(raw_g.get("client")), "minutes": int(raw_g["minutes"]),
-             "created_at": float(raw_g["created_at"]), "expires_at": float(raw_g["expires_at"]),
+             "client": clients_mod.parse_scope(raw_g.get("client")),
+             "minutes": None if raw_g["expires_at"] is None else int(raw_g["minutes"]),
+             "created_at": float(raw_g["created_at"]),
+             "expires_at": None if raw_g["expires_at"] is None else float(raw_g["expires_at"]),
              "created_by": str(raw_g["created_by"])[:120], "channel": str(raw_g.get("channel") or "")[:20],
              "request_id": str(raw_g.get("request_id") or "")[:64],
              "origin": str(raw_g.get("origin") or mode)[:20]}
@@ -314,16 +334,18 @@ class GrantStore:
                 raise ValueError("bad match")
             else:
                 g["match"] = raw_g["match"][:80]
-        if kind == "ceiling":
+        if kind in ("ceiling", RISK_KIND):
             if raw_g.get("max_risk") not in RISK_LEVELS:
                 raise ValueError("bad ceiling")
             g["max_risk"] = raw_g["max_risk"]
+        if g["expires_at"] is None and (kind not in OFFERED_KINDS or g["client"] in (clients_mod.ANY, None)):
+            raise ValueError("an Always grant is of an offered kind, for one client")
         if raw_g.get("methods") is not None:
             if not isinstance(raw_g["methods"], list) or any(m not in READ_METHODS for m in raw_g["methods"]):
                 raise ValueError("bad methods")
             g["methods"] = list(raw_g["methods"])
-        if mode in ("exec",) and not g.get("target"):
-            raise ValueError("an exec grant needs a target")
+        if (mode == "exec" or g["origin"] == "exec") and not g.get("target"):
+            raise ValueError("an exec grant needs a target")      # made on a remote command: pinned to its host
         return g
 
     def load(self):
@@ -360,6 +382,13 @@ class GrantStore:
                     if g is None or isinstance(g, str):
                         self._log("grant_dropped", grant_id=str(raw_g.get("id"))[:16],
                                   secrets=raw_g.get("secrets"), reason=g or "its host is no longer pinned")
+                        continue
+                    if is_always(g):
+                        if g["created_at"] > now + 60:
+                            self._log("grant_dropped", grant_id=g["id"], secrets=g["secrets"],
+                                      reason="created in the future")
+                            continue
+                        self._by_key[store_key(g)] = g
                         continue
                     if g["expires_at"] <= now:
                         self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"],
@@ -404,7 +433,7 @@ class GrantStore:
     # -- operations --------------------------------------------------------
     def _expire_locked(self):
         now = self._clock()
-        gone = [g for g in self._by_key.values() if g["expires_at"] <= now]
+        gone = [g for g in self._by_key.values() if not is_always(g) and g["expires_at"] <= now]
         for g in gone:
             del self._by_key[store_key(g)]
             self._log("grant_expired", grant_id=g["id"], secrets=g["secrets"], mode=g["mode"],
@@ -415,9 +444,11 @@ class GrantStore:
         return gone
 
     def forget(self):
-        """Drop every grant from memory without touching the file (timed grants off: kept, unused)."""
+        """Drop every timed grant from memory without touching the file (timed grants off: kept, unused). Always
+        grants stay: they do not depend on timed grants."""
         with self._lock:
-            self._by_key.clear()
+            for k in [k for k, g in self._by_key.items() if not is_always(g)]:
+                del self._by_key[k]
 
     def sweep(self):
         with self._lock:
@@ -425,8 +456,9 @@ class GrantStore:
 
     def add(self, names, minutes, kind, mode, created_by, channel, request_id, client=clients_mod.ANY,
             target=None, match=None, bounds=None, max_risk=None, origin=None, check=None):
-        """Record a grant. Returns the new grant (a copy), None when `check` (called under the store lock) refused,
-        or the string "cap" when a cap is reached. Raises ValueError for a malformed grant."""
+        """Record a grant (`minutes` None: an Always, no expiry). Returns the new grant (a copy), None when `check`
+        (called under the store lock) refused, or the string "cap" when a cap is reached. Raises ValueError for a
+        malformed grant."""
         if kind not in STORE_KINDS:
             raise ValueError("unknown grant kind")
         if mode not in FAMILIES:
@@ -435,14 +467,17 @@ class GrantStore:
         self._check_host(sorted(frozenset(names)), kind, mode, client, target)
         if kind == "exact" and match is None and bounds is None:
             raise ValueError("an exact grant needs a fingerprint or bounds")
-        if kind == "ceiling" and max_risk not in RISK_LEVELS:
+        if kind in ("ceiling", RISK_KIND) and max_risk not in RISK_LEVELS:
             raise ValueError("a ceiling grant needs a risk level")
-        if mode == "exec" and not target:
+        if minutes is None and (kind not in OFFERED_KINDS or client in (clients_mod.ANY, None)):
+            raise ValueError("an Always grant is of an offered kind, for one client")
+        if (mode == "exec" or origin == "exec") and not target:
             raise ValueError("an exec grant needs a target")
         now = self._clock()
-        minutes = min(int(minutes), self._cap_s(kind) // 60)
+        minutes = None if minutes is None else min(int(minutes), self._cap_s(kind) // 60)
         g = {"id": secrets.token_hex(4), "kind": kind, "secrets": sorted(frozenset(names)), "mode": mode,
-             "client": client, "minutes": minutes, "created_at": now, "expires_at": now + minutes * 60,
+             "client": client, "minutes": minutes, "created_at": now,
+             "expires_at": None if minutes is None else now + minutes * 60,
              "created_by": created_by, "channel": channel, "request_id": request_id or "",
              "origin": origin or mode}
         if target:
@@ -451,7 +486,7 @@ class GrantStore:
             g["match"] = match
         if bounds is not None:
             g["bounds"] = bounds
-        if max_risk is not None and kind == "ceiling":
+        if max_risk is not None and kind in ("ceiling", RISK_KIND):
             g["max_risk"] = max_risk
         key = store_key(g)
         with self._lock:
@@ -481,7 +516,8 @@ class GrantStore:
     def active(self):
         with self._lock:
             self._expire_locked()
-            return sorted((dict(g) for g in self._by_key.values()), key=lambda g: g["expires_at"])
+            return sorted((dict(g) for g in self._by_key.values()),
+                          key=lambda g: float("inf") if is_always(g) else g["expires_at"])
 
     def revoke_client(self, client):
         """Remove every grant scoped to one client; returns them."""
@@ -494,9 +530,11 @@ class GrantStore:
             return [dict(g) for g in gone]
 
     def revoke_all(self, client=None):
-        """Remove every grant (or every grant made for client id `client`); returns them."""
+        """Remove every timed grant (or every one made for client id `client`); returns them. Always grants stay
+        (each is revoked by itself, or with its client)."""
         with self._lock:
-            keys = [k for k, g in self._by_key.items() if client is None or g["client"] == client]
+            keys = [k for k, g in self._by_key.items()
+                    if not is_always(g) and (client is None or g["client"] == client)]
             gone = [self._by_key.pop(k) for k in keys]
             if gone:
                 self._save_locked()
@@ -514,4 +552,7 @@ class GrantStore:
         return None
 
     def left_s(self, g):
+        """Seconds left; None for an Always."""
+        if is_always(g):
+            return None
         return max(0, int(g["expires_at"] - self._clock()))

@@ -30,7 +30,7 @@ push notification or the dashboard.
   substitutes `{{VAR}}` placeholders itself.
 - **Every machine gets its own credential.** `asb enroll` makes a per-client secret locally; you
   approve one card (matching a confirmation code), see, disable (reversible auto-deny) or revoke clients on the Clients tab, and
-  scope Always, timed and SSH rules to one client or all
+  every Always and timed approval you make is for that one client
   ([docs](docs/reference.md#clients-per-client-credentials-and-enrollment)).
 - **The agent can ask for a credential without ever seeing it.** `asb request-credential` puts a card
   on the approval site; you type the secret there and the broker stores it. When a stored token
@@ -47,9 +47,9 @@ push notification or the dashboard.
   fixed deadline, frame and byte caps ([docs](docs/reference.md#websocket-sessions-the-broker-holds-the-connection)).
   A `ws_session` rule can approve a session for one server and path with capped time and frames.
 - **Remote commands without handing over the key.** `asb exec` asks the broker to run one command or script over
-  SSH; you see the exact command first and have 15 minutes to answer. On a busy server, **Every command here**
-  approves every command that machine sends there as that account for 15 minutes, 1 hour or 4 hours, whatever
-  its risk, with each one still audited with its full command; there is no Always for remote commands
+  SSH; you see the exact command first and have 15 minutes to answer. On a busy server, **Allow for 30 min** (or
+  Always) approves that machine's later commands there as that account up to the same risk rating, or everything
+  with a second confirmation, with each one still audited with its full command
   ([docs](docs/reference.md#remote-commands-request-mode-exec)).
 - **Approve from a Mac or a Linux desktop.** Optional approver apps sign in through your OpenID Connect provider,
   show pending requests and post banners with Approve and Deny: a menu bar app (macOS 14+) and a GNOME tray app

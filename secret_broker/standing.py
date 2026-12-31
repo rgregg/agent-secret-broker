@@ -207,7 +207,7 @@ def covers_label(mode, scope, scripts=None, target=None, max_risk=None):
 
 
 GRANT_KIND_WORDS = {"exact": "this exact request", "ceiling": "up to its risk rating",
-                    "any": "anything with this credential", "root": "every root command from this machine",
+                    "risk": "up to its risk rating", "any": "everything on this credential", "root": "every root command from this machine",
                     "host": "every remote command on this host"}
 
 

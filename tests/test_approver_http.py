@@ -144,7 +144,7 @@ class Routes(Base):
         code, hdrs, got = self.app("GET", P + "/config", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(got, {"issuer": self.issuer.url, "client_id": CLIENT,
-                               "scopes": ["openid", "profile", "offline_access"], "api_version": 5,
+                               "scopes": ["openid", "profile", "offline_access"], "api_version": 6,
                                "web_url": "https://secrets.example"})
         self.assertEqual(hdrs.get("Content-Type"), "application/json")
 
@@ -425,10 +425,10 @@ class Grants(Base):
         self.assertEqual((row["id"], row["kind"], row["credentials"], row["minutes"]), (g["id"], "any", ["svc"], 15))
         self.assertEqual(row["until"], int(g["expires_at"]))
         self.assertTrue(0 < row["remaining_s"] <= 900)
-        self.assertTrue(row["covers"].startswith("anything with this credential"), row["covers"])
+        self.assertTrue(row["covers"].startswith("everything with this credential"), row["covers"])
         self.assertEqual(row["client"], g["client"])
         self.assertTrue(row["client_name"])
-        self.assertEqual(self.app("GET", P + "/config", token=None)[2]["api_version"], 5)
+        self.assertEqual(self.app("GET", P + "/config", token=None)[2]["api_version"], 6)
 
     def test_the_app_revokes_it_and_the_next_request_asks(self):
         g = self.grant()
@@ -455,15 +455,37 @@ class Grants(Base):
         self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": "00000000"}, token=None)[0], 401)
         self.assertEqual(self.app("GET", P + "/grants/revoke")[0], 405)
 
-    def test_an_always_is_neither_listed_nor_revoked_here(self):
+    def test_an_older_standing_always_is_neither_listed_nor_revoked_here(self):
         rid = self.ask()
         self.broker.flush_notifications(10)
-        self.assertEqual(self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "always": True})[0], 200)
+        self.assertEqual(self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "always": True})[0], 400)
+        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", always=True)[0], 200)  # an older page
+        self.result(rid)
         (row,) = [r for r in self.broker.standing_rows() if r["kind"] == "always"]
-        self.assertEqual(self.app("GET", P + "/pending")[2]["grants"], [])
+        page = self.app("GET", P + "/pending")[2]
+        self.assertEqual((page["grants"], page["always_grants"]), ([], []))
         self.assertEqual(self.app("POST", P + "/grants/revoke", {"id": row["id"]})[0], 404)
         self.assertEqual(len([r for r in self.broker.standing_rows() if r["kind"] == "always"]), 1)
 
+    def test_an_always_grant_is_listed_apart_and_revoked_here(self):
+        rid = self.ask()
+        self.broker.flush_notifications(10)
+        code, _, got = self.app("POST", P + "/decide", {"id": rid, "decision": "approve", "always": True,
+                                                         "grant_kind": "risk"})
+        self.assertEqual((code, got), (200, {"ok": True}))
+        self.assertEqual(self.result(rid)["status"], "approved")
+        (g,) = self.broker.active_grants()
+        page = self.app("GET", P + "/pending")[2]
+        self.assertEqual(page["grants"], [])                      # an older app reads `until` as a number
+        (row,) = page["always_grants"]
+        self.assertEqual((row["id"], row["kind"], row["credentials"]), (g["id"], "risk", ["svc"]))
+        self.assertNotIn("until", row)
+        self.assertTrue(row["covers"].startswith("anything with this credential rated low or lower"), row["covers"])
+        code, _, got = self.app("POST", P + "/grants/revoke", {"id": g["id"]})
+        self.assertEqual((code, got), (200, {"ok": True}))
+        self.assertEqual(self.broker.active_grants(), [])
+        self.assertEqual(self.app("GET", P + "/pending")[2]["always_grants"], [])
+        self.assertEqual(self.broker._by_id[self.ask("/later")].status, "pending")
 
 class Decide(Base):
     def test_decide_approves_once(self):
@@ -578,7 +600,11 @@ class Scope(unittest.TestCase):
         self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 15, "grant_kind": "exact"}),
                          "for 15 min: this exact request")
         self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 60, "grant_kind": "any"}),
-                         "for 60 min: anything with this credential")
+                         "for 60 min: everything on this credential")
+        self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 60, "grant_kind": "risk"}),
+                         "for 60 min: up to its risk rating")
+        self.assertEqual(h.scope({"decision": "approve", "always_requested": True, "always_kind": "any"}),
+                         "always: everything on this credential")
         self.assertEqual(h.scope({"decision": "approve", "grant_minutes": 30}), "for 30 min")
         self.assertEqual(h.scope({"decision": "approve", "always_requested": True}), "always (a standing rule)")
         self.assertEqual(h.scope({"decision": "approve", "always_requested": True, "always_bound": "script"}),
@@ -621,7 +647,7 @@ class AppPresence(Base):
         self.assertEqual((code, got), (200, {"ok": True}))
 
     def poll(self, device=MAC):
-        q = "?wait=0&api=3" + ("&device=" + urllib.parse.quote(device) if device is not None else "")
+        q = "?wait=0&api=4" + ("&device=" + urllib.parse.quote(device) if device is not None else "")
         code, _, _ = self.app("GET", P + "/pending" + q)
         self.assertEqual(code, 200)
 

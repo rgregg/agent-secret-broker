@@ -83,14 +83,15 @@ class EmailOnPages(EmailBase):
 
 
 class EmailOnSshPages(sr.Base):
-    """The SSH rule chip names `account@server`; the card, the dashboard and the credential's Policies page show it."""
+    """The Always and timed choices name `account@server`; the card, the dashboard and the credential's Policies page
+    show it."""
     ssh_hosts = sr.KNOWN
 
     def test_chip_on_card_and_dashboard(self):
         rid = self.ask_ok(sr.login(sr.SID_A), [sr.HOST.bind(sr.SID_A)])
         for page in (self.link_page(rid), self.dashboard()):
             text = visible(page)
-            self.assertIn("Always approve deploy@web.example.com with this key?", text)
+            self.assertIn("on deploy@web.example.com", text)
             self.assertEqual(raw_email_shapes(page), [])
 
     def test_ssh_rule_in_the_request_detail(self):

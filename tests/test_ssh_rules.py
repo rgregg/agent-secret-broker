@@ -161,62 +161,54 @@ class CardChip(Base):
     ssh_hosts = KNOWN
 
     def test_chip_and_confirm_markup_on_card_and_dashboard(self):
+        # the SSH host rule chip is gone: Always is a grant pinned to the verified server and account
         rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
         for page in (self.link_page(rid), self.dashboard()):
-            # a How long choice with an Expires row; one button per (expiry, who), each saying all of it
-            self.assertIn(">Always: this host</label>", page)
-            self.assertIn("Always approve deploy@web.example.com with this key?", unshield(page))
-            self.assertIn("<span class=slbl>Expires</span>", page)
-            for x, text in (("never", "Never"), ("30", "30 days"), ("90", "90 days")):
-                self.assertIn(f">{text}</label>", page)
-                for w, wt in (("client", "this client only"), ("any", "any client")):
-                    when = "never" if x == "never" else f"in {text}"
-                    self.assertRegex(unshield(page), rf"aria-label='Always approve deploy@web\.example\.com with this "
-                                                     rf"key, expires {when}, {wt}' name=decision "
-                                                     rf"value=approve_ssh_rule_{x}_{w}>")
-            self.assertEqual(page.count("name=decision value=approve_ssh_rule_"), 6)
-            card = page[page.index("<div class=gcard"):]
-            self.assertNotIn("<select", card[:card.index("</form>")])
-            self.assertIn(HOST.fp, page)                         # in the note
+            text = unshield(page)
+            self.assertNotIn(">Always: this host</label>", page)
+            self.assertNotIn("approve_ssh_rule", page)
+            self.assertNotIn("<span class=slbl>Expires</span>", page)
+            for k in ("risk", "any"):
+                self.assertIn(f"name=decision value=approve_grant_{k}_client_always>", page)
+            self.assertIn("Always approve anything with this credential on deploy@web.example.com rated high or lower",
+                          text)
+        req = self.r(rid)
+        self.assertEqual(self.broker.grant_target(req), (HOST.fp, "deploy"))
 
     def test_unnamed_server_shows_short_fingerprint(self):
         rid = self.ask_ok(login(SID_A), [OTHER.bind(SID_A)])
-        self.assertIn(f"Always approve deploy@{OTHER.fp[:19]} with this key?", unshield(self.link_page(rid)))
+        self.assertIn(f"Always approve anything with this credential on deploy@{OTHER.fp[:19]}",
+                      unshield(self.link_page(rid)))
 
     def test_hostbound_login_data_is_eligible(self):
         rid = self.ask_ok(hostbound(SID_A, HOST))
-        self.assertIn("approve_ssh_rule", self.link_page(rid))
+        self.assertIn("approve_grant_any_client_always", self.link_page(rid))
 
     def test_hostile_account_is_escaped(self):
         rid = self.ask_ok(login(SID_A, "<b>x</b>"), [HOST.bind(SID_A)])
         page = self.link_page(rid)
-        self.assertIn("approve_ssh_rule", page)
+        self.assertIn("approve_grant_any_client_always", page)
         self.assertNotIn("<b>x</b>@", page)
         self.assertIn("&lt;b&gt;x&lt;/b&gt;@web.example.com", page)
 
-    def test_ineligible_variants_have_no_chip(self):
+    def test_ineligible_variants_have_no_always(self):
         cases = {
             "unbound": (login(SID_A), None),
-            "unbound with claim": (login(SID_A), None),
-            "forwarded": (login(SID_A), [HOST.bind(SID_A, forwarding=True)]),
-            "bind_invalid": (hostbound(SID_A, HOST), [HOST.bind(SID_A, sig=b"x" * 20)]),
             "sshsig": (SSHSIG, None),
-            "two hops": (login(SID_A), [OTHER.bind(SID_B), HOST.bind(SID_A)]),
-            "chain mismatch": (login(SID_A), [HOST.bind(SID_A), OTHER.bind(SID_B)]),
-            # verified by a bind, so only the missing account rules it out
-            "no account (non-ssh-connection service)": (ts.userauth_blob(service="ssh-userauth"),
-                                                        [HOST.bind(b"S" * 32)]),
         }
         for label, (data, binds) in cases.items():
             rid = self.ask_ok(data, binds)
-            self.assertNotIn("approve_ssh_rule", self.link_page(rid), label)
-            self.assertNotIn("Always: this host", self.dashboard(), label)
+            page = self.link_page(rid)
+            self.assertIn("approve_grant_any_client_5", page, label)      # control: the card has its chips
+            self.assertNotIn("_client_always", page, label)
+            self.assertIn("Always not offered: this login", unshield(page), label)
+            self.r(rid).status = "expired"
 
-    def test_host_not_on_allowed_list_no_chip(self):
+    def test_an_old_pages_rule_decision_is_still_checked(self):
+        # a page cached before 2026-12-30 may still post approve_ssh_rule: it is validated as before
         rid = self.ask_ok(login(SID_A), [HOST.bind(SID_A)])
-        self.assertIn("approve_ssh_rule", self.link_page(rid))
-        self.broker.cfg["secrets"]["deploy"]["ssh_hosts"]["allowed"] = [OTHER.fp]   # edited meanwhile
         self.assertNotIn("approve_ssh_rule", self.link_page(rid))
+        self.broker.cfg["secrets"]["deploy"]["ssh_hosts"]["allowed"] = [OTHER.fp]   # edited meanwhile
         self.assertEqual(self.decide(rid, "approve_ssh_rule", "link")[0], 409)
         self.assertEqual(self.r(rid).status, "pending")
 

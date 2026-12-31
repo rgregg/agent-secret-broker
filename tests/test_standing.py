@@ -11,6 +11,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from secret_broker import approvalopts as aopts  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import audit_api  # noqa: E402
@@ -185,30 +186,31 @@ class AlwaysScope(Base):
         self.assertIn("not applied", self.broker._by_id[rid].always)
 
     def test_old_post_values_still_work(self):
-        self.always_it("GET", path="/2")
+        self.always_it("GET", path="/2")                        # an older page's approve_always still makes one
         self.assertEqual(len(self.standing()), 1)
-        self.assertEqual(self.approve(self.http(("other",), path="/1"), "approve_grant_15"), 303)
-        self.assertEqual(len(self.broker.active_grants()), 1)
+        rid = self.http(("other",), path="/1")
+        self.assertEqual(self.approve(rid, "approve_grant_15"), 303)     # an older timed kind: refused, still pending
+        self.assertEqual(self.broker.active_grants(), [])
+        self.assertEqual(self.status_of(rid), "pending")
 
     def test_offered_on_a_high_request_with_a_warning(self):
-        """A human may choose Always at any risk level: the chip is offered on a high request (and one above
-        auto_approve_max), and its confirmation says so."""
+        """A human may choose Always at any risk level: both kinds are offered on a high request (and one above
+        auto_approve_max), and the note says what each covers."""
         self.broker.summarizer = _Stub("x", "high")
         rid = self.http(method="DELETE")
         self.assertEqual(self.broker._by_id[rid].risk["level"], "high")          # the premise
         page = _fast.unlink_names(self.card(rid))
-        self.assertIn("value=approve_always", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)
+        self.assertIn("value=approve_grant_any_client_always", page)
         self.assertNotIn("Always not offered", page)
-        self.assertIn("Always approve any-method requests for svc? The secret will be used for matching requests "
-                      "without asking again at any risk level. This request is rated high risk: later matching "
-                      "requests will be approved without asking even when they are rated high too.", page)
+        self.assertIn("Always approve anything with this credential rated high or lower: web calls", page)
         self.broker.summarizer = _Stub("x", "medium")            # above auto_approve_max low
         self.broker._denied_at.clear()
         rid = self.http(path="/m")
         page = _fast.unlink_names(self.card(rid))
-        self.assertIn("value=approve_always", page)
-        self.assertIn("without asking again when the request is rated medium or lower.", page)
-        self.assertNotIn("rated high risk", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)
+        self.assertIn("rated medium or lower", page)
+        self.assertNotIn("rated high or lower", page)
 
     def test_not_offered_when_auto_approve_is_off(self):
         self.broker._auto_max = "none"
@@ -339,29 +341,25 @@ class ChipText(Base):
     def test_confirm_text_per_mode_and_scope(self):
         rid = self.http(method="GET")
         page = _fast.unlink_names(self.card(rid))
-        self.assertIn("Always approve reads-only requests for svc? The secret will be used for "
-                      "matching requests without asking again when the request is rated low or lower.", page)
-        self.assertIn("value=approve_always", page)
+        self.assertIn("Always approve anything with this credential rated low or lower: web calls", page)
+        self.assertIn("Always approve everything with this credential, whatever its risk rating: web calls", page)
+        self.assertIn("until you revoke it. What it changes stays.", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)
         self.assertIn(">5 min<", page)
         self.assertIn(">30 min<", page)
-        rid = self.http(method="POST", path="/p")
-        self.assertIn("Always approve any-method requests for svc?", _fast.unlink_names(self.card(rid)))
         rid = self.env()
-        self.assertIn("Always approve run-with-secret requests for svc? The secret value will be "
-                      "released to the requesting machine without asking again when the request is "
-                      "rated low or lower.", _fast.unlink_names(self.card(rid)))
+        self.assertIn("run-with-secret (the value is released to this machine)", _fast.unlink_names(self.card(rid)))
 
-    def test_chip_not_offered_for_several_secrets_or_invisible_scripts(self):
+    def test_chip_offered_for_several_secrets_but_not_invisible_scripts(self):
         rid = self.http(("svc", "other"))
         page = self.card(rid)
-        self.assertIn("name=decision value=approve>", page)             # the card has its decision buttons
-        self.assertIn("Always not offered: this request involves several secrets", page)
-        self.assertNotIn("value=approve_always", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)    # several credentials: offered now
+        self.assertNotIn("Always not offered", page)
         rid = self.env(scripts=[{"stdin": True}])
         page = self.card(rid)
         self.assertIn("name=decision value=approve>", page)
-        self.assertNotIn("value=approve_always", page)
-
+        self.assertIn("Always not offered: the script text is not visible", page)
+        self.assertNotIn("client_always", page)
 
 class Persistence(Base):
     def reload(self):
@@ -539,7 +537,9 @@ class Ceilings(Base):
         self.assertEqual((u["kind"], u["grant_minutes"]), ("timed", 15))
 
     def test_timed_still_skipped_for_another_request_and_invisible_script(self):
-        self.grant_it(("svc",), 15, method="GET", kind="exact")
+        rid = self.http(method="GET", path="/old")
+        r = self.broker._by_id[rid]
+        self.old_grant("exact", rid, match=aopts.fingerprint(r.mode, r.spec, None))   # an older exact grant: its request only
         n = self.pushes()
         self.http(method="DELETE")
         self.assertEqual(self.pushes(), n + 1)
@@ -676,8 +676,9 @@ class TimedCeilingConfig(Base):
 
     def test_describe(self):
         self.assertEqual(grants_mod.describe(grants_mod.parse_config(None), "low"),
-                         "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants 15/60/240 min; "
-                         "Always up to low risk, or the level of the request it was chosen on")
+                         "Standing approvals: timed grants (no ceiling) 5/15/30/60 min (risk, any); "
+                         "Always on (risk, any; older standing approvals up to low risk, or the level of the request "
+                         "each was chosen on)")
         self.assertIn("(up to medium risk)",
                       grants_mod.describe(grants_mod.parse_config({"max_risk": "medium"}), "low"))
         self.assertIn("timed grants off", grants_mod.describe(grants_mod.parse_config({"enabled": False}), "high"))
@@ -780,8 +781,8 @@ class Pages(Base):
 
     def test_settings_line(self):
         s = req_text(self, "/settings")
-        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30/60 min (exact, ceiling, any, root, host); host grants 15/60/240 min; "
-                      "Always up to low risk", s)
+        self.assertIn("Standing approvals: timed grants (no ceiling) 5/15/30/60 min (risk, any); "
+                      "Always on (risk, any; older standing approvals up to low risk", s)
         self.assertNotIn("Time-boxed grants", s)
 
     def test_history_wording(self):

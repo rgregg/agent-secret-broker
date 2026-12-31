@@ -1808,20 +1808,25 @@ class AllowSend(WsBase):
         self.assertEqual((ev["secret"], ev["op"], ev["types"], ev["request"]), ("haread", "add", ["subscribe_events"], rid))
         self.assertIn("ws_changed", self.events("credential_changed")[-1]["widened"])
 
-    def test_option_2_sends_the_same_message_again_and_option_4_any_message_without_asking(self):
+    def test_a_risk_grant_sends_messages_up_to_its_rating_and_everything_any_message(self):
         sid = self.wopen(cred="haread")
         frame_ = '{"id": 7, "type": "call_service", "domain": "light", "service": "turn_on"}'
-        res = self.decide(self.hold(sid, frame_), "approve_grant_15")              # option 2: this exact message
+        rid = self.hold(sid, frame_)
+        level = self.broker._by_id[rid].risk["level"]
+        res = self.decide(rid, "approve_grant_risk_client_15")                   # up to this rating
         self.assertEqual(res["status"], "approved", res)
-        self.assertEqual(self.broker.active_grants()[0]["kind"], "exact")
+        self.assertEqual((self.broker.active_grants()[0]["kind"], self.broker.active_grants()[0]["max_risk"]),
+                         ("risk", level))
         n = len(self.notifier.sent)
         code, text = self.wsend(sid, frame_)
         self.assertIn(code, (200, 202), text)
         self.assertEqual(len(self.notifier.sent), n)                                # sent, nobody asked
-        self.assertEqual(self.events("grant_used")[-1]["grant_kind"], "exact")
+        self.assertEqual(self.events("grant_used")[-1]["grant_kind"], "risk")
         self.assertEqual(self.texts(2), ["call_service", "call_service"])
-        rid = self.hold(sid, '{"id": 9, "type": "subscribe_events"}')               # another message asks
-        res = self.decide(rid, "approve_grant_any_15")                             # option 4
+        for g in self.broker.active_grants():
+            self.broker.revoke_grant(g["id"], "alice")
+        rid = self.hold(sid, '{"id": 9, "type": "subscribe_events"}')               # with none left, it asks
+        res = self.decide(rid, "approve_grant_any_client_15")                      # everything on the credential
         self.assertEqual(res["status"], "approved", res)
         n = len(self.notifier.sent)
         code, text = self.wsend(sid, '{"id": 10, "type": "unsubscribe_events"}')
@@ -1896,7 +1901,7 @@ class AllowSend(WsBase):
         self.assertNotIn("preview", self.broker._by_id[rid].spec)            # the frame is never in the spec
         self.assertNotIn("unlock", json.dumps(self.broker._by_id[rid].spec))
         self.assertIn("Send once", page)
-        self.assertIn("value=approve_always", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)
         req = self.events("requested")[-1]
         self.assertEqual((req["mode"], req["message_type"], req["message_bytes"]), ("ws_message", "call_service",
                                                                                      len(frame_.encode())))

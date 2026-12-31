@@ -1,7 +1,7 @@
 """Timed grants for remote commands (`exec`): "approve for N minutes" from a pinned command's card.
 
-An exec grant is pinned to the key, the host, the port, the account and the client scope of the command it was made
-from, and it carries that command's risk level as its ceiling: a later command is covered while it is rated at or
+An exec grant is pinned to the key, the host, the port, the account and the client of the command it was made from,
+and (kind `risk`) it carries that command's risk level as its ceiling: a later command is covered while it is rated at or
 below it, and asks again when it is rated higher. A host the key does not pin (new or changed) is never covered.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
@@ -25,8 +25,8 @@ class ExecGrantBase(ti.ExecBase):
         super().setUp()
         self.enable(max_pending_per_client=20)
 
-    def granted(self, risk="medium", minutes=15, command=RESTART, kind="ceiling", **body):
-        """A pinned command rated `risk`, approved with a timed grant (option 3 unless `kind`). Returns the grant."""
+    def granted(self, risk="medium", minutes=15, command=RESTART, kind="risk", **body):
+        """A pinned command rated `risk`, approved with a timed grant (up to its rating unless `kind`). Returns the grant."""
         self.model.risk = risk
         rid = self.pending(command=command, **body)
         req = self.broker._by_id[rid]
@@ -53,8 +53,8 @@ class Coverage(ExecGrantBase):
     def test_the_grant_is_pinned_to_host_port_account_and_the_approved_risk(self):
         g = self.granted("medium")
         self.assertTrue(self.fp.startswith("SHA256:"))
-        self.assertEqual((g["target"], g["max_risk"], g["client"], g["kind"]),
-                         ([self.fp, "ryan"], "medium", self.agent.id, "ceiling"))
+        self.assertEqual((g["target"], g["max_risk"], g["client"], g["kind"], g["mode"], g["origin"]),
+                         ([self.fp, "ryan"], "medium", self.agent.id, "risk", "*", "exec"))
         made = self.events("grant_created")[-1]
         self.assertEqual((made["grant_target"], made["grant_max_risk"]), ([self.fp, "ryan"], "medium"))
 
@@ -101,19 +101,17 @@ class Coverage(ExecGrantBase):
         self.granted("medium")
         self.assertEqual(self.later("low", "uptime", names=["deploy2"]).status, "pending")
 
-    def test_another_client_asks_unless_the_grant_was_for_any_client(self):
+    def test_another_client_always_asks(self):
+        # every lasting approval is for the requesting client: an old form's rule_scope any changes nothing
         self.enable(clients=[self.agent.id, self.other.id], max_pending_per_client=20)
-        self.granted("medium")
-        self.assertEqual(self.later("low", "uptime", c=self.other).status, "pending")
-        for g in self.broker.active_grants():
-            self.broker.grants.revoke(g["id"])
         self.model.risk = "medium"
         rid = self.pending(command="uptime")
         self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=15, rule_scope="any",
-                               grant_kind="exact")              # only option 2 may be for any client
+                               grant_kind="risk")
         self.broker._by_id[rid].done.wait(10)
-        self.assertEqual(self.later("low", "uptime", c=self.other).status, "approved")
-        self.assertEqual(self.later("low", "df -h", c=self.other).status, "pending")   # exactly that command
+        self.assertEqual([g["client"] for g in self.broker.active_grants()], [self.agent.id])
+        self.assertEqual(self.later("low", "uptime", c=self.other).status, "pending")
+        self.assertEqual(self.later("low", "uptime").status, "approved")             # control: its own client
 
     def test_a_changed_host_key_is_never_covered(self):
         self.granted("medium")
@@ -123,14 +121,19 @@ class Coverage(ExecGrantBase):
         self.assertEqual(req.spec.get("host_state"), "changed")
         self.assertNotIn(req.id, self.ran)
 
-    def test_a_grant_never_covers_another_mode_and_another_modes_grant_never_covers_exec(self):
+    def test_a_grant_covers_logins_to_the_same_server_and_nothing_else(self):
+        # made on an SSH key: remote commands and logins on that server as that account, never a web call
         g = self.granted("medium")
-        for mode, spec in (("ssh_sign", {}), ("http", {"method": "GET", "url": "https://x/"})):
-            v = aopts.view(mode, spec, ["deploy"], self.agent.id, "low", tuple(g["target"]))
-            self.assertEqual(aopts.covers(g, v), (False, "mode"), mode)
+        v = aopts.view("ssh_sign", {}, ["deploy"], self.agent.id, "low", tuple(g["target"]))
+        self.assertEqual(aopts.covers(g, v), (True, None))
+        v = aopts.view("ssh_sign", {}, ["deploy"], self.agent.id, "low", ("SHA256:other", "ryan"))
+        self.assertEqual(aopts.covers(g, v), (False, "target"))
+        v = aopts.view("http", {"method": "GET", "url": "https://x/"}, ["deploy"], self.agent.id, "low", None)
+        self.assertEqual(aopts.covers(g, v), (False, "mode"))
+        # and a grant made on an SSH login with no verified server never covers a remote command
         self.broker.grants.add(["deploy"], 15, "any", "ssh_sign", "alice", "dashboard", "x", client=self.agent.id)
         for gg in self.broker.active_grants():
-            if gg["mode"] == "exec":
+            if gg["origin"] == "exec":
                 self.broker.grants.revoke(gg["id"])
         self.assertEqual(self.later("low", "uptime").status, "pending")
 
@@ -161,10 +164,15 @@ class Coverage(ExecGrantBase):
         self.assertEqual(req.status, "pending")
         self.assertEqual(self.events("grant_skipped")[-1]["reason"], "target")
 
-    def test_option_3_is_not_offered_for_a_high_command(self):
+    def test_a_high_command_offers_both_kinds_and_an_unrated_one_only_everything(self):
         self.model.risk = "high"
         rid = self.pending(command="rm -rf /tmp/x")
-        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["exact", "host", "any"])
+        req = self.broker._by_id[rid]
+        self.assertEqual(self.broker.grant_kinds(req)[0], ["risk", "any"])
+        self.assertEqual(self.broker.always_kinds(req)[0], ["risk", "any"])
+        req.risk = None
+        self.assertEqual(self.broker.grant_kinds(req)[0], ["any"])
+        self.assertEqual(self.broker.always_kinds(req)[0], ["any"])
 
     def test_the_operator_ceiling_caps_every_kind(self):
         self.broker.grants_cfg = {**self.broker.grants_cfg, "max_risk": "low"}
@@ -208,17 +216,17 @@ class CardAndPages(ExecGrantBase):
         self.model.risk = "medium"
         rid = self.pending(command=RESTART)
         card = self.get(f"/a/{self.broker._by_id[rid].nonce}")[1]
-        self.assertIn("approve_grant_ceiling_client_15", card)
-        self.assertIn(" rated medium or lower</small>", card)
+        self.assertIn("approve_grant_risk_client_15", card)
+        self.assertIn("approve_grant_risk_client_always", card)
+        self.assertIn(" rated medium or lower: remote commands, SSH logins</small>", card)
         self.assertIn(">Up to medium</label>", card)
-        self.decide(rid, "approve_grant_ceiling_client_15")
+        self.decide(rid, "approve_grant_risk_client_15")
         self.assertTrue(self.broker._by_id[rid].done.wait(10))
         [g] = self.broker.active_grants()
         self.assertEqual(g["max_risk"], "medium")
         rows = [r for r in self.broker.standing_rows() if r["kind"] == "timed"]
-        self.assertEqual(rows[0]["covers"], "remote commands with this credential on ryan@nas.example.com rated medium "
-                                            "or lower")
-
+        self.assertEqual(rows[0]["covers"], "anything with this credential on ryan@nas.example.com rated medium or "
+                                            "lower: remote commands, SSH logins")
 
 class Persistence(ExecGrantBase):
     def test_saved_apart_so_an_older_broker_drops_it_and_reloaded_intact(self):
@@ -230,7 +238,8 @@ class Persistence(ExecGrantBase):
         fresh = grants_mod.GrantStore(path, lambda *a, **k: None)
         fresh.load()
         [back] = fresh.active()
-        self.assertEqual((back["target"], back["max_risk"], back["mode"]), (g["target"], "medium", "exec"))
+        self.assertEqual((back["target"], back["max_risk"], back["mode"], back["origin"]),
+                         (g["target"], "medium", "*", "exec"))
 
     def test_a_malformed_exec_entry_is_skipped(self):
         g = self.granted("medium")
