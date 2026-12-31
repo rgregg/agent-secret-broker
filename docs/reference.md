@@ -1725,7 +1725,7 @@ key is compared on the full view.
 
 The approver apps (signed in, and they show a reviewed kind's question) offer the main button wherever their full
 view may approve; a tap answers the review shown. A notification that carries the request's single-use token (web
-push, Home Assistant, Telegram) never approves a kind a banner cannot show in full: a root command, a plan, a policy
+push, Home Assistant, Telegram) never approves these kinds, whose text a banner cannot show: a root command, a plan, a policy
 or guidance proposal, a held WebSocket message, a credential request or WebSocket setup change, a remote command
 with a script, a command line over 200 characters or one with something that looks like a secret in it, or a changed
 or new host key. It shows **Deny** and **More options** for those, and its token cannot approve them (403, not

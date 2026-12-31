@@ -393,7 +393,7 @@ _TG_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 def tap_text(status, decision):
     """The fixed toast shown after a tap. Never carries request details."""
     if status == 200:
-        return "Approved" if decision == "approve" else "Denied"
+        return {"approve": "Approved", "grant": "Allowed"}.get(decision, "Denied")
     return "Already decided" if status == 410 else "Not allowed"
 
 

@@ -214,6 +214,10 @@ class TokenQuick(Base):
         g = self.events("grant_created")[0]
         self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("risk", 30, "telegram"))
 
+    def test_telegram_toasts(self):
+        self.assertEqual([notify.tap_text(200, d) for d in ("grant", "approve", "deny")],
+                         ["Allowed", "Approved", "Denied"])
+
     def test_telegram_parses_a_grant_tap(self):
         tg = notify.TelegramNotifier("123:abc", "42", allowed_users=(7,))
         tg._by_rid["Rid_1"] = (5, frozenset({"grant", "deny"}))
