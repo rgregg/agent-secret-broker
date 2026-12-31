@@ -267,12 +267,6 @@ def request_fields(mode, names, spec, max_content_chars=400, send_content=True,
         if spec.get("hosts_after") is not None:
             f["operation"] = "change which hosts a stored credential may be used against"
             f["hosts_added"], f["hosts_removed"] = list(spec["add_hosts"]), list(spec["remove_hosts"])
-        if spec.get("tls_change") is not None:
-            tc = spec["tls_change"]
-            f["operation"] = ("stop pinning a stored credential's TLS certificate (verify the CA chain instead)"
-                              if tc["mode"] == "ca" else "change a stored credential's pinned TLS certificate")
-            f["pins_before"], f["pins_after"] = list(tc["before"]), list(tc["after"])
-            f["pin_sources"] = [f"{p['host']}:{p['port']}: {p['source']}" for p in tc["pins"]]
     elif mode == "ssh_sign":
         f["operation"] = "sign data with an SSH key: " + str((spec.get("ssh") or {}).get("text", ""))
         host = spec.get("host") or {}

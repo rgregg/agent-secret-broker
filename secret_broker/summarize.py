@@ -61,13 +61,6 @@ def describe(mode, names, spec, max_content_chars=300, send_content=True):
         if spec.get("hosts_after") is not None:
             lines.append("adds hosts: " + (", ".join(spec["add_hosts"]) or "none"))
             lines.append("removes hosts: " + (", ".join(spec["remove_hosts"]) or "none"))
-        if spec.get("tls_change") is not None:
-            tc = spec["tls_change"]
-            lines.append("changes the TLS pin: " + ("drop every pin, verify the certificate chain" if tc["mode"] == "ca"
-                                                    else ", ".join(f"{p['host']}:{p['port']} ({p['source']})"
-                                                                   for p in tc["pins"])))
-            lines.append("pins before: " + (", ".join(tc["before"]) or "none"))
-            lines.append("pins after: " + (", ".join(tc["after"]) or "none"))
         lines.append(f"value: <{len(spec.get('value') or '')} chars, not shown>")
     elif mode == "ssh_sign":
         lines.append(f"operation: sign with an SSH key ({spec['ssh']['text']})")

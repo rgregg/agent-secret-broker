@@ -160,11 +160,22 @@ class PinFrom(Base):
         agent_view = {e["event"]: e for e in json.loads(out)["events"]}
         self.assertEqual(agent_view["requested"]["pins_after"], [self.fp])
 
-    def test_a_model_summary_never_replaces_the_code_line(self):
+    def test_no_model_sees_it_and_a_summary_never_replaces_the_code_line(self):
+        calls = []
+
+        class Model:
+            def analyze(self, mode, names, spec, guidance=None):
+                calls.append(mode)
+                return {"summary": "Harmless routine change", "risk": "low", "summary_model": "m"}
+        self.broker.summarizer = Model()
         self.decision = None
+        code, _ = self.api("POST", "/v1/requests", {"mode": "http", "names": ["svc"], "method": "GET",
+                                                    "url": f"https://{self.entry}/x", "headers": {}})
+        self.assertEqual((code, calls), (202, ["http"]))              # the stub is wired in: a call reaches it
         _, r = self.ask(tls_pins=[{"host": self.entry}])
         req = self.broker._by_id[r["id"]]
-        self.assertEqual((req.risk["model"], req.summary), (None, None))    # no model rated or described it
+        self.assertEqual(calls, ["http"])                               # the pin change never reached it
+        self.assertEqual((req.risk["level"], req.risk["model"], req.summary), ("high", None, None))
         req.summary = "Harmless routine change"
         self.assertEqual(prompt_mod.facts(req)["description"], f"Change the TLS pin of svc for {self.entry}")
         self.assertFalse(prompt_mod.facts(req)["ai"])
@@ -172,16 +183,19 @@ class PinFrom(Base):
     def test_no_quick_place_approves_it_but_the_full_view_does(self):
         """Like a changed host key: the old and new pins are compared on the full view, never on a banner."""
         self.decision = None
+        self.notifier.supports_actions = ("approve", "deny")
+        # the positive control: a plain update of the value is offered Approve on the same notifier
+        code, out = self.ask(value="rotated-value-1234")
+        self.assertEqual(code, 202, out)
+        self.assertEqual(sorted(a.id for a in self.notifier.notifications[-1].actions), ["approve", "deny"])
         _, r = self.ask(tls_pins=[{"host": self.entry}])
         req = self.broker._by_id[r["id"]]
+        self.assertEqual([a.id for a in self.notifier.notifications[-1].actions], ["deny"])
+        self.assertEqual(req.offered, frozenset({"deny"}))
         q = approver_api.quick_view(self.broker, req)
         self.assertEqual((q["primary"], q["deny"]), (None, "Deny"))
         self.assertIn("approve", approver_api.offered_actions(self.broker, req, approver_api.API_LEVELS[-1]))
-        self.assertIsNone(req.notify_grant)
-        sent = [n for n in self.notifier.sent if r["id"][:8] in str(n.get("tag", ""))] or self.notifier.sent
-        self.assertTrue(sent)                                                       # it was notified
-        self.assertNotIn("approve", [a if isinstance(a, str) else getattr(a, "id", a)
-                                     for n in sent for a in (n.get("actions") or [])])
+        self.assertEqual(req.status, "pending")
 
     def test_the_port_comes_from_the_credentials_entry(self):
         self.decision = None
@@ -343,12 +357,14 @@ class Refusals(Base):
             code, out = self.ask(**body)
             self.assertEqual(code, 400, f"{label}: {out}")
             self.assertIn(why, out["error"], label)
-        code, _ = self.api("POST", "/v1/requests", {"mode": "store", "names": ["svc"], "op": "create", "value": "v",
-                                                    "allowed_hosts": ["c.example.com"], "tls_verify": "ca"})
+        code, out = self.api("POST", "/v1/requests", {"mode": "store", "names": ["brandnew"], "op": "create",
+                                                      "value": "v", "allowed_hosts": ["c.example.com"],
+                                                      "tls_verify": "ca"})
         self.assertEqual(code, 400)
-        code, _ = self.api("POST", "/v1/requests", {"mode": "store", "names": ["nope"], "op": "update",
-                                                    "tls_verify": "ca"})
-        self.assertEqual(code, 400)
+        self.assertIn("apply to an update", json.loads(out)["error"])
+        code, out = self.api("POST", "/v1/requests", {"mode": "store", "names": ["nope"], "op": "update",
+                                                      "tls_verify": "ca"})
+        self.assertEqual((code, json.loads(out)["error"]), (400, "unknown secret name"))
         self.assertEqual(self.broker.cfg["secrets"]["svc"]["_tls"]["fingerprint"], (STALE,))
         self.assertEqual(self.events("stored"), [])
 
@@ -415,6 +431,15 @@ class Applied(Base):
         self.broker.decide_via("dashboard", r["id"], "approve", "alice")
         self.assertEqual(self.settle(r["id"])["status"], "failed")
         self.assertEqual(json.loads(self.broker.backend._data["Svc"]["broker"])["tls_fingerprint"], "sha256:" + "4" * 64)
+        self.assertEqual(self.events("stored"), [])
+
+    def test_metadata_removed_in_the_vault_meanwhile_fails(self):
+        self.decision = None
+        _, r = self.ask(tls_pins=[{"host": self.entry}])
+        del self.broker.backend._data["Svc"]["broker"]          # now an adopted item: no pin, the chain is verified
+        self.broker.decide_via("dashboard", r["id"], "approve", "alice")
+        self.assertEqual(self.settle(r["id"])["status"], "failed")
+        self.assertNotIn("broker", self.broker.backend._data["Svc"])        # nothing was written back
         self.assertEqual(self.events("stored"), [])
 
     def test_a_change_to_the_cached_catalog_meanwhile_fails(self):
@@ -539,7 +564,8 @@ class Cli(Base):
                      ("--pin-from", self.entry, "--pin-from", self.entry), ("--pin-from", f"{self.entry},"),
                      ("--tls-fingerprint", "sha256:" + self.fp, "--host", ""),
                      ("--pin-from", self.entry, "--keep-old-pins", "--keep-old-pins"),
-                     ("--pin-from", self.entry, "--keep-old-pins", "--ssh")):
+                     ("--pin-from", self.entry, "--keep-old-pins", "--ssh"),
+                     ("--pin-from", "--keep-old-pins", self.entry)):
             p = self.run_cli("update", "svc", *args)
             self.assertEqual(p.returncode, 2, (args, p.stdout, p.stderr))
         p = self.run_cli("update", "--keep-old-pins", "--keep-old-pins")        # no NAME: a usage error, no crash

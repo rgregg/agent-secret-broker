@@ -3903,7 +3903,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if uncovered and not keep:
                 raise ValueError(f"the new pins would not cover {', '.join(uncovered)} (an allowed host of {name}); "
                                  "pin it too, or keep the current pins as well (keep_old_pins)")
-            self._tls_read_precheck(client)
+            self._tls_read_precheck(client, name)
             out = [self._tls_pin_read(p, hosts, client) for p in asked]
             after = sorted(set(before) | {p["fp"] for p in out}) if keep else sorted({p["fp"] for p in out})
             if after == before:
@@ -3951,12 +3951,15 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             raise ValueError("that host is not allowed as a destination")
         return {"host": host, "port": port, "typed": typed}
 
-    def _tls_read_precheck(self, client):
-        """Refuse a certificate read for a client that could not make this request now (revoked, disabled, or too
-        many requests pending), so a refused client cannot make the broker connect anywhere."""
+    def _tls_read_precheck(self, client, name):
+        """Refuse a certificate read for a request `create` would refuse now (a revoked or disabled client, too many
+        requests pending, the credential being renamed or deleted), so it cannot make the broker connect anywhere."""
         if client is None:
             return
         with self._lock:
+            self._expire_locked()       # as create() does: an expired request is no longer pending
+            if self._is_cred_busy([name]):
+                raise ValueError("this credential is being modified; try again")
             if not self.clients.is_active(client["id"]):
                 raise ValueError("this client may not make requests now")
             if sum(r.status == "pending" and r.mode not in ("guidance", "rules", "plan")
@@ -7102,8 +7105,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             if sc is None or (sorted(tls.get("fingerprint") or ()), tls.get("verify", True),
                               _host_list(sc.get("allowed_hosts"))) != want:
                 raise BackendError(stale)
-            stored = self._vault_meta(sc["_item"])
-            base = stored if stored is not None else sc["_meta"]       # None: adopted, no broker metadata yet
+            # no fallback to the cached metadata: a pin change is only ever asked for a credential with broker
+            # metadata (an adopted item has no pin and verifies the chain), so None means it was removed meanwhile
+            base = self._vault_meta(sc["_item"])
+            if base is None:
+                raise BackendError(stale)
             try:
                 if state(base) != want:
                     raise BackendError(stale)

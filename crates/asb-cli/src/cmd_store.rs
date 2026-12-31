@@ -36,17 +36,25 @@ pub fn store_or_update(argv: &[String]) -> R {
     } else {
         argv.to_vec()
     };
-    // `--keep-old-pins` takes no value: taken out of the flags only (never NAME), and only for update
-    let keep_old = argv[0] == "update" && argv[2..].iter().any(|a| a == "--keep-old-pins");
-    if argv[2..].iter().filter(|a| *a == "--keep-old-pins").count() > 1 {
-        return Err(die("--keep-old-pins given twice", USAGE));
-    }
-    let argv: Vec<String> = if keep_old {
-        argv[..2]
-            .iter()
-            .chain(argv[2..].iter().filter(|a| *a != "--keep-old-pins"))
-            .cloned()
-            .collect()
+    // `--keep-old-pins` (update only) takes no value: taken out where a flag name stands, never from NAME or from
+    // a flag's value position (so `--pin-from --keep-old-pins H` stays a usage error)
+    let mut keep_old = false;
+    let argv: Vec<String> = if argv[0] == "update" {
+        let mut out: Vec<String> = argv[..2].to_vec();
+        let mut i = 2;
+        while i < argv.len() {
+            if argv[i] == "--keep-old-pins" {
+                if keep_old {
+                    return Err(die("--keep-old-pins given twice", USAGE));
+                }
+                keep_old = true;
+                i += 1;
+                continue;
+            }
+            out.extend(argv[i..(i + 2).min(argv.len())].iter().cloned());
+            i += 2;
+        }
+        out
     } else {
         argv
     };
