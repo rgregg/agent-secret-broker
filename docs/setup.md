@@ -96,9 +96,9 @@ Settings are a JSON object in the `BROKER_CONFIG` environment variable of
 | `notify` | One or more transports, see step 5 |
 
 Useful optional keys: `risk.auto_approve_max` (`low`, the default, is
-recommended: an always-allowed secret (and an Always standing approval made on a low-risk
-request) is released unprompted only for low-risk requests; an Always you choose on a
-higher-rated request covers up to that rating; `none` turns auto-approval off, `high` lets every risk level through
+recommended: an always-allowed secret is released unprompted only for low-risk requests; an Always you choose
+covers up to the rating of the request you chose it on (or everything, if you pick that); `none` turns
+auto-approval off and Always with it, `high` lets every risk level through
 and fails open when the analysis model is down; see the reference),
 `risk.auto_modes` (default `["http", "env"]`: which request types an
 `approval: allow` secret auto-approves; `["http"]` keeps run-with-secret
@@ -387,13 +387,13 @@ sends it. Details and limits: [reference.md](reference.md#ssh-keys-the-broker-si
 ### Optional: always allow one server for an SSH key
 
 To stop being asked for a machine the key uses all day, approve one of its logins
-with **Always: this host** (in the "Automatically approve..." row of the card, with a
-confirm step and an optional 30 or 90 day expiry). From then on, logins with that key
-to that server (identified by its verified host key, not by name) as that account are
-signed without a prompt, at any `risk.auto_approve_max`. Other servers, other accounts
-and anything the broker cannot verify (old OpenSSH, forwarded agents, commit signing)
-still ask. You can list, add and revoke these rules on the key's **Policies** page under
-"SSH host rules"; they are stored in the key's vault item (`ssh_rules`). They are never
+with **Always** (the card's How long row). From then on, logins with that key to that
+server (identified by its verified host key, not by name) as that account, from that
+client, are signed without a prompt. Other servers, other accounts, other clients and
+anything the broker cannot verify (old OpenSSH, forwarded agents, commit signing) still
+ask. Revoke it on the key's **Policies** page. You can also add SSH host rules there
+under "SSH host rules" (rules made before 2026-12-30 from the card's old **Always: this
+host** chip are listed there too); they are stored in the key's vault item (`ssh_rules`). They are never
 visible to agents, and a rule cannot override `allowed_hosts`. See
 [reference.md](reference.md#standing-per-host-rules-ssh_rules).
 

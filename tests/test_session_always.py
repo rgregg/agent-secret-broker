@@ -146,20 +146,20 @@ class HttpAlways(AlwaysMixin, SBase):
         self.assertNotIn("purpose", json.dumps(ev).lower())
 
     # -- the approval page (Task 2) ----------------------------------------------------------------
-    def test_card_offers_always_with_its_scope(self):
+    def test_card_offers_always_grants(self):
         self.asked()
         _, page, _ = self.get("/")
-        self.assertIn("name=decision value=approve_always", page)
-        self.assertIn("Always", page)
-        self.assertIn(f"HTTP sessions on {self.hp()}", page)
-        self.assertIn("GET, HEAD", page)
+        self.assertIn("name=decision value=approve_grant_risk_client_always", page)
+        self.assertIn("name=decision value=approve_grant_any_client_always", page)
+        self.assertNotIn("name=decision value=approve_always", page)         # the older session rule: not offered
+        self.assertIn("HTTP sessions", page)
 
     def test_card_says_why_when_not_offered(self):
         self.asked()
         with mock.patch.object(type(self.broker), "client_never_auto", lambda s, c: True):
             _, page, _ = self.get("/")
         self.assertIn("Always not offered: this client is set to never auto-approve", page)
-        self.assertNotIn("value=approve_always", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")
 
     def test_dashboard_post_with_shortened_minutes_stores_them(self):
         r, req = self.asked()
@@ -180,22 +180,24 @@ class HttpAlways(AlwaysMixin, SBase):
         self.assertEqual(len(self.stored("unifi")), 1)
 
     # -- the Mac app (Task 3) ---------------------------------------------------------------------
-    def test_app_always_stores_the_rule(self):
+    def test_app_always_makes_a_grant(self):
         from secret_broker import approver_api
         r, req = self.asked()
-        self.assertIn("always", approver_api.offered_actions(self.broker, req))
-        code, done = self.always(r["id"], channel="app")
+        self.assertNotIn("always", approver_api.offered_actions(self.broker, req))
+        self.assertIn("always:risk", approver_api.offered_actions(self.broker, req, 4))
+        code, done = self.always(r["id"], channel="app", always=False, always_kind="risk")
         self.assertEqual((code, done.always), (200, "applied"))
-        self.assertEqual(self.events("auto_rule_created")[-1]["channel"], "app")
+        self.assertEqual(self.events("grant_created")[-1]["channel"], "app")
+        self.assertEqual(self.stored("unifi"), [])                           # a grant, not a session rule
 
-    def test_app_view_carries_the_rule_scope(self):
+    def test_app_view_carries_the_always_words(self):
         from secret_broker import approver_api
         _, req = self.asked()
-        v = approver_api.request_view(self.broker, req)
-        self.assertEqual(v["always_scope"], f"HTTP sessions on {self.hp()} (GET, HEAD)")
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertNotIn("always_scope", v)
+        self.assertIn("HTTP sessions", v["always_labels"]["risk"])
         with mock.patch.object(type(self.broker), "client_never_auto", lambda s, c: True):
-            self.assertIsNone(approver_api.request_view(self.broker, req)["always_scope"])
-
+            self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 4) if a.startswith("always:")])
 
 class WsAlways(AlwaysMixin, WsBase):
     def setUp(self):
@@ -240,20 +242,18 @@ class WsAlways(AlwaysMixin, WsBase):
         self.assertFalse(ok)
         self.assertTrue(why)
 
-    def test_app_view_shows_the_ws_widening(self):
+    def test_app_offers_always_on_a_ws_session(self):
         from secret_broker import approver_api
         r = self.wask(self.key, url=self.wurl("/?x=1"))
-        v = approver_api.request_view(self.broker, self.broker._by_id[r["id"]])
-        self.assertEqual(v["always_scope"],
-                         f"WebSocket sessions on ws://127.0.0.1:{self.stub.port} (any path), with any query string")
+        acts = approver_api.offered_actions(self.broker, self.broker._by_id[r["id"]], 4)
+        self.assertIn("always:risk", acts)
+        self.assertIn("always:any", acts)
 
-    def test_ws_card_shows_the_prefix_and_query_scope(self):
+    def test_ws_card_offers_always_grants(self):
         self.wask(self.key, url=self.wurl("/api/websocket?x=1"))
         _, page, _ = self.get("/")
-        self.assertIn("name=decision value=approve_always", page)
-        self.assertIn(f"ws://127.0.0.1:{self.stub.port}/api/websocket and any path below it", page)
-        self.assertIn("any query string", page)
-
+        self.assertIn("name=decision value=approve_grant_risk_client_always", page)
+        self.assertNotIn("name=decision value=approve_always", page)
 
 if __name__ == "__main__":
     unittest.main()

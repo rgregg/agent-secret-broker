@@ -85,6 +85,17 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Lasting approvals have two kinds, for N minutes or Always.** "Up to this risk level" (every use of the
+  credential by that machine rated at or below this request) and "Everything on this credential" (a second
+  confirmation), whatever the method or kind of use; for remote commands and SSH logins still pinned to the host key
+  and account. Always now has the same shape and is offered for remote commands, SSH logins, sessions, held
+  WebSocket messages and several credentials too; it replaces the card's "Always: this host" chip. The card drops
+  "This request", "Every command here" and the "Any client" choice: every lasting approval is for the requesting
+  machine. A root command's timed grant is unchanged (never the default). Older grants, standing approvals, session
+  rules and SSH host rules keep working until they expire or are revoked. The apps get the new choices at API level
+  4 (`/pending?api=4`, `always:<kind>`, `always_grants`); today's apps keep working at level 3, where "up to this
+  risk level" appears under its old id. See docs/proposals/approval-options-inventory.md section 9.
+
 - **The approval card is always Approve, Decline and More details, on the iPhone and the Mac.** TestFlight 1801
   still hid Approve on cards that did not fit the screen. The expanded iPhone notification now shows a compact card
   (the AI summary first, then a review's question, who asks, and what is approved) and cuts what does not fit,

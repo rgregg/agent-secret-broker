@@ -1,6 +1,7 @@
 """Timed approvals for root commands (`asb sudo`): "approve every root command from this machine for N min".
 
-A root grant is its own kind (`root`, mode `sudo`): it names no credential, is pinned to the requesting enrolled
+A root grant is stored as its own kind (`root`, mode `sudo`); the card and the apps offer it as the `risk` kind (a root
+command is always rated high, so "up to this rating" is every root command). It names no credential, is pinned to the requesting enrolled
 client (the machine's sudo client, through its root helper), covers only root commands from it until it expires, and
 nothing else covers a root command. The card, the approver apps and the audit record say that scope plainly; every
 root command a grant approves is still audited with its exact command line.
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from test_sudo_mode import ARGV, SudoBase  # noqa: E402
 from secret_broker import approvalopts, approver_api, grants, sudomode  # noqa: E402
 
-ROOT30 = "approve_grant_root_client_30"
+ROOT30 = "approve_grant_risk_client_30"
 M = "127.0.0.1; client root-helper"        # the machine (its address: no machine-list name yet) and its client
 
 
@@ -41,8 +42,11 @@ class RootGrant(SudoBase):
         self.assertIn(f"every root command from {M} (whatever the command), until it expires", page)
         self.assertIn("each one is still recorded in the audit log", page.lower())
         self.assertIn("Approve every root command from this machine for 30 min", page)
-        self.assertNotIn("approve_always", page)            # never an Always for a root command
-        self.assertNotIn("approve_grant_root_any_", page)    # never for any client
+        self.assertNotIn("_always", page)                    # never an Always for a root command
+        self.assertNotIn("approve_grant_any_", page)         # one kind only: every root command
+        self.assertNotIn("approve_grant_root", page)
+        self.assertRegex(page, r"name=g_dur id=[^ ]+-d-once value=once checked")   # never the default: Once is
+        self.assertNotRegex(page, r"name=g_cov id=[^ ]+ value=risk checked")
 
     def test_a_grant_approves_later_root_commands_from_that_machine_and_audits_each(self):
         self.grant_it()
@@ -149,10 +153,10 @@ class RootGrant(SudoBase):
             self.assertEqual(self.result_now(rid)["status"], "pending", cap)
             req = self.broker._by_id[rid]
             self.assertEqual(self.broker.grant_kinds(req)[0], [], cap)
-            self.assertNotIn("approve_grant_root", self.get("/")[1])
+            self.assertNotIn(ROOT30, self.get("/")[1])
             self.decide(rid, ROOT30)
             self.assertEqual(self.result_now(rid)["status"], "pending", cap)
-            self.assertNotIn("grant:root:30", approver_api.request_view(self.broker, req, api=3)["actions"])
+            self.assertNotIn("grant:risk:30", approver_api.request_view(self.broker, req, api=4)["actions"])
         self.assertEqual(self.root_grants(), [])
         (ev,) = [e for e in self.events("grant_revoked") if e.get("grant_kind") == "root"]
         self.assertIn("timed_grants.max_risk is none", ev["reason"])
@@ -224,23 +228,31 @@ class RootGrant(SudoBase):
     def test_only_the_root_kind_and_only_for_this_client(self):
         rid = self.pending()
         for decision in ("approve_grant_5", "approve_grant_exact_client_30", "approve_grant_any_client_30",
-                         "approve_grant_root_any_30", "approve_always", "approve_grant_root_client_7"):
+                         "approve_grant_root_client_30", "approve_grant_risk_any_30", "approve_always",
+                         "approve_grant_risk_client_always", "approve_grant_any_client_always",
+                         "approve_grant_risk_client_7"):
             self.decide(rid, decision)
             self.assertEqual(self.result_now(rid)["status"], "pending", decision)
         self.assertEqual(self.root_grants(), [])
-        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=30,
-                                                grant_kind="ceiling")[0], 400)
+        for kind in ("ceiling", "root", "any"):
+            self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=30,
+                                                    grant_kind=kind)[0], 400, kind)
+        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", always_kind="risk")[0], 400)
+        self.assertEqual(self.broker._by_id[rid].status, "pending")
 
     def test_a_root_grant_cannot_be_made_from_another_kind_of_request(self):
         rid = self.http_as(self.helper)
         self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=30,
                                                 grant_kind="root")[0], 400)
         self.assertEqual(self.root_grants(), [])
+        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=30,
+                                                grant_kind="risk")[0], 200)     # a credential grant, never root
+        self.assertEqual(self.root_grants(), [])
 
     def test_off_with_sudo_timed_grants_false(self):
         self.enable(timed_grants=False)
         rid = self.pending()
-        self.assertNotIn("approve_grant_root", self.get("/")[1])
+        self.assertNotIn(ROOT30, self.get("/")[1])
         self.decide(rid, ROOT30)
         self.assertEqual(self.result_now(rid)["status"], "pending")
         self.assertEqual(self.root_grants(), [])
@@ -254,18 +266,20 @@ class RootGrant(SudoBase):
     def test_the_apps_get_the_same_offer_and_words(self):
         rid = self.pending()
         req = self.broker._by_id[rid]
-        v = approver_api.request_view(self.broker, req, api=3)
-        self.assertIn("grant:root:30", v["actions"])
-        self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["root"])
-        self.assertIn(f"every root command from {M}", v["grant_labels"]["root"])
-        self.assertIn(f"Approve every root command from {M}", v["grant_confirm"]["root"])
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertIn("grant:risk:30", v["actions"])
+        self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith(("grant:", "always:"))}),
+                         ["risk"])
+        self.assertFalse([a for a in v["actions"] if a.startswith("always:")])      # never an Always
+        self.assertIn(f"every root command from {M}", v["grant_labels"]["risk"])
+        self.assertIn(f"Approve every root command from {M}", v["grant_confirm"]["risk"])
         self.assertIsNone(v["default_grant"])               # never the default: Approve once is
         old = approver_api.request_view(self.broker, req, api=2)
         self.assertFalse([a for a in old["actions"] if a.startswith("grant:")])
         self.assertEqual(old["actions"], ["deny", "approve"])
         rv = v["review"]["digest"]
         code, got = approver_api.decide(self.broker, rid, {"decision": "approve", "grant_minutes": 15,
-                                                           "grant_kind": "root", "reviewed": rv,
+                                                           "grant_kind": "risk", "reviewed": rv,
                                                            "confirmed": True}, "alice",
                                         "127.0.0.1", "jti-1")
         self.assertEqual((code, got), (200, {"ok": True}), got)
@@ -273,6 +287,27 @@ class RootGrant(SudoBase):
         (g,) = self.root_grants()
         self.assertEqual((g["minutes"], g["channel"], g["client"]), (15, "app", self.helper.id))
         self.assertEqual(self.broker.grant_prefs.minutes("alice", self.broker.grant_durations()), 15)
+
+    def test_a_level_3_app_knows_it_as_root(self):
+        rid = self.pending()
+        req = self.broker._by_id[rid]
+        v = approver_api.request_view(self.broker, req, api=3)
+        self.assertEqual([a for a in v["actions"] if a.startswith("grant:")],
+                         [f"grant:root:{m}" for m in self.broker.grant_durations()])
+        self.assertEqual(set(v["grant_labels"]), {"root"})
+        self.assertIn(f"every root command from {M}", v["grant_labels"]["root"])
+        self.assertIn(f"Approve every root command from {M}", v["grant_confirm"]["root"])
+        code, got = approver_api.decide(self.broker, rid, {"decision": "approve", "grant_minutes": 15,
+                                                           "grant_kind": "ceiling", "reviewed": v["review"]["digest"],
+                                                           "confirmed": True}, "alice", "127.0.0.1", "jti-1")
+        self.assertEqual((code, got), (400, {"ok": False}))                 # `ceiling` is not a root command's id
+        code, got = approver_api.decide(self.broker, rid, {"decision": "approve", "grant_minutes": 15,
+                                                           "grant_kind": "root", "reviewed": v["review"]["digest"],
+                                                           "confirmed": True}, "alice", "127.0.0.1", "jti-2")
+        self.assertEqual((code, got), (200, {"ok": True}), got)
+        self.assertEqual(self.result(rid)["status"], "approved")
+        (g,) = self.root_grants()
+        self.assertEqual((g["minutes"], g["channel"]), (15, "app"))
 
     def test_the_policies_page_lists_it_and_it_survives_a_restart(self):
         self.grant_it()

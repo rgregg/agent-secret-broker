@@ -339,15 +339,15 @@ class ActionPolicyAtDecision(Hook):
 
     def test_always_allow_from_the_dashboard_follows_the_same_rules(self):
         # overrides the Dashboard test this class inherits: the request here is rated high, and a human may still
-        # choose Always on it from the dashboard (with a high-risk warning); the approval records that level
+        # choose Always up to that rating on it from the dashboard; the approval records that level
         rid, n = self.asked()
         self.assertEqual(self.broker._by_id[rid].risk["level"], "high")
         page = self.get()[1]
-        self.assertIn("approve_always", page)
-        self.assertIn("This request is rated high risk", page)
-        self.assertEqual(self.decide(rid, "approve_always")[1], "/?note=always")
-        self.assertEqual([(e["mode"], e["scope"], e.get("max_risk"))
-                          for e in self.broker.cfg["secrets"]["svc"]["standing"]], [("http", "read", "high")])
+        self.assertIn("approve_grant_risk_client_always", page)
+        self.assertIn("Up to high", page)
+        self.assertEqual(self.decide(rid, "approve_grant_risk_client_always")[1], "/?note=always")
+        self.assertEqual([(g["kind"], g.get("max_risk"), g["expires_at"]) for g in self.broker.grants.active()],
+                         [("risk", "high", None)])
 
     def test_dashboard_approve_unaffected(self):
         rid, n = self.asked()

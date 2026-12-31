@@ -471,7 +471,7 @@ class RunningCalls(PBase):
         self.assertNotIn("data-id=", self.get("/")[1].split("Waiting for you")[1].split("History")[0])
         rid = [e for e in self.events("requested") if e.get("mode") == "http"][-1]["id"]
         # nothing can decide it, by any route, while it runs or after
-        for decision in ("approve", "deny", "approve_always", "approve_grant_15"):
+        for decision in ("approve", "deny", "approve_always", "approve_grant_risk_client_15"):
             st, _, hdr = self.post("/decide", {"id": rid, "decision": decision})
             self.assertEqual(st, 303)
             self.assertIn("note=stale", hdr["Location"], decision)

@@ -1,17 +1,25 @@
-"""Approval options: what a grant made from a request's card covers (docs/proposals/approval-options.md).
+"""Approval options: what a grant made from a request's card covers (docs/proposals/approval-options-inventory.md).
 
-The card offers: approve once; approve THIS request again for N minutes (kind `exact`); approve any request in this
-mode family rated at or below this one's rating for N minutes (kind `ceiling`); approve anything with this credential,
-every kind of use, for N minutes (kind `any`); and on a remote command or an SSH login, every remote command (or login)
-on this server as this account from this client, whatever the command or its rating (kind `host`, its own longer
-durations). The grant record and its store are in grants.py; the decision hooks are
-in broker.py (`Broker._standing_claim`, `Broker._grant_create`). This module is pure: it reads validated request specs
-and grant dicts, never the catalog, the clock or the network.
+A card (and an app) offers approve once, or one of two lasting approvals, each for N minutes or Always (no expiry):
 
-What binds every kind: the exact credential set, and the client (options 3 and 4: the requesting client only).
-For `exec` and `ssh_sign` a grant is also pinned to the server's verified host key and the login account, never a host
-name. `exact` and `ceiling` stay in one mode family; `any` crosses families (decided: Q1), still pinned to its target for
-`exec` / `ssh_sign`.
+- `risk` ("Up to <rating>"): every use of this credential set by this client rated at or below this request's rating,
+  whatever the method, mode family or request kind; never a script the broker cannot read. Offered on a rated request
+  only.
+- `any` ("Everything on this credential"): every use of this credential set by this client, whatever its rating (a
+  separate, confirmed choice).
+
+Both are bound to the exact credential set and the requesting client. For `exec` and `ssh_sign` (an SSH key) both stay
+pinned to the server's verified host key and the login account, never a host name (decided 2026-12-30). A root command
+(`asb sudo`) has no credential: its `risk` grant is a root grant (grants.ROOT_KIND, every root command from this
+machine; a root command is always rated high), matched by `covers_root`.
+
+Grants made before 2026-12-30 keep working until they expire, with their old kinds: `exact` (this exact request again),
+`ceiling` (one mode family up to a rating) and `host` (every remote command or login on one server). No card offers
+them any more.
+
+The grant record and its store are in grants.py; the decision hooks are in broker.py (`Broker._standing_claim`,
+`Broker._grant_create`). This module is pure: it reads validated request specs and grant dicts, never the catalog, the
+clock or the network.
 """
 import hashlib
 import json
@@ -20,11 +28,14 @@ from . import risk as risk_mod
 from . import scripts as scripts_mod
 from . import sessionrules
 
-KINDS = ("exact", "ceiling", "any")
+RISK = "risk"
+KINDS = (RISK, "any")       # what a card offers, timed or Always
+LEGACY_KINDS = ("exact", "ceiling")     # still matched until they expire, never offered
 HOST = "host"               # every remote command (or SSH login) on one pinned server as one account (grants.HOST_KIND)
 ANY_FAMILY = "*"
 SSH_FAMILIES = ("exec", "ssh_sign")
-LABEL = {"exact": "this exact request", "ceiling": "up to this rating", "any": "anything with this credential"}
+LABEL = {"exact": "this exact request", "ceiling": "up to this rating", RISK: "up to this risk level",
+         "any": "everything on this credential"}
 FAMILY_LABEL = {"http": "web calls", "env": "run-with-secret (the value is released to this machine)",
                 "exec": "remote commands", "ssh_sign": "SSH logins", "http_session": "HTTP sessions",
                 "ws_session": "WebSocket sessions", "ws_message": "held WebSocket messages"}
@@ -190,7 +201,7 @@ def view(mode, spec, names, client_id, level, target=None, hidden=False):
     """Everything a grant is matched against, computed once per request."""
     fam = family(mode, spec)
     return {"family": fam, "mode": mode, "names": frozenset(names), "client": client_id,
-            "level": level if level in risk_mod.LEVELS else "high", "target": tuple(target) if target else None,
+            "level": level if level in risk_mod.LEVELS else "high", "rated": level in risk_mod.LEVELS, "target": tuple(target) if target else None,
             "fp": fingerprint(mode, spec, target), "spec": spec or {}, "hidden": bool(hidden),
             "method": str((spec or {}).get("method", "")).upper()}
 
@@ -240,7 +251,9 @@ def covers(grant, v):
         if risk_mod.rank(v["level"]) > risk_mod.rank(grant.get("max_risk") or "low"):
             return False, "risk"
         return True, None
-    # kind any
+    if kind not in ("any", RISK):
+        return False, "mode"
+    # kinds any and risk: every family the credential is used in (an SSH key: on its own server and account)
     ssh_made = tgt is not None or grant.get("origin") in SSH_FAMILIES or gmode in SSH_FAMILIES
     if ssh_made and v["family"] not in SSH_FAMILIES:
         return False, "mode"                    # made on an SSH key: never a web call, run-with-secret or session
@@ -262,6 +275,12 @@ def covers(grant, v):
         return False, "method"
     if gmode != ANY_FAMILY and v["hidden"]:
         return False, "script_not_visible"      # converted from before approval options: those never covered one
+    if v["hidden"] and (kind == RISK or grant.get("expires_at", 0) is None):
+        # a rating says nothing about a script the broker cannot read; and an Always never covers one
+        return False, "script_not_visible"
+    if kind == RISK and (not v.get("rated", True)
+                         or risk_mod.rank(v["level"]) > risk_mod.rank(grant.get("max_risk") or "low")):
+        return False, "risk"
     return True, None
 
 
@@ -279,7 +298,7 @@ def covers_root(grant, mode, client_id):
 
 
 def any_families(is_ssh_key, target):
-    """The families an `any` grant covers, for the card's wording."""
+    """The families an `any` (or `risk`) grant covers, for the card's wording."""
     if is_ssh_key:
         return ("exec", "ssh_sign") if target else ("ssh_sign",)
     return PLAIN_FAMILIES
@@ -301,11 +320,18 @@ def covers_label(kind, family_name, names, level=None, where=None, is_ssh_key=Fa
         what = FAMILY_LABEL.get(family_name, family_name)
         return f"{what} with {cred}{at} rated {lvl} or lower"
     kinds = ", ".join(FAMILY_LABEL[f] for f in any_families(is_ssh_key, target))
-    return f"anything with {cred}{at}: {kinds}"
+    if kind == RISK:
+        lvl = level if level in risk_mod.LEVELS else "high"
+        return f"anything with {cred}{at} rated {lvl} or lower: {kinds}"
+    return f"everything with {cred}{at}, whatever its risk rating: {kinds}"
 
 
 def confirm_text(kind, label, minutes, hidden_scripts=False, family_name=None):
-    """The second tap's question for kinds that need one (`any`, `host`), else None."""
+    """The second tap's question for kinds that need one (`any`, and the old `host`), else None. `minutes` None:
+    an Always."""
+    if minutes is None and kind == "any":
+        return (f"Always approve {label}? Every matching request from this machine is approved without asking, "
+                "whatever its risk rating, until you revoke it. What it changes stays.")
     when = f"{minutes} minutes" if isinstance(minutes, int) else str(minutes)
     if kind == HOST:
         if family_name == "ssh_sign":

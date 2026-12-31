@@ -126,6 +126,9 @@ def scope(decided):
         return "denied"
     if decided.get("ssh_rule_requested"):
         return "always, for this server"
+    if decided.get("always_kind"):
+        kind = standing_mod.GRANT_KIND_WORDS.get(decided.get("always_kind"))
+        return "always" + (f": {kind}" if kind else "")
     if decided.get("always_requested"):
         return "always, for this script" if decided.get("always_bound") == "script" else "always (a standing rule)"
     minutes = decided.get("grant_minutes")

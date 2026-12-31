@@ -495,7 +495,8 @@ class F3RevocationRaceTests(t.Harness):
         b.revoke_client(cli["id"], "alice")
 
         who = {"via": "user", "approver": "alice", "channel": "dashboard"}
-        b._grant_create(req, 15, "alice", "dashboard", who, rule_scope="any")
+        b._grant_create(req, 15, "alice", "dashboard", who)
+        b._grant_create(req, None, "alice", "dashboard", who, kind="any")       # an Always grant
         b._always_create(req, "alice", "dashboard", who, rule_scope="any")
         self.assertEqual(b.active_grants(), [])
         self.assertEqual(b.cfg["secrets"]["svc"].get("standing") or [], [])
@@ -1099,7 +1100,7 @@ class F6F7CatalogGenAndBindingsTests(t.Harness):
             self.assertEqual(b.cfg["secrets"]["svc"].get("standing") or [], [])
 
             # 5) _grant_create blocked
-            b._grant_create(req_http, 15, "alice", "dashboard", who, rule_scope="any")
+            b._grant_create(req_http, 15, "alice", "dashboard", who)
             self.assertEqual(b.active_grants(), [])
             refused = self.events("grant_refused")
             self.assertEqual(len(refused), 1)

@@ -1520,7 +1520,9 @@ class AlwaysAllow(Harness):
 
     def test_button_persists_policy_and_takes_effect(self):
         self.http_req()
-        self.assertIn("approve_always", self.page())
+        page = self.page()
+        self.assertNotIn("value=approve_always", page)              # the card offers the Always grant instead
+        self.assertIn("value=approve_grant_risk_client_always", page)
         status, body = self.post(f"/a/{self.nonce()}", decision="approve_always")
         self.assertEqual(status, 200)
         self.assertIn("Always allow saved", body)
@@ -1548,8 +1550,8 @@ class AlwaysAllow(Harness):
     def test_env_mode_is_offered_the_stronger_confirm_and_applies(self):
         self.create_env()
         page = self.page()
-        self.assertIn("value=approve_always", page)
-        self.assertIn("released to the requesting machine without asking again", page)
+        self.assertIn("value=approve_grant_risk_client_always", page)
+        self.assertIn("releases the secret value to the requesting machine without asking", page)
         status, body = self.post(f"/a/{self.nonce()}", decision="approve_always")
         self.assertEqual(status, 200)
         self.assertIn("Always allow saved", body)
@@ -1566,7 +1568,7 @@ class AlwaysAllow(Harness):
 
     def test_always_for_this_script_binds_to_the_hash(self):
         self.create_script_env("echo one\n")
-        self.assertIn("value=approve_always_script", self.page())
+        self.assertNotIn("value=approve_always_script", self.page())    # not offered now; an older page's post works
         status, body = self.post(f"/a/{self.nonce()}", decision="approve_always_script")
         self.assertEqual(status, 200)
         self.assertIn("Always allow saved", body)
@@ -1599,7 +1601,7 @@ class AlwaysAllow(Harness):
     def test_high_risk_request_can_establish_a_narrow_always(self):
         self.broker.summarizer = _Stub("Deletes things", "high")
         self.http_req("DELETE")
-        self.assertIn("value=approve_always", self.page())
+        self.assertIn("value=approve_grant_risk_client_always", self.page())
         self.post(f"/a/{self.nonce()}", decision="approve_always")
         self.finish()
         # an Always for this secret and mode at up to high risk; never the credential-wide approval: allow
@@ -2615,13 +2617,17 @@ class Dashboard(Harness):
         self.assertEqual(len(self.events("decided")), 1)
 
     def test_always_allow_from_the_dashboard_follows_the_same_rules(self):
+        # Always is a lasting approval of one of the two kinds, with no expiry, for the requesting client only (a
+        # grant, not the credential's older standing list in the vault)
         rid = self.ask()
-        self.assertIn("approve_always", self.get()[1])
-        self.assertEqual(self.decide(rid, "approve_always")[1], "/?note=always")
+        cid = self.broker._by_id[rid].client["id"]
+        self.assertIn("approve_grant_any_client_always", self.get()[1])
+        self.assertEqual(self.decide(rid, "approve_grant_any_client_always")[1], "/?note=always")
         self.assertEqual(self.broker.cfg["secrets"]["svc"].get("approval", "prompt"), "prompt")
-        self.assertEqual([(e["mode"], e["scope"]) for e in self.broker.cfg["secrets"]["svc"]["standing"]],
-                         [("http", "read")])
-        self.assertEqual(len(self.disk()["secrets"]["svc"]["standing"]), 1)
+        self.assertIsNone(self.broker.cfg["secrets"]["svc"].get("standing"))
+        self.assertEqual([(g["kind"], g["secrets"], g["client"], g["expires_at"]) for g in self.broker.grants.active()],
+                         [("any", ["svc"], cid, None)])
+        self.assertEqual(self.events("grant_created")[-1]["kind"], "always")
 
     def test_fragment_version_changes_when_the_queue_changes(self):
         def version():
@@ -2832,7 +2838,7 @@ class StoreFlow(Harness):
         self.assertNotIn(self.NEW, page)
         self.assertIn("never displayed", page)
         self.assertNotIn(self.NEW, json.dumps(self.notifier.sent))
-        self.assertNotIn("approve_always", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")
         self.decision = "approve"
         urllib.request.urlopen(urllib.request.Request(
             self.abase + f"/a/{req_.nonce}", data=b"decision=approve",

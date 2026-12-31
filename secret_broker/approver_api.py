@@ -15,13 +15,20 @@
   the page shows (see approver_review), and are approvable only with that review's `digest` echoed back as
   `reviewed`. Level 1 (an older app, which cannot show it) still sees them as deny-only. A credential request
   whose value is typed on the page gets `entry_url` and stays deny-only: only that page can take a value.
-- API level 3 (`/pending?api=3`): the approval options of docs/proposals/approval-options.md. Timed grants are offered
-  as `grant:<kind>:<minutes>` (kind `exact`, `ceiling` or `any`; on a remote command or an SSH login also `host`:
-  every command, or login, on that server as that account from that machine, with its own longer durations; on a
-  root command only `root`: every root command from that machine) with `grant_labels` ({kind: what it covers}) and
-  `grant_confirm` ({kind: the second-tap question}, for `any`, `host` and `root`), the same words as the card, so the
-  app composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind` beside `grant_minutes`. Levels 1-2 keep `grant:<minutes>`, which means
-  option 3 (`ceiling`) and is offered only where option 3 is.
+- API level 4 (`/pending?api=4`): the approval options (docs/proposals/approval-options-inventory.md, the model of
+  2026-12-30). Timed approvals are offered as `grant:<kind>:<minutes>` and Always as `always:<kind>`, kind `risk`
+  (up to this request's rating; on a root command, every root command from that machine, timed only) or `any`
+  (everything on this credential), with `grant_labels` / `always_labels` ({kind: what it covers}) and
+  `grant_confirm` / `always_confirm` ({kind: the second-tap question}), the same words as the card, so the app
+  composes no policy text. An app that does not know a kind ignores its action ids; `/decide` takes `grant_kind`
+  beside `grant_minutes`, or `always: true` beside `grant_kind` for an Always. Every one is for the requesting client
+  only; on a remote command or an SSH login it is pinned to that host and account.
+- API level 3 (`/pending?api=3`, the apps of before 2026-12-30, which know the kinds exact, ceiling, host, any and
+  root): the same, except that `risk` is offered and decided under the id the app knows, `ceiling` (`root` on a root
+  command), with the new words in `grant_labels`, and no Always is offered. Levels 1-2 keep `grant:<minutes>`, which
+  means `risk` and is offered only where it may be a one-tap choice (Broker.quick_grant_ok: not on a root command
+  or a request rated high). The older `always` and `always_script` ids (a standing Always) are no
+  longer offered at any level.
 - `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
   stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
   and false whenever an approval covers more than `target` (and, for http, `details`) shows: a reviewed kind (its
@@ -29,7 +36,7 @@
   response or whose headers or body are not in `details`, a store with allowed hosts, a WebSocket session, an
   ssh_sign whose server name disagrees with a pinned key (`_target_partial`). The iPhone's expanded notification
   approves a request with no review from `target` only when it is true.
-- The approval prompt (level 3): each request also carries `prompt` (its four facts: credential, description and its
+- The approval prompt (level 3 and up): each request also carries `prompt` (its four facts: credential, description and its
   short form, risk, machine), `default_minutes` and `default_grant` (see `_prompt_view`).
 - API version 4: `POST /devices` takes `features`. An iPhone that registers with `grant` gets "Allow N min" + Deny
   prompts (category ASB_GRANT_DENY_<N>, apns.grant_category) where it would get Approve + Deny and a timed approval
@@ -43,8 +50,9 @@
 
 Timed grants (API version 5): the pending page carries `grants`, every active timed approval (an "Allow for N min" of
 any kind, a root grant, a host grant) with what it covers in the Policies page's words, its credentials, its client and
-when it ends; `POST /grants/revoke` `{"id"}` ends one early, as the Policies page's Revoke does (audited
-`grant_revoked`, `revoked_by: app:<user>`). An Always or an SSH rule is not listed and cannot be revoked here.
+when it ends, and `always_grants`, every Always grant (no end) the same way; `POST /grants/revoke` `{"id"}` ends either
+early, as the Policies page's Revoke does (audited `grant_revoked`, `revoked_by: app:<user>`). An older standing
+approval or an SSH rule is not listed and cannot be revoked here.
 
 `handle` answers the `/v1/approver/*` routes on the client listener (dispatched before the client
 key check). Every route but `config` needs the approver's OIDC bearer token; the agent's client key
@@ -64,7 +72,7 @@ from . import approver_review as review_mod
 from . import execmode as exec_mod
 from . import machines as machines_mod
 from . import prompt as prompt_mod
-from . import notify, oidc, standing
+from . import notify, oidc
 from . import presence as presence_mod
 from . import request_details as details_mod
 
@@ -77,9 +85,8 @@ MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forg
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "grant_kind", "always", "rule_scope", "device", "reviewed",
                    "confirmed"})
-# root: a root command's grant (every root command, this machine); host: every remote command (or SSH login) on one
-# pinned server as one account from this client, with its own durations (timed_grants.host_durations)
-GRANT_KINDS = ("exact", "ceiling", "host", "any", "root")
+GRANT_KINDS = ("risk", "any")
+LEVEL3_IDS = ("ceiling", "root")    # what a level-3 app calls `risk` (it knows only the kinds of before 2026-12-30)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 PREFIX = "/v1/approver"
 BODY_MAX = 4096
@@ -92,8 +99,9 @@ SETTLED_KEEP_S = 900        # settled requests the app was notified of are repor
 MAX_SETTLED = 50
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 5               # 2: reviews; 3: approval options; 4: device features; 5: timed grants (docstring)
-API_LEVELS = (1, 2, 3)
+API_VERSION = 6               # 2: reviews; 3: approval options; 4: device features; 5: timed grants; 6: risk and
+#                               any kinds, Always grants, `always_grants` (docstring)
+API_LEVELS = (1, 2, 3, 4)
 _PRESENCE_KEYS = frozenset({"active", "device"})
 _DEVICE_KEYS = frozenset({"token", "environment", "name", "features"})
 _RECEIPT_KEYS = frozenset({"id", "device", "receipt", "alert"})
@@ -427,12 +435,21 @@ def _exec_hidden_at_level_1(req):
     return len(text) > 200 or exec_mod.scrub(text) != text
 
 
+def _level3_id(req, kind):
+    """The id a level-3 app knows `kind` by: `risk` is `ceiling` (`root` on a root command), `any` is `any`."""
+    return ("root" if req.mode == "sudo" else "ceiling") if kind == "risk" else kind
+
+
 def _grant_actions(broker, req, api):
-    """The timed-grant action ids for `req` at API level `api` (see the module docstring)."""
+    """The timed-grant (and, from level 4, Always) action ids for `req` at API level `api` (module docstring)."""
     kinds = broker.grant_kinds(req)[0]
-    if api >= 3:
-        return [f"grant:{k}:{m}" for k in GRANT_KINDS if k in kinds for m in broker.grant_kind_durations(k)]
-    return [f"grant:{m}" for m in broker.grant_durations()] if "ceiling" in kinds else []
+    mins = broker.grant_durations()
+    if api >= 4:
+        return ([f"grant:{k}:{m}" for k in GRANT_KINDS if k in kinds for m in mins]
+                + [f"always:{k}" for k in GRANT_KINDS if k in broker.always_kinds(req)[0]])
+    if api == 3:
+        return [f"grant:{_level3_id(req, k)}:{m}" for k in GRANT_KINDS if k in kinds for m in mins]
+    return [f"grant:{m}" for m in mins] if broker.quick_grant_ok(req) else []     # an older app's one-tap Allow
 
 
 def offered_actions(broker, req, api=1, rv=None, reviewed=True):
@@ -440,6 +457,8 @@ def offered_actions(broker, req, api=1, rv=None, reviewed=True):
     review offers Approve only while the review has text (`rv`: its Review, computed when not given).
     `reviewed` False: a decision that sent no `reviewed` digest, so a kind with a review is held to level 1 (a
     level-3 `grant_kind` never stands in for the review; security review M1)."""
+    if not reviewed and req.mode in review_mod.KINDS:
+        api = 1                 # held to level 1: no grant_kind or Always stands in for the review (M1)
     if api >= 2 and reviewed and req.mode in review_mod.KINDS:
         rv = review_mod.review(broker, req) if rv is None else rv
         if rv is None or rv.text is None:
@@ -454,19 +473,9 @@ def offered_actions(broker, req, api=1, rv=None, reviewed=True):
     if req.mode == "exec" and req.spec.get("probe") != "ready":
         return out                      # the host check is unfinished or failed: deny only
     out.append("approve")
-    if req.mode == "session":       # Always stores a session rule bounded by this request; grants from level 3
-        return (out + (["always"] if broker.session_always_eligibility(req)[0] else [])
-                + (_grant_actions(broker, req, api) if api >= 3 else []))
-    out += _grant_actions(broker, req, api)
-    if broker.always_allow_eligibility(req)[0]:
-        out.append("always")
-        if req.mode == "env" and _script_binding(req):
-            out.append("always_script")
-    return out
-
-
-def _script_binding(req):
-    return standing.script_binding(req.spec)
+    if req.mode == "session" and api < 3:
+        return out
+    return out + _grant_actions(broker, req, api)
 
 
 def apns_category(broker, rid, ids):
@@ -536,11 +545,8 @@ def request_view(broker, req, api=1):
         "banner_actions": banner_actions,
         "actions": actions,
         "browser_url": broker._approve_url(req),
-        # What an Always on a session stores lets later sessions open (a WebSocket path covers the paths below it).
-        "always_scope": (broker.session_always_scope(req) if req.mode == "session" and "always" in actions
-                         else None),
-        **(_grant_view(broker, req, actions) if api >= 3 else {}),
-        **(_prompt_view(broker, req, actions) if api >= 3 else {}),
+        **(_grant_view(broker, req, actions, api) if api >= 3 else {}),
+        **(_prompt_view(broker, req, actions, api) if api >= 3 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
@@ -581,28 +587,37 @@ def _target_partial(broker, req):
     return True
 
 
-def _prompt_view(broker, req, actions):
+def _prompt_view(broker, req, actions, api=4):
     """The approval prompt's four facts (prompt.facts; design v2), level 3: `prompt` {"credential", "description",
     "short", "ai" (the description is model-written, unverified), "risk", "machine"}; `default_minutes` (the
     approver's last "Allow for" duration, or 30) and `default_grant` (the action id the main "Allow for" button sends,
-    `grant:<kind>:<minutes>`, when one is offered: ceiling, else exact; never `any`)."""
+    `grant:risk:<minutes>`, at level 3 `grant:ceiling:<minutes>`, where Broker.quick_grant_ok allows it: never `any`,
+    a root grant or a high request)."""
     mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
     f = prompt_mod.facts(req, mins)
-    default = next((a for k in ("ceiling", "exact") for a in actions if a == f"grant:{k}:{mins}"), None)
+    want = f"grant:{'risk' if api >= 4 else _level3_id(req, 'risk')}:{mins}"
+    default = want if want in actions and broker.quick_grant_ok(req) else None
     return {"prompt": {"credential": clean(f["credential"], 200), "description": clean(f["description"], SUMMARY_MAX),
                        "short": clean(f["short"], SUMMARY_MAX), "ai": f["ai"], "risk": f["risk"],
                        "machine": clean(f["machine"], 200)},
             "default_minutes": mins, "default_grant": default}
 
 
-def _grant_view(broker, req, actions):
-    """`grant_labels` and `grant_confirm` (level 3) for the kinds `actions` offers; plain text, cleaned."""
-    offered = {a.split(":")[1] for a in actions if a.startswith("grant:") and a.count(":") == 2}
-    if not offered:
-        return {"grant_labels": {}, "grant_confirm": {}}
-    _kinds, labels, confirm = broker.grant_texts(req)
-    return {"grant_labels": {k: clean(labels[k], TEXT_MAX) for k in GRANT_KINDS if k in offered and k in labels},
-            "grant_confirm": {k: clean(confirm[k], TEXT_MAX) for k in GRANT_KINDS if k in offered and k in confirm}}
+def _grant_view(broker, req, actions, api=4):
+    """`grant_labels` and `grant_confirm` for the timed kinds `actions` offers, keyed by the id the app knows the
+    kind by (level 3: `ceiling` or `root` for `risk`), and from level 4 `always_labels` and `always_confirm` for the
+    Always kinds; plain text, cleaned."""
+    out = {}
+    views = [("grant:", False, "grant_labels", "grant_confirm")]
+    if api >= 4:
+        views.append(("always:", True, "always_labels", "always_confirm"))
+    for prefix, always, lk, ck in views:
+        offered = {a.split(":")[1] for a in actions if a.startswith(prefix)}
+        labels, confirm = broker.grant_texts(req, always=always)[1:] if offered else ({}, {})
+        key = (lambda k: k) if api >= 4 or always else (lambda k: _level3_id(req, k))
+        out[lk] = {key(k): clean(labels[k], TEXT_MAX) for k in GRANT_KINDS if key(k) in offered and k in labels}
+        out[ck] = {key(k): clean(confirm[k], TEXT_MAX) for k in GRANT_KINDS if key(k) in offered and k in confirm}
+    return out
 
 
 def fingerprint(broker):
@@ -640,9 +655,10 @@ def _parse(body):
         return None
     if gm is not None and (isinstance(gm, bool) or not isinstance(gm, int)):
         return None
-    if gk is not None and (gk not in GRANT_KINDS or gm is None):
+    if gk is not None and (gk not in GRANT_KINDS + LEVEL3_IDS or (gm is None and always is not True)
+                           or (gk in LEVEL3_IDS and gm is None)):
         return None
-    if always not in (False, True, "script"):
+    if always not in (False, True, "script") or (always == "script" and gk is not None):
         return None
     if scope not in ("client", "any"):
         return None
@@ -652,7 +668,8 @@ def _parse(body):
         return None
     if gm is not None and always:
         return None
-    action = (f"grant:{gk}:{gm}" if gk is not None else f"grant:{gm}" if gm is not None
+    action = (f"always:{gk}" if always is True and gk is not None else f"grant:{gk}:{gm}" if gk is not None
+              else f"grant:{gm}" if gm is not None
               else "always_script" if always == "script" else "always" if always else decision)
     return decision, gm, gk, always, scope, device, action, reviewed, confirmed
 
@@ -666,7 +683,9 @@ def decide(broker, rid, body, user, peer, token_id):
     if p is None or not isinstance(rid, str) or (isinstance(body, dict) and body.get("id", rid) != rid):
         return 400, {"ok": False}
     decision, gm, gk, always, scope, device, action, reviewed, confirmed = p
-    api = 3 if gk is not None else 1       # `grant_kind` is a level-3 decision; without it grant:<m> is option 3
+    # `grant_kind` is a level-3 decision when it is a level-3 id (`ceiling`, `root`), else level 4 (`any` is offered
+    # alike at both); without it grant:<m> is a level 1-2 decision, which means `risk`
+    api = 3 if gk in LEVEL3_IDS else 4 if gk is not None else 1
     with broker._lock:
         broker._expire_locked()             # an expired request is 410, whatever else is wrong with the decision
         req = broker._by_id.get(rid)
@@ -694,8 +713,12 @@ def decide(broker, rid, body, user, peer, token_id):
             return bad, {"ok": False}
     elif confirmed or action not in offered_actions(broker, req, api, reviewed=False):
         return 400, {"ok": False}
-    code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=always, grant_minutes=gm,
-                                grant_kind=gk or ("ceiling" if gm is not None else None), rule_scope=scope, peer=peer, device=device, token_id=token_id, **extra)
+    always_kind = gk if always is True and gk is not None else None
+    code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=False if always_kind else always,
+                                grant_minutes=gm,
+                                grant_kind=("risk" if gk in LEVEL3_IDS else gk or "risk") if gm is not None else None,
+                                always_kind=always_kind, rule_scope=scope, peer=peer, device=device,
+                                token_id=token_id, **extra)
     if code == 200:
         return 200, {"ok": True}
     return (code if code in (404, 409, 410) else 400), {"ok": False}
@@ -859,7 +882,8 @@ def _pending(h, broker, app, query):
     # `settled`: requests the app was notified of that settled lately, with how they ended, so the app can turn
     # their banner into "Expired: ..." (and keep it in its missed list) instead of removing it silently
     _reply(h, 200, {"version": version, "requests": rows, "settled": app.feed.recent_settled(),
-                    "yolo": yolo_view(broker), "grants": grants_view(broker)}, headers)
+                    "yolo": yolo_view(broker), "grants": grants_view(broker),
+                    "always_grants": always_grants_view(broker)}, headers)
 
 
 def _history(h, broker, p, query):
@@ -894,26 +918,43 @@ def yolo_view(broker):
 
 
 def grants_view(broker):
-    """Every active timed grant as the apps list it, soonest to end first: `id`, `kind` (exact, ceiling, any, root,
-    host, ...), `covers` (the Policies page's words), `credentials`, `client` and `client_name` (`*`: any client),
-    `minutes`, `until` (epoch seconds) and `remaining_s`. Plain text, cleaned."""
+    """Every active timed grant as the apps list it, soonest to end first: `id`, `kind` (risk, any, root, or an
+    older exact, ceiling or host), `covers` (the Policies page's words), `credentials`, `client` and `client_name`
+    (`*`: any client), `minutes`, `until` (epoch seconds) and `remaining_s`. Plain text, cleaned. Always grants are
+    in always_grants_view (an older app reads `until` as a number)."""
     out = []
     for r in broker.standing_rows():        # also ends a root or host grant whose client lost the right
         if r["kind"] != "timed":
             continue
-        cid = r["client"]
-        c = broker.clients.get(cid) if cid and cid != "*" else None
-        out.append({"id": r["id"], "kind": r.get("grant_kind") or "any", "covers": clean(r["covers"], TEXT_MAX),
-                    "credentials": [clean(n, 120) for n in r["names"]], "client": cid,
-                    "client_name": clean((c or {}).get("name") or ("any client" if cid == "*" else ""), 120),
-                    "minutes": r["minutes"], "until": int(r["expires_at"]), "remaining_s": int(r["left_s"])})
+        out.append({**_grant_row(broker, r), "minutes": r["minutes"], "until": int(r["expires_at"]),
+                    "remaining_s": int(r["left_s"])})
     out.sort(key=lambda g: (g["until"], g["id"]))
     return out
 
 
+def always_grants_view(broker):
+    """Every Always grant (no end; revoked with /grants/revoke like a timed one), newest first: `id`, `kind` (risk
+    or any), `covers`, `credentials`, `client`, `client_name`. An older standing approval or SSH rule is not here:
+    only the approval site lists and revokes those."""
+    out = [_grant_row(broker, r) | {"created_at": r["created_at"]}
+           for r in broker.standing_rows() if r["kind"] == "always" and r.get("grant")]
+    out.sort(key=lambda g: (-(g["created_at"] or 0), g["id"]))
+    for g in out:
+        del g["created_at"]
+    return out
+
+
+def _grant_row(broker, r):
+    cid = r["client"]
+    c = broker.clients.get(cid) if cid and cid != "*" else None
+    return {"id": r["id"], "kind": r.get("grant_kind") or "any", "covers": clean(r["covers"], TEXT_MAX),
+            "credentials": [clean(n, 120) for n in r["names"]], "client": cid,
+            "client_name": clean((c or {}).get("name") or ("any client" if cid == "*" else ""), 120)}
+
+
 def _revoke_grant(h, broker, body, user):
-    """`POST /grants/revoke` `{"id"}`: end one active timed grant early. 404 when it is not one (expired, revoked,
-    or an Always or SSH rule, which only the approval site revokes)."""
+    """`POST /grants/revoke` `{"id"}`: end one active timed or Always grant early. 404 when it is not one
+    (expired, revoked, or an older standing approval or SSH rule, which only the approval site revokes)."""
     gid = body.get("id") if isinstance(body, dict) else None
     if not isinstance(body, dict) or set(body) != {"id"} or not isinstance(gid, str) or not re.fullmatch(
             r"[0-9a-f]{1,16}", gid):

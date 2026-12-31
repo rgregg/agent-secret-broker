@@ -54,7 +54,7 @@ class Allow(SwitchBase):
         self.rules = None
         self.broker.cfg["secrets"]["deploy"].pop("ssh_rules")
         rid = self.ask_ok(login(SID_A), BIND)
-        self.assertIn("approve_ssh_rule", self.link_page(rid))
+        self.assertIn("approve_grant_risk_client_always", self.link_page(rid))    # Always, pinned to this host
 
 
 class Ask(SwitchBase):
@@ -102,7 +102,7 @@ class Ask(SwitchBase):
         sc.pop("ssh_rules")
         sc["ssh_agent"] = "allow"
         rid = self.ask_ok(login(SID_A), BIND)
-        self.assertEqual(self.decide(rid, "approve_grant_5")[0], 303)
+        self.assertEqual(self.decide(rid, "approve_grant_risk_client_5")[0], 303)
         self.assertTrue(self.broker.active_grants())                          # the grant exists
         rid = self.ask_ok(login(SID_A), BIND)
         self.assertEqual(self.r(rid).status, "approved")                      # control: it covers the next one
@@ -123,7 +123,7 @@ class Ask(SwitchBase):
         self.assertFalse(self.broker.grant_eligibility(req)[0])
         self.assertFalse(self.broker.always_allow_eligibility(req)[0])
         self.assertIsNone(self.broker.ssh_rule_chip(req))
-        for kw in ({"always": True}, {"grant_minutes": 5}, {"ssh_rule": {"days": None}}):
+        for kw in ({"always": True}, {"grant_minutes": 5}, {"always_kind": "risk"}, {"ssh_rule": {"days": None}}):
             code, got = self.broker.decide_via("dashboard", rid, "approve", "alice", **kw)
             self.assertIn(code, (400, 403, 409), kw)
             self.assertIsNone(got)

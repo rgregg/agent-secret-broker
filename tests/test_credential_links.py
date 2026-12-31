@@ -44,9 +44,10 @@ def anchors(page, name, tab=None):
 class Pages(tg.Base):
     def setUp(self):
         super().setUp()
-        self.pending = self.http()                         # a request waiting for a decision
-        self.grant_it(minutes=15, kind="exact")            # a timed approval (a standing row on svc's page and the Clients tab)
+        self.grant_it(minutes=15, kind="risk")             # a timed approval (a standing row on svc's page and the Clients tab)
         self.settled = self.http()                         # the same request, approved by that grant: a settled history row
+        self.broker.summarizer = tg._Stub("Changes things", "medium")    # rated above the grant: these ask
+        self.pending = self.http(path="/p")                # a request waiting for a decision
 
     def page(self, path):
         code, body = t.req(self.abase + path, headers=H)[:2]
@@ -60,16 +61,16 @@ class Pages(tg.Base):
         return body
 
     def test_dashboard_card_chip_and_history_row(self):
-        self.assert_linked("/", 2)        # the card title and the history row (grant labels say "this credential")
+        self.assert_linked("/", 1)        # the card title (grant and Always labels say "this credential")
 
     def test_history_list(self):
-        self.assert_linked("/?view=all", 2)
+        self.assert_linked("/?view=all", 1)
 
     def test_request_detail(self):
         self.assert_linked(f"/request/{self.settled}?fragment=1", 1)
 
     def test_approval_link_page(self):
-        self.assert_linked(f"/a/{self.broker._by_id[self.pending].nonce}", 2)
+        self.assert_linked(f"/a/{self.broker._by_id[self.pending].nonce}", 1)
 
     def test_clients_tab_rules_link_to_the_policies_tab(self):
         self.assert_linked("/clients", 1, tab="policies")
@@ -96,7 +97,7 @@ class Pages(tg.Base):
         self.assertNotIn("under Policies", body)                                         # the old wording is gone everywhere
         self.assertIn("Revoke any time on <a class=clink href='/credentials/svc?tab=policies'>the credential&#x27;s "
                       "Policies page</a>", body)                                         # the Always note
-        note = body.split("Only this machine")[1].split("</small>")[0]                  # the visible note under the chips
+        note = body.split("for this machine only")[1].split("</small>")[0]                  # the visible note under the chips
         self.assertIn("href='/credentials/svc?tab=policies'>the credential&#x27;s Policies page</a>", note)
         card = self.page(f"/a/{self.broker._by_id[self.pending].nonce}")
         self.assertNotIn("under Policies", card)
@@ -104,7 +105,7 @@ class Pages(tg.Base):
     def test_a_note_for_several_credentials_names_the_policies_tab(self):
         rid = self.http(("svc", "other"), path="/pair")
         body = self.page(f"/a/{self.broker._by_id[rid].nonce}")
-        note = body.split("Only this machine")[1].split("</small>")[0]
+        note = body.split("for this machine only")[1].split("</small>")[0]
         self.assertIn("Revoke any time on the Policies page", note)
         self.assertNotIn("href='/credentials/svc?tab=policies'>the credential", note)    # no single credential to point at
 
@@ -129,23 +130,23 @@ class Pages(tg.Base):
 
     def test_the_approved_page_says_where_to_revoke_an_always(self):
         rid = self.http(path="/always", method="POST")           # a GET would be covered by setUp's grant
-        body = self.link_decide(rid, "approve_always")
-        self.assertIn("Always allow saved for", body)                                    # the premise: the Always was made
+        body = self.link_decide(rid, "approve_grant_any_client_always")
+        self.assertIn("Always", body)                                                    # the premise: the Always was made
         self.assertIn("Revoke it on <a class=clink href='/credentials/svc?tab=policies'>the credential&#x27;s Policies "
                       "page</a>", body)
         self.assertNotIn("href='/policies'", body)                                       # nothing is listed there for it
 
     def test_the_approved_page_says_where_to_revoke_a_timed_grant(self):
-        one = self.link_decide(self.http(path="/t1", method="POST"), "approve_grant_15")
+        one = self.link_decide(self.http(path="/t1", method="POST"), "approve_grant_risk_client_15")
         self.assertIn("Revoke it on <a class=clink href='/credentials/svc?tab=policies'>the credential&#x27;s Policies "
                       "page</a>", one)
-        pair = self.link_decide(self.http(("svc", "other"), path="/t2"), "approve_grant_15")
+        pair = self.link_decide(self.http(("svc", "other"), path="/t2"), "approve_grant_risk_client_15")
         self.assertIn("Further requests for", pair)                                      # the premise: a grant for the pair
         self.assertIn("Revoke it on <a href='/policies'>the Policies page</a>", pair)    # a pair is listed on the Policies tab
         self.assertNotIn("Revoke it on <a class=clink", pair)
 
     def test_the_policies_tab_really_lists_a_pair_but_not_a_single_grant(self):
-        self.link_decide(self.http(("svc", "other"), path="/t3"), "approve_grant_15")
+        self.link_decide(self.http(("svc", "other"), path="/t3"), "approve_grant_risk_client_15")
         self.assertIn("Timed approvals covering several credentials", self.page("/policies"))     # the claim the page makes is true
 
     def test_scan_helper_sees_an_unlinked_name(self):

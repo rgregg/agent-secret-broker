@@ -413,7 +413,7 @@ class Card(Unpinned):
             self.assertIn(want, card)
         self.assertNotIn("approve_remember", card)
         self.assertLess(card.index("HOST KEY CHANGED"), card.index("<code>uptime</code>"))     # above the command
-        self.assertNotIn("approve_always", card)
+        self.assertNotRegex(card, r"approve_always|approve_grant_")
 
     def test_the_pinned_card_is_unchanged(self):
         card = self.card(self.pending())

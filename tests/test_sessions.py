@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_e2e as t  # noqa: E402
 from test_clients import CBase  # noqa: E402
+from secret_broker import approvalopts as aopts  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import audit_api, sessions as S  # noqa: E402
@@ -1128,7 +1129,7 @@ class Approval(SBase):
         self.assertEqual(self.broker.active_grants(), [])
         self.assertEqual(self.broker.cfg["secrets"]["unifi"].get("standing"), None)
 
-    def test_the_card_shows_everything_and_offers_only_timed_grants(self):
+    def test_the_card_shows_everything_and_offers_the_two_kinds(self):
         r = self.ask(purpose="update the n\u00e4me", methods=["GET", "DELETE"], ttl_s=1200, max_calls=40)
         with mock.patch.object(type(self.broker), "session_always_eligibility", lambda s, r: (False, "x")):
             status, page, _ = self.get("/")
@@ -1146,22 +1147,33 @@ class Approval(SBase):
         self.assertIn("name=decision value=approve", page)
         self.assertIn("name=decision value=deny", page)
         self.assertIn("name=session_ttl_min", page)
-        self.assertIn("value=approve_grant_exact_client_15>", page)    # option 2: sessions within these bounds
-        self.assertIn("value=approve_grant_any_client_15>", page)      # option 4
+        self.assertIn("value=approve_grant_risk_client_15>", page)     # up to its rating
+        self.assertIn("value=approve_grant_any_client_15>", page)      # everything on the credential
+        self.assertIn("value=approve_grant_risk_client_always>", page)
         self.assertIn("value=approve><b>Approve session</b>", page)    # Once: the session itself
-        self.assertNotIn("name=rule_scope", page)                      # a session grant is this client only
-        self.assertNotIn("value=ceiling", page)                     # never "up to this risk" for a session
-        self.assertNotIn("approve_always", page)
+        self.assertNotIn("name=rule_scope", page)                      # every lasting choice is this client only
+        self.assertNotIn("exact_client", page)
+        self.assertNotIn("value=approve_always", page)                 # the older session rule: not offered
         self.assertNotIn("Automatically approve", page)
         self.assertIn("never extended", page)
 
-    def test_an_exact_grant_covers_a_session_within_its_bounds_only(self):
+    def test_a_risk_grant_covers_a_session_up_to_its_rating(self):
         r = self.ask()
+        level = self.broker._by_id[r["id"]].risk["level"]
         code, _ = self.broker.decide_via("dashboard", r["id"], "approve", "alice", grant_minutes=15)
         self.assertEqual(code, 200)
         g = self.broker.active_grants()[0]
-        self.assertEqual((g["kind"], g["mode"]), ("exact", "http_session"))
-        self.assertTrue(g.get("bounds"))
+        self.assertEqual((g["kind"], g["mode"], g["max_risk"]), ("risk", "*", level))
+        self.assertEqual(self.result(self.ask()["id"])["status"], "approved")              # the same session again
+
+    def test_an_older_exact_grant_covers_a_session_within_its_bounds_only(self):
+        r = self.ask()
+        req = self.broker._by_id[r["id"]]
+        self.broker.grants.add(req.names, 15, "exact", "http_session", "alice", "dashboard", r["id"],
+                               client=req.client["id"],
+                               bounds=aopts.bounds_json(aopts.bounds(req.mode, req.spec)))
+        self.broker.decide_via("dashboard", r["id"], "deny", "alice")
+        self.broker._denied_at.clear()
         self.assertEqual(self.result(self.ask()["id"])["status"], "approved")              # the same session again
         wider = self.ask(methods=["GET", "DELETE"])                                       # wider: asks
         self.assertEqual(self.broker._by_id[wider["id"]].status, "pending")
@@ -1657,7 +1669,7 @@ class Hardening(SBase):
         self.assertNotIn(req.id, page.split("id=cards", 1)[1].split("</div>", 1)[0])
         self.assertNotIn("name=decision value=approve", page)
         hits = len(self.st["holding"])
-        for decision in ("approve", "approve_always", "approve_grant_15", "deny"):
+        for decision in ("approve", "approve_always", "approve_grant_risk_client_15", "deny"):
             status, loc, _ = self.decide(req.id, decision)
             self.assertEqual(status, 303)
             self.assertIn("note=stale", loc, decision)

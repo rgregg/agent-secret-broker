@@ -1,10 +1,11 @@
 """Host grants on remote commands (`exec`, kind `host`) and the longer wait for a remote command's approval.
 
-A host grant is the timed allow for remote commands: every command the requesting client sends with this credential
-to the same verified host key as the same account, for a chosen time (timed_grants.host_durations, default 15 min,
-1 h, 4 h), whatever the command or its risk rating. Each covered run is audited with its full command. It is
-revocable, ends when its client is revoked or taken off exec.clients, and there is still no Always for remote
-commands. A remote command waits exec.ttl_s (default 15 minutes) for the human.
+A host grant was the timed allow for remote commands: every command the requesting client sends with this credential
+to the same verified host key as the same account, for a chosen time (timed_grants.host_durations), whatever the
+command or its risk rating. No card or app offers one since 2026-12-30 (the two kinds, `risk` and `any`, are pinned to
+the host instead); one made before keeps working until it expires: each covered run is audited with its full command,
+and it ends when it is revoked, its client is revoked or taken off exec.clients. A remote command waits exec.ttl_s
+(default 15 minutes) for the human.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import html
@@ -29,7 +30,15 @@ WIPE = "rm -rf /var/lib/app/cache"
 
 class HostBase(teg.ExecGrantBase):
     def host_grant(self, minutes=60, risk="high", command=WIPE):
-        g = self.granted(risk, minutes=minutes, command=command, kind="host")
+        """A host grant as a broker from before 2026-12-30 made it, from a command approved once."""
+        self.model.risk = risk
+        rid = self.pending(command=command)
+        req = self.broker._by_id[rid]
+        self.fp = req.spec["host_fp"]
+        self.assertEqual(self.broker.decide_via("dashboard", rid, "approve", "alice")[0], 200)
+        self.assertTrue(req.done.wait(10))
+        g = self.broker.grants.add(req.names, minutes, "host", "exec", "alice", "dashboard", rid,
+                                   client=req.client["id"], target=[self.fp, "ryan"], origin="exec")
         self.assertEqual(g["kind"], "host")
         return g
 
@@ -38,73 +47,41 @@ class HostBase(teg.ExecGrantBase):
 
 
 class Offer(HostBase):
-    def test_offered_on_every_rating_with_its_own_durations_and_no_always(self):
+    def test_never_offered_now_on_any_rating(self):
         for risk in ("low", "medium", "high"):
             self.model.risk = risk
             rid = self.pending(command=WIPE)
             req = self.broker._by_id[rid]
-            self.assertIn("host", self.broker.grant_kinds(req)[0], risk)
-            self.assertFalse(self.broker.always_allow_eligibility(req)[0])
+            self.assertEqual(self.broker.grant_kinds(req)[0], ["risk", "any"], risk)
+            v = approver_api.request_view(self.broker, req, api=4)
+            self.assertFalse([a for a in v["actions"] if a.startswith("grant:host")], risk)
             req.status = "expired"
-        self.assertEqual(self.broker.grant_kind_durations("host"), [15, 60, 240])
-        self.assertEqual(self.broker.grant_kind_durations("ceiling"), [5, 15, 30, 60])
+        self.assertEqual(self.broker.grant_kind_durations("risk"), [5, 15, 30, 60])
 
-    def test_the_card_offers_it_with_its_durations_and_a_warning(self):
+    def test_the_card_has_no_host_chip(self):
         self.model.risk = "high"
         rid = self.pending(command=WIPE)
         card = self.get(f"/a/{self.broker._by_id[rid].nonce}")[1]
-        for m in (15, 60, 240):
-            self.assertIn(f"value=approve_grant_host_client_{m}>", card)
-        for m in (5, 30):
-            self.assertNotIn(f"approve_grant_host_client_{m}>", card)   # not a host grant's duration
-        self.assertNotIn("approve_grant_exact_client_240", card)        # the other kinds stay at 60 minutes at most
-        self.assertNotIn("approve_always", card)
-        self.assertIn(">Every command here</label>", card)
-        self.assertIn(">4 hr</label>", card)
-        text = html.unescape(card)
-        self.assertIn("Approve every command on this host for 4 hr, this client only", text)
-        self.assertIn("every remote command on ryan@nas.example.com with this credential, whatever the command or "
-                      "its risk rating", text)
-        self.assertIn("class='gwarn gwarn-host'", card)
-        self.assertIn("even one rated high", text)
-        self.assertNotRegex(card, r"value=host checked")                # never the default pick
-        self.assertIn("There is no Always for remote commands", text)
-        # a duration only a host grant has hides the other kinds' chips there
-        m = re.search(r"id=(c[\w-]+)-d-(\d+) value=240", card)
-        self.assertTrue(m)
-        uid, i = m.groups()
-        self.assertIn(f"#{uid}-d-{i}:checked~.gcov [for={uid}-k-exact]{{display:none}}", card)
+        self.assertIn("value=approve_grant_risk_client_60>", card)       # control: the card has its chips
+        self.assertNotIn("approve_grant_host_", card)
+        self.assertNotIn(">Every command here</label>", card)
+        self.assertNotIn(">4 hr</label>", card)
 
-    def test_not_offered_when_the_kind_is_off_or_the_host_is_not_pinned(self):
-        self.broker.grants_cfg = grants_mod.parse_config({"kinds": ["exact", "ceiling", "any"]})
+    def test_a_host_grant_decision_is_refused(self):
         self.model.risk = "high"
         rid = self.pending(command=WIPE)
-        self.assertNotIn("host", self.broker.grant_kinds(self.broker._by_id[rid])[0])
         code, _ = self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=60, grant_kind="host")
-        self.assertEqual(code, 400)                     # 60 is no longer a host duration: nothing is claimed
-        self.broker.grants_cfg = grants_mod.parse_config(None)
-        rid = self.pending(host="nas.example.com", port=2200)
-        self.assertNotIn("host", self.broker.grant_kinds(self.broker._by_id[rid])[0])
+        self.assertEqual(code, 400)                     # nothing is claimed
+        self.assertEqual(self.broker._by_id[rid].status, "pending")
 
-    def test_durations_are_checked_per_kind(self):
+    def test_durations_are_checked(self):
         self.model.risk = "high"
         rid = self.pending(command=WIPE)
-        for kind, minutes in (("host", 5), ("host", 30), ("exact", 240), ("any", 240)):
+        for kind, minutes in (("host", 60), ("risk", 240), ("any", 240), ("risk", 7)):
             code, _ = self.broker.decide_via("dashboard", rid, "approve", "alice", grant_minutes=minutes,
                                              grant_kind=kind)
             self.assertEqual(code, 400, (kind, minutes))
         self.assertEqual(self.broker._by_id[rid].status, "pending")
-
-    def test_a_host_grant_is_made_only_from_a_remote_command(self):
-        g = self.host_grant()
-        self.assertEqual((g["mode"], g["target"], g["client"], g["minutes"], g["origin"]),
-                         ("exec", [self.fp, "ryan"], self.agent.id, 60, "exec"))
-        made = self.events("grant_created")[-1]
-        self.assertEqual((made["grant_kind"], made["grant_target"], made["rule_client"]),
-                         ("host", [self.fp, "ryan"], self.agent.id))
-        self.assertIn("every remote command on ryan@nas.example.com", made["grant_covers"])
-        self.assertIn(f"client id {self.agent.id}; expires ", made["grant_covers"])
-
 
 class Coverage(HostBase):
     def test_every_later_command_on_that_server_is_approved_and_audited_with_its_command(self):
@@ -229,31 +206,22 @@ class Ending(HostBase):
 
 
 class Apps(HostBase):
-    def test_the_apps_get_the_offer_and_the_words_and_can_make_it(self):
+    def test_the_apps_cannot_make_one(self):
         self.model.risk = "high"
         rid = self.pending(command=WIPE)
         req = self.broker._by_id[rid]
-        v = approver_api.request_view(self.broker, req, api=3)
-        for m in (15, 60, 240):
-            self.assertIn(f"grant:host:{m}", v["actions"])
-        self.assertNotIn("grant:host:5", v["actions"])
-        self.assertNotIn("grant:exact:240", v["actions"])
-        self.assertIn("every remote command on ryan@nas.example.com", v["grant_labels"]["host"])
-        self.assertIn("even one rated high", v["grant_confirm"]["host"])
-        self.assertNotEqual((v["default_grant"] or "").split(":")[1:2], ["host"])   # never the default
-        self.assertNotIn("always", v["actions"])
-        old = approver_api.request_view(self.broker, req, api=2)
-        self.assertFalse([a for a in old["actions"] if a.startswith("grant:host")])
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertIn("grant:risk:60", v["actions"])                   # control: the app gets the two kinds
+        self.assertFalse([a for a in v["actions"] if ":host" in a])
         body = {"decision": "approve", "grant_minutes": 240, "grant_kind": "host"}
         if v.get("review"):
             body["reviewed"] = v["review"]["digest"]
             if v["review"].get("confirm"):
                 body["confirmed"] = True
         code, got = approver_api.decide(self.broker, rid, body, "alice", "127.0.0.1", "jti-1")
-        self.assertEqual((code, got), (200, {"ok": True}), got)
-        self.assertTrue(req.done.wait(10))
-        (g,) = self.host_grants()
-        self.assertEqual((g["minutes"], g["channel"], g["client"]), (240, "app", self.agent.id))
+        self.assertEqual((code, got), (400, {"ok": False}))
+        self.assertEqual(req.status, "pending")
+        self.assertEqual(self.host_grants(), [])
 
     def test_history_says_which_grant_approved_it(self):
         self.assertEqual(standing.decided_by("timed", 60, "exec", "host", "host"),
@@ -273,17 +241,13 @@ class Logins(tsh.HostBase):
         self.assertEqual(code, 202, body)
         return self.broker._by_id[json.loads(body)["id"]]
 
-    def test_every_login_to_that_server_is_signed_until_it_ends(self):
+    def test_an_old_login_grant_signs_every_login_to_that_server_until_it_ends(self):
         req = self.login_to(self.host, tsh.SID_A)
-        self.assertIn("host", self.broker.grant_kinds(req)[0])
-        _, labels, confirm = self.broker.grant_texts(req)
-        self.assertIn("every SSH login to deploy@web.example.com", labels["host"])
-        self.assertIn("Every login this machine asks for there", confirm["host"])
-        code, _ = self.broker.decide_via("dashboard", req.id, "approve", "alice", grant_minutes=240,
-                                         grant_kind="host")
-        self.assertEqual(code, 200)
+        self.assertEqual(self.broker.grant_kinds(req)[0], ["risk", "any"])        # no host kind any more
+        self.assertEqual(self.broker.decide_via("dashboard", req.id, "approve", "alice")[0], 200)
         self.assertTrue(req.done.wait(10))
-        (g,) = [g for g in self.broker.active_grants() if g["kind"] == "host"]
+        g = self.broker.grants.add(["deploy"], 240, "host", "ssh_sign", "alice", "dashboard", req.id,
+                                   client=req.client["id"], target=[self.host.fp, "deploy"], origin="ssh_sign")
         self.assertEqual((g["mode"], g["target"], g["minutes"]), ("ssh_sign", [self.host.fp, "deploy"], 240))
         again = self.login_to(self.host, tsh.SID_B)
         self.assertTrue(again.done.wait(10))
@@ -291,7 +255,6 @@ class Logins(tsh.HostBase):
         self.assertEqual(self.events("grant_used")[-1]["grant_kind"], "host")
         other = self.login_to(tsh.Host(), tsh.SID_B)                   # another server asks
         self.assertEqual(other.status, "pending")
-
 
 class Store(unittest.TestCase):
     def store(self, path=None):

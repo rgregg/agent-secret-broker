@@ -123,7 +123,7 @@ class Notified(t.Dashboard):
         self.assertTrue(d["body"].startswith("AI: "))         # the model's text is marked next to the buttons
         self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 200)
         g = self.events("grant_created")[0]
-        self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("ceiling", 30, "push"))
+        self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("risk", 30, "push"))
         self.assertEqual(self.broker.grant_prefs.minutes("alice", self.broker.grant_durations()), 30)
 
     def test_the_policy_ceiling_bounds_the_button_like_approve(self):
@@ -168,7 +168,7 @@ class Notified(t.Dashboard):
     def test_a_dashboard_grant_is_remembered(self):
         rid = self.ask()
         self.pushed()
-        self.decide(rid, "approve_grant_ceiling_client_60")
+        self.decide(rid, "approve_grant_risk_client_60")
         self.assertEqual(self.events("grant_created")[0]["grant_minutes"], 60)
         self.assertEqual(self.broker.grant_prefs.minutes("alice", self.broker.grant_durations()), 60)
 
@@ -192,14 +192,14 @@ class App(ApproverBase):
     def test_level_3_carries_the_prompt(self):
         self.broker.grant_prefs.remember("alice", 15)
         rid = self.ask()
-        code, _, got = self.app("GET", P + "/pending?api=3")
+        code, _, got = self.app("GET", P + "/pending?api=4")
         item = next(r for r in got["requests"] if r["id"] == rid)
         self.assertEqual(item["prompt"]["credential"], "svc")
         self.assertEqual(item["prompt"]["risk"], "low")
         self.assertEqual(item["prompt"]["machine"], "test-agent")
         self.assertTrue(item["prompt"]["ai"])
         self.assertEqual(item["default_minutes"], 15)
-        self.assertEqual(item["default_grant"], "grant:ceiling:15")
+        self.assertEqual(item["default_grant"], "grant:risk:15")
         code, _, got = self.app("GET", P + "/pending?api=2")
         self.assertNotIn("prompt", next(r for r in got["requests"] if r["id"] == rid))
 

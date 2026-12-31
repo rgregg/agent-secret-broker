@@ -160,24 +160,28 @@ class StandingScope(ClientMixin, tg.Base):
     def test_timed_grants_are_scoped_the_same_way(self):
         a, b = self.mk("alpha"), self.mk("bravo")
         rid = self.http_as(a)
-        self.assertEqual(self.card(rid, "approve_grant_any_15"), 303)      # option 4: always this client only
+        self.assertEqual(self.card(rid, "approve_grant_any_client_15"), 303)      # always this client only
         self.settle(rid)
         (g,) = self.broker.active_grants()
         self.assertEqual(g["client"], a.id)
         self.assert_auto(a, path="/y")
         self.assert_asked(b)
         self.assert_asked(Agent)
-        rid = self.http_as(b, path="/z")
-        self.assertEqual(self.card(rid, "approve_grant_15", scope="any"), 303)   # option 2 may be for any client
-        self.settle(rid)
-        self.assertEqual(sorted(g["client"] for g in self.broker.active_grants()), [ANY, a.id])
-        self.assert_auto(Agent, path="/z")                               # an any-client grant covers every client
-        self.assert_auto(b, path="/z")
         rid = self.http_as(b, path="/w")
-        self.assertEqual(self.card(rid, "approve_grant_any_15", scope="any"), 303)   # option 4 ignores the scope
+        self.assertEqual(self.card(rid, "approve_grant_any_client_15", scope="any"), 303)   # the scope is ignored
         self.settle(rid)
-        self.assertEqual(next(g for g in self.broker.active_grants() if g["kind"] == "any" and g["client"] != a.id)
-                         ["client"], b.id)
+        self.assertEqual(sorted(g["client"] for g in self.broker.active_grants()), sorted([a.id, b.id]))
+        self.broker.grants.add(["svc"], 15, "any", "http", "alice", "dashboard", "r", client=ANY)   # an older one
+        self.broker.grants.add(["other"], 15, "any", "http", "alice", "dashboard", "r", client="legacy")
+        pol = self.get("/credentials/svc?tab=policies")[1]
+        self.assertIn("<th>Applies to</th>", pol)
+        self.assertIn("<td data-label='Applies to'>alpha</td>", pol)
+        self.assertIn("<td data-label='Applies to'>any client</td>", pol)
+        other = self.get("/credentials/other?tab=policies")[1]                  # other's timed grant
+        self.assertIn("<td data-label='Applies to'>shared key (removed)</td>", other)
+        self.assertNotIn("shared key", pol)                                     # each on its own credential's page
+        self.broker.revoke_client(a.id, "alice")
+        self.assertNotIn("<td data-label='Applies to'>alpha</td>", self.get("/credentials/svc?tab=policies")[1])
 
     def test_scoped_and_global_grants_for_one_set_coexist(self):
         a = self.mk("alpha")
@@ -298,19 +302,16 @@ class StandingScope(ClientMixin, tg.Base):
         self.broker.revoke_client(a.id, "alice")
         self.assertNotIn("<td data-label='Applies to'>alpha</td>", self.get("/credentials/svc?tab=policies")[1])
 
-    def test_card_offers_the_choice_with_the_client_name(self):
+    def test_card_names_the_client_and_offers_no_scope_choice(self):
         a = self.mk("alpha")
         rid = self.http_as(a)
         page = self.get("/")[1]
-        self.assertIn("name=rule_scope", page)
         self.assertIn("Client: <b>alpha</b>", page)                             # the card names the client
-        self.assertRegex(page, r"name=rule_scope id=[^ ]+ value=client checked")  # this client only, by default
-        self.assertRegex(page, r"name=rule_scope id=[^ ]+ value=any aria-label='any client'>")
-        self.assertIn(">This client only</label>", page)
-        self.assertIn(">Any client</label>", page)
-        self.assertIn("this request for 5 min, any client</b>", page)
+        self.assertNotIn("name=rule_scope", page)                               # every lasting choice is this client
+        self.assertNotIn(">Any client</label>", page)
+        self.assertIn("A timed or Always approval is for this machine only.", page)
         link = t.req(self.abase + f"/a/{self.broker._by_id[rid].nonce}", headers={"X-authentik-username": "alice"})[1]
-        self.assertIn(">This client only</label>", link)
+        self.assertNotIn("name=rule_scope", link)
 
     def test_clients_page_lists_each_clients_own_rules(self):
         a = self.mk("alpha")
