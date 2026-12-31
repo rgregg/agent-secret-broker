@@ -1614,9 +1614,11 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
   next one arrives, so an iPhone that cannot reach the client API (Tailscale off) is not sent every prompt twice.
   A prompt's receipt nonce is registered before the push goes out, so a receipt faster than Apple's answer counts.
 - `actions`: this transport's action policy, as for any transport; without it, `approver_api.actions` (the app
-  banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. The buttons follow the Mac app's banner rules
-  (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
-  gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
+  banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. An iPhone that registered
+  the `quick` feature gets the quick prompt (`ASB_Q_*`, see Notifications and `POST /v1/approver/devices`): the main
+  button (on a reviewed kind too, answering its review), Deny unless the policy turns it off, More options. An older
+  app's buttons follow the Mac app's banner rules (`banner_actions`): Approve and Deny only where both are allowed; a
+  request with a review, or one only a page decides, gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
   level (no extra Face ID step for a high-risk request); Deny works from the Lock Screen.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
   `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
@@ -4088,7 +4090,7 @@ validated exactly as the catalog will read it back before anything is written. I
   model call: there is no value at request time and the purpose is untrusted. Never auto-approved: not by
   `approval: allow`, Always, timed grants or SSH rules; the card has none of those controls, and
   `decide_via` refuses an approve without the human's validated entry (400, nothing claimed) and refuses
-  every token channel (push, Home Assistant, Telegram). The notification carries only
+  an approve from every token channel (push, Home Assistant, Telegram), which may deny. The notification carries only
   `Credential requested: NAME`, with **Open to enter value** and Deny.
 - The value is held in memory from the form post until the vault write finished. It is never in the audit log,
   history, request details, notifications, results, HTML, redirects, URLs or logs.
@@ -4115,8 +4117,9 @@ the whole result.
   (others get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
 - Always HIGH by code with no model call. Never auto-approved by policy: `approval: allow`, Always, credential timed
   grants, SSH rules, `auto_modes` and YOLO mode cannot reach it, and a form post asking for one is refused (400) and
-  claims nothing. No notification button can decide it; the notification carries the command and a link,
-  and only the approval page or an approver app showing the command approves. The card shows the command
+  claims nothing. No notification button can approve it (web push, Home Assistant and Telegram carry Deny and
+  More options; the notification carries the command and a link), and only the approval page or an approver app
+  approves. The card shows the command
   shell-quoted, with every non-ASCII character as `<U+XXXX>`.
 - Timed approval for root ("root grant"). Where `timed_grants.enabled` and `sudo.timed_grants` (default true) are on,
   `timed_grants.kinds` lists `root` (it does by default) and `timed_grants.max_risk` is `high` (the default: a root
@@ -4277,9 +4280,9 @@ for a day, until the broker restarts). History leaves requests that never reache
 list unless "show requests that never reached you" is ticked (or the `unreachable` outcome is chosen).
 
 The three non-pinned states are **always a human decision**, rated high by code: no auto-approve rule (config or stored),
-`approval: allow`, grant, Always or SSH-rule chip is consulted, a decision carrying one is 400 and claims nothing, there is no
-notification button (host and port are in the notification, never a fingerprint), and every token channel (push, Home
-Assistant, Telegram) is refused. The card shows host, port, the SHA-256 fingerprint and the command, "First time seeing this
+`approval: allow`, grant, Always or SSH-rule chip is consulted, a decision carrying one is 400 and claims nothing, a
+notification offers no main button (host and port are in the notification, never a fingerprint; Deny and More options
+only), and every token channel (push, Home Assistant, Telegram) is refused an approve (it may deny). The card shows host, port, the SHA-256 fingerprint and the command, "First time seeing this
 key. Compare the fingerprint with the host before approving." (trust on first use), and for `changed` a large red banner with
 the presented and the pinned fingerprints and the man-in-the-middle caution above the command. Buttons:
 

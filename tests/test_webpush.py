@@ -765,7 +765,8 @@ new Function(src).call(global);
   listeners.notificationclick({action,notification:{tag:'secret-abc',data:first.o.data,close(){}},waitUntil:(x)=>{p=x;}});
   await p;
   await new Promise(r=>setTimeout(r,10));
-  console.log(JSON.stringify({first:{actions:first.o.actions.map(a=>a.action),data:first.o.data,
+  console.log(JSON.stringify({first:{actions:first.o.actions.map(a=>a.action),titles:first.o.actions.map(a=>a.title),
+    data:first.o.data,
     persist:first.o.requireInteraction},shown,
     fetches,closed:closed.length}));
 })();
@@ -808,15 +809,16 @@ new Function(src).call(global);
 
     def test_worker_shows_one_main_button_then_deny_then_more_options(self):
         def titles(extra, maxa=3):
-            out = self.run_worker("ok", "open", maxa=maxa, extra=extra)
-            return [a for a in out["first"]["actions"]]
+            return self.run_worker("ok", "open", maxa=maxa, extra=extra)["first"]["titles"]
         # the broker sends approve beside grant for a worker before 17; this one shows the grant only
         out = self.run_worker("ok", "open", maxa=3, extra={"actions": ["deny", "grant", "approve"],
                                                            "grant_label": "Allow for 30 min"})
         self.assertEqual(out["first"]["actions"], ["grant", "deny", "open"])
-        self.assertEqual(titles({"actions": ["deny"]}), ["deny", "open"])
-        self.assertEqual(titles({"actions": ["deny"], "entry": True}), ["open", "deny"])     # Open to enter value
-        self.assertEqual(titles({"actions": [], "entry": True}), ["open"])
+        self.assertEqual(out["first"]["titles"], ["Allow for 30 min", "Deny", "More options"])
+        self.assertEqual(titles({"actions": ["deny"]}), ["Deny", "More options"])
+        self.assertEqual(titles({"actions": ["deny"], "entry": True}), ["Open to enter value", "Deny"])
+        self.assertEqual(titles({"actions": [], "entry": True}), ["Open to enter value"])
+        self.assertEqual(titles({}), ["Approve", "Deny", "More options"])
 
     MAC_CHROME = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")

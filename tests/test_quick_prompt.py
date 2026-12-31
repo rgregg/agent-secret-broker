@@ -4,10 +4,8 @@ The main button ("Allow for N min", "Approve" or "Open to enter value"), then De
 approver apps get it as `quick` (API level 4) and as an APNs category, the token notifications (web push, Home
 Assistant, Telegram) as their buttons. A token notification never approves a kind a banner cannot show."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
-import collections
 import os
 import sys
-import threading
 import types
 import unittest
 from unittest import mock
@@ -122,6 +120,8 @@ class AppQuick(Base):
         self.assertEqual(approver_api.decide(self.broker, req.id, {**body, "reviewed": "0" * 64}, "alice", "p", "j"),
                          (409, {"ok": False}))
         self.assertEqual(req.status, "pending")
+        self.assertEqual(approver_api.decide(self.broker, req.id, body, "alice", "p", "j"), (200, {"ok": True}))
+        self.assertIn(req.status, ("deciding", "approved", "failed"))      # claimed: the review's answer was accepted
 
     def test_approve_is_never_hidden_because_the_details_do_not_fit(self):
         req = self.pushed()
