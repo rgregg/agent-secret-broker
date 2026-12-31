@@ -332,6 +332,34 @@ class TokenQuick(Base):
         g = self.events("grant_created")[0]
         self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("risk", 30, "telegram"))
 
+    def test_a_high_request_gets_allow_and_its_tap_grants_up_to_high(self):
+        # Ryan, 2026-12-31: a request rated high is treated as any other, on every quick place
+        self.broker.summarizer = t._Stub("Deletes things", "high")
+        req = self.pushed()
+        self.assertEqual(req.risk["level"], "high")
+        n = self.renotify(req)
+        self.assertEqual([a.id for a in notify.shown(n.actions)], ["grant", "deny"])
+        self.assertEqual(req.notify_grant, ("risk", 30))
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_GRANT_30", {"a": "grant:risk:30"}))
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertNotIn("risk", v["grant_confirm"])                # "up to high" asks no second question
+        self.assertNotIn("risk", v.get("always_confirm") or {})
+        code = self.broker.telegram_tap({"rid": req.id, "decision": "grant", "token": n.action_token, "user": 7,
+                                         "refused": None})
+        self.assertEqual(code, 200)
+        g = self.events("grant_created")[0]
+        self.assertEqual((g["grant_kind"], g["grant_minutes"]), ("risk", 30))
+        self.assertEqual([(x["kind"], x["max_risk"]) for x in self.broker.active_grants()], [("risk", "high")])
+
+    def test_a_remote_command_with_a_machine_warning_gets_no_one_tap_grant(self):
+        req = self.pushed()
+        req.mode, req.spec = "exec", {**SPECS["exec"], "host_fp": "SHA256:" + "A" * 43}
+        self.assertTrue(self.broker.quick_grant_ok(req))            # control: a pinned host, no warning
+        req.spec["machine_mismatch"] = {"name": "nas", "address": "10.0.0.9"}
+        self.assertFalse(self.broker.quick_grant_ok(req))
+        self.assertIsNone(approver_api.request_view(self.broker, req, api=4)["default_grant"])
+        self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
+
     def test_telegram_toasts(self):
         self.assertEqual([notify.tap_text(200, d) for d in ("grant", "approve", "deny")],
                          ["Allowed", "Approved", "Denied"])
