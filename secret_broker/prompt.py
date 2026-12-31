@@ -22,6 +22,7 @@ import urllib.parse
 
 from . import execmode as exec_mod
 from . import sudomode as sudo_mod
+from . import tlspin as tlspin_mod
 
 SHORT_MAX = 90
 LONG_MAX = 200
@@ -130,6 +131,8 @@ def code_line(req, machine=None):
     if m == "store":
         if sp.get("hosts_after") is not None:
             return f"Change the allowed hosts of {cred}"
+        if sp.get("tls_change") is not None:
+            return tlspin_mod.headline(cred, sp["tls_change"])
         return f"Save a new value for {cred}" + (f" ({sp['field']})" if sp.get("field") else "")
     if m == "credential":
         if sp.get("kind") == "oauth2":
@@ -161,7 +164,8 @@ def facts(req, default_minutes=DEFAULT_MINUTES):
     """The four facts and their short/long forms for `req` (see the module docstring)."""
     machine = machine_of(req)
     risk = (req.risk or {}).get("level") if req.mode != "plan" else None
-    ai = bool(req.summary) and req.mode not in NO_AGENT_TEXT and req.mode != "ssh_sign"
+    ai = (bool(req.summary) and req.mode not in NO_AGENT_TEXT and req.mode != "ssh_sign"
+          and (req.spec or {}).get("tls_change") is None)      # a TLS pin change always reads as code says it
     long_text = req.summary if ai else code_line(req, machine)
     return {"credential": credential_label(req.names), "machine": machine, "risk": risk, "ai": ai,
             "description": cut_words(long_text, LONG_MAX), "short": cut_words(long_text, SHORT_MAX),

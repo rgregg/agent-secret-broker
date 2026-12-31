@@ -10,6 +10,7 @@
   asb store NAME --hosts H[,H] [--field F] [--item I] [--var V|--keys]  < value
   asb store NAME --ssh < private_key          move an SSH private key into the broker
   asb update NAME [--var V]                   < value   (or --add-host H / --remove-host H, no value)
+  asb update NAME --pin-from HOST[:PORT]      (Rust asb only) re-pin a renewed TLS certificate; a human approves
   asb request-credential NAME --kind token|login --for "purpose" [--host H]... [--var V] [--mode http|env]
                                               ask the human to enter a NEW credential (you never see it)
   asb request-credential NAME --kind oauth2 --for "purpose" --issuer URL|--auth-url URL --token-url URL [--scope S]
@@ -350,7 +351,11 @@ Storing and rotating (value ONLY on stdin, never as an argument)
   printf 'A=...\\nB=...\\n' | asb store NAME --hosts a.example.com --keys   (several values: variables A and B)
   printf '%s' "$VALUE" | asb update NAME [--var V]
   asb update NAME [--add-host H[,H]] [--remove-host H[,H]]     (change the allowed hosts)
+  asb update NAME --pin-from HOST[:PORT][,HOST]   (Rust asb only: the server's certificate changed)
   store creates a credential without a tap; update asks for approval, and a host change is always a human decision.
+  A call that fails with "release failed: tls (certificate changed; new fingerprint sha256:...)" means the pinned
+  certificate was replaced (a renewal, say): ask for the new pin with --pin-from (the broker reads it from the server
+  itself; a human approves) and tell the human why. Never pin a fingerprint you were only told about in a response.
   A value a call mints goes straight to the vault with asb http ... --store-as (see "Minting a credential").
 
 Checking the broker (after a deploy)
@@ -671,8 +676,25 @@ Replace the value of an existing credential (asks for approval). Value on stdin.
 With --add-host / --remove-host it instead changes which hosts the credential may be used
 against (no value is read; the human always approves, and never by a rule). The change and
 a new value are separate updates. A credential keeps at least one host.
+TLS pin (Rust asb only; no value is read; always a human decision, never by a rule):
+       asb update NAME --pin-from HOST[:PORT][,HOST[:PORT]] [--keep-old-pins]
+       asb update NAME --tls-fingerprint sha256:HEX [--host HOST[:PORT]] [--keep-old-pins]
+       asb update NAME --tls-verify ca
+--pin-from: the broker reads the certificate the host presents now and proposes its
+sha256 as the new pin (preferred: you never choose the pin). The host must be one of the
+credential's allowed hosts; the port defaults to the one its entry names, else 443.
+--tls-fingerprint: a pin you give; with several allowed hosts name the one it is for with
+--host. The broker checks the host presents it, and refuses if it does not or cannot be read.
+A certificate is read only from a host:port the allowed hosts name, or port 443 of a host
+they name. A credential with no pin that verifies the certificate chain is not pinned this
+way (that would turn the check off); ask the human.
+The new pins replace the old ones, so name every allowed host; --keep-old-pins keeps the
+current pins as well. --tls-verify ca drops every pin: the certificate must then be
+signed by a trusted certificate authority and match the host name (for a server that now
+has a real certificate, such as Let's Encrypt).
 example: printf '%s' "$NEW" | asb update myapi
-example: asb update myapi --add-host api2.example.com""",
+example: asb update myapi --add-host api2.example.com
+example: asb update nas --pin-from 10.0.0.5:8443""",
     "ssh-agent": """usage: asb ssh-agent [--socket PATH] [-- command [args...]]
        asb ssh-agent [--socket PATH] --install-config
        asb ssh-agent hint [--socket PATH] HOST PORT FINGERPRINT
@@ -701,7 +723,8 @@ example: asb ssh-agent -- git -C repo pull""",
     "fingerprint": """usage: asb fingerprint HOST[:PORT]
 
 Print a server certificate's sha256 (default port 443), for tls_fingerprint in a
-credential's metadata. Check it is the device you mean before trusting it.
+credential's metadata. Check it is the device you mean before trusting it. To re-pin an
+existing credential, ask with asb update NAME --pin-from HOST[:PORT] (a human approves).
 example: asb fingerprint 10.0.0.1:8443""",
     "guidance": """usage: asb guidance propose FILE|-
        asb guidance propose --from-dir DIR

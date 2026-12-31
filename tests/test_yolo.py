@@ -493,6 +493,10 @@ for _n in dir(tws.AllowSend):        # its helpers, not its tests
 class StoreStillAsks(YoloBase):
     """B1: a credential write is permanent, so YOLO mode never approves one."""
 
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        cfg["secrets"]["svc"]["tls_fingerprint"] = "sha256:" + "a" * 64       # a pin, for the TLS change
+
     def store(self, body):
         code, b = self.api("POST", "/v1/requests", {"mode": "store", **body}, key=self.helper.secret)
         self.assertEqual(code, 202, b)
@@ -510,6 +514,12 @@ class StoreStillAsks(YoloBase):
         self.broker.cfg["store"] = {"create": "prompt"}     # creating is auto-approved by policy unless set to prompt
         self.store({"names": ["brandnew"], "op": "create", "value": "v", "allowed_hosts": ["api.example.com"]})
         self.assertNotIn("brandnew", self.broker.cfg["secrets"])
+
+    def test_a_tls_pin_change_still_asks(self):
+        self.turn_on(15)
+        self.assertEqual(self.broker.cfg["secrets"]["svc"]["_tls"]["fingerprint"], ("a" * 64,))   # the premise
+        self.store({"names": ["svc"], "op": "update", "tls_verify": "ca"})
+        self.assertEqual(self.broker.cfg["secrets"]["svc"]["_tls"]["fingerprint"], ("a" * 64,))
 
     def test_store_as_still_asks(self):
         self.turn_on(15)

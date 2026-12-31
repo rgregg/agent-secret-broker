@@ -12,7 +12,8 @@ import socket
 import ssl
 import urllib.error
 
-from .destguard import DestinationRefused
+from .destguard import DestinationRefused, PinMismatch
+from .tlspin import mismatch_text
 
 TIMEOUT, TLS, DNS, CONNECTION = "timeout", "tls", "dns", "connection"
 INVALID, VAULT, DENIED, OTHER = "invalid request", "vault", "destination not allowed", "other"
@@ -33,19 +34,25 @@ class InvalidRequest(ValueError):
 class ReleaseFailed(Exception):
     """A release that failed, reduced to its label before it leaves the code that saw the cause."""
 
-    def __init__(self, label):
+    def __init__(self, label, presented=None):
         super().__init__("release failed: " + label)
         self.label = label if label in LABELS else OTHER
+        self.presented = presented      # a pin mismatch: the new certificate's sha256 (see pin_mismatch_fp)
+
+
+def _cause(exc):
+    seen = 0
+    while isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError) \
+            and isinstance(exc.reason, BaseException) and seen < 4:
+        exc, seen = exc.reason, seen + 1
+    return exc
 
 
 def classify(exc):
     """The label for `exc`: one of LABELS. Never its text."""
     if isinstance(exc, ReleaseFailed):
         return exc.label
-    seen = 0
-    while isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError) \
-            and isinstance(exc.reason, BaseException) and seen < 4:
-        exc, seen = exc.reason, seen + 1
+    exc = _cause(exc)
     if isinstance(exc, DestinationRefused):
         return DENIED
     if isinstance(exc, (socket.timeout, TimeoutError)):
@@ -72,6 +79,16 @@ def public(label):
     return CONNECTION if label == DENIED else label
 
 
+def pin_mismatch_fp(exc):
+    """The sha256 (64 hex digits) the server presented when `exc` is a pinned certificate that no longer matches,
+    else None. Only a hash the broker computed: never any text of the exception."""
+    exc = _cause(exc)
+    fp = exc.presented if isinstance(exc, (PinMismatch, ReleaseFailed)) else None
+    return fp if isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp) else None
+
+
 def release_text(exc):
-    """The only text a failed release carries anywhere an agent, a log or a page could see it."""
-    return "release failed: " + public(classify(exc))
+    """The only text a failed release carries anywhere an agent, a log or a page could see it: a fixed label,
+    and for a pin that no longer matches, the new certificate's fingerprint (a hash, see pin_mismatch_fp)."""
+    fp = pin_mismatch_fp(exc)
+    return "release failed: " + public(classify(exc)) + (mismatch_text(fp) if fp else "")

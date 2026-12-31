@@ -44,6 +44,8 @@ def what(r):
         w = f"{r['method'] or ''} {r['url'] or ''}".strip()
         return w + (f" ({downloads_mod.MARK})" if r.get("download") else "")
     if mode == "store":
+        if r.get("tls_mode"):
+            return "stop pinning TLS" if r["tls_mode"] == "ca" else "change TLS pin"
         return ("change allowed hosts" if r.get("hosts_added") or r.get("hosts_removed")
                 else f"{r['op'] or 'store'} credential")
     if mode == "ssh_sign":
@@ -191,6 +193,10 @@ def _fields(r, evs):
         add("Allowed hosts", r["hosts"] or [])
         add("Hosts added", r.get("hosts_added") or [])
         add("Hosts removed", r.get("hosts_removed") or [])
+        if r.get("tls_mode"):
+            add("TLS", "stop pinning; verify the certificate chain" if r["tls_mode"] == "ca" else "change the pin")
+            add("Pinned before", ["sha256:" + f for f in r.get("pins_before") or []] or ["none"])
+            add("Pinned after", ["sha256:" + f for f in r.get("pins_after") or []] or ["none"])
     elif mode == "sudo":
         req_ev = _first(evs, "requested") or {}
         argv = r.get("argv") or []

@@ -36,6 +36,28 @@ pub fn store_or_update(argv: &[String]) -> R {
     } else {
         argv.to_vec()
     };
+    // `--keep-old-pins` (update only) takes no value: taken out where a flag name stands, never from NAME or from
+    // a flag's value position (so `--pin-from --keep-old-pins H` stays a usage error)
+    let mut keep_old = false;
+    let argv: Vec<String> = if argv[0] == "update" {
+        let mut out: Vec<String> = argv[..2].to_vec();
+        let mut i = 2;
+        while i < argv.len() {
+            if argv[i] == "--keep-old-pins" {
+                if keep_old {
+                    return Err(die("--keep-old-pins given twice", USAGE));
+                }
+                keep_old = true;
+                i += 1;
+                continue;
+            }
+            out.extend(argv[i..(i + 2).min(argv.len())].iter().cloned());
+            i += 2;
+        }
+        out
+    } else {
+        argv
+    };
     check_name(&argv[1], "NAME")?;
     let op = if argv[0] == "store" {
         "create"
@@ -47,6 +69,10 @@ pub fn store_or_update(argv: &[String]) -> R {
             ("--var", "var"),
             ("--add-host", "add_host"),
             ("--remove-host", "remove_host"),
+            ("--pin-from", "pin_from"),
+            ("--tls-fingerprint", "tls_fingerprint"),
+            ("--host", "host"),
+            ("--tls-verify", "tls_verify"),
         ]
     } else {
         &[
@@ -57,6 +83,22 @@ pub fn store_or_update(argv: &[String]) -> R {
         ]
     };
     let f = parse_flags(&argv[2..], allowed)?;
+    if op == "update" {
+        // a repeated TLS flag would silently replace the earlier one (parse_flags keeps the last value)
+        for k in ["--pin-from", "--tls-fingerprint", "--host", "--tls-verify"] {
+            let n = argv[2..].iter().step_by(2).filter(|a| *a == k).count();
+            if n > 1 {
+                return Err(die(
+                    format!("{k} given twice (list several hosts as --pin-from H1,H2)"),
+                    USAGE,
+                ));
+            }
+        }
+    }
+    let tls_flags = ["pin_from", "tls_fingerprint", "host", "tls_verify"];
+    if op == "update" && (keep_old || tls_flags.iter().any(|k| flag(&f, k).is_some())) {
+        return update_tls(&argv[1], &f, keep_old);
+    }
     if op == "update" && (flag(&f, "add_host").is_some() || flag(&f, "remove_host").is_some()) {
         let list = |k: &str| -> Vec<String> {
             flag(&f, k)
@@ -149,6 +191,93 @@ pub fn store_or_update(argv: &[String]) -> R {
     if let Some(vars) = s["vars"].as_array().filter(|v| !v.is_empty()) {
         let names: Vec<String> = vars.iter().map(py_str).collect();
         eprintln!("asb: variables: {}", names.join(", "));
+    }
+    Ok(0)
+}
+
+/// `asb update NAME --pin-from H[,H] | --tls-fingerprint FP [--host H] [--keep-old-pins] | --tls-verify ca`:
+/// ask to change how the broker checks the credential's server certificate. No value is read; a human always
+/// decides. `--pin-from` is preferred: the broker reads the certificate itself, so the agent never picks the pin.
+fn update_tls(name: &str, f: &[(String, String)], keep_old: bool) -> R {
+    let other = ["var", "add_host", "remove_host"];
+    if other.iter().any(|k| flag(f, k).is_some()) {
+        return Err(die(
+            format!(
+                "a TLS pin change is its own update (no --var, --add-host or --remove-host)\n{}",
+                crate::text_gen::help("update").unwrap_or_default()
+            ),
+            USAGE,
+        ));
+    }
+    let mut payload = json!({"mode": "store", "names": [name], "op": "update"});
+    let verify = flag(f, "tls_verify");
+    if let Some(v) = verify {
+        if v != "ca"
+            || keep_old
+            || ["pin_from", "tls_fingerprint", "host"]
+                .iter()
+                .any(|k| flag(f, k).is_some())
+        {
+            return Err(die(
+                format!(
+                    "--tls-verify takes ca, alone (it drops every pin)\n{}",
+                    crate::text_gen::help("update").unwrap_or_default()
+                ),
+                USAGE,
+            ));
+        }
+        payload["tls_verify"] = json!("ca");
+    } else {
+        let mut pins: Vec<Value> = vec![];
+        if let Some(list) = flag(f, "pin_from") {
+            if list.split(',').any(|h| h.is_empty()) {
+                return Err(die_help("update")); // an empty --pin-from, or an empty entry in its list
+            }
+            pins.extend(list.split(',').map(|h| json!({"host": h})));
+        }
+        match (flag(f, "tls_fingerprint"), flag(f, "host")) {
+            (Some(fp), host) if !fp.is_empty() && host != Some("") => {
+                let mut one = json!({"fingerprint": fp});
+                if let Some(h) = host {
+                    one["host"] = json!(h);
+                }
+                pins.push(one);
+            }
+            (None, None) => {}
+            _ => return Err(die_help("update")), // --host without --tls-fingerprint, or an empty one of them
+        }
+        if pins.is_empty() {
+            return Err(die_help("update"));
+        }
+        payload["tls_pins"] = json!(pins);
+        if keep_old {
+            payload["keep_old_pins"] = json!(true);
+        }
+    }
+    let r = obtain(
+        payload.as_object().cloned().unwrap_or_default(),
+        "waiting for approval...",
+    )?;
+    let tls = &r["stored"]["tls"];
+    let pins: Option<Vec<String>> = tls["pins"]
+        .as_array()
+        .map(|a| a.iter().map(py_str).collect());
+    let want = if verify.is_some() { "ca" } else { "pin" };
+    // "updated" only when the broker's answer shows the change it was asked for
+    let pins = match pins {
+        Some(p) if tls["mode"].as_str() == Some(want) && (want == "pin") != p.is_empty() => p,
+        _ => {
+            return Err(die(
+                format!("the broker did not confirm the TLS change for {name}; nothing is known to have changed"),
+                crate::exit::BROKER,
+            ))
+        }
+    };
+    let who = py_str(&r["stored"]["name"]);
+    if want == "ca" {
+        println!("updated: {who} has no TLS pin; its server certificate must now pass normal verification");
+    } else {
+        println!("updated: {who} is now pinned to {}", pins.join(", "));
     }
     Ok(0)
 }

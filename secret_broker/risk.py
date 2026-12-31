@@ -66,6 +66,12 @@ def assess(mode, names, spec, analyzer=None, guidance=None):
         return {"level": "high", "model": None, "summary": None, "summary_model": None,
                 "summary_source": None, "summary_reason": None,
                 "reasons": ["an HTTP session always needs a human to approve it; always high"]}
+    if mode == "store" and isinstance(spec, dict) and spec.get("tls_change") is not None:
+        # a TLS pin change: high by code, and no model sees it (the prompt's line is built by code, tlspin.headline)
+        return {"level": "high", "model": None, "summary": None, "summary_model": None,
+                "summary_source": None, "summary_reason": None,
+                "reasons": ["changes how the broker checks the server's certificate (TLS pin) before sending a "
+                            "credential; always high, a human decides"]}
     summary, model_risk, summary_model, src, why = None, None, None, None, None
     rule, late = None, {}
     if analyzer is not None:
