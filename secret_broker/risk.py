@@ -96,6 +96,10 @@ def assess(mode, names, spec, analyzer=None, guidance=None):
     if mode == "store" and spec.get("hosts_after") is not None:
         return {"level": "high", "model": model_risk, **out,
                 "reasons": ["changes which hosts a credential may be sent to; always high, a human decides"]}
+    if mode == "store" and spec.get("tls_change") is not None:
+        return {"level": "high", "model": model_risk, **out,
+                "reasons": ["changes how the broker checks the server's certificate (TLS pin) before sending a "
+                            "credential; always high, a human decides"]}
     if mode == "sudo":
         # a root command is described like any other command, but its level is set by code: whatever the
         # model rates it, a human reads the exact command and decides (nothing auto-approves this mode)

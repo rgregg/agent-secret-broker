@@ -50,6 +50,8 @@ new features.
     printf 'A=...\nB=...\n' | asb store NAME --hosts a.example.com --keys   # one credential, variables A and B
     printf '%s' "$VALUE" | asb update NAME                        # rotate one (needs approval)
     asb update NAME --add-host H[,H] --remove-host H[,H]          # change its allowed hosts (a human always decides)
+    asb update NAME --pin-from HOST[:PORT][,HOST]                 # re-pin a renewed TLS certificate (a human always decides)
+    asb update NAME --tls-fingerprint sha256:HEX [--host H] | --tls-verify ca   # a given pin, or drop the pin
     asb http MGMT POST URL ... --store-as NEW=json:$.key --hosts H  # mint a key: stored as NEW, never shown (a human always decides)
     asb ssh-agent [-- command args...]    # use broker-held SSH keys with ssh/git (see reference.md)
 

@@ -7,6 +7,12 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **`asb update NAME --pin-from HOST[:PORT]` re-pins a credential whose server certificate changed** (Rust `asb`).
+  The broker reads the certificate the host presents and proposes its sha256; `--tls-fingerprint sha256:HEX
+  [--host H]` proposes a given one (checked against the server), and `--tls-verify ca` drops the pin for normal
+  certificate verification. Always a human decision, rated high, never auto-approved; the card shows the
+  credential, each host, the old pins and the new ones. A call whose pin no longer matches now fails with
+  `release failed: tls (certificate changed; new fingerprint sha256:...)`.
 - **The push relay service (`relay/`), not yet deployed.** Phase 1 of the App Store plan: a container that holds
   the APNs key and forwards end-to-end encrypted pushes from brokers to the app. App Attest registration
   (challenge, attestation, assertions, refresh, unregister), handles with a push secret per broker, only `alert`

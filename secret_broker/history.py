@@ -24,7 +24,7 @@ _EV_KEYS = ("reason", "reasons", "model", "risk", "error", "via", "channel", "de
             "approver", "approver_peer", "approver_ip", "always_requested", "always_kind", "latency_ms",
             "duration_ms", "upstream_status", "response_bytes", "secret", "vars", "kind",
             "to_peer", "auto_max", "ssh_fingerprint", "sign_bytes", "value_bytes", "op",
-            "item", "field", "key", "hosts", "hosts_added", "hosts_removed", "grant_id", "scope", "secrets", "grant_minutes",
+            "item", "field", "key", "hosts", "hosts_added", "hosts_removed", "tls_mode", "pins_before", "pins_after", "grant_id", "scope", "secrets", "grant_minutes",
             "grant_left_s", "expires_at", "created_by", "max_risk", "risk_level",
             "host_bound", "host_fp", "host_type", "host_name", "claimed_dest", "suggested_dest", "forwarding", "host_lines",
             "server_name", "server_name_outcome", "old_fps", "stage", "label", "auth_precheck",
@@ -83,6 +83,13 @@ def _clean(v, depth=0):
     if isinstance(v, (list, tuple)) and depth == 0:
         return [_clean(x, 1) for x in v[:30]]
     return None
+
+
+def _pins(v):
+    """A pin list from an audit record: only 64-hex-digit strings survive (at most 20)."""
+    if not isinstance(v, list):
+        return None
+    return [x for x in v[:20] if isinstance(x, str) and len(x) == 64 and all(c in "0123456789abcdef" for c in x)]
 
 
 def _clean_argv(v):
@@ -176,6 +183,8 @@ class History:
                 "op": rec.get("op"), "item": rec.get("item"), "field": rec.get("field"),
                 "key": rec.get("key"), "hosts": rec.get("hosts"), "hosts_added": rec.get("hosts_added"),
                 "hosts_removed": rec.get("hosts_removed"), "final_seq": -1,
+                "tls_mode": rec.get("tls_mode") if rec.get("tls_mode") in ("pin", "ca") else None,
+                "pins_before": _pins(rec.get("pins_before")), "pins_after": _pins(rec.get("pins_after")),
                 "ssh_what": rec.get("ssh_what"), "ssh_headline": rec.get("ssh_headline"), "peer": rec.get("peer"),
                 "client_id": rec.get("client_id"), "client_name": rec.get("client_name"),
                 "argv": _clean_argv(rec.get("argv")), "scripts": _scripts(rec),

@@ -380,6 +380,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class PinMismatch(ssl.SSLError):
+    """The server's certificate matches none of the credential's pins. `presented`: the sha256 (64 hex digits) of
+    the certificate it did present, or None. A hash the broker computed is safe to show to the agent, so it can
+    propose the new pin (`asb update NAME --pin-from HOST`); a human still approves the change."""
+
+    def __init__(self, presented):
+        super().__init__("server certificate does not match any pinned fingerprint")
+        self.presented = presented
+
+
 def build_opener(guard, tls=None, entries=None):
     """An opener whose every connection goes through `guard`. `tls`: the credential's TLS policy
     (verify false, or a pinned fingerprint). No proxy is ever used, and no redirect followed."""
@@ -399,9 +409,10 @@ def build_opener(guard, tls=None, entries=None):
                 def connect(self):
                     super().connect()
                     der = self.sock.getpeercert(binary_form=True)
-                    if not der or hashlib.sha256(der).hexdigest() not in pins:
+                    seen = hashlib.sha256(der).hexdigest() if der else None
+                    if seen not in pins:
                         self.close()
-                        raise ssl.SSLError("server certificate does not match any pinned fingerprint")
+                        raise PinMismatch(seen)
             https_base = Pinned
     secure = _factory(https_base, guard, entries)
 

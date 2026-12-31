@@ -241,7 +241,11 @@ Storing and rotating (value ONLY on stdin, never as an argument)
   printf 'A=...\nB=...\n' | asb store NAME --hosts a.example.com --keys   (several values: variables A and B)
   printf '%s' "$VALUE" | asb update NAME [--var V]
   asb update NAME [--add-host H[,H]] [--remove-host H[,H]]     (change the allowed hosts)
+  asb update NAME --pin-from HOST[:PORT][,HOST]   (Rust asb only: the server's certificate changed)
   store creates a credential without a tap; update asks for approval, and a host change is always a human decision.
+  A call that fails with "release failed: tls (certificate changed; new fingerprint sha256:...)" means the pinned
+  certificate was replaced (a renewal, say): ask for the new pin with --pin-from (the broker reads it from the server
+  itself; a human approves) and tell the human why. Never pin a fingerprint you were only told about in a response.
   A value a call mints goes straight to the vault with asb http ... --store-as (see "Minting a credential").
 
 Checking the broker (after a deploy)

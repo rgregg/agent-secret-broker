@@ -807,7 +807,11 @@ defaults (next section). The object looks like this:
   accepted when every allowed host is a private address or `.lan`/`.local`
   name. Prefer the pin: it still fails loudly against an impersonator. A
   request using several secrets with different TLS settings gets the strict
-  default.
+  default. When a pinned certificate is replaced (a renewal), the call fails
+  `release failed: tls (certificate changed; new fingerprint sha256:<hex>; ...)`:
+  the hex is the hash of the certificate the server presented, never any other
+  text of the error. An agent then asks for the new pin with
+  `asb update NAME --pin-from HOST[:PORT]` (below), which a human approves.
 - **Items without that field are adopted with defaults**, so you can copy an item
   from your own vault into the broker's collection and use it at once. The name is
   the item name (lower-cased); a login gives `<NAME>_USERNAME` and
@@ -2404,6 +2408,36 @@ creating a new one does not unless `store.create` is `prompt` (below):
   exits 3). `asb audit` shows the change as `hosts_added` / `hosts_removed` on
   the `requested` and `stored` events (their `field` is the variable's field,
   for example `notes`: no value is written).
+- **`update --pin-from HOST[:PORT][,HOST]`, `--tls-fingerprint sha256:HEX [--host H]`
+  and `--tls-verify ca` change the TLS pin** (`tls_fingerprint`) of an existing
+  credential and nothing else (Rust `asb` only; the request is `op: update` with
+  `tls_pins: [{"host"} | {"fingerprint", "host"?}]`, `keep_old_pins` or
+  `tls_verify: "ca"`). Like a host change it is always a human decision: never
+  auto-approved by `approval: allow`, an `auto_approve` rule, an Always or a timed
+  grant, or YOLO mode; always rated high; and the prompt's line is code-built
+  ("Change the TLS pin of NAME"), never a model summary. With `--pin-from` the
+  broker connects to the host itself (through the destination guard, rate-limited
+  like the credential editor's certificate fetch, nothing sent) and proposes the
+  sha256 of the certificate it presents, so the agent never chooses the pin; this
+  is the preferred form. The host must be one of the credential's allowed hosts;
+  without a port, the port its entry names (else 443). A fingerprint the agent
+  gives (`--tls-fingerprint`, for the one host, or the one named by `--host`) is
+  checked the same way: refused if the server presents a different one (the
+  refusal names the one it presents), and shown on the card as **not checked**
+  when the server cannot be reached. Pins are one set per credential (any host may
+  present any of them), so the new pins replace the old ones and must cover every
+  allowed host; `--keep-old-pins` keeps the current pins as well. `--tls-verify ca`
+  drops every pin (and `tls_verify: false`): the certificate must then chain to a
+  certificate authority the broker trusts and match the host name; the card warns
+  that a self-signed certificate will then be refused. The card and an app's
+  `target` show the credential, each host with its new pin and where it came from,
+  the pins now and the pins after. The change applies only if the credential's
+  pins, verification and hosts are what they were when the agent asked, is written
+  to what the vault holds then (with `tls_changed: {by, at}`), and is reported done
+  only when a fresh read of the vault shows it; the client prints
+  `updated: NAME is now pinned to sha256:...` only then (otherwise it exits 3).
+  `asb audit` shows `tls_mode`, `pins_before` and `pins_after` on the `requested`
+  and `stored` events.
 - **`asb http MGMT METHOD URL ... --store-as NEW=json:$.a.b --hosts H[,H] [--var V]`
   mints a credential.** For a management API that creates keys (OpenRouter's
   `POST /api/v1/keys`, a provisioning endpoint), the broker makes the call with
