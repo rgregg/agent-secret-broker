@@ -855,10 +855,12 @@ mod tests {
         let mut s = ready();
         s.handle(page(&["a"]));
         s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("a")]));
+        let p = s.picks("a");
+        s.set_picks("a", p);
         let fx = s.handle(FeedEvent::SignInRequired);
         assert_eq!(fx, vec![Effect::StopFeed, Effect::WithdrawAll]);
         assert_eq!(s.phase, Phase::SignedOut);
-        assert!(s.needs_sign_in_again && s.requests.is_empty());
+        assert!(s.needs_sign_in_again && s.requests.is_empty() && s.picks.is_empty());
         // pages from a feed still winding down are ignored
         assert_eq!(s.handle(page(&["a"])), vec![]);
         assert!(s.requests.is_empty());
