@@ -1586,10 +1586,10 @@ delivered if at least one succeeds.
 
 - `ticker`: Home Assistant `ticker.notify`; delivery is verified, since
   Ticker returns 200 even when it drops a notification. With `ha_hook`
-  configured (below) it also renders Approve/Deny buttons.
-- `telegram`: message with a URL button to the approval page. With
-  `allowed_users` set it also carries Deny/Approve buttons that decide the
-  request in the chat (see Telegram action buttons below); without it nothing
+  configured (below) it also renders the quick prompt's buttons (Notifications) and a More options link.
+- `telegram`: message with a More options URL button to the approval page. With
+  `allowed_users` set it also carries the quick prompt's buttons (Allow for N min or Approve, then Deny) that decide
+  the request in the chat (see Telegram action buttons below); without it nothing
   can be approved from inside the chat. The message is edited to
   APPROVED/DENIED/EXPIRED when settled, which removes the buttons.
 - `webpush`: browser push, described under Web Push below.
@@ -1614,9 +1614,11 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
   next one arrives, so an iPhone that cannot reach the client API (Tailscale off) is not sent every prompt twice.
   A prompt's receipt nonce is registered before the push goes out, so a receipt faster than Apple's answer counts.
 - `actions`: this transport's action policy, as for any transport; without it, `approver_api.actions` (the app
-  banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. The buttons follow the Mac app's banner rules
-  (`banner_actions`): Approve and Deny only where both are allowed; a request with a review, or one only a page decides,
-  gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
+  banners' policy) when that is set, else `notify_actions`, so the app's own check agrees. An iPhone that registered
+  the `quick` feature gets the quick prompt (`ASB_Q_*`, see Notifications and `POST /v1/approver/devices`): the main
+  button (on a reviewed kind too, answering its review), Deny unless the policy turns it off, More options. An older
+  app's buttons follow the Mac app's banner rules (`banner_actions`): Approve and Deny only where both are allowed; a
+  request with a review, or one only a page decides, gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
   level (no extra Face ID step for a high-risk request); Deny works from the Lock Screen.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
   `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
@@ -1695,7 +1697,7 @@ Which buttons a request gets is decided centrally:
 - `approve_max_risk`: `none|low|medium|high` (default `high`); Approve is offered
   when the request risk is at or below it (no verdict counts as high).
 - `deny` (default `true`).
-- **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
+- **Allow for N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
   button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
   rating). Its kind is `risk` (up to this request's rating) where the card offers it and may be a one-tap choice
   (`Broker.quick_grant_ok`: not on a root command, not on a request rated high); never `any`, which needs the card's
@@ -1703,9 +1705,36 @@ Which buttons a request gets is decided centrally:
   for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
   `timed_grants.durations`. The broker fixes both when it sends the notification (`req.notify_grant`): a token
   channel never picks either, and the button is refused (403, token not spent) where none was offered. No grant
-  button for a kind no grant covers, or where notifications have no buttons at all (credential
-  requests, root commands, plans, proposals, held WebSocket messages, a changed or new host key). Web push shows it
-  as the first button ("Allow 30 min", then Deny; Approve once is on the page when only two buttons fit).
+  button for a kind no grant covers, or where a notification may not approve (below). It takes Approve's place:
+  a token that may make the grant may also approve just once (less than it may already do), but only one main
+  button is shown.
+
+**The quick prompt** (`quickprompt.py`). Every quick place shows the same thing: the iPhone's and iPad's banner and
+expanded card, the Mac and Linux approver banners, a web push, a Home Assistant (Ticker) notification and a Telegram
+message. Each leads with the four facts below, then at most three buttons, in this order:
+
+1. the main one: **Allow for N min** (above) where a timed approval may be a one-tap choice, else **Approve** (once);
+   **Open to enter value** for a credential whose value you type on the approval page; none where this place may
+   not approve (`approve_max_risk`, or a kind it cannot show);
+2. **Deny**, unless `deny` is false;
+3. **More options**: the app's full view of the request, or for a notification the approval page. Every other
+   choice (a different duration, Always, a host key, session limits, a plan's duration, single proposal entries) is
+   there.
+
+A root command and a request rated high or unrated get **Approve** (once), never a timed approval, as the main
+button. A request with a warning about which machine it is gets no main button anywhere (a remote command whose host
+key changed, whose host is not pinned yet, or whose machine name disagrees with its address; an SSH login whose
+machine name disagrees, whose session bind is invalid or for an earlier hop, or whose server name disagrees with a
+pinned key or the server directory): the warning is read on the full view.
+
+The approver apps (signed in) offer the main button wherever their full view may approve, a kind with a review
+included (a root or remote command, a plan, a proposal, a held WebSocket message, a WebSocket setup change), whatever
+its length: the four facts are what a quick place decides on, the full text is one tap away (More options), and the
+tap answers the review (see `quick` under the approver app API). A notification that carries the request's single-use
+token (web push, Home Assistant, Telegram) never approves a root command, a plan, a policy or guidance proposal, a
+held WebSocket message, a credential request or WebSocket setup change, or a remote command with a script, a host key
+to compare, a machine-name warning, a command line over 60 characters or something in it that looks like a secret.
+It shows **Deny** and **More options** for those, and its token cannot approve them (403, not spent; `decide_via`).
 
 Every prompt leads with four facts (`prompt.py`): the **credential**, what the agent is trying to do (the model's
 description where the kind may show agent-influenced text, else a line built from the request: "Read authentik:
@@ -1793,10 +1822,14 @@ the broker, so nothing is opened. Config:
 - Startup validation names the field: `ha_hook.key_file` (missing, unreadable,
   short), `ha_hook.key`, `ha_hook.allowed_devices` (not a list of strings).
 
-Ticker action ids (Deny first, title shown on the button):
+Ticker actions, in the quick prompt's order (title shown on the button):
 
+    {"action": "ASB|grant|<rid>|<token>",   "title": "Allow for 30 min"}   (or ASB|approve|..., "Approve")
     {"action": "ASB|deny|<rid>|<token>",    "title": "Deny"}
-    {"action": "ASB|approve|<rid>|<token>", "title": "Approve"}
+    {"action": "URI", "title": "More options", "uri": "<approval page>"}
+
+A value typed on the page puts `{"action": "URI", "title": "Open to enter value", ...}` first instead. The `grant`
+decision makes exactly the timed approval the notification offered.
 
 `rid` and `token` are url-safe (about 22 chars each; the id stays under 100
 characters). The token is the same single-use per-request token as Web Push; the
@@ -1811,7 +1844,7 @@ Endpoint, on the client listener (the port agents use):
 
     POST /v1/hooks/ha/decide
     Authorization: Bearer <hook key>
-    {"rid": "...", "token": "...", "decision": "approve|deny", "device": "device-1"}
+    {"rid": "...", "token": "...", "decision": "grant|approve|deny", "device": "device-1"}
 
 `device` is optional (empty = absent), max 64 chars of `A-Za-z0-9_.:-`. Body cap 2 KB. Status:
 200 `{"ok": true, "decision": ...}` decided; 400 malformed; 403 bad or missing
@@ -2016,7 +2049,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `GET /v1/approver/history?limit=<n>` | bearer token | The approval site's History as JSON: `{"requests": [...], "total": n}`, the newest `n` finished requests (default 20, at most 100), newest first. Each has `id`, `mode`, `mode_label`, `credentials`, `what` (the History line: method and URL without its query string, the command, the host), `outcome`, `error`, `risk`, `client`, `summary`, `requested` and `decided` (epoch seconds), `decided_by` (a person, a rule, a grant, YOLO mode; null when nobody), `channel` (where the person decided) and `scope` (what the approval covered: `once`, `for 15 min: this exact request`, `always (a standing rule)`, `denied`, ...). 400 for a bad `limit` |
 | `GET /v1/approver/history/request?id=<id>` | bearer token | One finished request as the History pop-over shows it: the row above plus `fields` (`[{"label", "value", "code"?}]`, plain text; never a value, a query string or a purpose), `details` (the retained request details in the pending list's `details` shape, null when none are kept), `details_note` and `timeline` (`[{"event", "ts"}]`). 404 unknown, 409 still pending, 400 bad id. Audited as `request_detail_viewed` (`channel: app`) |
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "features", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
-| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval may be a one-tap choice (not on a root command or a high request) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`; 400 bad body, 409 over 10 devices |
+| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval may be a one-tap choice (not on a root command or a high request) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`. `quick` = the app has the quick prompt's categories: every prompt gets the main button, then Deny, then More options (`ASB_Q_GRANT_<N>` "Allow for N min", `ASB_Q_APPROVE`, `ASB_Q_ENTER` "Open to enter value", `ASB_Q_NONE` no main button; each with a `_ND` twin without Deny), and the push's `asb.q` is the main button: `{"a": <action id>}` (the row's `quick.primary.action`, which the app sends as it is), with `"r"` (the review's digest, sent as `reviewed`) and `"c"` (send `confirmed: true`) for a kind with a review; it takes precedence over `grant`; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
 | `GET /v1/approver/machines` | bearer token | `{"machines": [{"name", "addresses", "fingerprints", "note", "source", "updated_by", "updated_at"}], "proposals": [...]}`, the [machine list](#machine-names-the-machine-list) and the agents' waiting proposals |
 | `POST /v1/approver/machines` | bearer token | save one machine: `{"name", "addresses": [...], "fingerprints"?, "note"?, "replace_from"?}` (exactly these addresses; `replace_from` renames) or, with `"add": true` and one address, add it to the machine (made if missing): **Name this machine**. -> `{"ok": true, "machine": {...}}`; 400 with `error` for a bad name or address |
@@ -2097,11 +2130,23 @@ facts above; `ai` true when the description is the model's, unverified), `defaul
 for" duration, or 30) and `default_grant` (the action id the main **Allow for** button sends: `grant:risk:<m>`, at
 level 3 `grant:ceiling:<m>` or `grant:root:<m>`, or null).
 
-`banner_actions` never includes `approve` for a row with a `review`, or for a kind a notification button cannot
-decide: a banner cannot show the review. It does include `deny` for every kind when `approver_api.actions` allows
-Deny (the default), so a banner Deny always reaches the broker. The apps put a **Review…** button (or **Open to
-enter value**) on such a banner, which opens the app on the request (or the value page), and Deny beside it only when
-`banner_actions` has it. No token-carrying transport (push, Home Assistant, Telegram) gets a button for these kinds.
+Level 4 rows also carry `quick`, the quick prompt (see Notifications) the app shows on its banner and expanded card,
+decided by the broker so every app shows the same: `{"primary": {"action", "label"} | null, "deny": "Deny" | null,
+"more": "More options"}`. `primary.action` is the level-4 action id the main button sends as it is
+(`grant:risk:<m>` with label "Allow for N min", or `approve` with "Approve"), or `enter` ("Open to enter value": open `entry_url`). `primary` is null where the banner's
+policy (`approver_api.actions`, else `notify_actions`) or the request does not allow an approval there (a held
+review too); `deny` is null when the policy turns Deny off. For a kind with a `review`, `primary` also has `reviewed`
+(the digest to send) and `confirm` (the review's second question, or null): the tap answers the review, so the app
+sends `reviewed` and, when `confirm` is set, `confirmed: true`. That is so whatever the review's length: the quick
+place decides on the four facts (Approve is never hidden because the details do not fit), and its More options opens
+the whole text. "More options" opens the app's full view of the request.
+
+`banner_actions` (for the apps before `quick`) never includes `approve` for a row with a `review`, or for a kind a
+notification button cannot decide: a banner cannot show the review. It does include `deny` for every kind when
+`approver_api.actions` allows Deny (the default), so a banner Deny always reaches the broker. Those apps put a
+**Review…** button (or **Open to enter value**) on such a banner, which opens the app on the request (or the value
+page), and Deny beside it only when `banner_actions` has it. A token-carrying transport (push, Home Assistant,
+Telegram) gets only Deny for these kinds.
 
 A 409 (or a guidance change) wakes the long poll, and the apps fetch the list again at once (`wait=0`), so the new
 review or its `hold` shows right away. A confirmation dialog approves the review it was opened on: the app sends that
@@ -2253,7 +2298,8 @@ Create an OAuth2/OpenID provider (placeholders; adapt names to your install):
 
 ### Telegram action buttons (`allowed_users`)
 
-Deny and Approve buttons on the Telegram message. The broker long-polls
+The quick prompt's buttons on the Telegram message (Notifications): **Allow for N min** or **Approve**, then
+**Deny**, then the **More options** link (**Open to enter value** first for a value typed on the page). The broker long-polls
 `getUpdates` (only `callback_query` updates) over an outbound connection, so
 nothing listens for Telegram and no path is opened through the SSO proxy. The bot
 must not have a webhook set (Telegram then answers `getUpdates` with 409, logged
@@ -2268,10 +2314,12 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
   would never match).
 - Buttons follow the usual action policy; a per-entry `actions` object narrows
   Telegram alone, e.g. `{"approve_max_risk": "medium"}` for Deny only on high risk.
-  Requests that never get buttons on any channel (credential entry, plans,
-  guidance proposals, sessions, root commands) get none here, and no tap can create
-  an Always, timed approval or SSH rule.
-- Button data is `ASB|<approve|deny>|<rid>|<token>` with the same single-use
+  The kinds no notification approves (see the quick prompt under Notifications: root
+  commands, plans, proposals, held WebSocket messages, credential requests and WebSocket
+  setup changes, remote commands with a script, a long or secret-looking command line,
+  and any request with a warning about which machine it is) get Deny only. A tap never creates an Always or SSH rule;
+  **Allow for N min** makes exactly the timed approval the broker put on the message.
+- Button data is `ASB|<grant|approve|deny>|<rid>|<token>` with the same single-use
   token as Web Push and the HA hook (at most 64 bytes; if it would be longer the
   message is sent with the link only).
 - A tap counts only if it comes from a listed user, in the configured chat, on the
@@ -2284,7 +2332,7 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
   10 such lines a minute, the rest counted as `suppressed` on the next one. A wrong
   token is logged once, by `decide_via`, with `status: 403`. The token and button
   data are never logged.
-- The tap is answered with a fixed toast: Approved, Denied, Already decided or
+- The tap is answered with a fixed toast: Allowed, Approved, Denied, Already decided or
   Not allowed.
 - Poll failures back off (1 s doubling to 60 s) and are logged as
   `telegram_poll_error` with a fixed `error` (`unauthorized`, `conflict`, `http`,
@@ -2294,8 +2342,8 @@ Security: whoever controls a listed Telegram account can approve any request tha
 gets buttons, without the SSO session the approval page needs. Bot chats are not
 end-to-end encrypted, so the request text (secret names, method, URL, summary)
 is stored on Telegram's servers, as it already is for the link-only message.
-Telegram cannot approve credential entry, plans, guidance, sessions, root
-commands, Always or timed approvals. Buttons from before a broker restart are
+Telegram cannot approve the kinds above (it may deny them), create an Always, or
+make any timed approval but the one on the message. Buttons from before a broker restart are
 refused (`message`).
 
 Messages cross whatever service carries them and include secret names, the
@@ -2656,7 +2704,7 @@ as every other POST there; the worker's fetch sends the SSO session cookie).
 It requires `X-Requested-With: asb`, `Content-Type: application/json` and a
 same-origin request; no CSRF form token, since the single-use token plays that
 role. Body (max 2 KB): `{"rid": "...", "token": "...", "decision": "approve"|"deny"|"grant"}` (`grant`: the
-notification's **Allow N min** button; its kind and minutes are the ones the broker put on the notification)
+notification's **Allow for N min** button; its kind and minutes are the ones the broker put on the notification)
 (`rid` optional; without it the token alone selects the pending request).
 
 | Status | Meaning |
@@ -3304,7 +3352,7 @@ Choosing one approves the current request as usual and creates the approval. Bot
 
 **Root commands** (`sudo`): the `risk` kind is the root grant (stored as kind `root`): every root command from that
 machine for N minutes, offered beside Approve once when `root` is in `timed_grants.kinds` (see Root commands), never
-the default pick and never a notification's **Allow N min**. A root command is rated high by code, so "up to its
+the default pick and never a notification's **Allow for N min**. A root command is rated high by code, so "up to its
 rating" is every root command; there is no `any` and no Always for one.
 
 **Always** is the same shape with no expiry. It is offered for web calls, run-with-secret, remote commands, SSH
@@ -3341,7 +3389,7 @@ and the note are under a collapsed **Advanced**.
   are picked; with Always, the note under the chips says what it covers until revoked.
 - **Default pick:** where a timed `risk` grant is offered and may be a one-tap choice (not a root command, not a
   request rated high: there "up to this rating" covers nearly everything on the credential), the approver's last duration (the same remembered value the
-  notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
+  notifications' **Allow for N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
 
 Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label
 spells out the result ("Approve once", "Allow for 30 min" with a subtitle saying what it covers, "Approve everything
@@ -3427,7 +3475,7 @@ lock, so a human decision and a standing approval never both act. A request rele
 ### Creating and revoking
 
 - **Only an explicit human choice creates one**, on the dashboard card, the approval-link page or an approver app,
-  with the same SSO, CSRF and same-origin checks as the other buttons. A notification's **Allow N min** makes a timed
+  with the same SSO, CSRF and same-origin checks as the other buttons. A notification's **Allow for N min** makes a timed
   `risk` grant (see Notifications); no notification makes an Always. A denied or already decided request creates
   nothing.
 - **Duplicates.** A grant with the same set, kind, mode, client, server and ceiling replaces (and, timed, restarts)
@@ -3705,11 +3753,11 @@ All of this is enforced in code (tests/test_guidance_proposals.py):
   `_auto_allowed`, the standing-approval claim (Always, timed grants), SSH rules or
   `approval: allow` / `risk.auto_approve_max high` / `auto_modes`. `_release` raises for
   the mode as a last guard. The card has no Always or Approve-for-a-while chips.
-- **Notification buttons cannot decide it.** The notification carries no action buttons
-  and no action token on any transport, and `decide_via` refuses the `push` and `ha`
-  channels for the mode (403, nothing spent). Only the dashboard (`POST /decide`) and the
-  link page (`POST /a/<nonce>`) can decide, with the same SSO, CSRF, Origin and
-  trusted-peer guards, after you viewed the text.
+- **Notification buttons cannot approve it.** The notification carries Deny (and More
+  options) only, and `decide_via` refuses an approve from the `push`, `ha` and `telegram`
+  channels for the mode (403, nothing spent). Only the dashboard (`POST /decide`), the
+  link page (`POST /a/<nonce>`, with the same SSO, CSRF, Origin and trusted-peer guards)
+  and an approver app (its full view, or its quick prompt on the four facts) can approve.
 - **Presence hold.** The notification is held while a page is open and released on the
   fallback like any other. The text is the same names-only line either way:
   `Guidance change proposed for N credentials`, with no guidance text.
@@ -3827,8 +3875,9 @@ The file is one JSON object; any of the three lists may be missing, not all:
 
 **The card.** Always HIGH by code with no model call; never auto-approved by `approval: allow`, a timed grant,
 Always, any rule or `auto_approve_max`; the notification carries counts only ("Policy change proposed: 65 rules,
-10 read-only commands, 1 guidance entry") and **no buttons**, and no token channel (push, Home Assistant, Telegram,
-the approver app) can decide it: only the dashboard or the approval link, after you have seen it. Every entry is
+10 read-only commands, 1 guidance entry") and no Approve button (Deny and More options only), and no token channel
+(push, Home Assistant, Telegram) can approve it: only the dashboard, the approval link or an approver app (its full
+view, or its quick prompt, whose tap answers the review's question). Every entry is
 listed with:
 
 - for a rule: the credential, mode and name; its **full scope** in the words of the Policies table
@@ -4044,8 +4093,8 @@ validated exactly as the catalog will read it back before anything is written. I
   model call: there is no value at request time and the purpose is untrusted. Never auto-approved: not by
   `approval: allow`, Always, timed grants or SSH rules; the card has none of those controls, and
   `decide_via` refuses an approve without the human's validated entry (400, nothing claimed) and refuses
-  every token channel (push, Home Assistant). The notification has no buttons and carries only
-  `Credential requested: NAME`.
+  an approve from every token channel (push, Home Assistant, Telegram), which may deny. The notification carries only
+  `Credential requested: NAME`, with **Open to enter value** and Deny.
 - The value is held in memory from the form post until the vault write finished. It is never in the audit log,
   history, request details, notifications, results, HTML, redirects, URLs or logs.
 - Audit: `requested` (mode, kind, suggested hosts, purpose length and hash), `assessed`, `notified`,
@@ -4071,8 +4120,9 @@ the whole result.
   (others get 403). `ttl_s` is 60 to 900. `GET /v1/status` shows `features.sudo`.
 - Always HIGH by code with no model call. Never auto-approved by policy: `approval: allow`, Always, credential timed
   grants, SSH rules, `auto_modes` and YOLO mode cannot reach it, and a form post asking for one is refused (400) and
-  claims nothing. No notification button can decide it; the notification carries the command and a link,
-  and only the approval page or an approver app showing the command approves. The card shows the command
+  claims nothing. No notification button can approve it (web push, Home Assistant and Telegram carry Deny and
+  More options; the notification carries the command and a link), and only the approval page or an approver app
+  approves. The card shows the command
   shell-quoted, with every non-ASCII character as `<U+XXXX>`.
 - Timed approval for root ("root grant"). Where `timed_grants.enabled` and `sudo.timed_grants` (default true) are on,
   `timed_grants.kinds` lists `root` (it does by default) and `timed_grants.max_risk` is `high` (the default: a root
@@ -4233,9 +4283,9 @@ for a day, until the broker restarts). History leaves requests that never reache
 list unless "show requests that never reached you" is ticked (or the `unreachable` outcome is chosen).
 
 The three non-pinned states are **always a human decision**, rated high by code: no auto-approve rule (config or stored),
-`approval: allow`, grant, Always or SSH-rule chip is consulted, a decision carrying one is 400 and claims nothing, there is no
-notification button (host and port are in the notification, never a fingerprint), and every token channel (push, Home
-Assistant, Telegram) is refused. The card shows host, port, the SHA-256 fingerprint and the command, "First time seeing this
+`approval: allow`, grant, Always or SSH-rule chip is consulted, a decision carrying one is 400 and claims nothing, a
+notification offers no main button (host and port are in the notification, never a fingerprint; Deny and More options
+only), and every token channel (push, Home Assistant, Telegram) is refused an approve (it may deny). The card shows host, port, the SHA-256 fingerprint and the command, "First time seeing this
 key. Compare the fingerprint with the host before approving." (trust on first use), and for `changed` a large red banner with
 the presented and the pinned fingerprints and the man-in-the-middle caution above the command. Buttons:
 
@@ -4346,7 +4396,8 @@ it, at any rating, so a grant made there covers anything on that host for its du
 you would approve anything on anyway. Either can be an **Always**, pinned the same way. An unrated command is offered
 `any` only. Each command is still audited with its full command (`grant_used.command`, or a script's hash). Older
 `exact` and `host` grants keep working until they expire. Token channels (push, Home
-Assistant, Telegram) cannot create grants. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
+Assistant, Telegram) create only the quick timed grant ("Allow for N min", `risk` at this
+rating), and only on a short command shown whole on a settled host with no machine warning. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
 and `grant_max_risk`; grants are listed and revoked on the key's Policies page and the Clients tab ("remote commands with
 this credential on ryan@nas rated medium or lower").
 
@@ -4620,9 +4671,9 @@ vault is seen within `CATALOG_TTL` (60 s); changes made through the broker apply
 
 ### Notifications
 
-Push, Home Assistant, Telegram and ticker carry **no Approve or Deny**: the text is
+Push, Home Assistant, Telegram and ticker carry **no Approve**, only Deny and More options: the text is
 `Plan requested: <client name>, <n> rule(s): <secret names>` plus a link to the card. Every token channel
-refuses mode `plan`.
+refuses to approve mode `plan`.
 
 ### Audit and History
 
@@ -5024,10 +5075,10 @@ against the session's refusal budget).
 The card shows the message type, server and session, the frame's size and full SHA-256, the current allow list and the
 **whole message**: the object the server will parse (strict JSON, so no duplicate keys), pretty-printed, every
 non-ASCII and control character as a `\uXXXX` escape, nothing cut or scrubbed, in a scrolling box (with a warning
-when part of it looks like a password, token or key). It is shown only on the approval page, never in a notification,
-the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Because
-only that page shows the message, only that page can send it: its notifications carry no buttons and the approver app
-offers only Deny (and a link to the page). The human can:
+when part of it looks like a password, token or key). It is shown in full only on the approval page and an approver app's full view, never in a notification,
+the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Its token
+notifications (web push, Home Assistant, Telegram) carry only Deny and More options; an app's quick prompt may send
+it on the four facts, and an older approver app offers only Deny (and a link to the page). The human can:
 
 - **Send once**: the held frame is sent as is; the broker checks its SHA-256 against the one the card showed before
   sending, and the next such frame asks again.

@@ -90,6 +90,7 @@ from . import sshhosts as sshhosts_mod
 from . import serverdir as serverdir_mod
 from . import machines as machines_mod
 from . import prompt as prompt_mod
+from . import quickprompt as quick_mod
 from . import crededitor as crededitor_mod
 from . import valueremoval as valueremoval_mod
 from . import aliases as aliases_mod
@@ -4548,31 +4549,30 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                    "open the approval page to shorten them.")
             title = ("WebSocket session requested [HIGH]" if req.spec.get("kind") == "ws"
                      else "HTTP session requested [HIGH]")
-        no_buttons = req.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message") or (
-            req.mode == "exec" and req.spec.get("host_state"))
+        # the quick prompt (quickprompt): a notification never approves a kind it cannot show in full, but denies it
+        approvable = quick_mod.token_may_approve(req) and not quick_mod.identity_warning(self, req)
         mins = self.grant_prefs.minutes(self.cfg.get("allowed_user"), self.grant_durations())
         facts = prompt_mod.facts(req, mins)
-        req.notify_grant = None if no_buttons else self._notify_grant(req, mins)
+        req.notify_grant = self._notify_grant(req, mins) if approvable else None
         n = notify_mod.make_notification(
             rid=req.id, tag=f"secret-{req.id[:8]}", title=title, text=msg, names=req.names,
             risk=req.risk["level"] if req.risk and req.mode != "plan" else None, url=url,
             source=req.source if req.mode != "plan" else req.client["name"],
             summary=req.summary, expires_at=req.expires, transport=self.notifier,
             default_policy=self.action_policy, facts=facts,
-            grant_minutes=req.notify_grant[1] if req.notify_grant else None)
-        if no_buttons:
-            # No Approve button on any transport: only the dashboard, the link page or an approver app that shows the
-            # whole review can approve. No token either, so no push/ha/telegram button decides anything. The approver
-            # app's banner keeps its Deny (when its policy allows one): it denies through `approver_api.decide`,
-            # which never needs the token.
-            n = dataclasses.replace(n, actions=[], action_token=None, transport_actions={
-                id(leaf): ([a for a in n.transport_actions.get(id(leaf), []) if a.id == "deny"]
-                           if not getattr(leaf, "carries_token", True) else [])
-                for leaf in notify_mod.leaves(self.notifier)})
+            grant_minutes=req.notify_grant[1] if req.notify_grant else None,
+            approvable=approvable, entry=quick_mod.needs_value(req))
+        # Not `approvable`: no Approve button on any transport, and the token cannot approve (decide_via); only the
+        # dashboard, the link page or an approver app that shows the whole review can. Deny stays where the policy
+        # allows it. The approver apps decide through `approver_api.decide` and show their own quick prompt
+        # (approver_api.quick_view).
         req.notification = n
         # The token is shared by every transport, so what it may do is the UNION
         # of the actions offered anywhere (per-transport narrowing is not tracked).
-        req.offered = frozenset(a.id for a in n.actions) if n.action_token else frozenset()
+        # A token that may make the timed approval may also approve just once (less than it may already do): an
+        # older service worker or a hand-made call may send `approve` where the quick prompt shows "Allow for N min".
+        offered = {a.id for a in n.actions} | ({"approve"} if any(a.id == "grant" for a in n.actions) else set())
+        req.offered = frozenset(offered) if n.action_token else frozenset()
         if n.action_token:                          # only its hash is kept
             req.action_hash = hashlib.sha256(n.action_token.encode()).digest()
         # Sends never run on the request thread: the agent's create call returns at the same
@@ -5534,7 +5534,9 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if tap.get("refused"):
             self._tg_refused(reason=tap["refused"], user=who)
             return 410 if tap["refused"] == "settled" else 0
-        code, _ = self.decide_via("telegram", tap["rid"], tap["decision"], who, token=tap["token"])
+        grant = tap["decision"] == "grant"      # the quick prompt's "Allow for N min" (Broker._notify_grant)
+        code, _ = self.decide_via("telegram", tap["rid"], "approve" if grant else tap["decision"], who,
+                                  token=tap["token"], notify_grant=grant)
         if code not in (200, 403):      # decide_via already logs telegram_decide_refused for a 403
             self._tg_refused(reason="status", status=code, rid=tap["rid"], user=who)
         return code
@@ -5641,8 +5643,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (("grant" if notify_grant else decision) not in match.offered
                                                 or (notify_grant and not match.notify_grant)
-                                                or match.mode in ("guidance", "rules", "credential", "plan", "sudo", "ws_message")
-                                                or (match.mode == "exec" and match.spec.get("host_state"))):
+                                                or (approve and not quick_mod.token_may_approve(match))
+                                                or (approve and quick_mod.identity_warning(self, match))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
                         code, refused_log, unoffered = 403, True, match
@@ -5733,7 +5735,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     # a host the key does not fully pin: a person on a web channel decides, once; the choice
                     # (once, remember, replace) is validated here against what the card could have offered
                     problem = self._exec_choice_problem(req, approve, exec_host, confirm_replace)
-                    if problem or ch.token_required:
+                    if problem or (approve and ch.token_required):     # a notification's Deny still denies it
                         req, code = None, 400
                 elif req is not None and exec_host is not None:
                     req, code = None, 400   # a host-key choice on anything else claims nothing
@@ -8421,7 +8423,7 @@ _DASH_JS = _KEEP_JS + _DASH_JS + proposals_mod.JS_INIT + rulesprop_mod.JS_INIT
 
 # Single source of truth for the worker version: rendered into the worker, the
 # X-SW-Version header on /sw.js, and the Settings page ("expected" version).
-SW_VERSION = "17"
+SW_VERSION = "18"
 
 _SERVICE_WORKER = r"""
 var SW_VERSION='__SW_VERSION__';
@@ -8578,18 +8580,19 @@ self.addEventListener('push',function(e){
   tag=String(d.tag||'secret-request');var t0=Date.now();T0[tag]=t0;
   tell({type:'diag',what:'push received',v:SW_VERSION});
   var r1=Promise.all([rep('push',{ok:parsed,tag:tag}),receipt(d,'push')]);
-  // Buttons: only what the payload lists (Deny, Approve), then Review, capped to
-  // what this browser/platform allows. The notification body click always opens.
+  // Buttons: the quick prompt (quickprompt): the main one ("Allow for N min", else Approve, or "Open to enter
+  // value" for a value typed on the page), then Deny, then More options, capped to what this browser/platform
+  // allows (2 on most). The notification body click always opens.
   var data={url:HOME_URL(),names:String(d.body||'').slice(0,200)};
   var acts=[];
+  if(d.entry)acts.push({action:'open',title:'Open to enter value'});
   if(d.token&&d.rid&&Array.isArray(d.actions)){
     data.rid=String(d.rid);data.token=String(d.token);
-    // design v2: the timed "Allow N min" leads, then Deny; Approve (just once) only without it (2 buttons fit)
     if(d.actions.indexOf('grant')>=0)acts.push({action:'grant',title:String(d.grant_label||'Allow').slice(0,24)});
+    else if(d.actions.indexOf('approve')>=0)acts.push({action:'approve',title:'Approve'});
     if(d.actions.indexOf('deny')>=0)acts.push({action:'deny',title:'Deny'});
-    if(d.actions.indexOf('approve')>=0&&d.actions.indexOf('grant')<0)acts.push({action:'approve',title:'Approve'});
   }
-  acts.push({action:'open',title:'Review'});
+  if(!d.entry)acts.push({action:'open',title:'More options'});
   var mx=(self.Notification&&typeof Notification.maxActions==='number')?Notification.maxActions:2;
   acts=acts.slice(0,Math.max(mx,0));
   // Chromium: clear earlier "Approved: x" notices first (a read), then show; nothing reads the
@@ -10089,7 +10092,7 @@ def client_handler(broker):
                 r"[A-Za-z0-9_-]{1,%d}" % mx, v) is not None
             dev = body.get("device") if isinstance(body, dict) else None
             dev = None if dev == "" else dev        # templates send "" for "no device id"
-            if (not isinstance(body, dict) or body.get("decision") not in ("approve", "deny")
+            if (not isinstance(body, dict) or body.get("decision") not in ("grant", "approve", "deny")
                     or not ok_id(body.get("rid"), 64) or not ok_id(body.get("token"), 128)
                     or (dev is not None and not (isinstance(dev, str)
                                                  and notify_mod.DEVICE_RE.match(dev)))):
@@ -10098,8 +10101,10 @@ def client_handler(broker):
                 broker.log("ha_decide_refused", user=f"ha:{dev or 'unknown'}", peer=peer,
                            status=403, reason="device not allowed")
                 return _json(self, 403, {"ok": False})
-            code, _ = broker.decide_via("ha", body["rid"], body["decision"], f"ha:{dev or 'unknown'}",
-                                        token=body["token"], peer=peer)
+            grant = body["decision"] == "grant"     # the quick prompt's "Allow for N min" (Broker._notify_grant)
+            code, _ = broker.decide_via("ha", body["rid"], "approve" if grant else body["decision"],
+                                        f"ha:{dev or 'unknown'}", token=body["token"], peer=peer,
+                                        notify_grant=grant)
             if code == 200:
                 return _json(self, 200, {"ok": True, "decision": body["decision"]})
             return _json(self, code, {"ok": False})

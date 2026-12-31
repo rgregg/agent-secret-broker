@@ -110,14 +110,19 @@ class Sudo(SudoBase):
         self.assertEqual(n.actions, [])
         self.assertIsNone(n.action_token)
 
-    def test_a_notification_that_could_carry_buttons_carries_none(self):
-        # the default fake offers no buttons at all, which would hide a missing protection
+    def test_a_notification_that_could_carry_buttons_carries_deny_only(self):
+        # the default fake offers no buttons at all, which would hide a missing protection. The quick prompt: a
+        # notification never approves a root command, but may deny it
         self.broker.notifier = FakeNotifier(supports_actions=("approve", "deny"))
         rid = self.pending()
         req = self.broker._by_id[rid]
-        self.assertEqual((req.notification.actions, req.notification.action_token), ([], None))
-        self.assertEqual(req.offered, frozenset())
-        self.assertIsNone(self.broker.notifier.sent[0]["context"]["action_token"])
+        self.assertEqual([a.id for a in req.notification.actions], ["deny"])
+        self.assertEqual(req.offered, frozenset({"deny"}))
+        tok = self.broker.notifier.sent[0]["context"]["action_token"]
+        self.assertEqual(self.broker.decide_via("push", rid, "approve", "u", token=tok)[0], 403)
+        self.assertEqual(req.status, "pending")
+        self.assertEqual(self.broker.decide_via("push", rid, "deny", "u", token=tok)[0], 200)
+        self.assertEqual(req.status, "denied")
 
     def test_even_a_valid_looking_action_token_cannot_decide_it(self):
         # the second layer: suppose a token existed anyway, the push and HA channels still refuse it

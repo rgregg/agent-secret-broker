@@ -450,12 +450,11 @@ class ForcedReview(Base):
         n = self.broker.notifier.notifications[0] if hasattr(self.broker.notifier, "notifications") \
             else self.broker._by_id[rid].notification
         n = self.broker._by_id[rid].notification
-        self.assertEqual(n.actions, [])
-        self.assertIsNone(n.action_token)
-        self.assertEqual(self.broker._by_id[rid].offered, frozenset())
+        self.assertEqual([a.id for a in n.actions], ["deny"])      # the quick prompt: Deny, never Approve
+        self.assertEqual(self.broker._by_id[rid].offered, frozenset({"deny"}))
         sent = self.broker.notifier.sent
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["context"]["action_token"], None)
+        self.assertEqual(self.broker.decide_via("push", rid, "approve", "u", token=n.action_token)[0], 403)
         self.assertTrue(sent[0]["message"].startswith("Guidance change proposed for 1 credential"))
         self.assertNotIn(CANARY, json.dumps(sent))
         self.assertNotIn(CANARY, repr(self.broker.notifier.notifications))

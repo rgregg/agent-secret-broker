@@ -85,11 +85,13 @@ class TickerActions(unittest.TestCase):
     def test_payload_shape_and_order(self):
         n, body = self.send()
         self.assertNotIn("actions", body)              # top-level is Ticker's switch only
+        # the quick prompt: the main button, Deny, then the "More options" link to the approval page
         self.assertEqual(body["data"]["actions"], [
+            {"action": f"ASB|approve|Rid_abc-123|{n.action_token}", "title": "Approve"},
             {"action": f"ASB|deny|Rid_abc-123|{n.action_token}", "title": "Deny"},
-            {"action": f"ASB|approve|Rid_abc-123|{n.action_token}", "title": "Approve"}])
+            {"action": "URI", "title": "More options", "uri": "https://x/a/n"}])
         self.assertEqual((body["title"], body["message"]), ("T", "body"))     # text unchanged
-        for a in body["data"]["actions"]:
+        for a in body["data"]["actions"][:2]:
             self.assertLess(len(a["action"]), 100)
             self.assertRegex(a["action"], r"^ASB\|(approve|deny)\|[A-Za-z0-9_-]+\|[A-Za-z0-9_-]+$")
 
@@ -102,7 +104,7 @@ class TickerActions(unittest.TestCase):
     def test_policy_applies(self):
         pol = notify.parse_action_policy({"approve_max_risk": "low", "deny": True}, "x")
         _, body = self.send(risk="medium", policy=pol)
-        self.assertEqual([a["title"] for a in body["data"]["actions"]], ["Deny"])
+        self.assertEqual([a["title"] for a in body["data"]["actions"]], ["Deny", "More options"])
         none = notify.parse_action_policy({"approve_max_risk": "none", "deny": False}, "x")
         n, body = self.send(policy=none)
         self.assertNotIn("actions", body)
@@ -118,7 +120,7 @@ class TickerActions(unittest.TestCase):
         base = {"ha_url": "http://ha", "ha_token_file": "ha"}
         self.assertEqual(notify.build(dict(base), rd).supports_actions, ())
         self.assertEqual(notify.build({**base, "ha_hook": {"key": HOOK}}, rd).supports_actions,
-                         ("approve", "deny"))
+                         ("grant", "approve", "deny"))
 
 
 class Validation(unittest.TestCase):
@@ -197,6 +199,18 @@ class HookEndpoint(Hook):
         self.assertEqual((d["channel"], d["approver"], d["via"], d["decision"], d["always_requested"]),
                          ("ha", "ha:phone-1", "user", "approve", False))
         self.assertEqual(self.events("policy_change"), [])
+
+    def test_the_allow_button_makes_exactly_the_offered_grant(self):
+        rid, n = self.asked()
+        self.assertEqual(self.hook(self.good(rid, n, "grant"))[0], 403)     # not offered here: refused, not spent
+        self.notifier.supports_actions = ("grant", "approve", "deny")
+        rid2, n2 = self.asked("/y")
+        self.assertEqual([a.id for a in n2.actions], ["deny", "grant"])
+        code, body = self.hook(self.good(rid2, n2, "grant"))
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True, "decision": "grant"}))
+        g = self.events("grant_created")[0]
+        self.assertEqual((g["grant_kind"], g["grant_minutes"], g["channel"]), ("risk", 30, "ha"))
+        self.assertEqual(self.hook(self.good(rid, n))[0], 200)              # the first token was not spent
 
     def test_deny_and_unknown_device_label(self):
         rid, n = self.asked()

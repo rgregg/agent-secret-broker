@@ -569,7 +569,7 @@ class PushDecide(t.Dashboard):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
         self.assertEqual(sorted(d), ["actions", "body", "grant_label", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(d["actions"], ["deny", "grant", "approve"])     # an enrolled client: a timed grant is offered
+        self.assertEqual(d["actions"], ["deny", "grant", "approve"])   # an enrolled client: a timed grant (approve: for a SW before 17)
         self.assertEqual(d["rid"], rid)
         self.assertEqual(d["body"], "AI: Reads things From test-agent.")
         self.assertNotIn("SEKRIT", json.dumps(d))
@@ -581,7 +581,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.set_actions(deny=False)
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["grant", "approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["grant", "approve"])     # approve: for a service worker before 17
 
     def test_risk_ordering_gates_approve(self):
         self.set_actions(approve_max_risk="low")
@@ -590,7 +590,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.broker.summarizer = t._Stub("Reads things", "low")
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant", "approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant", "approve"])   # approve: for a service worker before 17
 
     def test_no_actions_means_no_token_in_the_payload(self):
         self.set_actions(approve_max_risk="none", deny=False)
@@ -724,8 +724,8 @@ class PushDecide(t.Dashboard):
         import urllib.request
         js = urllib.request.urlopen(urllib.request.Request(
             self.abase + "/sw.js", headers={"X-authentik-username": "alice"})).read().decode()
-        self.assertEqual(broker_mod.SW_VERSION, "17")
-        self.assertIn("SW_VERSION='17'", js)
+        self.assertEqual(broker_mod.SW_VERSION, "18")
+        self.assertIn("SW_VERSION='18'", js)
         for needle in ("/push/decide", "X-Requested-With", "credentials:'same-origin'",
                        "redirect:'manual'", "action_click", "action_decide",
                        "Could not '+verb+' - tap to review", "'Approved'", "'Denied'",
@@ -756,8 +756,8 @@ global.fetch=(u,o)=>{
 new Function(src).call(global);
 (async()=>{
   let p;
-  listeners.push({data:{json:()=>({title:'Secret request [LOW]',body:'svc',tag:'secret-abc',
-    actions:['deny','approve'],rid:'RID',token:'TOK'})},waitUntil:(x)=>{p=x;}});
+  listeners.push({data:{json:()=>(Object.assign({title:'Secret request [LOW]',body:'svc',tag:'secret-abc',
+    actions:['deny','approve'],rid:'RID',token:'TOK'},JSON.parse(process.env.EXTRA||'{}')))},waitUntil:(x)=>{p=x;}});
   await p;
   const first=shown[0];
   shown.length=0;fetches.length=0;
@@ -765,13 +765,14 @@ new Function(src).call(global);
   listeners.notificationclick({action,notification:{tag:'secret-abc',data:first.o.data,close(){}},waitUntil:(x)=>{p=x;}});
   await p;
   await new Promise(r=>setTimeout(r,10));
-  console.log(JSON.stringify({first:{actions:first.o.actions.map(a=>a.action),data:first.o.data,
+  console.log(JSON.stringify({first:{actions:first.o.actions.map(a=>a.action),titles:first.o.actions.map(a=>a.title),
+    data:first.o.data,
     persist:first.o.requireInteraction},shown,
     fetches,closed:closed.length}));
 })();
 """
 
-    def run_worker(self, scenario, action, maxa=2, ua=""):
+    def run_worker(self, scenario, action, maxa=2, ua="", extra=None):
         import subprocess
         import shutil
         node = shutil.which("node")
@@ -786,7 +787,7 @@ new Function(src).call(global);
         self.assertEqual(chk.returncode, 0, chk.stderr)
         r = subprocess.run([node, os.path.join(d, "h.js"), os.path.join(d, "sw.js"), scenario, action],
                            capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "MAXA": str(maxa), "UA": ua})
+                           env={**os.environ, "MAXA": str(maxa), "UA": ua, "EXTRA": json.dumps(extra or {})})
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
@@ -796,14 +797,28 @@ new Function(src).call(global);
     def beacon_kinds(self, out):
         return [json.loads(f.split(" ", 1)[1]) for f in out["fetches"] if f.startswith("/push/event ")]
 
-    def test_worker_renders_buttons_deny_first_and_caps_to_browser_max(self):
+    def test_worker_renders_the_quick_prompt_and_caps_to_browser_max(self):
         out = self.run_worker("ok", "open")
-        self.assertEqual(out["first"]["actions"], ["deny", "approve"])
+        self.assertEqual(out["first"]["actions"], ["approve", "deny"])     # the main button, then Deny
         self.assertEqual(out["first"]["data"]["token"], "TOK")
         out1 = self.run_worker("ok", "open", maxa=1)
-        self.assertEqual(out1["first"]["actions"], ["deny"])
+        self.assertEqual(out1["first"]["actions"], ["approve"])
         out3 = self.run_worker("ok", "open", maxa=3)
-        self.assertEqual(out3["first"]["actions"], ["deny", "approve", "open"])
+        self.assertEqual(out3["first"]["actions"], ["approve", "deny", "open"])     # then More options
+        self.assertNotIn("title:'Review'", broker_mod._SERVICE_WORKER)
+
+    def test_worker_shows_one_main_button_then_deny_then_more_options(self):
+        def titles(extra, maxa=3):
+            return self.run_worker("ok", "open", maxa=maxa, extra=extra)["first"]["titles"]
+        # the broker sends approve beside grant for a worker before 17; this one shows the grant only
+        out = self.run_worker("ok", "open", maxa=3, extra={"actions": ["deny", "grant", "approve"],
+                                                           "grant_label": "Allow for 30 min"})
+        self.assertEqual(out["first"]["actions"], ["grant", "deny", "open"])
+        self.assertEqual(out["first"]["titles"], ["Allow for 30 min", "Deny", "More options"])
+        self.assertEqual(titles({"actions": ["deny"]}), ["Deny", "More options"])
+        self.assertEqual(titles({"actions": ["deny"], "entry": True}), ["Open to enter value", "Deny"])
+        self.assertEqual(titles({"actions": [], "entry": True}), ["Open to enter value"])
+        self.assertEqual(titles({}), ["Approve", "Deny", "More options"])
 
     MAC_CHROME = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
@@ -1348,8 +1363,8 @@ new Function(src).call(global);
         self.assertTrue(n["o"]["silent"])
 
     def test_version_bumped_and_old_version_gone(self):
-        self.assertEqual(broker_mod.SW_VERSION, "17")
-        self.assertIn("SW_VERSION='17'", broker_mod._SERVICE_WORKER)
+        self.assertEqual(broker_mod.SW_VERSION, "18")
+        self.assertIn("SW_VERSION='18'", broker_mod._SERVICE_WORKER)
         self.assertNotIn("SW_VERSION='9'", broker_mod._SERVICE_WORKER)
 
     def test_source_has_replace_then_close_logic(self):

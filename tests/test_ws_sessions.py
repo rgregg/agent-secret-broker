@@ -1921,7 +1921,8 @@ class AllowSend(WsBase):
         rid = self.hold(sid)
         req = self.broker._by_id[rid]
         n = self.notifier.notifications[-1]
-        self.assertEqual((n.actions, n.action_token), ([], None))             # no Approve button on any transport
+        self.assertEqual([a.id for a in n.actions], ["deny"])                # no Approve button on any transport
+        self.assertEqual(self.broker.decide_via("push", rid, "approve", "u", token=n.action_token)[0], 403)
         self.assertIn("Open the approval page to read the whole message", n.text)
         self.assertEqual(approver_api.offered_actions(self.broker, req), ["deny"])   # the app can only deny
         self.assertEqual(req.status, "pending")
