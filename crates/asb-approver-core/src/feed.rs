@@ -173,10 +173,10 @@ impl PendingFeed {
     ) -> Result<DecideResult, Error> {
         let result = self.shared.api.decide(id, decision, device, reviewed)?;
         match result {
-            DecideResult::Refused => {}
-            // The review changed while it was shown: fetch the list now, so the new review (or its hold) shows
-            // without waiting for the long poll.
-            DecideResult::Changed => self.refresh_now(),
+            // The review changed while it was shown, or the broker no longer offers that decision: fetch the list
+            // now, so the request as it is now (its new review, hold or buttons) shows without waiting for the
+            // long poll.
+            DecideResult::Changed | DecideResult::Refused => self.refresh_now(),
             _ => self.remove(id),
         }
         Ok(result)
@@ -504,9 +504,9 @@ mod tests {
             .collect();
         assert_eq!(kinds, vec!["page1", "page2", "new:a,b", "page3"]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[0].ends_with("/pending?wait=25&api=3"));
-        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=3"));
-        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=3"));
+        assert!(urls[0].ends_with("/pending?wait=25&api=4"));
+        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=4"));
+        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=4"));
     }
 
     #[test]
@@ -526,8 +526,8 @@ mod tests {
         assert!(matches!(events[1], FeedEvent::Page(_))); // recovery shows even though nothing changed
         assert_eq!(slept.lock().unwrap()[..3], [1.0, 60.0, 7.0]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[1].ends_with("wait=0&api=3") && urls[2].ends_with("wait=0&api=3"));
-        assert!(urls[3].ends_with("since=1&wait=25&api=3"));
+        assert!(urls[1].ends_with("wait=0&api=4") && urls[2].ends_with("wait=0&api=4"));
+        assert!(urls[3].ends_with("since=1&wait=25&api=4"));
     }
 
     #[test]
@@ -916,7 +916,7 @@ mod tests {
         }
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
         assert_eq!(urls.len(), 2);
-        assert!(urls[1].ends_with("/pending?wait=0&api=3"));
+        assert!(urls[1].ends_with("/pending?wait=0&api=4"));
         assert_eq!(feed.current_page().map(|p| p.version), Some(5));
     }
 

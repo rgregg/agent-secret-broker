@@ -62,7 +62,7 @@ pub fn risk_word(level: Option<&str>) -> &'static str {
     match level.map(str::to_ascii_lowercase).as_deref() {
         Some("low") => "Low risk",
         Some("medium") => "Medium risk",
-        Some("high") | Some("critical") => "High risk",
+        Some("high") => "High risk",
         _ => "Unrated",
     }
 }
@@ -83,9 +83,19 @@ pub fn banner_title(r: &PendingRequest) -> String {
     }
 }
 
-/// Banner body (design v2): "<Risk> risk · <machine>", then what the agent is trying to do ("AI: " first when a
-/// model wrote it). From an older broker: "<credentials> from <client>". Never the target or details.
+/// Banner body (design v2): the review's question first when the main button answers one (a cut banner still
+/// shows it), then "<Risk> risk · <machine>", then what the agent is trying to do ("AI: " first when a model wrote
+/// it). From an older broker: "<credentials> from <client>". Never the target or details.
 pub fn banner_body(r: &PendingRequest) -> String {
+    let body = banner_facts(r);
+    match quick_question(r) {
+        Some(q) => format!("{q}\n{body}"),
+        None => body,
+    }
+}
+
+/// The banner body without a review's question: what a settled note and the Missed list show.
+pub fn banner_facts(r: &PendingRequest) -> String {
     match &r.prompt {
         Some(p) => {
             let head = format!("{} · {}", risk_word(p.risk.as_deref()), machine(r));
@@ -98,14 +108,18 @@ pub fn banner_body(r: &PendingRequest) -> String {
     }
 }
 
-/// A banner button's label: "Allow 30 min" for the default grant, else Approve / Deny.
-pub fn banner_label(d: Decision) -> String {
+/// The main button's title for a decision: "Approve", or "Allow for 30 min" / "Allow for 1 hr".
+pub fn quick_title(d: Decision) -> String {
     match d {
-        Decision::Grant(_, m) => format!("Allow {}", short_duration(m)),
-        Decision::Approve => "Approve".into(),
-        _ => "Deny".into(),
+        Decision::Grant(_, m) => format!("Allow for {}", short_duration(m)),
+        _ => APPROVE.into(),
     }
 }
+
+pub const APPROVE: &str = "Approve";
+pub const DENY: &str = "Deny";
+/// Opens the window on the request: every choice the broker offers, and all of the request.
+pub const MORE_OPTIONS: &str = "More options";
 
 /// "30 min", "1 hr", "2 d" (a chip or a banner button).
 pub fn short_duration(minutes: u32) -> String {
@@ -118,36 +132,85 @@ pub fn short_duration(minutes: u32) -> String {
     }
 }
 
-/// The banner's buttons: Approve (or, design v2, "Allow N min": the default grant) and Deny, only Deny, or none,
-/// from the request's `banner_actions`. A grant needs the banner's Approve (`approve_max_risk` bounds both).
-pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
-    let a = &r.banner_actions;
-    // A request with a review or a value to type is never approved from a banner (the broker never offers it).
-    let approvable = r.review.is_none() && r.entry_url.is_none();
-    if approvable && a.contains(&Decision::Approve) && a.contains(&Decision::Deny) {
-        vec![r.default_grant.unwrap_or(Decision::Approve), Decision::Deny]
-    } else if a.contains(&Decision::Deny) {
-        vec![Decision::Deny]
-    } else {
-        vec![]
-    }
-}
-
-/// A banner button that opens something instead of deciding.
+/// A quick prompt's main button (a banner's first): a decision, or the entry page for a value typed there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BannerLink {
-    /// Open the app on the request: its review must be read before it can be approved.
-    Review,
-    /// Open the approval page where the value is typed (`entry_url`).
+pub enum QuickMain {
+    Decide(Decision),
     EnterValue,
 }
 
-impl BannerLink {
-    pub fn label(self) -> &'static str {
-        match self {
-            BannerLink::Review => "Review…",
-            BannerLink::EnterValue => ENTER_VALUE,
+/// The quick prompt's main button for `r` (the broker's `quick`, decided once for every quick place): Open to
+/// enter value for a value typed on the page, else the broker's main button (Approve, or a `risk` timed approval
+/// the request offers), else, from an older broker without `quick`, its banner rule (Approve, or the default
+/// grant, where the banner may approve and there is no review). `None`: Deny and More options only.
+pub fn quick_main(r: &PendingRequest) -> Option<QuickMain> {
+    if r.entry_url.is_some() {
+        return Some(QuickMain::EnterValue);
+    }
+    let Some(q) = &r.quick else {
+        let a = &r.banner_actions;
+        let ok = r.review.is_none()
+            && r.hold.is_none()
+            && a.contains(&Decision::Approve)
+            && r.actions.contains(&Decision::Approve);
+        return ok.then(|| QuickMain::Decide(r.default_grant.unwrap_or(Decision::Approve)));
+    };
+    let p = q.primary.as_ref()?;
+    if p.action == "enter" {
+        return None; // no entry page to open
+    }
+    let d = Decision::from_action_id(&p.action)?;
+    ((d == Decision::Approve || d.is_quick_grant()) && r.actions.contains(&d))
+        .then_some(QuickMain::Decide(d))
+}
+
+/// The review question the main button's tap answers (shown with it), if it has one.
+pub fn quick_question(r: &PendingRequest) -> Option<String> {
+    if !matches!(quick_main(r), Some(QuickMain::Decide(_))) {
+        return None;
+    }
+    // (no `quick`: an older broker's banner never approves a reviewed kind)
+    let q = r.quick.as_ref()?.primary.as_ref()?.confirm.clone()?;
+    (!q.is_empty()).then(|| format!("{q} Approving answers yes."))
+}
+
+/// The review an approval from the quick prompt is sent with: the broker's digest, confirmed when it asks a
+/// question (the tap is the answer, shown with the button). `None` for a kind without a review.
+pub fn quick_reviewed(r: &PendingRequest) -> Option<crate::models::Reviewed> {
+    let p = r.quick.as_ref()?.primary.as_ref()?;
+    p.reviewed.as_ref().map(|d| crate::models::Reviewed {
+        digest: d.clone(),
+        confirmed: p.confirm.as_deref().is_some_and(|c| !c.is_empty()),
+    })
+}
+
+/// Whether the quick prompt offers Deny: the broker's (`quick.deny`), else the older broker's banner rule.
+pub fn quick_deny(r: &PendingRequest) -> bool {
+    r.actions.contains(&Decision::Deny)
+        && match &r.quick {
+            Some(q) => q.deny.is_some(),
+            None => r.banner_actions.contains(&Decision::Deny),
         }
+}
+
+/// The banner's decision buttons, in order: the main one (when it decides) and Deny. The entry page's button and
+/// More options are added around them by the app.
+pub fn banner_buttons(r: &PendingRequest) -> Vec<Decision> {
+    let mut out = Vec::new();
+    if let Some(QuickMain::Decide(d)) = quick_main(r) {
+        out.push(d);
+    }
+    if quick_deny(r) {
+        out.push(Decision::Deny);
+    }
+    out
+}
+
+/// A banner button's label.
+pub fn banner_label(d: Decision) -> String {
+    match d {
+        Decision::Deny => DENY.into(),
+        _ => quick_title(d),
     }
 }
 
@@ -203,18 +266,6 @@ pub fn open_broker_hint(has_broker: bool) -> &'static str {
 
 pub const ENTER_VALUE: &str = "Open to enter value";
 
-/// The banner's opening button, shown before its decision buttons: Review for a request the app approves after
-/// showing its review, Open to enter value for a credential request whose value is typed on the approval page.
-pub fn banner_link(r: &PendingRequest) -> Option<BannerLink> {
-    if r.entry_url.is_some() {
-        Some(BannerLink::EnterValue)
-    } else if r.review.is_some() && r.actions.contains(&Decision::Approve) {
-        Some(BannerLink::Review)
-    } else {
-        None
-    }
-}
-
 /// The text of the Approve button: the review's label (for example "Run as root"), else "Approve".
 pub fn approve_label(r: &PendingRequest) -> String {
     r.review
@@ -224,24 +275,39 @@ pub fn approve_label(r: &PendingRequest) -> String {
         .unwrap_or_else(|| "Approve".into())
 }
 
-/// One way to keep approving that a request offers: its kind (`None`: a level 1-2 "up to this rating"), what it
-/// covers in the broker's words, the minutes offered (each kind its own: a host grant has longer ones) and, for
-/// `any`, `host` and `root`, the question to ask first.
+/// One way to keep approving for a while that a request offers: its kind, what it covers in the broker's words,
+/// the minutes offered and the broker's question to ask first (always one for `any`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantOption {
-    pub kind: Option<GrantKind>,
+    pub kind: GrantKind,
     pub label: String,
     pub minutes: Vec<u32>,
     pub confirm: Option<String>,
 }
 
-/// The grant options of `r`, narrowest first, from its `actions` (and the level-3 `grant_labels` /
-/// `grant_confirm`). A kind the broker gave no words for gets a plain fallback, and `any`, `host` and `root` always
-/// ask first.
+fn kind_label(
+    r: &PendingRequest,
+    labels: &std::collections::BTreeMap<String, String>,
+    k: GrantKind,
+) -> String {
+    labels
+        .get(k.as_str())
+        .or_else(|| r.grant_labels.get(k.as_str()))
+        .cloned()
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| {
+            match k {
+                GrantKind::Risk => "requests like this, up to this risk rating",
+                GrantKind::Any => "anything with this credential",
+            }
+            .into()
+        })
+}
+
+/// The timed options of `r`, narrowest first, from its `actions` with the broker's `grant_labels` and
+/// `grant_confirm`. `any` always asks first (a plain question when the broker gave none).
 pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
-    let mut kinds: Vec<Option<GrantKind>> = vec![None];
-    kinds.extend(GrantKind::ALL.into_iter().map(Some));
-    kinds
+    GrantKind::ALL
         .into_iter()
         .filter_map(|kind| {
             let minutes: Vec<u32> = r
@@ -255,49 +321,56 @@ pub fn grant_options(r: &PendingRequest) -> Vec<GrantOption> {
             if minutes.is_empty() {
                 return None;
             }
-            let key = kind.map(|k| k.as_str()).unwrap_or("ceiling");
-            let label = r
-                .grant_labels
-                .get(key)
+            let label = kind_label(r, &r.grant_labels, kind);
+            let confirm = r
+                .grant_confirm
+                .get(kind.as_str())
                 .cloned()
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| {
-                    match kind {
-                        Some(GrantKind::Exact) => "this exact request again",
-                        Some(GrantKind::Any) => "anything with this credential",
-                        Some(GrantKind::Root) => "every root command from this machine",
-                        Some(GrantKind::Host) => "every remote command on this server as this account",
-                        _ => "requests like this, up to this risk rating",
-                    }
-                    .into()
+                .filter(|q| !q.is_empty())
+                .or_else(|| {
+                    kind.asks_first().then(|| {
+                        format!(
+                            "Approve {label} for the chosen time? Every matching request from this machine is \
+                             approved without asking until then, whatever its risk rating."
+                        )
+                    })
                 });
-            let confirm = match kind {
-                Some(GrantKind::Any) => Some(r.grant_confirm.get("any").cloned().unwrap_or_else(|| {
-                    format!(
-                        "Approve {label} for the chosen time? Every matching request from this machine is \
-                         approved without asking until then, whatever its risk rating."
-                    )
-                })),
-                Some(GrantKind::Host) => Some(r.grant_confirm.get("host").cloned().unwrap_or_else(|| {
-                    format!(
-                        "Approve {label} for the chosen time? Every one this machine asks for is approved \
-                         without asking until then, whatever its risk rating."
-                    )
-                })),
-                Some(GrantKind::Root) => Some(r.grant_confirm.get("root").cloned().unwrap_or_else(|| {
-                    format!(
-                        "Approve {label} for the chosen time? Every root command from this machine is \
-                         approved without asking until then, whatever the command."
-                    )
-                })),
-                _ => r.grant_confirm.get(key).cloned(),
-            };
             Some(GrantOption {
                 kind,
                 label,
                 minutes,
                 confirm,
             })
+        })
+        .collect()
+}
+
+/// One Always a request offers: its kind, what it covers and the question asked first (always one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlwaysOption {
+    pub kind: GrantKind,
+    pub label: String,
+    pub confirm: String,
+}
+
+/// The Always options of `r`, narrowest first, with the broker's `always_labels` and `always_confirm`.
+pub fn always_options(r: &PendingRequest) -> Vec<AlwaysOption> {
+    GrantKind::ALL
+        .into_iter()
+        .filter(|k| r.actions.contains(&Decision::Always(*k)))
+        .map(|kind| {
+            let label = kind_label(r, &r.always_labels, kind);
+            let confirm = r
+                .always_confirm
+                .get(kind.as_str())
+                .cloned()
+                .filter(|q| !q.is_empty())
+                .unwrap_or_else(|| format!("Always approve {label}, without asking?"));
+            AlwaysOption {
+                kind,
+                label,
+                confirm,
+            }
         })
         .collect()
 }
@@ -317,45 +390,6 @@ pub fn duration_label(minutes: u32) -> String {
     } else {
         plural(minutes, "minute", "minutes")
     }
-}
-
-/// The extra line an Always confirmation carries when the request is rated high: the broker lets the human choose
-/// Always at any risk level, and the rule then covers later requests rated up to that level.
-pub const HIGH_RISK_ALWAYS_WARNING: &str =
-    "This request is rated high risk: later matching requests will be approved without asking even when they are rated high too.";
-
-fn is_high(r: &PendingRequest) -> bool {
-    matches!(
-        r.risk.as_ref().and_then(|k| k.level.as_deref()),
-        Some("high") | Some("critical")
-    )
-}
-
-pub fn always_message(r: &PendingRequest, d: Decision) -> String {
-    let what = credential_line(r);
-    let who = client_name(r);
-    // A session is high by code and its rule is bounded by the card instead, so it carries no warning.
-    let warn = if r.mode != "session" && is_high(r) {
-        format!(" {HIGH_RISK_ALWAYS_WARNING}")
-    } else {
-        String::new()
-    };
-    if d == Decision::AlwaysScript {
-        return format!(
-            "Approve {what} for {who} now, and every later request from this script, without asking?{warn}"
-        );
-    }
-    if r.mode == "session" {
-        // The broker stores a session rule bounded by this request and says exactly what it covers.
-        let scope = r
-            .always_scope
-            .clone()
-            .unwrap_or_else(|| "sessions on the same hosts and methods".into());
-        return format!(
-            "Approve this session ({what}) for {who} now, and open later {scope}, up to these limits, without asking?"
-        );
-    }
-    format!("Approve {what} for {who} now, and every later matching request, without asking?{warn}")
 }
 
 /// "3 min ago" style age of a request.
@@ -622,21 +656,197 @@ mod tests {
         assert!(description_is_ai(&r));
     }
 
-    /// "Allow N min" + Deny where the broker offers a default grant and the banner may approve.
+    fn quick(
+        primary: Option<(&str, Option<&str>, Option<&str>)>,
+        deny: bool,
+    ) -> crate::models::Quick {
+        crate::models::Quick {
+            primary: primary.map(|(a, rv, c)| crate::models::QuickPrimary {
+                action: a.into(),
+                label: String::new(),
+                reviewed: rv.map(Into::into),
+                confirm: c.map(Into::into),
+            }),
+            deny: deny.then(|| "Deny".into()),
+            more: "More options".into(),
+        }
+    }
+
+    /// The broker's quick prompt decides the banner: its main button (Approve, or "Allow for N min"), then Deny.
     #[test]
-    fn banner_offers_allow_n_min_in_place_of_approve() {
+    fn the_banner_is_the_brokers_quick_prompt() {
         let mut r = v2(true);
-        let g = Decision::Grant(Some(GrantKind::Ceiling), 30);
+        let g = Decision::Grant(GrantKind::Risk, 30);
+        r.actions = vec![Decision::Deny, Decision::Approve, g];
+        r.quick = Some(quick(Some(("grant:risk:30", None, None)), true));
+        assert_eq!(quick_main(&r), Some(QuickMain::Decide(g)));
+        assert_eq!(banner_buttons(&r), vec![g, Decision::Deny]);
+        assert_eq!(banner_label(g), "Allow for 30 min");
+        assert_eq!(
+            banner_label(Decision::Grant(GrantKind::Risk, 60)),
+            "Allow for 1 hr"
+        );
+        assert_eq!(banner_label(Decision::Deny), "Deny");
+        assert_eq!(quick_reviewed(&r), None);
+        // Deny turned off by the action policy; no main button; one the request does not offer.
+        r.quick = Some(quick(Some(("approve", None, None)), false));
+        assert_eq!(banner_buttons(&r), vec![Decision::Approve]);
+        r.quick = Some(quick(None, true));
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        r.quick = Some(quick(Some(("grant:risk:15", None, None)), true));
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        // A one-tap button is never wider than it says: no `any` grant, no Always.
+        r.actions.extend([
+            Decision::Grant(GrantKind::Any, 30),
+            Decision::Always(GrantKind::Risk),
+        ]);
+        for a in ["grant:any:30", "always:risk", "deny"] {
+            r.quick = Some(quick(Some((a, None, None)), true));
+            assert_eq!(quick_main(&r), None, "{a}");
+        }
+    }
+
+    /// A reviewed kind's tap answers its review: Approve stays whatever the length of the request, the digest
+    /// goes with it, and the review's question is shown first in the banner.
+    #[test]
+    fn a_reviewed_kind_is_approved_answering_its_review() {
+        let mut r = v2(false);
+        r.mode = "sudo".into();
+        r.review = Some(crate::models::Review {
+            text: "Run as root on h:\n\nreboot".into(),
+            approve_label: "Run as root".into(),
+            confirm: Some("Run this as root?".into()),
+            digest: "d1".into(),
+        });
+        r.quick = Some(quick(
+            Some(("approve", Some("d1"), Some("Run this as root?"))),
+            true,
+        ));
+        assert_eq!(banner_buttons(&r), vec![Decision::Approve, Decision::Deny]);
+        assert_eq!(
+            quick_reviewed(&r),
+            Some(crate::models::Reviewed {
+                digest: "d1".into(),
+                confirmed: true
+            })
+        );
+        assert_eq!(
+            banner_body(&r),
+            "Run this as root? Approving answers yes.\nMedium risk · claude (build-01)\nPosts a review comment on PR 1234."
+        );
+        // A settled note has no button, so no question either.
+        assert_eq!(
+            banner_facts(&r),
+            "Medium risk · claude (build-01)\nPosts a review comment on PR 1234."
+        );
+        r.quick = Some(quick(Some(("approve", Some("d1"), None)), true));
+        assert_eq!(quick_reviewed(&r).map(|v| v.confirmed), Some(false));
+        assert_eq!(quick_question(&r), None);
+        // No main button: no question either.
+        r.quick = Some(quick(None, true));
+        assert!(banner_body(&r).starts_with("Medium risk"));
+    }
+
+    /// A value typed on the page: Open to enter value (and Deny), never an approval.
+    #[test]
+    fn a_value_request_opens_its_entry_page() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![Decision::Deny];
+        r.entry_url = Some("https://a.example/credential/x".into());
+        r.quick = Some(quick(Some(("enter", None, None)), true));
+        assert_eq!(quick_main(&r), Some(QuickMain::EnterValue));
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        assert_eq!(ENTER_VALUE, "Open to enter value");
+    }
+
+    /// An older broker (no `quick`): its banner rule, so no Approve on a reviewed or held kind.
+    #[test]
+    fn an_older_broker_keeps_its_banner_rule() {
+        let mut r = PendingRequest::sample("x");
+        r.banner_actions = vec![Decision::Deny, Decision::Approve];
+        assert_eq!(banner_buttons(&r), vec![Decision::Approve, Decision::Deny]);
+        let g = Decision::Grant(GrantKind::Risk, 30);
         r.actions.push(g);
         r.default_grant = Some(g);
         assert_eq!(banner_buttons(&r), vec![g, Decision::Deny]);
-        assert_eq!(banner_label(g), "Allow 30 min");
-        assert_eq!(
-            banner_label(Decision::Grant(Some(GrantKind::Exact), 60)),
-            "Allow 1 hr"
-        );
-        r.banner_actions = vec![Decision::Deny]; // approve_max_risk: no Approve, so no Allow either
+        r.review = Some(crate::models::Review {
+            text: "t".into(),
+            approve_label: "Run as root".into(),
+            confirm: None,
+            digest: "d".into(),
+        });
         assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        r.review = None;
+        r.banner_actions = vec![Decision::Deny];
+        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
+        r.banner_actions = vec![];
+        assert_eq!(banner_buttons(&r), vec![]);
+    }
+
+    #[test]
+    fn grant_and_always_options_use_the_brokers_words() {
+        let mut r = PendingRequest::sample("x");
+        r.actions = vec![
+            Decision::Deny,
+            Decision::Approve,
+            Decision::Grant(GrantKind::Any, 15),
+            Decision::Grant(GrantKind::Risk, 15),
+            Decision::Grant(GrantKind::Risk, 60),
+            Decision::Always(GrantKind::Risk),
+        ];
+        r.grant_labels.insert(
+            "risk".into(),
+            "web calls with github rated medium or lower".into(),
+        );
+        r.grant_confirm
+            .insert("any".into(), "Approve anything? Really.".into());
+        let o = grant_options(&r);
+        assert_eq!(
+            o.iter()
+                .map(|g| (g.kind, g.minutes.clone()))
+                .collect::<Vec<_>>(),
+            vec![(GrantKind::Risk, vec![15, 60]), (GrantKind::Any, vec![15])]
+        );
+        assert_eq!(o[0].label, "web calls with github rated medium or lower");
+        assert_eq!(o[0].confirm, None);
+        assert_eq!(o[1].label, "anything with this credential");
+        assert_eq!(o[1].confirm.as_deref(), Some("Approve anything? Really."));
+        r.grant_confirm.clear();
+        assert!(grant_options(&r)[1]
+            .confirm
+            .as_deref()
+            .unwrap()
+            .contains("whatever its risk rating"));
+        // A root command's risk grant asks the broker's question.
+        r.grant_confirm
+            .insert("risk".into(), "Approve every root command from h?".into());
+        assert_eq!(
+            grant_options(&r)[0].confirm.as_deref(),
+            Some("Approve every root command from h?")
+        );
+        let a = always_options(&r);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].kind, GrantKind::Risk);
+        assert_eq!(a[0].label, "web calls with github rated medium or lower"); // the grant's words as a fallback
+        assert_eq!(
+            a[0].confirm,
+            "Always approve web calls with github rated medium or lower, without asking?"
+        );
+        r.always_labels
+            .insert("risk".into(), "github, medium or lower".into());
+        r.always_confirm
+            .insert("risk".into(), "Always? Really.".into());
+        assert_eq!(always_options(&r)[0].confirm, "Always? Really.");
+        assert_eq!(always_options(&r)[0].label, "github, medium or lower");
+        r.actions = vec![Decision::Approve];
+        assert!(grant_options(&r).is_empty() && always_options(&r).is_empty());
+    }
+
+    #[test]
+    fn risk_words_know_no_critical() {
+        assert_eq!(risk_word(Some("high")), "High risk");
+        assert_eq!(risk_word(Some("critical")), "Unrated");
+        assert_eq!(risk_word(None), "Unrated");
     }
 
     #[test]
@@ -656,197 +866,12 @@ mod tests {
     }
 
     #[test]
-    fn grant_options_group_by_kind_with_the_brokers_words() {
-        let mut r = PendingRequest::sample("x");
-        r.actions = vec![
-            Decision::Deny,
-            Decision::Approve,
-            Decision::Grant(Some(GrantKind::Any), 15),
-            Decision::Grant(Some(GrantKind::Exact), 15),
-            Decision::Grant(Some(GrantKind::Exact), 60),
-            Decision::Grant(Some(GrantKind::Any), 60),
-        ];
-        r.grant_labels
-            .insert("exact".into(), "this exact request again".into());
-        r.grant_labels.insert(
-            "any".into(),
-            "anything with this credential: web calls".into(),
-        );
-        r.grant_confirm
-            .insert("any".into(), "Approve anything? Really.".into());
-        let o = grant_options(&r);
-        assert_eq!(o.len(), 2);
-        assert_eq!(
-            (o[0].kind, o[0].label.as_str(), &o[0].minutes, &o[0].confirm),
-            (
-                Some(GrantKind::Exact),
-                "this exact request again",
-                &vec![15, 60],
-                &None
-            )
-        );
-        assert_eq!(o[1].kind, Some(GrantKind::Any));
-        assert_eq!(o[1].confirm.as_deref(), Some("Approve anything? Really."));
-    }
-
-    #[test]
-    fn a_host_grant_has_its_own_minutes_comes_before_any_and_always_asks() {
-        let mut r = PendingRequest::sample("x");
-        r.actions = vec![
-            Decision::Deny,
-            Decision::Approve,
-            Decision::from_action_id("grant:exact:15").unwrap(),
-            Decision::from_action_id("grant:exact:60").unwrap(),
-            Decision::from_action_id("grant:host:15").unwrap(),
-            Decision::from_action_id("grant:host:60").unwrap(),
-            Decision::from_action_id("grant:host:240").unwrap(),
-            Decision::from_action_id("grant:any:15").unwrap(),
-        ];
-        r.grant_labels.insert(
-            "host".into(),
-            "every remote command on ryan@nas with this credential, whatever the command or its risk rating"
-                .into(),
-        );
-        let o = grant_options(&r);
-        assert_eq!(
-            o.iter().map(|g| g.kind).collect::<Vec<_>>(),
-            vec![
-                Some(GrantKind::Exact),
-                Some(GrantKind::Host),
-                Some(GrantKind::Any)
-            ]
-        );
-        assert_eq!(o[0].minutes, vec![15, 60]);
-        assert_eq!(o[1].minutes, vec![15, 60, 240]);
-        assert!(o[1].label.starts_with("every remote command on ryan@nas"));
-        assert!(o[1]
-            .confirm
-            .as_deref()
-            .unwrap()
-            .contains("whatever its risk rating"));
-        assert_eq!(o[0].confirm, None);
-        r.grant_confirm
-            .insert("host".into(), "Approve every command there? Really.".into());
-        assert_eq!(
-            grant_options(&r)[1].confirm.as_deref(),
-            Some("Approve every command there? Really.")
-        );
-        assert_eq!(short_duration(240), "4 hr");
-    }
-
-    #[test]
     fn a_grant_detail_names_credentials_client_and_end() {
         assert_eq!(
             grant_detail(&["agent-ssh".into()], "laptop", "14:05"),
             "agent-ssh · client laptop · ends 14:05"
         );
         assert_eq!(grant_detail(&[], "", "14:05"), "ends 14:05");
-    }
-
-    #[test]
-    fn a_root_grant_is_offered_with_the_brokers_words_and_always_asks() {
-        let mut r = PendingRequest::sample("x");
-        r.actions = vec![
-            Decision::Deny,
-            Decision::Approve,
-            Decision::from_action_id("grant:root:15").unwrap(),
-            Decision::from_action_id("grant:root:30").unwrap(),
-        ];
-        r.grant_labels.insert(
-            "root".into(),
-            "every root command from nas, whatever the command, until it expires".into(),
-        );
-        let o = grant_options(&r);
-        assert_eq!(o.len(), 1);
-        assert_eq!(o[0].kind, Some(GrantKind::Root));
-        assert_eq!(o[0].minutes, vec![15, 30]);
-        assert!(o[0].label.starts_with("every root command from nas"));
-        assert!(o[0]
-            .confirm
-            .as_deref()
-            .unwrap()
-            .contains("Every root command from this machine"));
-        r.grant_confirm
-            .insert("root".into(), "Approve every root command? Really.".into());
-        assert_eq!(
-            grant_options(&r)[0].confirm.as_deref(),
-            Some("Approve every root command? Really.")
-        );
-    }
-
-    #[test]
-    fn grant_options_from_an_older_broker_and_any_always_asks() {
-        let mut r = PendingRequest::sample("x");
-        r.actions = vec![
-            Decision::Grant(None, 15),
-            Decision::Grant(Some(GrantKind::Any), 5),
-        ];
-        let o = grant_options(&r);
-        assert_eq!(o[0].kind, None);
-        assert_eq!(o[0].label, "requests like this, up to this risk rating");
-        assert_eq!(o[0].confirm, None);
-        assert!(o[1]
-            .confirm
-            .as_deref()
-            .unwrap()
-            .contains("whatever its risk rating"));
-        r.actions = vec![Decision::Approve];
-        assert!(grant_options(&r).is_empty());
-    }
-
-    #[test]
-    fn banner_buttons_follow_banner_actions() {
-        let mut r = PendingRequest::sample("x");
-        r.banner_actions = vec![Decision::Deny, Decision::Approve, Decision::Always];
-        assert_eq!(banner_buttons(&r), vec![Decision::Approve, Decision::Deny]);
-        r.banner_actions = vec![Decision::Deny];
-        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
-        r.banner_actions = vec![Decision::Approve];
-        assert_eq!(banner_buttons(&r), vec![]);
-    }
-
-    #[test]
-    fn banner_links_and_approve_labels() {
-        let mut r = PendingRequest::sample("x");
-        assert_eq!(banner_link(&r), None);
-        assert_eq!(approve_label(&r), "Approve");
-        r.review = Some(crate::models::Review {
-            text: "t".into(),
-            approve_label: "Run as root".into(),
-            confirm: None,
-            digest: "d".into(),
-        });
-        assert_eq!(banner_link(&r), Some(BannerLink::Review));
-        assert_eq!(approve_label(&r), "Run as root");
-        r.actions = vec![Decision::Deny];
-        assert_eq!(banner_link(&r), None);
-        r.review = None;
-        r.entry_url = Some("https://a.example/credential/x".into());
-        assert_eq!(banner_link(&r), Some(BannerLink::EnterValue));
-        assert_eq!(BannerLink::EnterValue.label(), "Open to enter value");
-    }
-
-    #[test]
-    fn banners_of_reviewed_and_value_requests_keep_their_deny() {
-        // Security review fix 1: Deny shows next to the Review… / Open to enter value button whenever the broker
-        // offers it; Approve never does.
-        let mut r = PendingRequest::sample("x");
-        r.banner_actions = vec![Decision::Deny, Decision::Approve];
-        r.review = Some(crate::models::Review {
-            text: "t".into(),
-            approve_label: "Run as root".into(),
-            confirm: None,
-            digest: "d".into(),
-        });
-        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
-        r.review = None;
-        r.actions = vec![Decision::Deny];
-        r.banner_actions = vec![Decision::Deny];
-        r.entry_url = Some("https://a.example/credential/x".into());
-        assert_eq!(banner_buttons(&r), vec![Decision::Deny]);
-        assert_eq!(banner_link(&r), Some(BannerLink::EnterValue));
-        r.banner_actions = vec![];
-        assert_eq!(banner_buttons(&r), vec![]);
     }
 
     #[test]
@@ -858,45 +883,6 @@ mod tests {
         assert_eq!(duration_label(1440), "1 day");
         assert_eq!(duration_label(2880), "2 days");
         assert_eq!(duration_label(90), "90 minutes");
-    }
-
-    #[test]
-    fn always_messages() {
-        let mut r = PendingRequest::sample("x");
-        assert_eq!(
-            always_message(&r, Decision::Always),
-            "Approve github for agent now, and every later matching request, without asking?"
-        );
-        assert!(always_message(&r, Decision::AlwaysScript).contains("from this script"));
-        r.mode = "session".into();
-        assert!(always_message(&r, Decision::Always)
-            .contains("open later sessions on the same hosts and methods"));
-        r.always_scope = Some("sessions to wss://h/x".into());
-        assert!(always_message(&r, Decision::Always)
-            .contains("open later sessions to wss://h/x, up to"));
-    }
-
-    #[test]
-    fn always_message_warns_on_a_high_request() {
-        let mut r = PendingRequest::sample("x");
-        r.risk = Some(Risk {
-            level: Some("medium".into()),
-            reasons: vec![],
-        });
-        assert!(!always_message(&r, Decision::Always).contains("high risk"));
-        r.risk = Some(Risk {
-            level: Some("high".into()),
-            reasons: vec![],
-        });
-        assert_eq!(
-            always_message(&r, Decision::Always),
-            format!(
-                "Approve github for agent now, and every later matching request, without asking? {HIGH_RISK_ALWAYS_WARNING}"
-            )
-        );
-        assert!(always_message(&r, Decision::AlwaysScript).ends_with(HIGH_RISK_ALWAYS_WARNING));
-        r.mode = "session".into(); // high by code, bounded by the card: no warning
-        assert!(!always_message(&r, Decision::Always).contains("high risk"));
     }
 
     #[test]
