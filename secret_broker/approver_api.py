@@ -29,6 +29,9 @@
   means `risk` and is offered only where it may be a one-tap choice (Broker.quick_grant_ok: not on a root command
   or a request rated high). The older `always` and `always_script` ids (a standing Always) are no
   longer offered at any level.
+- API level 5 (`/pending?api=5`): rows also carry `choices` (appchoices: remembering or replacing a host key, a
+  session's shorter limits, a plan's shorter duration, proposal entries and their expiry), and `/decide` takes them as
+  `choices`; `Broker.decide_via` checks each as it does for the page's form.
 - `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
   stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
   and false whenever an approval covers more than `target` (and, for http, `details`) shows: a reviewed kind (its
@@ -68,6 +71,7 @@ import time
 import urllib.parse
 
 from . import apns as apns_mod
+from . import appchoices as choices_mod
 from . import quickprompt as quick_mod
 from . import approver_review as review_mod
 from . import machines as machines_mod
@@ -84,7 +88,7 @@ MAX_REASONS = 10
 MAX_NOTIFIED = 4096         # rids remembered as notified (settled ones are forgotten at once)
 BROWSER_ONLY = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")   # only the page shows enough
 _KEYS = frozenset({"id", "decision", "grant_minutes", "grant_kind", "always", "rule_scope", "device", "reviewed",
-                   "confirmed"})
+                   "confirmed", "choices"})
 GRANT_KINDS = ("risk", "any")
 LEVEL3_IDS = ("ceiling", "root")    # what a level-3 app calls `risk` (it knows only the kinds of before 2026-12-30)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -99,9 +103,9 @@ SETTLED_KEEP_S = 900        # settled requests the app was notified of are repor
 MAX_SETTLED = 50
 RETRY_AFTER_BUSY = "2"      # a poll that asked to wait but could not (waiter cap) backs off this long
 REFUSAL_WINDOW_S = 60
-API_VERSION = 6               # 2: reviews; 3: approval options; 4: device features; 5: timed grants; 6: risk and
-#                               any kinds, Always grants, `always_grants` (docstring)
-API_LEVELS = (1, 2, 3, 4)
+API_VERSION = 7               # 2: reviews; 3: approval options; 4: device features; 5: timed grants; 6: risk and
+#                               any kinds, Always grants, `always_grants`; 7: `quick`, level 5 `choices` (docstring)
+API_LEVELS = (1, 2, 3, 4, 5)
 _PRESENCE_KEYS = frozenset({"active", "device"})
 _DEVICE_KEYS = frozenset({"token", "environment", "name", "features"})
 _RECEIPT_KEYS = frozenset({"id", "device", "receipt", "alert"})
@@ -600,6 +604,7 @@ def request_view(broker, req, api=1):
         **(_grant_view(broker, req, actions, api) if api >= 3 else {}),
         **(_prompt_view(broker, req, actions, api) if api >= 3 else {}),
         **({"quick": quick_view(broker, req, actions, rv=rv)} if api >= 4 else {}),
+        **({"choices": choices_mod.view(broker, req)} if api >= 5 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}
@@ -721,10 +726,13 @@ def _parse(body):
         return None
     if gm is not None and always:
         return None
+    choices = choices_mod.parse(body.get("choices"))
+    if choices is None or (choices and decision != "approve"):
+        return None
     action = (f"always:{gk}" if always is True and gk is not None else f"grant:{gk}:{gm}" if gk is not None
               else f"grant:{gm}" if gm is not None
               else "always_script" if always == "script" else "always" if always else decision)
-    return decision, gm, gk, always, scope, device, action, reviewed, confirmed
+    return decision, gm, gk, always, scope, device, action, reviewed, confirmed, choices
 
 
 def decide(broker, rid, body, user, peer, token_id):
@@ -735,7 +743,7 @@ def decide(broker, rid, body, user, peer, token_id):
     p = _parse(body)
     if p is None or not isinstance(rid, str) or (isinstance(body, dict) and body.get("id", rid) != rid):
         return 400, {"ok": False}
-    decision, gm, gk, always, scope, device, action, reviewed, confirmed = p
+    decision, gm, gk, always, scope, device, action, reviewed, confirmed, choices = p
     # `grant_kind` is a level-3 decision when it is a level-3 id (`ceiling`, `root`), else level 4 (`any` is offered
     # alike at both); without it grant:<m> is a level 1-2 decision, which means `risk`
     api = 3 if gk in LEVEL3_IDS else 4 if gk is not None else 1
@@ -765,6 +773,10 @@ def decide(broker, rid, body, user, peer, token_id):
                 broker.approver.feed.bump()
             return bad, {"ok": False}
     elif confirmed or action not in offered_actions(broker, req, api, reviewed=False):
+        return 400, {"ok": False}
+    # level 5: the page's other choices (appchoices); decide_via checks each one against the request, as for the page
+    extra = choices_mod.decide_kwargs(req, choices, extra)
+    if extra is None:
         return 400, {"ok": False}
     always_kind = gk if always is True and gk is not None else None
     code, _ = broker.decide_via("app", rid, decision, f"app:{user}", always=False if always_kind else always,

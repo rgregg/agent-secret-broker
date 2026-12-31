@@ -2039,7 +2039,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 
 | Request | Auth | Answer |
 | --- | --- | --- |
-| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 6, "web_url", "apns_topic"}` (4: device `features`; 5: active timed grants on `/pending` and `POST /grants/revoke`; 6: the `risk` and `any` kinds, Always grants, `/pending?api=4` and `always_grants`), so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
+| `GET /v1/approver/config` | none, not rate limited | `{"issuer", "client_id", "scopes", "api_version": 7, "web_url", "apns_topic"}` (4: device `features`; 5: active timed grants on `/pending` and `POST /grants/revoke`; 6: the `risk` and `any` kinds, Always grants, `/pending?api=4` and `always_grants`; 7: `quick` on level 4 rows, `/pending?api=5` and `choices`), so the app only needs the broker URL. `apns_topic` (the iPhone app's bundle id) is there only with the `apns` transport. `web_url` is `approve_base_url` without its trailing `/`, for the apps' **Open broker**; it is left out when that isn't a plain `http(s)://` address (user info, a query or a fragment) |
 | `GET /v1/approver/pending?since=<n>&wait=<s>&api=<level>&device=<label>` | bearer token | `{"version": n, "requests": [...], "settled": [...], "yolo": null \| {"until", "remaining_s"}, "grants": [...]}`, oldest first. `yolo` is YOLO mode's deadline (epoch seconds) while it is on; the long poll wakes when it starts or ends. `device` (optional, the same label as on decisions; 400 when invalid) marks that device as long-polling, which its presence needs to count (see Presence). `settled` lists `{"id", "status"}` for requests the app was notified of that settled in the last 15 minutes (at most 50), so the apps can say how a banner's request ended (see "The app as a notification target"). `grants` lists the active [timed grants](#timed-grants-what-to-keep-approving), soonest to end first: `{"id", "kind", "covers", "credentials", "client", "client_name", "minutes", "until", "remaining_s"}` (`covers` is the Policies page's line; standing Always rules are not listed); the long poll wakes when one is made, revoked or ends |
 | `POST /v1/approver/decide` | bearer token | `{"ok": true}` (200), or an error below |
 | `POST /v1/approver/presence` | bearer token | `{"ok": true}` (200), 400 for a bad body, 429 over the presence limit |
@@ -2140,6 +2140,20 @@ review too); `deny` is null when the policy turns Deny off. For a kind with a `r
 sends `reviewed` and, when `confirm` is set, `confirmed: true`. That is so whatever the review's length: the quick
 place decides on the four facts (Approve is never hidden because the details do not fit), and its More options opens
 the whole text. "More options" opens the app's full view of the request.
+
+Level 5 (`/pending?api=5`) rows also carry `choices`, the choices only the approval page used to offer, so the
+apps' full view can make every choice but typing a value (`appchoices.py`); only the keys that apply are present:
+`exec_host` (a new or changed host key: `options` [`once`, and `remember` for a new host or port, or `replace` for
+a changed key, where the credential can store it], `not_offered` (why not, or null) and `replace_confirm`, the
+second question before a pinned key is replaced), `session_limits` (`{"ttl_s": {"min", "max"}, "max_calls":
+{"min", "max"}}`: the approver may only shorten), `plan_durations` (`[{"seconds", "label"}]`, the requested length
+first), `entries` (a guidance or policy proposal: `[{"index", "label"}]`, in the review's order, with `apply_confirm`, the
+second question to ask instead of the review's `confirm` when only some are picked) and `rules_expiry`
+(a policy proposal: `[{"value", "label"}]`, `""` as proposed, a number of days only shortens). `POST /decide` takes
+them as `choices` beside an approval: `{"exec_host": "once"|"remember"|"replace", "confirm_replace": true,
+"session_limits": {"ttl_s", "max_calls"}, "plan_granted_s": <seconds>, "apply": [<index>, ...], "rules_expiry":
+"30"}` (a reviewed kind still needs its `reviewed` digest and `confirmed`). The broker checks each exactly as for the
+page's form; a choice that does not apply to the request, or one the page would refuse, is a 400 and claims nothing.
 
 `banner_actions` (for the apps before `quick`) never includes `approve` for a row with a `review`, or for a kind a
 notification button cannot decide: a banner cannot show the review. It does include `deny` for every kind when
