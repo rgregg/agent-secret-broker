@@ -143,6 +143,9 @@ class AppQuick(Base):
             self.assertTrue(quickprompt.identity_warning(self.broker, req))
         with mock.patch.object(self.broker, "server_naming", lambda r: {"mismatch": False}):
             self.assertFalse(quickprompt.identity_warning(self.broker, req))
+            for flag in ("machine_mismatch", "bind_invalid", "chain_mismatch"):
+                req.spec = {"host": {"claimed": "nas", flag: True}}
+                self.assertTrue(quickprompt.identity_warning(self.broker, req), flag)
 
     def test_a_held_review_gets_no_main_button(self):
         req = self.pushed()

@@ -1724,7 +1724,8 @@ message. Each leads with the four facts below, then at most three buttons, in th
 A root command and a request rated high or unrated get **Approve** (once), never a timed approval, as the main
 button. A request with a warning about which machine it is gets no main button anywhere (a remote command whose host
 key changed, whose host is not pinned yet, or whose machine name disagrees with its address; an SSH login whose
-server name disagrees with a pinned key or the server directory): the warning is read on the full view.
+machine name disagrees, whose session bind is invalid or for an earlier hop, or whose server name disagrees with a
+pinned key or the server directory): the warning is read on the full view.
 
 The approver apps (signed in) offer the main button wherever their full view may approve, a kind with a review
 included (a root or remote command, a plan, a proposal, a held WebSocket message, a WebSocket setup change), whatever

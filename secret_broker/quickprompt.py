@@ -83,11 +83,15 @@ def host_unsettled(req):
 
 def identity_warning(broker, req):
     """The request carries a warning about which machine it is: a remote command whose host key changed or is not
-    pinned, or whose machine name disagrees with its address; an SSH login whose server name disagrees with a pinned
-    host key or the server directory. No quick place approves it: the warning is read on the full view."""
+    pinned, or whose machine name disagrees with its address; an SSH login whose machine name disagrees, whose session
+    bind is invalid or for an earlier hop, or whose server name disagrees with a pinned host key or the server
+    directory. (A login whose server is merely unverified, with no warning, is not one.) No quick place approves it: the warning is read on the full view."""
     if host_unsettled(req) or (req.mode == "exec" and (req.spec or {}).get("machine_mismatch")):
         return True
     if req.mode == "ssh_sign":
+        host = (req.spec or {}).get("host") or {}
+        if host.get("machine_mismatch") or host.get("bind_invalid") or host.get("chain_mismatch"):
+            return True     # a machine name that disagrees, an invalid session bind, a bind for an earlier hop
         naming = broker.server_naming(req)
         return bool(naming and (naming.get("pinned_mismatch") or naming.get("mismatch")))
     return False
