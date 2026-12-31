@@ -17,14 +17,15 @@ and at most three buttons, in this order:
 Two kinds of place (`place`):
 
 - `app`: the approver apps (APNs, the Mac and Linux apps). They are signed in, and offer the main button wherever
-  `approver_api.offered_actions` (level 4) allows an approval, except on a kind with a review (approver_review)
-  whose whole subject the prompt does not show: only a root or remote command short enough to be shown whole in the
-  prompt's line (`shown_whole`) may be approved there, the tap answering its review (decided with the coordinator
-  2026-12-31, narrowed so a tap never approves text it did not show). The main button's `action` is the app API's
-  action id (`grant:risk:<minutes>`, `approve`, `enter`).
+  `approver_api.offered_actions` (level 4) allows an approval, a kind with a review (approver_review) included,
+  whatever its length: the tap answers its review. Ryan, 2026-12-31: Approve is never hidden because the details do
+  not fit; the four facts (credential, machine, description, risk) are what a quick place decides on, and the full
+  text is one tap away (More options). The main button's `action` is the app API's action id
+  (`grant:risk:<minutes>`, `approve`, `enter`).
 - `token`: web push, Home Assistant and Telegram, where the request's single-use token in the notification is all a
-  tap needs. They never approve these kinds, nor a remote command not `shown_whole` (`token_may_approve`); they still
-  deny them. The main button's `action` is the notification action id (`grant`, `approve`, `enter`).
+  tap needs. They never approve the kinds in TOKEN_NEVER, nor a remote command with a script or a host key to compare
+  or a command line over SHOWN_MAX characters (`token_may_approve`); they still deny them. The main button's
+  `action` is the notification action id (`grant`, `approve`, `enter`).
 
 A remote command whose host key changed, or on a host not yet pinned, gets no main button anywhere: the host key is
 compared on the full view.
@@ -40,7 +41,7 @@ ENTER = "Open to enter value"
 
 # kinds a token notification never approves: a banner cannot show what is approved (Notification text is a summary)
 TOKEN_NEVER = ("guidance", "rules", "credential", "plan", "sudo", "ws_message")
-SHOWN_MAX = 60      # the prompt's line shows a command up to this long whole (prompt.code_line clips the rest)
+SHOWN_MAX = 60      # the longest remote command line a token notification may approve (prompt.code_line's clip)
 
 
 def grant_label(minutes):
@@ -59,9 +60,10 @@ def exec_hidden(req):
 
 
 def shown_whole(req):
-    """Whether the prompt's line (prompt.code_line, on every banner and notification) shows all a root or remote
-    command approves: no script, no host key to compare, no machine-name warning, and a command line short enough not
-    to be clipped, with nothing in it scrubbed as a secret. False for every other kind."""
+    """A root or remote command short and plain enough for a token notification to approve: no script, no host key
+    to compare, no machine-name warning, a command line of at most SHOWN_MAX characters (prompt.code_line's clip),
+    nothing in it scrubbed as a secret. A cap, not a promise of what is displayed: the prompt may show the model's
+    description instead (the four facts are what a quick place decides on). False for every other kind."""
     sp = req.spec or {}
     if req.mode == "exec":
         if "script" in sp or host_unsettled(req) or sp.get("machine_mismatch"):

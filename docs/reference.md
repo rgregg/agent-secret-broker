@@ -1723,15 +1723,14 @@ A root command and a request rated high or unrated get **Approve** (once), never
 button. A remote command whose host key changed, or whose host is not pinned yet, gets no main button anywhere: the
 key is compared on the full view.
 
-The approver apps (signed in) offer the main button wherever their full view may approve, except on a kind with a
-review (a root or remote command, a plan, a proposal, a held WebSocket message, a WebSocket setup change) whose whole
-subject the prompt's line does not show: only a root or remote command of at most 60 characters, with no script, no
-host key to compare, no machine-name warning and nothing in it that looks like a secret, may be approved from an
-app's quick place, the tap answering its review. Everything else is approved in the full view, after reading it. A
-notification that carries the request's single-use token (web push, Home Assistant, Telegram) never approves a root
-command, a plan, a policy or guidance proposal, a held WebSocket message, a credential request or WebSocket setup
-change, or a remote command the prompt does not show whole (the same rule). It shows **Deny** and **More options**
-for those, and its token cannot approve them (403, not spent; `decide_via`).
+The approver apps (signed in) offer the main button wherever their full view may approve, a kind with a review
+included (a root or remote command, a plan, a proposal, a held WebSocket message, a WebSocket setup change), whatever
+its length: the four facts are what a quick place decides on, the full text is one tap away (More options), and the
+tap answers the review (see `quick` under the approver app API). A notification that carries the request's single-use
+token (web push, Home Assistant, Telegram) never approves a root command, a plan, a policy or guidance proposal, a
+held WebSocket message, a credential request or WebSocket setup change, or a remote command with a script, a host key
+to compare, a machine-name warning, a command line over 60 characters or something in it that looks like a secret.
+It shows **Deny** and **More options** for those, and its token cannot approve them (403, not spent; `decide_via`).
 
 Every prompt leads with four facts (`prompt.py`): the **credential**, what the agent is trying to do (the model's
 description where the kind may show agent-influenced text, else a line built from the request: "Read authentik:
@@ -2134,8 +2133,9 @@ decided by the broker so every app shows the same: `{"primary": {"action", "labe
 policy (`approver_api.actions`, else `notify_actions`) or the request does not allow an approval there (a held
 review too); `deny` is null when the policy turns Deny off. For a kind with a `review`, `primary` also has `reviewed`
 (the digest to send) and `confirm` (the review's second question, or null): the tap answers the review, so the app
-sends `reviewed` and, when `confirm` is set, `confirmed: true`; the quick place shows the four facts and, where
-there is one, that question. "More options" opens the app's full view of the request.
+sends `reviewed` and, when `confirm` is set, `confirmed: true`. That is so whatever the review's length: the quick
+place decides on the four facts (Approve is never hidden because the details do not fit), and its More options opens
+the whole text. "More options" opens the app's full view of the request.
 
 `banner_actions` (for the apps before `quick`) never includes `approve` for a row with a `review`, or for a kind a
 notification button cannot decide: a banner cannot show the review. It does include `deny` for every kind when
@@ -3871,9 +3871,8 @@ The file is one JSON object; any of the three lists may be missing, not all:
 **The card.** Always HIGH by code with no model call; never auto-approved by `approval: allow`, a timed grant,
 Always, any rule or `auto_approve_max`; the notification carries counts only ("Policy change proposed: 65 rules,
 10 read-only commands, 1 guidance entry") and no Approve button (Deny and More options only), and no token channel
-(push, Home Assistant, Telegram) can approve it: only the dashboard, the approval link or an approver app that
-shows its review (its full view, or its quick prompt, whose tap answers the review's question), after you have seen
-it. Every entry is
+(push, Home Assistant, Telegram) can approve it: only the dashboard, the approval link or an approver app (its full
+view, or its quick prompt, whose tap answers the review's question). Every entry is
 listed with:
 
 - for a rule: the credential, mode and name; its **full scope** in the words of the Policies table

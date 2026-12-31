@@ -510,8 +510,8 @@ def quick_view(broker, req, actions=None, policy=None, rv=None):
     """The quick prompt (quickprompt) an approver app shows for `req` on its banner and expanded card: its main button's
     `action` is a level-4 action id the app sends as it is (`grant:risk:<minutes>`, `approve`), or `enter` (open
     `entry_url`). `actions`: offered_actions at level 4 (computed when not given); `policy`: the banner's action
-    policy (app_policy when not given). A kind with a review offers its main button only while the review has text
-    and the prompt shows its whole subject (quickprompt.shown_whole); the tap answers that review: `primary` then also has `reviewed` (the digest the app sends) and `confirm` (the
+    policy (app_policy when not given). A kind with a review offers its main button only while the review has text;
+    the tap answers that review: `primary` then also has `reviewed` (the digest the app sends) and `confirm` (the
     review's second question, or None; the app sends `confirmed: true` when it is set, the tap being its answer)."""
     actions = offered_actions(broker, req, API_LEVELS[-1]) if actions is None else actions
     pol = policy or app_policy(broker)
@@ -524,11 +524,11 @@ def quick_view(broker, req, actions=None, policy=None, rv=None):
     q = quick_mod.view(may_approve=may, deny="deny" in allowed and "deny" in actions,
                        entry=quick_mod.needs_value(req), grant_minutes=gm, place="app")
     if q["primary"] is not None and q["primary"]["action"] != "enter" and req.mode in review_mod.KINDS:
-        # only where the prompt shows the whole subject (a short root or remote command): the tap answers the review's
-        # question, so the app sends this digest as `reviewed` (and `confirmed: true` when there is a `confirm`); a
-        # review that changed since is a 409. Anything longer is approved in the full view, after reading it.
+        # the tap answers the review's question (Ryan, 2026-12-31: Approve is never hidden when the details do not fit;
+        # the four facts are what a quick place decides on), so the app sends this digest as `reviewed` (and
+        # `confirmed: true` when there is a `confirm`); a review that changed since is a 409
         rv = review_mod.review(broker, req) if rv is None else rv
-        if rv is None or rv.text is None or not quick_mod.shown_whole(req):
+        if rv is None or rv.text is None:
             q["primary"] = None
         else:
             q["primary"] = {**q["primary"], "reviewed": rv.digest, "confirm": rv.confirm}

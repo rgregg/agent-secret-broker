@@ -123,15 +123,16 @@ class AppQuick(Base):
                          (409, {"ok": False}))
         self.assertEqual(req.status, "pending")
 
-    def test_a_review_the_prompt_cannot_show_whole_gets_no_main_button(self):
+    def test_approve_is_never_hidden_because_the_details_do_not_fit(self):
         req = self.pushed()
         for mode, extra in (("sudo", {"argv": ["/usr/bin/echo"] + ["ab"] * 30}),
                             ("exec", {"script": {"text": "uptime\n", "interpreter": "/bin/sh", "sha256": "0" * 64}}),
                             ("exec", {"command": "echo " + "x" * 80})):
             self.mutate(req, mode, **extra)
-            self.assertIn("approve", approver_api.offered_actions(self.broker, req, 4), (mode, extra))   # full view
-            self.assertEqual(self.quick(req), {"primary": None, "deny": "Deny", "more": "More options"}, (mode, extra))
-            self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_NONE", None))
+            rv = approver_review.review(self.broker, req)
+            p = self.quick(req)["primary"]
+            self.assertEqual((p["action"], p["reviewed"]), ("approve", rv.digest), (mode, extra))
+            self.assertFalse(quickprompt.token_may_approve(req))   # a token notification still may not
 
     def test_a_held_review_gets_no_main_button(self):
         req = self.pushed()
