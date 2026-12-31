@@ -170,8 +170,12 @@ impl PendingFeed {
         decision: Decision,
         device: &str,
         reviewed: Option<&Reviewed>,
+        choices: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<DecideResult, Error> {
-        let result = self.shared.api.decide(id, decision, device, reviewed)?;
+        let result = self
+            .shared
+            .api
+            .decide(id, decision, device, reviewed, choices)?;
         match result {
             // The review changed while it was shown, or the broker no longer offers that decision: fetch the list
             // now, so the request as it is now (its new review, hold or buttons) shows without waiting for the
@@ -504,9 +508,9 @@ mod tests {
             .collect();
         assert_eq!(kinds, vec!["page1", "page2", "new:a,b", "page3"]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[0].ends_with("/pending?wait=25&api=4"));
-        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=4"));
-        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=4"));
+        assert!(urls[0].ends_with("/pending?wait=25&api=5"));
+        assert!(urls[1].ends_with("/pending?since=1&wait=25&api=5"));
+        assert!(urls[3].ends_with("/pending?since=2&wait=25&api=5"));
     }
 
     #[test]
@@ -526,8 +530,8 @@ mod tests {
         assert!(matches!(events[1], FeedEvent::Page(_))); // recovery shows even though nothing changed
         assert_eq!(slept.lock().unwrap()[..3], [1.0, 60.0, 7.0]);
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
-        assert!(urls[1].ends_with("wait=0&api=4") && urls[2].ends_with("wait=0&api=4"));
-        assert!(urls[3].ends_with("since=1&wait=25&api=4"));
+        assert!(urls[1].ends_with("wait=0&api=5") && urls[2].ends_with("wait=0&api=5"));
+        assert!(urls[3].ends_with("since=1&wait=25&api=5"));
     }
 
     #[test]
@@ -543,7 +547,7 @@ mod tests {
             feed_over(vec![json(200, &page(1, &[row("a", true), row("b", true)]))]);
         drain(&feed, &rx);
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc", None),
+            feed.decide("a", Decision::Approve, "pc", None, None),
             Ok(DecideResult::Ok)
         );
         match rx.try_recv().unwrap() {
@@ -627,7 +631,7 @@ mod tests {
             }
         }
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc", None),
+            feed.decide("a", Decision::Approve, "pc", None, None),
             Ok(DecideResult::Ok)
         );
         assert!(feed.current_page().unwrap().requests.is_empty());
@@ -713,7 +717,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc", None),
+            feed.decide("a", Decision::Approve, "pc", None, None),
             Ok(DecideResult::Ok)
         );
         let got = seen.lock().unwrap().clone();
@@ -907,7 +911,7 @@ mod tests {
         };
         // not started: only the refresh asks for the list
         assert_eq!(
-            feed.decide("a", Decision::Approve, "pc", Some(&reviewed)),
+            feed.decide("a", Decision::Approve, "pc", Some(&reviewed), None),
             Ok(DecideResult::Changed)
         );
         match rx.try_recv().unwrap() {
@@ -916,7 +920,7 @@ mod tests {
         }
         let urls: Vec<String> = t.requests().iter().map(|r| r.url.clone()).collect();
         assert_eq!(urls.len(), 2);
-        assert!(urls[1].ends_with("/pending?wait=0&api=4"));
+        assert!(urls[1].ends_with("/pending?wait=0&api=5"));
         assert_eq!(feed.current_page().map(|p| p.version), Some(5));
     }
 

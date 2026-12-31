@@ -2,11 +2,12 @@
 //! state changes, and the effects the UI must carry out come out. A port of the decision logic of the Mac
 //! app's `AppModel`, kept free of GTK so it can be tested.
 
+use crate::choices::{ChoicePicks, PageChoices};
 use crate::error::Error;
 use crate::feed::FeedEvent;
 use crate::models::{DecideResult, Decision, PendingRequest, Reviewed, SettledRequest};
 use crate::text;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// How many missed requests the window keeps.
 pub const MAX_MISSED: usize = 20;
@@ -113,6 +114,8 @@ pub enum Effect {
         from_window: bool,
         /// The review the user was shown (an approval of a request that has one).
         reviewed: Option<Reviewed>,
+        /// The page's other choices picked in the window (level 5; Approve only).
+        choices: Option<serde_json::Map<String, serde_json::Value>>,
     },
     /// The session is gone: stop the feed and presence.
     StopFeed,
@@ -154,6 +157,9 @@ pub struct Session {
     posted: HashSet<String>,
     /// Requests that expired with a banner up and nobody answering, newest first (at most `MAX_MISSED`).
     pub missed: VecDeque<Settled>,
+    /// The window's picks of the page's other choices (level 5), with the choices they were made from: new choices
+    /// from the broker start over.
+    picks: HashMap<String, (Option<PageChoices>, ChoicePicks)>,
     /// The clock (tests replace it).
     pub clock: fn() -> f64,
 }
@@ -182,6 +188,7 @@ impl Session {
             queued: Vec::new(),
             posted: HashSet::new(),
             missed: VecDeque::new(),
+            picks: HashMap::new(),
             clock: unix_now,
         }
     }
@@ -267,6 +274,12 @@ impl Session {
                 fx.extend(self.withdraw(gone));
                 self.expanded.retain(|id| ids.contains(id));
                 self.busy.retain(|id| ids.contains(id));
+                let requests = &self.requests;
+                self.picks.retain(|id, (made_for, _)| {
+                    requests
+                        .iter()
+                        .any(|r| &r.id == id && r.choices == *made_for)
+                });
                 self.phase = Phase::Ready;
                 if !self.received_first_page {
                     self.received_first_page = true;
@@ -312,18 +325,78 @@ impl Session {
     /// review carries that review's digest; when the review asks a `confirm` question, `confirmed` says the user
     /// answered yes in the window (without it nothing is sent).
     pub fn decide_from_window(&mut self, id: &str, d: Decision) -> Vec<Effect> {
-        let reviewed = match self.requests.iter().find(|r| r.id == id) {
+        let (reviewed, choices) = match self.requests.iter().find(|r| r.id == id) {
             Some(r) if r.actions.contains(&d) => {
-                // A review with a confirmation question is approved only through `approve_confirmed`.
-                let needs_confirm = r.review.as_ref().is_some_and(|v| v.confirm.is_some());
-                if d != Decision::Deny && needs_confirm {
+                // A question to ask (the review's, or the broker's for the picks) is answered only through
+                // `approve_confirmed`.
+                if d != Decision::Deny && !self.questions(r, d).is_empty() {
                     return vec![];
                 }
-                r.reviewed_for(d, false)
+                let Some(choices) = self.choices_for(r, d) else {
+                    return vec![];
+                };
+                (r.reviewed_for(d, false), choices)
             }
             _ => return vec![],
         };
-        self.send(id, d, true, reviewed)
+        self.send_with(id, d, true, reviewed, choices)
+    }
+
+    /// The window's picks for a request: kept while its choices stay the same, else the page's most literal.
+    pub fn picks(&self, id: &str) -> ChoicePicks {
+        let r = self.requests.iter().find(|r| r.id == id);
+        match (self.picks.get(id), r) {
+            (Some((made_for, p)), Some(r)) if r.choices == *made_for => p.clone(),
+            _ => ChoicePicks::new(r.and_then(|r| r.choices.as_ref())),
+        }
+    }
+
+    /// The window changed a pick.
+    pub fn set_picks(&mut self, id: &str, p: ChoicePicks) {
+        if let Some(r) = self.requests.iter().find(|r| r.id == id) {
+            self.picks.insert(id.to_string(), (r.choices.clone(), p));
+        }
+    }
+
+    /// The page's choices `r` offers for Approve (level 5), if any.
+    fn offered(r: &PendingRequest) -> Option<&PageChoices> {
+        r.choices
+            .as_ref()
+            .filter(|c| !c.is_empty() && r.actions.contains(&Decision::Approve))
+    }
+
+    /// The questions asked before `d`: for Approve, the review's or the broker's in its place for the picks;
+    /// for anything else that approves, the review's own.
+    pub fn questions(&self, r: &PendingRequest, d: Decision) -> Vec<String> {
+        if d == Decision::Approve {
+            if let Some(c) = Self::offered(r) {
+                return self.picks(&r.id).questions(Some(c), r.review.as_ref());
+            }
+        }
+        r.review
+            .as_ref()
+            .and_then(|v| v.confirm.clone())
+            .into_iter()
+            .collect()
+    }
+
+    /// What `d` is sent with: `Some(None)` no choices, `Some(Some(..))` the picks that differ, `None` picks that
+    /// cannot be approved (nothing is sent).
+    fn choices_for(
+        &self,
+        r: &PendingRequest,
+        d: Decision,
+    ) -> Option<Option<serde_json::Map<String, serde_json::Value>>> {
+        let c = match Self::offered(r) {
+            Some(c) if d == Decision::Approve => c,
+            _ => return Some(None),
+        };
+        let p = self.picks(&r.id);
+        if !p.valid(c) {
+            return None;
+        }
+        let w = p.wire(c);
+        Some((!w.is_empty()).then_some(w))
     }
 
     /// The user answered yes to a review's confirmation question. `digest` is the review the dialog was opened
@@ -333,23 +406,48 @@ impl Session {
         self.decide_confirmed(id, Decision::Approve, digest)
     }
 
+    /// `approve_confirmed` after the window's dialog asked `asked`: sent only while those are still the questions
+    /// (the picks or the broker's choices did not change while the dialog was open).
+    pub fn approve_asked(&mut self, id: &str, digest: &str, asked: &[String]) -> Vec<Effect> {
+        match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if self.questions(r, Decision::Approve) == asked => {
+                self.approve_confirmed(id, digest)
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The questions asked before approving request `id` with the window's picks (none for a request not listed).
+    pub fn approve_questions(&self, id: &str) -> Vec<String> {
+        self.requests
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| self.questions(r, Decision::Approve))
+            .unwrap_or_default()
+    }
+
     /// `approve_confirmed` for any approving decision the request offers on a request with a review, after the
     /// window asked its question(s): sent with the digest the dialog was opened on, `confirmed` when that review
     /// asks a question (the dialog asked it too). A review without one (a pinned remote command's For… or
     /// Always…) is sent the same way, its digest pinned.
     pub fn decide_confirmed(&mut self, id: &str, d: Decision, digest: &str) -> Vec<Effect> {
-        let confirmed = match self.requests.iter().find(|r| r.id == id) {
-            Some(r) if d != Decision::Deny && r.actions.contains(&d) => match &r.review {
-                Some(v) => v.confirm.is_some(),
-                None => return vec![],
-            },
+        let (confirmed, choices) = match self.requests.iter().find(|r| r.id == id) {
+            Some(r) if d != Decision::Deny && r.actions.contains(&d) => {
+                let Some(choices) = self.choices_for(r, d) else {
+                    return vec![];
+                };
+                match &r.review {
+                    Some(v) => (v.confirm.is_some(), choices),
+                    None => return vec![],
+                }
+            }
             _ => return vec![],
         };
         let reviewed = Some(Reviewed {
             digest: digest.to_string(),
             confirmed,
         });
-        self.send(id, d, true, reviewed)
+        self.send_with(id, d, true, reviewed, choices)
     }
 
     /// A banner button: the broker's quick prompt (`text::banner_buttons`). `digest` is the review the banner's main
@@ -399,6 +497,17 @@ impl Session {
         from_window: bool,
         reviewed: Option<Reviewed>,
     ) -> Vec<Effect> {
+        self.send_with(id, d, from_window, reviewed, None)
+    }
+
+    fn send_with(
+        &mut self,
+        id: &str,
+        d: Decision,
+        from_window: bool,
+        reviewed: Option<Reviewed>,
+        choices: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Vec<Effect> {
         if !self.has_feed || self.busy.contains(id) {
             return vec![];
         }
@@ -409,6 +518,7 @@ impl Session {
             decision: d,
             from_window,
             reviewed,
+            choices,
         }]
     }
 
@@ -624,6 +734,7 @@ mod tests {
             decision: d,
             from_window: w,
             reviewed: None,
+            choices: None,
         }
     }
 
@@ -943,6 +1054,7 @@ mod tests {
                     digest: "d1".into(),
                     confirmed: true
                 }),
+                choices: None,
             }]
         );
     }
@@ -999,6 +1111,7 @@ mod tests {
                     digest: "d1".into(),
                     confirmed: true
                 }),
+                choices: None,
             }]
         );
     }
@@ -1018,6 +1131,80 @@ mod tests {
             );
             assert_eq!(s.focused.as_deref(), Some("a"));
         }
+    }
+
+    /// Level 5: the window's picks go with Approve (only what differs), never with Deny or a grant; picks that
+    /// cannot be approved send nothing, and a pick that asks the broker's question needs `approve_confirmed`.
+    #[test]
+    fn the_windows_picks_go_with_approve() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        let c: PageChoices = serde_json::from_value(serde_json::json!({
+            "session_limits": {"ttl_s": {"min": 60, "max": 900}, "max_calls": {"min": 1, "max": 50}},
+            "entries": [{"index": 0, "label": "a"}, {"index": 1, "label": "b"}],
+            "apply_confirm": "Apply only the entries you picked?"
+        }))
+        .unwrap();
+        s.requests[0].choices = Some(c.clone());
+        s.requests[0].review = Some(crate::models::Review {
+            text: "t".into(),
+            approve_label: "Apply all 2".into(),
+            confirm: None,
+            digest: "d1".into(),
+        });
+        let mut p = s.picks("a");
+        p.ttl_s = Some(300);
+        s.set_picks("a", p.clone());
+        let Effect::Send {
+            choices, reviewed, ..
+        } = &s.decide_from_window("a", Decision::Approve)[0]
+        else {
+            panic!("not sent")
+        };
+        assert_eq!(
+            choices.clone().map(serde_json::Value::Object),
+            Some(serde_json::json!({"session_limits": {"ttl_s": 300}}))
+        );
+        assert_eq!(reviewed.as_ref().map(|r| r.confirmed), Some(false));
+        s.busy.clear();
+        // only some entries: the broker's question first, so only through approve_confirmed
+        p.apply = [1].into();
+        s.set_picks("a", p.clone());
+        assert_eq!(
+            s.questions(&s.requests[0].clone(), Decision::Approve),
+            vec!["Apply only the entries you picked?"]
+        );
+        assert_eq!(s.decide_from_window("a", Decision::Approve), vec![]);
+        let Effect::Send { choices, .. } = &s.approve_confirmed("a", "d1")[0] else {
+            panic!("not sent")
+        };
+        assert_eq!(choices.as_ref().unwrap()["apply"], serde_json::json!([1]));
+        s.busy.clear();
+        // the question changed while the dialog was open: not sent
+        assert_eq!(
+            s.approve_asked("a", "d1", &["Another?".to_string()]),
+            vec![]
+        );
+        assert_eq!(
+            s.approve_questions("a"),
+            vec!["Apply only the entries you picked?"]
+        );
+        assert_eq!(s.approve_questions("zzz"), Vec::<String>::new());
+        // none picked: nothing to approve
+        p.apply = [].into();
+        s.set_picks("a", p);
+        assert_eq!(s.approve_confirmed("a", "d1"), vec![]);
+        // Deny carries none
+        let Effect::Send { choices, .. } = &s.decide_from_window("a", Decision::Deny)[0] else {
+            panic!("not sent")
+        };
+        assert_eq!(choices, &None);
+        // new choices from the broker start over
+        s.busy.clear();
+        let mut other = c;
+        other.apply_confirm = Some("Another question?".into());
+        s.requests[0].choices = Some(other);
+        assert_eq!(s.picks("a").apply, [0, 1].into());
     }
 
     #[test]
@@ -1054,6 +1241,7 @@ mod tests {
                     digest: "d1".into(),
                     confirmed: true
                 }),
+                choices: None,
             }]
         );
     }
@@ -1078,6 +1266,7 @@ mod tests {
                     digest: "d1".into(),
                     confirmed: true
                 }),
+                choices: None,
             }]
         );
         let other = Decision::Grant(crate::models::GrantKind::Any, 30);
@@ -1108,6 +1297,7 @@ mod tests {
                     digest: "d1".into(),
                     confirmed: false
                 }),
+                choices: None,
             }]
         );
     }

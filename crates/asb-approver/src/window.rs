@@ -6,6 +6,7 @@
 use crate::app::App;
 use crate::desktop;
 use adw::prelude::*;
+use asb_approver_core::choices::{ttl_label, PageChoices};
 use asb_approver_core::session::{Phase, Settled};
 use asb_approver_core::{text, update, ActiveGrant, Decision, PendingRequest};
 use gtk::{glib, pango};
@@ -27,6 +28,7 @@ banner.yolo > revealer > widget { background-color: @error_bg_color; color: @err
 .request.focused { background-color: alpha(@accent_bg_color, 0.10); }
 .request-summary label { font-weight: normal; }
 .request-summary label.heading, .request-summary label.risk { font-weight: bold; }
+.choices { padding: 6px 8px; border-radius: 4px; background-color: alpha(currentColor, 0.06); }
 .request-summary label.ai-tag { font-weight: bold; font-size: 0.75em; padding: 0 4px; border-radius: 3px; color: @accent_color; border: 1px solid @accent_color; }
 ";
 
@@ -757,6 +759,8 @@ fn request_row(
     }
     row.append(&toggle);
 
+    // The buttons that approve with the page's choices: relabelled (the second field) and turned off as picks change.
+    let approve_buttons: ApproveButtons = Rc::default();
     if expanded {
         let more = gtk::Box::new(gtk::Orientation::Vertical, 6);
         more.set_margin_start(26);
@@ -802,6 +806,9 @@ fn request_row(
             scroll.add_css_class("card");
             more.append(&scroll);
         }
+        if let Some(section) = choices_section(app, r, &approve_buttons) {
+            more.append(&section);
+        }
         more.append(&caption(&format!("Mode: {}", r.mode)));
         row.append(&more);
     }
@@ -844,26 +851,36 @@ fn request_row(
             let (a, id) = (app.clone(), r.id.clone());
             b.connect_clicked(move |_| a.toggle_expanded(&id));
             push(b.upcast());
-        } else if let Some(question) = r.review.as_ref().and_then(|v| v.confirm.clone()) {
-            let b = gtk::Button::with_label(&text::approve_label(r));
-            b.add_css_class("suggested-action");
-            let (a, req, w) = (app.clone(), r.clone(), window.clone());
-            b.connect_clicked(move |_| confirm_review(&a, &w, &req, &question));
-            push(b.upcast());
-        } else if let Some(g @ Decision::Grant(..)) = r.default_grant {
-            // Design v2's main action: the approver's usual duration (a `risk` grant only). Once stays.
-            let once = decide_button("Once", Decision::Approve);
-            once.set_tooltip_text(Some("Approve this request only"));
-            push(once.upcast());
-            let b = decide_button(&text::quick_title(g), g);
-            b.add_css_class("suggested-action");
-            push(b.upcast());
         } else {
-            let b = decide_button(&text::approve_label(r), Decision::Approve);
-            b.add_css_class("suggested-action");
-            push(b.upcast());
+            // Approve asks the questions due for the window's picks when clicked (the review's, or the broker's
+            // in its place), so a pick made since the row was built is asked about too.
+            let approve_button = |label: &str, relabel: bool| {
+                let b = gtk::Button::with_label(label);
+                let (a, req, w) = (app.clone(), r.clone(), window.clone());
+                b.connect_clicked(move |_| approve_clicked(&a, &w, &req));
+                approve_buttons.borrow_mut().push((b.clone(), relabel));
+                b
+            };
+            let asks = r.review.as_ref().is_some_and(|v| v.confirm.is_some());
+            match r.default_grant {
+                Some(g @ Decision::Grant(..)) if !asks => {
+                    // Design v2's main action: the approver's usual duration (a `risk` grant only). Once stays.
+                    let once = approve_button("Once", false);
+                    once.set_tooltip_text(Some("Approve this request only"));
+                    push(once.upcast());
+                    let b = decide_button(&text::quick_title(g), g);
+                    b.add_css_class("suggested-action");
+                    push(b.upcast());
+                }
+                _ => {
+                    let b = approve_button(&approve_title(app, r), true);
+                    b.add_css_class("suggested-action");
+                    push(b.upcast());
+                }
+            }
         }
     }
+    sync_approve(app, r, &approve_buttons);
     // A request with a review offers nothing that approves until the review is on screen.
     let reviewed_hidden = r.review.is_some() && !expanded;
     let grants = if reviewed_hidden {
@@ -955,14 +972,54 @@ fn request_row(
     (row.upcast(), first, sub)
 }
 
-/// A review with a confirmation question asks it before approving. The review's digest is captured now, so the
-/// approval is of the review this dialog was opened on (a review that changed meanwhile is refused with 409).
-fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, question: &str) {
+/// The buttons that approve a request with the page's choices, and whether each shows the picks' title.
+type ApproveButtons = Rc<RefCell<Vec<(gtk::Button, bool)>>>;
+
+/// Approve's title for the window's picks: the host-key option's words or "Apply N of M", else the review's label.
+fn approve_title(app: &App, r: &PendingRequest) -> String {
+    app.picks(&r.id)
+        .approve_label(r.choices.as_ref(), &text::approve_label(r))
+}
+
+/// Brings the Approve buttons in line with the window's picks: their title, and off while the picks cannot be
+/// approved (no entry picked, a host-key pick no longer offered).
+fn sync_approve(app: &App, r: &PendingRequest, buttons: &ApproveButtons) {
+    let Some(c) = r.choices.as_ref() else {
+        return;
+    };
+    let valid = app.picks(&r.id).valid(c);
+    let title = approve_title(app, r);
+    for (b, relabel) in buttons.borrow().iter() {
+        if *relabel {
+            b.set_label(&title);
+        }
+        b.set_sensitive(valid);
+    }
+}
+
+fn approve_clicked(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest) {
+    let questions = app.approve_questions(&r.id);
+    if questions.is_empty() {
+        app.decide(&r.id, Decision::Approve);
+    } else {
+        confirm_review(app, window, r, questions);
+    }
+}
+
+/// Approving asks the questions due first (the review's, or the broker's for the picks). The review's digest is
+/// captured now, so the approval is of the review this dialog was opened on (a review that changed meanwhile is
+/// refused with 409), and it is sent only while the same questions are due (`Session::approve_asked`).
+fn confirm_review(
+    app: &App,
+    window: &adw::ApplicationWindow,
+    r: &PendingRequest,
+    questions: Vec<String>,
+) {
     let Some(digest) = r.review.as_ref().map(|v| v.digest.clone()) else {
         return;
     };
-    let label = text::approve_label(r);
-    let dialog = adw::AlertDialog::new(Some(&format!("{label}?")), Some(question));
+    let label = approve_title(app, r);
+    let dialog = adw::AlertDialog::new(Some(&format!("{label}?")), Some(&questions.join("\n\n")));
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("approve", &label);
     dialog.set_response_appearance("approve", adw::ResponseAppearance::Destructive);
@@ -971,10 +1028,197 @@ fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest
     let (a, id) = (app.clone(), r.id.clone());
     dialog.connect_response(None, move |_, response| {
         if response == "approve" {
-            a.approve_confirmed(&id, &digest);
+            a.approve_asked(&id, &digest, &questions);
         }
     });
     dialog.present(Some(window));
+}
+
+/// The page's other choices (approver API level 5) in an expanded row: remember or replace a host key, shorten a
+/// session's limits, approve a plan for less time, pick a proposal's entries and shorten their expiry. They start
+/// at the page's most literal choice and go with Approve only; the broker checks each one again. Every label is
+/// the broker's, in a plain label.
+fn choices_section(app: &App, r: &PendingRequest, buttons: &ApproveButtons) -> Option<gtk::Box> {
+    let c: &PageChoices = r
+        .choices
+        .as_ref()
+        .filter(|c| !c.is_empty() && r.actions.contains(&Decision::Approve))?;
+    let picks = app.picks(&r.id);
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    section.add_css_class("choices");
+    let head = caption("Choices (these go with Approve)");
+    head.add_css_class("caption-heading");
+    section.append(&head);
+    // Applies a change to the window's picks, then updates the Approve buttons.
+    let change = {
+        let (a, req, buttons) = (app.clone(), r.clone(), buttons.clone());
+        Rc::new(
+            move |f: &dyn Fn(&mut asb_approver_core::choices::ChoicePicks)| {
+                let mut p = a.picks(&req.id);
+                f(&mut p);
+                a.set_picks(&req.id, p);
+                sync_approve(&a, &req, &buttons);
+            },
+        )
+    };
+
+    if let Some(ex) = &c.exec_host {
+        section.append(&caption("Host key"));
+        let mut group: Option<gtk::CheckButton> = None;
+        for o in &ex.options {
+            let b = gtk::CheckButton::with_label(&o.label);
+            b.set_group(group.as_ref());
+            b.set_active(picks.exec_host == o.value);
+            if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+                l.set_wrap(true);
+                l.set_xalign(0.0);
+            }
+            let (change, value) = (change.clone(), o.value.clone());
+            b.connect_toggled(move |b| {
+                if b.is_active() {
+                    change(&|p| p.exec_host = value.clone());
+                }
+            });
+            group.get_or_insert(b.clone());
+            section.append(&b);
+        }
+        if let Some(why) = ex.not_offered.as_deref().filter(|w| !w.is_empty()) {
+            section.append(&caption(&format!("Remembering it is not offered: {why}.")));
+        }
+    }
+
+    if let Some(lim) = c.session_limits {
+        let spin_row = |text: &str, min: i64, max: i64, step: f64, value: i64| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let spin = gtk::SpinButton::with_range(min as f64, max.max(min) as f64, step);
+            spin.set_digits(0);
+            spin.set_value(value as f64);
+            let l = caption(text);
+            l.set_hexpand(true);
+            row.append(&l);
+            row.append(&spin);
+            (row, spin, l)
+        };
+        let ttl = picks.ttl_s.unwrap_or(lim.ttl_s.max);
+        let (row, spin, l) = spin_row(
+            &format!("Open for at most {}", ttl_label(ttl)),
+            lim.ttl_s.min,
+            lim.ttl_s.max,
+            60.0,
+            ttl,
+        );
+        let ch = change.clone();
+        spin.connect_value_changed(move |s| {
+            let v = s.value() as i64;
+            l.set_label(&format!("Open for at most {}", ttl_label(v)));
+            ch(&|p| p.ttl_s = Some(v));
+        });
+        section.append(&row);
+        let calls = picks.max_calls.unwrap_or(lim.max_calls.max);
+        let (row, spin, _) = spin_row(
+            "Calls at most",
+            lim.max_calls.min,
+            lim.max_calls.max,
+            1.0,
+            calls,
+        );
+        let ch = change.clone();
+        spin.connect_value_changed(move |s| {
+            let v = s.value() as i64;
+            ch(&|p| p.max_calls = Some(v));
+        });
+        section.append(&row);
+    }
+
+    let drop_down = |text: &str, labels: Vec<&str>, selected: usize| {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let l = caption(text);
+        l.set_hexpand(true);
+        row.append(&l);
+        let dd = gtk::DropDown::from_strings(&labels);
+        dd.set_selected(selected as u32);
+        row.append(&dd);
+        (row, dd)
+    };
+    if let Some(durs) = c.plan_durations.as_ref().filter(|d| !d.is_empty()) {
+        let at = picks
+            .plan_granted_s
+            .and_then(|s| durs.iter().position(|d| d.seconds == s))
+            .unwrap_or(0);
+        let (row, dd) = drop_down(
+            "Approve for",
+            durs.iter().map(|d| d.label.as_str()).collect(),
+            at,
+        );
+        let (ch, secs) = (
+            change.clone(),
+            durs.iter().map(|d| d.seconds).collect::<Vec<_>>(),
+        );
+        dd.connect_selected_notify(move |dd| {
+            if let Some(s) = secs.get(dd.selected() as usize).copied() {
+                ch(&|p| p.plan_granted_s = Some(s));
+            }
+        });
+        section.append(&row);
+    }
+
+    if let Some(entries) = c.entries.as_ref().filter(|e| !e.is_empty()) {
+        let none = caption("Pick at least one entry, or deny the proposal.");
+        none.add_css_class("warning");
+        none.set_visible(picks.picked(c).is_empty());
+        for e in entries {
+            let b = gtk::CheckButton::with_label(&e.label);
+            b.set_active(picks.apply.contains(&e.index));
+            if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+                l.set_wrap(true);
+                l.set_xalign(0.0);
+            }
+            let (ch, index, none, a, req) = (
+                change.clone(),
+                e.index,
+                none.clone(),
+                app.clone(),
+                r.clone(),
+            );
+            b.connect_toggled(move |b| {
+                let on = b.is_active();
+                ch(&|p| {
+                    if on {
+                        p.apply.insert(index);
+                    } else {
+                        p.apply.remove(&index);
+                    }
+                });
+                let picked = req.choices.as_ref().map(|c| a.picks(&req.id).picked(c));
+                none.set_visible(picked.is_some_and(|p| p.is_empty()));
+            });
+            section.append(&b);
+        }
+        section.append(&none);
+    }
+
+    if let Some(expiry) = c.rules_expiry.as_ref().filter(|e| !e.is_empty()) {
+        let at = expiry
+            .iter()
+            .position(|o| o.value == picks.rules_expiry)
+            .unwrap_or(0);
+        let (row, dd) = drop_down(
+            "Expires",
+            expiry.iter().map(|o| o.label.as_str()).collect(),
+            at,
+        );
+        let (ch, values) = (
+            change,
+            expiry.iter().map(|o| o.value.clone()).collect::<Vec<_>>(),
+        );
+        dd.connect_selected_notify(move |dd| {
+            if let Some(v) = values.get(dd.selected() as usize).cloned() {
+                ch(&|p| p.rules_expiry = v.clone());
+            }
+        });
+        section.append(&row);
+    }
+    Some(section)
 }
 
 /// A grant whose kind needs a second tap (option 4, anything with this credential; a root command's every root
