@@ -27,8 +27,8 @@ Two kinds of place (`place`):
   or a command line over SHOWN_MAX characters (`token_may_approve`); they still deny them. The main button's
   `action` is the notification action id (`grant`, `approve`, `enter`).
 
-A remote command whose host key changed, or on a host not yet pinned, gets no main button anywhere: the host key is
-compared on the full view.
+A request with a warning about which machine it is (`identity_warning`: a host key changed or not yet pinned, a
+machine or server name that disagrees) gets no main button anywhere: the warning is read on the full view.
 """
 from . import execmode as exec_mod
 from . import prompt as prompt_mod
@@ -79,6 +79,18 @@ def shown_whole(req):
 def host_unsettled(req):
     """A remote command whose host key changed or is not pinned yet."""
     return req.mode == "exec" and bool((req.spec or {}).get("host_state"))
+
+
+def identity_warning(broker, req):
+    """The request carries a warning about which machine it is: a remote command whose host key changed or is not
+    pinned, or whose machine name disagrees with its address; an SSH login whose server name disagrees with a pinned
+    host key or the server directory. No quick place approves it: the warning is read on the full view."""
+    if host_unsettled(req) or (req.mode == "exec" and (req.spec or {}).get("machine_mismatch")):
+        return True
+    if req.mode == "ssh_sign":
+        naming = broker.server_naming(req)
+        return bool(naming and (naming.get("pinned_mismatch") or naming.get("mismatch")))
+    return False
 
 
 def token_may_approve(req):

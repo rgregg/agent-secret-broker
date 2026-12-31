@@ -134,6 +134,16 @@ class AppQuick(Base):
             self.assertEqual((p["action"], p["reviewed"]), ("approve", rv.digest), (mode, extra))
             self.assertFalse(quickprompt.token_may_approve(req))   # a token notification still may not
 
+    def test_a_warning_about_the_machine_gets_no_main_button(self):
+        req = self.pushed()
+        self.mutate(req, "exec", machine_mismatch={"name": "nas", "address": "10.0.0.9"})
+        self.assertIsNone(self.quick(req)["primary"])
+        req.mode, req.spec = "ssh_sign", {"host": {"claimed": "nas"}}
+        with mock.patch.object(self.broker, "server_naming", lambda r: {"mismatch": True}):
+            self.assertTrue(quickprompt.identity_warning(self.broker, req))
+        with mock.patch.object(self.broker, "server_naming", lambda r: {"mismatch": False}):
+            self.assertFalse(quickprompt.identity_warning(self.broker, req))
+
     def test_a_held_review_gets_no_main_button(self):
         req = self.pushed()
         self.mutate(req, "exec", probe="checking")

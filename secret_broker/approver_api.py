@@ -517,7 +517,7 @@ def quick_view(broker, req, actions=None, policy=None, rv=None):
     pol = policy or app_policy(broker)
     risk = req.risk.get("level") if req.risk and req.mode != "plan" else None
     allowed = notify.action_ids_for(pol, risk, ("approve", "deny"))
-    may = ("approve" in allowed and "approve" in actions and not quick_mod.host_unsettled(req))
+    may = ("approve" in allowed and "approve" in actions and not quick_mod.identity_warning(broker, req))
     mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
     g = broker._notify_grant(req, mins) if may else None
     gm = g[1] if g and f"grant:{g[0]}:{g[1]}" in actions else None

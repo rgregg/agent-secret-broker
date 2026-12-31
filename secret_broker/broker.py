@@ -4550,7 +4550,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             title = ("WebSocket session requested [HIGH]" if req.spec.get("kind") == "ws"
                      else "HTTP session requested [HIGH]")
         # the quick prompt (quickprompt): a notification never approves a kind it cannot show in full, but denies it
-        approvable = quick_mod.token_may_approve(req)
+        approvable = quick_mod.token_may_approve(req) and not quick_mod.identity_warning(self, req)
         mins = self.grant_prefs.minutes(self.cfg.get("allowed_user"), self.grant_durations())
         facts = prompt_mod.facts(req, mins)
         req.notify_grant = self._notify_grant(req, mins) if approvable else None
@@ -5643,7 +5643,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                         code, refused_log = (403 if cands else 410), True
                     elif ch.token_required and (("grant" if notify_grant else decision) not in match.offered
                                                 or (notify_grant and not match.notify_grant)
-                                                or (approve and not quick_mod.token_may_approve(match))):
+                                                or (approve and not quick_mod.token_may_approve(match))
+                                                or (approve and quick_mod.identity_warning(self, match))):
                         # Token is valid but this action was never offered (action
                         # policy): refuse like a bad token and do NOT spend it.
                         code, refused_log, unoffered = 403, True, match
