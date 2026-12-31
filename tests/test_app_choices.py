@@ -7,6 +7,7 @@ import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpe
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_exec_unpinned as tu  # noqa: E402
@@ -30,14 +31,16 @@ class Shapes(unittest.TestCase):
         for bad in ([], "x", {"nope": 1}, {"exec_host": "always"}, {"confirm_replace": True},
                     {"exec_host": "remember", "confirm_replace": True}, {"session_limits": {}},
                     {"session_limits": {"ttl_s": "60"}}, {"session_limits": {"ttl_s": True}},
-                    {"session_limits": {"x": 1}}, {"plan_granted_s": 1.5}, {"apply": []}, {"apply": [1, 1]},
+                    {"session_limits": {"x": 1}}, {"session_limits": {"ttl_s": None}}, {"plan_granted_s": 1.5}, {"apply": []}, {"apply": [1, 1]},
                     {"apply": ["0"]}, {"apply": 0}, {"rules_expiry": 30}, {"session_limits": None},
                     {"apply": None}, {"exec_host": None}, {"rules_expiry": None}, {"plan_granted_s": None},
                     {"confirm_replace": False}, {"exec_host": None, "confirm_replace": False}):
             self.assertIsNone(appchoices.parse(bad), bad)
 
     def test_labels_are_one_plain_line(self):
-        label = appchoices._entry_label({"kind": "guidance", "name": "be\u0074a\u200b\nx"})
+        label = appchoices._entry_label({"kind": "guidance", "name": "b\u0435ta\u200b\nx"})    # Cyrillic e
+        self.assertNotIn("\u0435", label)
+        self.assertIn("U+0435", label)
         self.assertNotIn("\u200b", label)
         self.assertNotIn("\n", label)
         self.assertTrue(label.startswith("Guidance for "))
@@ -60,6 +63,11 @@ class Level(AppMixin, bare(trp.Base)):
         self.assertEqual(self.app(rid, {"decision": "deny", "choices": {"apply": [0]}}), BAD)
         self.assertEqual(approver_api.API_LEVELS[-1], 5)
         self.assertEqual(self.req_(rid).status, "pending")
+
+    def test_a_row_that_cannot_be_approved_carries_no_choices(self):
+        rid = self.one()
+        with mock.patch.object(approver_api, "offered_actions", return_value=["deny"]):     # held, say
+            self.assertEqual(self.view(rid, 5)["choices"], {})
 
 
 class ExecHost(AppMixin, bare(tu.Run)):

@@ -122,7 +122,8 @@ def parse(raw):
         return None
     lim = raw.get("session_limits")
     if lim is not None:
-        if not isinstance(lim, dict) or set(lim) - {"ttl_s", "max_calls"} or not lim:
+        if not isinstance(lim, dict) or set(lim) - {"ttl_s", "max_calls"} \
+                or all(v is None for v in lim.values()):
             return None
         if any(v is not None and not _int(v) for v in lim.values()):
             return None

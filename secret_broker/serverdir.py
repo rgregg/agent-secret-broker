@@ -10,8 +10,8 @@ access. On first start (no file) it is seeded from every SSH key's known_hosts l
 Name resolution for a request, strongest first: pinned (a known_hosts line on THIS key gives the verified
 fingerprint) > saved (this directory) > suggested (a name the client sent, never verified) > none.
 
-Only an approver on the dashboard, the approval link page or an approver app's full view writes it (with a tick: "I
-compared the fingerprint");
+Only an approver on the dashboard or the approval link page writes it (with a tick: "I compared the fingerprint"),
+and an approver app's full view only moves a name with a host key it replaces;
 the agent API has no write path, and nothing here is in list, which, status or the agent audit view.
 """
 import ipaddress
@@ -28,7 +28,8 @@ _FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 _NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 _KEYTYPE_RE = re.compile(r"[a-z0-9@.-]{1,64}")
 CHANNELS = ("dashboard", "link", "app")     # where a name may be saved: a signed-in human, never a notification button
-#                                              or a token channel ("app": the approver apps, behind their OIDC sign-in)
+#                                              or a token channel ("app": the approver apps, behind their OIDC sign-in,
+#                                              which only move a name with a replaced host key)
 ACTIONS = ("save", "add", "replace")
 
 

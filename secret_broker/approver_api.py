@@ -604,7 +604,7 @@ def request_view(broker, req, api=1):
         **(_grant_view(broker, req, actions, api) if api >= 3 else {}),
         **(_prompt_view(broker, req, actions, api) if api >= 3 else {}),
         **({"quick": quick_view(broker, req, actions, rv=rv)} if api >= 4 else {}),
-        **({"choices": choices_mod.view(broker, req)} if api >= 5 else {}),
+        **({"choices": choices_mod.view(broker, req) if "approve" in actions else {}} if api >= 5 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}

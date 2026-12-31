@@ -264,8 +264,9 @@ key's known_hosts lines. It holds **labels only**: no rule, grant, pin, `allowed
 entry or SSH host rule reads it, and losing the file loses names, never access.
 
 - **Save this name.** When the server proved its host key and the client suggested a name
-  the directory does not have for it, the card (dashboard, link page or an approver app's full
-  view, never a notification button) offers to save it with the decision, approve or deny. The
+  the directory does not have for it, the card (dashboard or link page only, never a notification button or app)
+  offers to save it with the decision, approve or deny. (An app's full view at API level 5 only moves a saved name
+  with the key when it replaces a changed host key: `exec_host: "replace"`.) The
   name can be edited. Saving needs the tick "I compared the fingerprint". Names are ASCII
   host names (letters, digits, `.`, `-`) or IP literals, lower case; anything else (Unicode
   lookalikes, `_`, wildcards, a port) cannot be saved, and a suggestion that fails is shown
@@ -2169,7 +2170,7 @@ review's `digest`, so a review that changed while the dialog was open is refused
 `decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes` with `grant_kind` (`risk` or
 `any`, level 4; `ceiling`, `root` or `any`, level 3; without it a grant is `risk`), `always: true` with `grant_kind`
 (an Always of that kind, level 4), `rule_scope` (ignored: every lasting choice is for this client), `device`, `reviewed` (the row's `review.digest`),
-`confirmed` (`true` once the app asked the review's `confirm` question) and `choices` (level 5, below). Unknown keys,
+`confirmed` (`true` once the app asked the review's `confirm` question) and `choices` (level 5, above). Unknown keys,
 `grant_minutes` together with `always`, and any of them, `reviewed`, `confirmed` or `choices` with `deny` are refused
 (400). An approval of a
 row with a review needs `reviewed`, and `confirmed` when the review has a question (400 otherwise); a `reviewed`
