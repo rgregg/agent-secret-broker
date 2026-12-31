@@ -5075,10 +5075,10 @@ against the session's refusal budget).
 The card shows the message type, server and session, the frame's size and full SHA-256, the current allow list and the
 **whole message**: the object the server will parse (strict JSON, so no duplicate keys), pretty-printed, every
 non-ASCII and control character as a `\uXXXX` escape, nothing cut or scrubbed, in a scrolling box (with a warning
-when part of it looks like a password, token or key). It is shown only on the approval page, never in a notification,
-the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Because
-only that page shows the message, only that page can send it: its notifications carry only Deny and More options, and
-an older approver app offers only Deny (and a link to the page). The human can:
+when part of it looks like a password, token or key). It is shown in full only on the approval page and an approver app's full view, never in a notification,
+the audit log or the request's stored spec; the frame lives in memory on the request until it is settled. Its token
+notifications (web push, Home Assistant, Telegram) carry only Deny and More options; an app's quick prompt may send
+it on the four facts, and an older approver app offers only Deny (and a link to the page). The human can:
 
 - **Send once**: the held frame is sent as is; the broker checks its SHA-256 against the one the card showed before
   sending, and the next such frame asks again.
