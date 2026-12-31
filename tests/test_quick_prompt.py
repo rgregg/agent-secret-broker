@@ -57,9 +57,7 @@ class Unit(unittest.TestCase):
             self.assertFalse(quickprompt.token_may_approve(R("exec", spec)), spec)
             self.assertFalse(quickprompt.shown_whole(R("exec", spec)), spec)
         self.assertTrue(quickprompt.token_may_approve(R("exec", {**ok, "command": "echo" + " ab" * 18})))  # 58: whole
-        self.assertTrue(quickprompt.shown_whole(R("sudo", {"argv": ["/usr/bin/systemctl", "restart", "nginx"]})))
-        self.assertFalse(quickprompt.shown_whole(R("sudo", {"argv": ["/usr/bin/echo"] + ["ab"] * 20})))
-        for mode in ("plan", "guidance", "rules", "ws_message", "credential", "http"):
+        for mode in ("sudo", "plan", "guidance", "rules", "ws_message", "credential", "http"):
             self.assertFalse(quickprompt.shown_whole(R(mode, {})), mode)
 
     def test_apns_categories(self):
@@ -143,6 +141,9 @@ class AppQuick(Base):
             self.assertTrue(quickprompt.identity_warning(self.broker, req))
         with mock.patch.object(self.broker, "server_naming", lambda r: {"mismatch": False}):
             self.assertFalse(quickprompt.identity_warning(self.broker, req))
+            req.spec = {"host": {"claimed": "nas"}}
+            with mock.patch.object(self.broker, "server_naming", lambda r: {"pinned_mismatch": True}):
+                self.assertTrue(quickprompt.identity_warning(self.broker, req))
             for flag in ("machine_mismatch", "bind_invalid", "chain_mismatch"):
                 req.spec = {"host": {"claimed": "nas", flag: True}}
                 self.assertTrue(quickprompt.identity_warning(self.broker, req), flag)
@@ -273,6 +274,20 @@ class TokenQuick(Base):
             code, _ = self.broker.decide_via("ha", req.id, "deny", "ha:x", token=n.action_token)
             self.assertEqual((code, req.status), (200, "denied"), (mode, extra))
             self.broker._denied_at.clear()          # the next request is not slowed by this denial
+
+    def test_a_warning_about_the_machine_stops_the_token_approving(self):
+        req = self.pushed()
+        with mock.patch.object(quickprompt, "identity_warning", lambda b, r: True):
+            n = self.renotify(req)
+            self.assertEqual([a.id for a in n.actions], ["deny"])          # no main button on the notification
+        n = self.renotify(req)
+        self.assertIn("grant", [a.id for a in n.actions])                  # control: without the warning it has one
+        with mock.patch.object(quickprompt, "identity_warning", lambda b, r: True):   # a warning that appears later
+            for grant in (False, True):
+                code, _ = self.broker.decide_via("ha", req.id, "approve", "ha:x", token=n.action_token,
+                                                 notify_grant=grant)
+                self.assertEqual(code, 403)
+        self.assertEqual(req.status, "pending")
 
     def test_a_value_typed_on_the_page(self):
         req = self.pushed()

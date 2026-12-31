@@ -94,7 +94,8 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   in full (root commands, plans, proposals, held WebSocket messages, credential entry, remote scripts and long
   command lines, a host key to compare) now get Deny on web push, Home Assistant and Telegram, still never Approve:
   a remote command with a script or a command line over 60 characters (what the prompt shows whole) can no longer
-  be approved from those. The apps' quick places (from their next versions) may approve every kind, on the four
+  be approved from those. Nor can any request with a warning about which machine it is (a host key to compare,
+  a machine-name mismatch, an invalid session bind, an earlier hop that does not match). The apps' quick places (from their next versions) may approve every kind, on the four
   facts. The approver API's level 4
   rows carry `quick`, and an iPhone that registers the `quick` feature gets the new `ASB_Q_*` categories. Web push's
   "Review" button is "More options" (service worker 18).

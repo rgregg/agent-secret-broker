@@ -2314,9 +2314,10 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
   would never match).
 - Buttons follow the usual action policy; a per-entry `actions` object narrows
   Telegram alone, e.g. `{"approve_max_risk": "medium"}` for Deny only on high risk.
-  The kinds no notification approves (root commands, plans, proposals, held
-  WebSocket messages, credential entry, remote scripts and command lines over 60 characters, a
-  host key to compare) get Deny only. A tap never creates an Always or SSH rule;
+  The kinds no notification approves (see the quick prompt under Notifications: root
+  commands, plans, proposals, held WebSocket messages, credential requests and WebSocket
+  setup changes, remote commands with a script, a long or secret-looking command line,
+  and any request with a warning about which machine it is) get Deny only. A tap never creates an Always or SSH rule;
   **Allow for N min** makes exactly the timed approval the broker put on the message.
 - Button data is `ASB|<grant|approve|deny>|<rid>|<token>` with the same single-use
   token as Web Push and the HA hook (at most 64 bytes; if it would be longer the
@@ -3756,7 +3757,7 @@ All of this is enforced in code (tests/test_guidance_proposals.py):
   options) only, and `decide_via` refuses an approve from the `push`, `ha` and `telegram`
   channels for the mode (403, nothing spent). Only the dashboard (`POST /decide`), the
   link page (`POST /a/<nonce>`, with the same SSO, CSRF, Origin and trusted-peer guards)
-  and an approver app that shows its review can approve, after you viewed the text.
+  and an approver app (its full view, or its quick prompt on the four facts) can approve.
 - **Presence hold.** The notification is held while a page is open and released on the
   fallback like any other. The text is the same names-only line either way:
   `Guidance change proposed for N credentials`, with no guidance text.
@@ -4395,7 +4396,8 @@ it, at any rating, so a grant made there covers anything on that host for its du
 you would approve anything on anyway. Either can be an **Always**, pinned the same way. An unrated command is offered
 `any` only. Each command is still audited with its full command (`grant_used.command`, or a script's hash). Older
 `exact` and `host` grants keep working until they expire. Token channels (push, Home
-Assistant, Telegram) cannot create grants. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
+Assistant, Telegram) create only the quick timed grant ("Allow for N min", `risk` at this
+rating), and only on a short command shown whole on a settled host with no machine warning. `grant_created` carries `grant_kind`, `grant_target` (fingerprint and account)
 and `grant_max_risk`; grants are listed and revoked on the key's Policies page and the Clients tab ("remote commands with
 this credential on ryan@nas rated medium or lower").
 

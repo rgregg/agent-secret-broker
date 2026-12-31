@@ -32,7 +32,6 @@ machine or server name that disagrees) gets no main button anywhere: the warning
 """
 from . import execmode as exec_mod
 from . import prompt as prompt_mod
-from . import sudomode as sudo_mod
 
 APPROVE = "Approve"
 DENY = "Deny"
@@ -60,19 +59,15 @@ def exec_hidden(req):
 
 
 def shown_whole(req):
-    """A root or remote command short and plain enough for a token notification to approve: no script, no host key
-    to compare, no machine-name warning, a command line of at most SHOWN_MAX characters (prompt.code_line's clip),
-    nothing in it scrubbed as a secret. A cap, not a promise of what is displayed: the prompt may show the model's
-    description instead (the four facts are what a quick place decides on). False for every other kind."""
+    """A remote command short and plain enough for a token notification to approve: no script, no host key to compare,
+    no machine-name warning, a command line of at most SHOWN_MAX characters (prompt.code_line's clip), nothing in it
+    scrubbed as a secret. A cap, not a promise of what is displayed: the prompt may show the model's description
+    instead (the four facts are what a quick place decides on). False for every other kind (a root command is in
+    TOKEN_NEVER)."""
     sp = req.spec or {}
-    if req.mode == "exec":
-        if "script" in sp or host_unsettled(req) or sp.get("machine_mismatch"):
-            return False
-        text = exec_mod.display_text(sp)
-    elif req.mode == "sudo":
-        text = sudo_mod.display_text(sp.get("argv") or [])
-    else:
+    if req.mode != "exec" or "script" in sp or host_unsettled(req) or sp.get("machine_mismatch"):
         return False
+    text = exec_mod.display_text(sp)
     return len(text) <= SHOWN_MAX and exec_mod.scrub(text) == text
 
 
