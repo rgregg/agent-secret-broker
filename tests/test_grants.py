@@ -464,6 +464,16 @@ class Using(Base):
         self.assertEqual([g["kind"] for g in self.broker.active_grants()], ["any"])
         self.assertEqual(self.result(self.sign())["status"], "approved")
 
+    def test_a_verified_ssh_login_gets_the_one_tap_allow_as_any_other(self):
+        # rated high by code, and treated as any other request (Ryan, 2026-12-31) once its server is verified
+        rid = self.sign()
+        r = self.broker._by_id[rid]
+        self.assertFalse(self.broker.quick_grant_ok(r))           # unverified: only everything, never one tap
+        with mock.patch.object(type(self.broker), "grant_target", lambda b, req: ("SHA256:" + "A" * 43, "git")):
+            self.assertEqual(self.broker.grant_kinds(r)[0], ["risk", "any"])
+            self.assertTrue(self.broker.quick_grant_ok(r))
+            self.assertEqual(self.broker._notify_grant(r, 15), ("risk", 15))
+
     def test_no_model_verdict_is_no_rating(self):
         self.broker.summarizer = _Stub("x", "high")
         rid = self.http(path="/h", method="DELETE")
@@ -1003,12 +1013,13 @@ class CardLayout(Base):
         self.assertIn("gwarn-any", card)
         self.assertNotIn("cannot read", card)
 
-    def test_high_risk_card_offers_up_to_high_but_never_as_the_default(self):
+    def test_high_risk_card_defaults_to_up_to_high_as_any_other(self):
+        # Ryan, 2026-12-31: a request rated high is treated as any other: "up to high" is the default pick
         self.broker.summarizer = _Stub("x", "high")
         self.http()
         card = self.card(self.get("/")[1])
-        self.assertNotIn("value=risk checked", card)                   # a one-tap Allow at high: never
-        self.assertRegex(card, r"name=g_dur id=[^ ]+-d-once value=once checked")
+        self.assertIn("value=risk checked", card)
+        self.assertNotRegex(card, r"name=g_dur id=[^ ]+-d-once value=once checked")
         self.assertIn(">Up to high</label>", card)
         self.assertIn("approve_grant_risk_client_5", card)
         self.assertIn("approve_grant_any_client_5", card)

@@ -66,7 +66,7 @@ final class ApprovalChoicesTests: XCTestCase {
     /// The card opens on "Allow for N min" (the broker's default grant), else Once.
     func testInitialSelection() {
         var r = request(["deny", "approve", "grant:risk:15", "grant:risk:30", "grant:any:30"])
-        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)       // a high or unrated one
+        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)       // no default grant (unrated, a root command)
         r.defaultGrant = .grant(kind: .risk, minutes: 30)
         let pick = ApprovalChoices(request: r).initialSelection
         XCTAssertEqual(pick.duration, .minutes(30))

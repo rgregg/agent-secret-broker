@@ -112,7 +112,7 @@ first when a model wrote it); from a broker without the approval prompt fields, 
 "<credentials> from <client>". The buttons are the broker's quick prompt (`quick`, approver API level 4), the same
 in every quick place (the iPhone's banner, the Mac's banner, this one):
 - the main button: **Allow for 30 min** (your last duration; requests like this up to this one's rating) where a timed
-  approval may be a one-tap choice, else **Approve** (a root command, a high or unrated request, a reviewed kind), or
+  approval may be a one-tap choice, else **Approve** (a root command, an unrated request, a reviewed kind; a request rated high is treated as any other), or
   **Open to enter value** for a credential whose value you type, which opens that page in the browser;
 - **Deny**, unless the broker's banner policy turned it off (`approver_api.actions`);
 - **More options**, which opens the window on the request: every choice the broker offers and all of the request.

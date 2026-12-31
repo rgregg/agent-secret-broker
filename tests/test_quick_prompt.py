@@ -90,10 +90,10 @@ class AppQuick(Base):
         self.assertNotIn("quick", approver_api.request_view(self.broker, req, 3))   # level 4 only
 
     def test_approve_once_where_no_timed_one_may_be_the_default(self):
+        # a request rated high is treated as any other (Ryan, 2026-12-31): Allow for 30 min
         self.broker.summarizer = t._Stub("Deletes things", "high")
         high = self.pushed()
-        self.assertIn("grant:risk:30", approver_api.offered_actions(self.broker, high, 4))   # still on the card
-        self.assertEqual(self.quick(high)["primary"], APPROVE)
+        self.assertEqual(self.quick(high)["primary"], GRANT30)
         req = self.pushed("/y")
         req.risk = None                         # unrated
         self.assertEqual(self.quick(req)["primary"], APPROVE)
