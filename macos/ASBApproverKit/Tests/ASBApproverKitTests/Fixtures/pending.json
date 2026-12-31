@@ -44,7 +44,7 @@
         "approve",
         "grant:15",
         "grant:60",
-        "always"
+        "always:risk"
       ],
       "browser_url": "https://secrets.example/a/j4pdMDApbb-zmWQOJ4pfquJFfgqXbJ8b"
     },
@@ -120,7 +120,7 @@
         "approve",
         "grant:15",
         "grant:60",
-        "always"
+        "always:risk"
       ],
       "browser_url": "https://secrets.example/a/pZEANAo-tNh62N2IbBtlIxNZh1J3wl_Q"
     }

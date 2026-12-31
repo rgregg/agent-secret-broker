@@ -3,16 +3,15 @@ import Security
 import UserNotifications
 import ASBApproverKit
 
-/// Local banners for requests that need a human: the approval card, as the iPhone's expanded notification has it.
-/// A banner's identifier is the request id; its buttons are the card's (`ExpandedPrompt.actions`): Approve (Touch ID
-/// or the password first, in `AppModel`), Decline and More details (the popover, on the request). How long the
-/// request is never takes Approve away: what the card cannot approve for what the request is (a value to type, a
-/// broker hold, a target the broker cut) has Decline and More details only.
+/// Local banners for requests that need a human: the quick prompt, as the iPhone's has it. A banner's identifier is
+/// the request id; its buttons are the broker's quick prompt (`ExpandedPrompt.actions`): the main one ("Allow for
+/// 30 min", "Approve" or "Open to enter value"), Deny, and More options (the popover, on the request). No Touch ID
+/// or password is asked (Ryan, 2026-12-30), and how long the request is never takes the main button away.
 ///
 /// Banner text: title the credential, subtitle "<Risk> risk · <machine>", body the card's compact text
 /// (`ExpandedPrompt.compactText`): what the agent is trying to do first ("AI: " in front when a model wrote it),
 /// then a review's question, then what an approval is of. macOS shows as much of it as fits and cuts the rest; More
-/// details has all of it. From an older broker (no `prompt`): title "Secret request [RISK]".
+/// options has all of it. From an older broker (no `prompt`): title "Secret request [RISK]".
 ///
 /// Every banner here is an approval prompt, someone waiting on an answer, so it is posted as
 /// time-sensitive: it breaks through a Focus that allows time-sensitive notifications. That needs the
@@ -24,9 +23,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     /// No buttons: a settled request's banner ("Expired: ...").
     static let noneCategory = "ASB_NONE"
 
-    /// A card button that decides (Approve, Decline) was pressed: (request id, its action identifier).
+    /// A quick prompt button that decides (the main one, Deny) was pressed: (request id, its action identifier).
     var onAction: ((String, String) -> Void)?
-    /// The banner itself was clicked, or its Review… button: request id.
+    /// The banner itself was clicked, or its More options button: request id.
     var onOpen: ((String) -> Void)?
     /// The banner's Open to enter value button: request id.
     var onEnterValue: ((String) -> Void)?
@@ -37,7 +36,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// Each request as this process posted its banner: what the banner showed, checked again before an approval
     /// from it is sent (`ExpandedPrompt.resolve`). A banner from before a relaunch has none, so it approves nothing
-    /// (More details does).
+    /// (More options does).
     private(set) var shown: [String: PendingRequest] = [:]
 
     /// Sets the delegate and the categories. Call from `applicationWillFinishLaunching`, so a
@@ -53,8 +52,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories(categories)
     }
 
-    /// A card button as a banner button: Decline is destructive, More details and Open to enter value bring the app
-    /// forward. Approve asks for nothing here: the app asks for Touch ID or the password before it sends anything.
+    /// A quick prompt button as a banner button: Deny is destructive, More options and Open to enter value bring the
+    /// app forward. Nothing asks for Touch ID or the password.
     static func action(_ a: ExpandedAction) -> UNNotificationAction {
         var options: UNNotificationActionOptions = []
         if a.destructive {
@@ -130,14 +129,13 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         case "low": risk = "Low risk"
         case "medium": risk = "Medium risk"
         case "high": risk = "High risk"
-        case "critical": risk = "Critical risk"
         default: risk = "Unrated"
         }
         return p.machine.isEmpty ? risk : risk + " · " + p.machine
     }
 
     /// The card's compact text, at most `bodyLimit` characters (macOS shows a few lines of it, more when the banner
-    /// is expanded; More details has all of it).
+    /// is expanded; More options has all of it).
     static func body(for request: PendingRequest) -> String {
         let text = ExpandedPrompt.compactText(request)
         return text.count > bodyLimit ? String(text.prefix(bodyLimit - 1)) + "…" : text
@@ -261,13 +259,15 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         case UNNotificationDismissActionIdentifier:
             break
         case ExpandedPrompt.openAction:
-            onOpen?(id)                     // More details
+            onOpen?(id)                     // More options
         case ExpandedPrompt.enterValueAction:
             onEnterValue?(id)
         default:
-            // Only the card's own decisions (Approve, Decline); anything else, a banner from an older version
-            // included, is ignored.
-            guard let d = ExpandedPrompt.decision(fromAction: action), d == .approve || d == .deny else { return }
+            // Only the quick prompt's own decisions (Approve, Allow for N min, Deny); anything else, a banner from
+            // an older version included, is ignored.
+            guard let d = ExpandedPrompt.decision(fromAction: action), d == .approve || d == .deny || d.isGrant else {
+                return
+            }
             onAction?(id, action)
         }
     }

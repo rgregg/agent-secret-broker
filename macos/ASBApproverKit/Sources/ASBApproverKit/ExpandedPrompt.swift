@@ -1,9 +1,13 @@
 import Foundation
 
-// The approval card: the iOS app's expanded notification (its Notification Content Extension,
+// The quick prompt: the iOS app's expanded notification (its Notification Content Extension,
 // `ios/ASBApprover/Sources/Content`: a long press or pull-down on a prompt fetches the request from the broker, shows
-// as much of it as fits, and replaces the banner's buttons with Approve, Decline and More details), and the Mac app's
-// banner, which offers the same three. Foundation only, so the macOS tests cover it too.
+// as much of it as fits, and replaces the banner's buttons with the quick prompt's), and the Mac app's banner, which
+// offers the same. The buttons are the broker's (`PendingRequest.quick`, decided once for every quick place): the
+// main one ("Allow for 30 min", "Approve" or "Open to enter value"), Deny, and More options (the app's full view).
+// Ryan's decision (2026-12-30): no Face ID, Touch ID or passcode check on an approval, anywhere; the four facts
+// (credential, host, AI description, risk) are what a quick place decides on. Foundation only, so the macOS tests
+// cover it too.
 
 /// What the expanded notification shows.
 public enum ExpandedState: Equatable, Sendable {
@@ -13,8 +17,6 @@ public enum ExpandedState: Equatable, Sendable {
     case ready(PendingRequest, [ExpandedAction])
     /// The broker's list no longer has it: decided elsewhere or expired (`status` when the broker said which).
     case settled(status: String?)
-    /// Asking for Face ID, Touch ID or the passcode for this approval (nothing is sent yet).
-    case confirming(PendingRequest, ExpandedAction)
     /// A decision from these buttons is on its way.
     case sending(PendingRequest, ExpandedAction)
     /// It went through: `text` says what was sent.
@@ -25,11 +27,11 @@ public enum ExpandedState: Equatable, Sendable {
     /// The app holds no session the extension can use (signed out, or not opened since this update).
     case signedOut
 
-    /// A decision from the card is being confirmed, sent, or went through: a reload (the same notification
-    /// delivered again) must leave it alone, never put the request's buttons back meanwhile.
+    /// A decision from the card is being sent, or went through: a reload (the same notification delivered again)
+    /// must leave it alone, never put the request's buttons back meanwhile.
     public var decisionUnderway: Bool {
         switch self {
-        case .confirming, .sending, .sent: return true
+        case .sending, .sent: return true
         default: return false
         }
     }
@@ -37,19 +39,19 @@ public enum ExpandedState: Equatable, Sendable {
     /// A settled request offers nothing: every button goes.
     public var disablesButtons: Bool {
         switch self {
-        case .settled, .sent, .sending, .confirming: return true
+        case .settled, .sent, .sending: return true
         default: return false
         }
     }
 }
 
-/// One button of the expanded notification.
+/// One button of the quick prompt.
 public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public enum Kind: Equatable, Sendable {
         /// Sends this decision (from the extension, like the app's own buttons).
         case decide(Decision)
-        /// Opens the app on the request (More details); `enterValue`: on its value-entry page (the banner's Open
-        /// to enter value).
+        /// Opens the app on the request (More options); `enterValue`: on its value-entry page (Open to enter
+        /// value).
         case open(enterValue: Bool)
     }
 
@@ -61,8 +63,8 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
         self.title = title
     }
 
-    /// The action identifier: `asb.x.<action id>` for a decision, the banner's Review… (More details) / Open to enter value for
-    /// opening the app (the app's handler opens the request for those).
+    /// The action identifier: `asb.x.<action id>` for a decision, the banner's More options / Open to enter value
+    /// for opening the app (the app's handler opens the request for those).
     public var id: String {
         switch kind {
         case .decide(let d): return ExpandedPrompt.actionPrefix + d.actionID
@@ -73,14 +75,6 @@ public struct ExpandedAction: Equatable, Sendable, Identifiable {
     public var decision: Decision? {
         if case .decide(let d) = kind { return d }
         return nil
-    }
-
-    /// Everything but Deny and Open needs the device unlocked (Face ID, Touch ID or the passcode) before it runs.
-    public var needsUnlock: Bool {
-        switch kind {
-        case .decide(let d): return d != .deny
-        case .open: return false
-        }
     }
 
     public var destructive: Bool { decision == .deny }
@@ -100,25 +94,13 @@ public enum ExpandedResolution: Equatable, Sendable {
     case settled
     /// It changed since it was shown (another review, or the button is no longer offered): show it again.
     case changed(PendingRequest)
-    /// Not one of the expanded buttons: leave it to the app's handler.
+    /// Not one of the quick prompt's decisions: leave it to the app's handler.
     case forward
-    /// An approval the owner has not confirmed with Face ID, Touch ID or the passcode: nothing is sent.
-    case unconfirmed
-}
-
-/// How the owner's confirmation (Face ID, Touch ID or the passcode) of an approval from the card came out.
-public enum OwnerCheck: Equatable, Sendable {
-    case confirmed
-    /// Cancelled or failed: nothing is sent; the buttons stay, to try again.
-    case notConfirmed
-    /// The system could not ask here (no passcode, locked out, not available in this view, any other error):
-    /// nothing is sent; the card offers Decline and More details only.
-    case unavailable
 }
 
 public enum ExpandedPrompt {
     public static let actionPrefix = "asb.x."
-    /// The banner's Review… (`PromptNotifications.reviewAction`): the app opens the request.
+    /// The banner's More options (`PromptNotifications.reviewAction`): the app opens the request.
     public static let openAction = "asb.review"
     /// The banner's Open to enter value (`PromptNotifications.enterValueAction`): the app opens its entry page.
     public static let enterValueAction = "asb.enter_value"
@@ -146,45 +128,52 @@ public enum ExpandedPrompt {
         return .failed(shown, describe(error))
     }
 
-    /// Whether the request may be approved from the card (the iPhone's expanded notification, the Mac's banner):
-    /// the broker offers Approve and nothing about the request itself sends it to the app (`appReason`). How much
-    /// of it fits the screen never matters: the card shows what fits, AI summary first, and More details opens
-    /// the rest in the app. A review's question (a root command's "Run this as root?", a changed host key, a
-    /// proposal's "Apply it?") is on the card and answered by the approval itself, which Face ID, Touch ID or the
-    /// passcode confirms first, as the app's dialog does.
-    public static func approvable(_ r: PendingRequest) -> Bool {
-        r.actions.contains(.approve) && appReason(r) == nil
+    /// The quick prompt's main button for `r`: Open to enter value for a value typed on the page, else the broker's
+    /// (`quick.primary`, a decision the request offers), else, from an older broker without `quick`, Approve when it
+    /// is offered and the request is not held. Nil: no main button (Deny and More options only).
+    public static func primary(_ r: PendingRequest) -> ExpandedAction? {
+        if r.entryUrl != nil {
+            return enterValue
+        }
+        guard let q = r.quick else {
+            return r.actions.contains(.approve) && r.hold == nil ? approve : nil
+        }
+        guard let p = q.primary else { return nil }
+        if p.action == "enter" {
+            return enterValue
+        }
+        guard let d = Decision(actionID: p.action), d == .approve || d.isGrant, r.actions.contains(d) else {
+            return nil
+        }
+        if case .grant(_, let m) = d, m > grantMinutesMax {
+            // Past the "Allow for" buttons registered ahead (as the broker's iPhone categories): approve once.
+            return r.actions.contains(.approve) ? approve : nil
+        }
+        return ExpandedAction(kind: .decide(d), title: title(for: d))
     }
 
-    /// Why this request cannot be approved from the card, in a line the card shows; nil when it can (or it offers
-    /// nothing but Deny). Only what the request is, never its length or the screen: a value to type, a broker hold,
-    /// a command line, headers or a body the broker cut (no review, and the broker does not say it sent all of the
-    /// target), nothing to show as what is approved, or text with characters that could pass for others
-    /// (`showable`).
+    /// The main button's title for a decision: "Approve", or "Allow for 30 min" (`prompt.fmt_minutes`'s words; the
+    /// Mac registers its categories with these titles ahead, so they are made here, not taken from the broker).
+    public static func title(for d: Decision) -> String {
+        if case .grant(_, let m) = d {
+            return "Allow for " + (m >= 60 && m % 60 == 0 ? "\(m / 60) hr" : "\(m) min")
+        }
+        return approveTitle
+    }
+
+    /// Whether the request may be approved from the quick prompt (its main button is a decision).
+    public static func approvable(_ r: PendingRequest) -> Bool {
+        primary(r)?.decision != nil
+    }
+
+    /// Why the quick prompt has no main button, in a line the card shows; nil when it has one (or it offers nothing
+    /// but Deny). A value to type, or the broker's hold.
     public static func appReason(_ r: PendingRequest) -> String? {
         if r.entryUrl != nil {
             return "A value has to be typed, which this card cannot take: open the app to enter it."
         }
-        guard r.actions.contains(.approve) || r.hold != nil else { return nil }
-        if let hold = r.hold {
-            return hold.isEmpty ? "The broker cannot take an approval from here yet: open the app." : hold
-        }
-        if r.review == nil {
-            // Only what the broker says is all of it (an older broker does not say: the app decides those).
-            guard r.targetComplete == true else {
-                return "The broker did not send everything this approval covers: open the app to decide."
-            }
-            if httpDetails(r) == .notShown {
-                return "Its headers or body are cut, binary or not shown on the card: open the app to read them."
-            }
-        }
-        guard let text = approvalText(r), !text.isEmpty else {
-            return "There is nothing here to show what an approval is of: open the app to decide."
-        }
-        guard showable(text) else {
-            return "It has characters the card cannot show exactly: open the app to read it."
-        }
-        return nil
+        guard primary(r) == nil, let hold = r.hold else { return nil }
+        return hold.isEmpty ? "The broker cannot take an approval from here yet: open the app." : hold
     }
 
     /// The text the card shows as what an approval is of: the review when there is one (it has the command and
@@ -241,50 +230,45 @@ public enum ExpandedPrompt {
         return .shown(parts.isEmpty ? nil : parts.joined(separator: "\n\n"))
     }
 
-    /// Whether `text` is only printable ASCII, tabs and line breaks: the only text whose every character is what
-    /// it looks like (no look-alike letters, no right-to-left runs, no wide or zero-width characters). Any other
-    /// text is read in the app, which shows such characters for what they are. Commands, URLs and JSON almost
-    /// always are.
-    public static func showable(_ text: String) -> Bool {
-        text.unicodeScalars.allSatisfy { u in
-            (0x20...0x7E).contains(u.value) || u == "\t" || u == "\n" || u == "\r"
-        }
-    }
-
-    /// The card's buttons, at most three, in order: Approve (when `approvable`; Open to enter value in its place
-    /// for a value to type), Decline (when the broker offers Deny), More details (always: it opens the app on the
-    /// request). A timed or Always approval is never a card button: those are chosen in the app.
+    /// The quick prompt's buttons, at most three, in order: the main one (`primary`), Deny (when the broker offers
+    /// it), More options (always: it opens the app on the request, where every other choice is).
     public static func actions(for r: PendingRequest) -> [ExpandedAction] {
         var out: [ExpandedAction] = []
-        if r.entryUrl != nil {
-            out.append(ExpandedAction(kind: .open(enterValue: true), title: enterValueTitle))
-        } else if approvable(r) {
-            out.append(ExpandedAction(kind: .decide(.approve), title: approveTitle))
+        if let first = primary(r) {
+            out.append(first)
         }
-        if r.actions.contains(.deny) {
-            out.append(ExpandedAction(kind: .decide(.deny), title: declineTitle))
+        if r.actions.contains(.deny), r.quick == nil || r.quick?.deny != nil {
+            out.append(deny)
         }
-        out.append(moreDetails)
+        out.append(moreOptions)
         return out
     }
 
     public static let approveTitle = "Approve"
-    public static let declineTitle = "Decline"
-    public static let moreDetailsTitle = "More details"
+    public static let denyTitle = "Deny"
+    public static let moreOptionsTitle = "More options"
     public static let enterValueTitle = "Open to enter value"
-    /// Opens the app on the request (the banner's Review…).
-    public static let moreDetails = ExpandedAction(kind: .open(enterValue: false), title: moreDetailsTitle)
+    static let approve = ExpandedAction(kind: .decide(.approve), title: approveTitle)
+    static let deny = ExpandedAction(kind: .decide(.deny), title: denyTitle)
+    static let enterValue = ExpandedAction(kind: .open(enterValue: true), title: enterValueTitle)
+    /// Opens the app on the request.
+    public static let moreOptions = ExpandedAction(kind: .open(enterValue: false), title: moreOptionsTitle)
 
-    /// Every list of buttons `actions(for:)` and `openInAppActions(for:)` can give, for a platform that has to
-    /// register them ahead (the Mac's notification categories, `categoryID(for:)`).
+    /// The most minutes a quick "Allow for" button is registered for ahead (`apns.GRANT_MINUTES_MAX`).
+    public static let grantMinutesMax = 60
+
+    /// Every list of buttons `actions(for:)` can give, for a platform that has to register them ahead (the Mac's
+    /// notification categories, `categoryID(for:)`): each main button ("Allow for" 1-60 minutes, Approve, Open to
+    /// enter value, none), with and without Deny.
     public static let actionSets: [[ExpandedAction]] = {
-        let approve = ExpandedAction(kind: .decide(.approve), title: approveTitle)
-        let enter = ExpandedAction(kind: .open(enterValue: true), title: enterValueTitle)
-        let decline = ExpandedAction(kind: .decide(.deny), title: declineTitle)
+        let grants = (1...grantMinutesMax).map { m -> ExpandedAction? in
+            let d = Decision.grant(kind: .risk, minutes: m)
+            return ExpandedAction(kind: .decide(d), title: title(for: d))
+        }
         var out: [[ExpandedAction]] = []
-        for first in [approve, enter, nil] as [ExpandedAction?] {
-            for deny in [true, false] {
-                out.append([first, deny ? decline : nil, moreDetails].compactMap { $0 })
+        for first in grants + [approve, enterValue, nil] {
+            for withDeny in [true, false] {
+                out.append([first, withDeny ? deny : nil, moreOptions].compactMap { $0 })
             }
         }
         return out
@@ -295,17 +279,17 @@ public enum ExpandedPrompt {
         "ASB_CARD:" + actions.map(\.id).joined(separator: ",")
     }
 
-    /// The card's line for a review's question (nil without one): approving is the answer, and the owner's check
-    /// (`owner`: "Face ID or your passcode" on an iPhone, "Touch ID or your password" on a Mac) confirms it.
-    public static func questionLine(_ r: PendingRequest, owner: String = "Face ID or your passcode") -> String? {
-        guard approvable(r), let q = r.review?.question else { return nil }
-        return "\(q) Approving answers yes; \(owner) confirms it."
+    /// The card's line for a review's question (nil without one, or when the card cannot approve): the main
+    /// button's tap is the answer.
+    public static func questionLine(_ r: PendingRequest) -> String? {
+        guard approvable(r), let q = r.quick?.primary?.confirm ?? r.review?.question, !q.isEmpty else { return nil }
+        return "\(q) Approving answers yes."
     }
 
     /// The card's text as one string, for a platform that shows plain text and cuts what does not fit (the Mac's
     /// banner body): what the request does first (the AI's summary is enough on its own, "AI: " in front when a
     /// model wrote it), then a review's question, then what an approval is of, else the target.
-    public static func compactText(_ r: PendingRequest, owner: String = "Touch ID or your password") -> String {
+    public static func compactText(_ r: PendingRequest) -> String {
         var parts: [String] = []
         if let p = r.prompt, !p.description.isEmpty {
             parts.append((p.ai ? "AI: " : "") + p.description)
@@ -315,7 +299,7 @@ public enum ExpandedPrompt {
             let names = r.credentials.isEmpty ? kindLabel(r.mode) : r.credentials.joined(separator: ", ")
             parts.append("\(names) from \(r.client.name ?? r.client.id ?? "an unknown client")")
         }
-        if let q = questionLine(r, owner: owner) {
+        if let q = questionLine(r) {
             parts.append(q)
         }
         if approvable(r), let text = approvalText(r), !text.isEmpty {
@@ -328,12 +312,9 @@ public enum ExpandedPrompt {
 
     /// A button press, checked against the request as the broker lists it now (`fresh`, nil when it is gone)
     /// and the one the card showed. The button must still be offered by the same rules, and an approval must be
-    /// of the review that was shown (its digest goes with it, as from the app). The review's question, shown on the
-    /// card, is answered yes by the approval (`confirmed`). Anything but Deny needs `ownerConfirmed`: the owner
-    /// confirmed this approval with Face ID, Touch ID or the passcode (`OwnerCheck.confirmed`); without it nothing
-    /// is sent (`.unconfirmed`).
-    public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?,
-                               ownerConfirmed: Bool = false) -> ExpandedResolution {
+    /// of what was shown: the same facts, and the review the broker named (its digest goes with it, as from the app;
+    /// the tap answers the review's question, so `confirmed` is sent when it has one).
+    public static func resolve(actionID: String, shown: PendingRequest?, fresh: PendingRequest?) -> ExpandedResolution {
         guard let decision = decision(fromAction: actionID) else { return .forward }
         guard let fresh else { return .settled }
         guard let shown, shown.id == fresh.id else { return .changed(fresh) }
@@ -343,28 +324,26 @@ public enum ExpandedPrompt {
         if decision == .deny {
             return .send(.deny, nil)
         }
-        // Changed first: never ask the owner to confirm what is already known to be stale.
         guard sameFacts(shown, fresh) else { return .changed(fresh) }
-        guard ownerConfirmed else { return .unconfirmed }
-        return .send(decision, fresh.reviewed(for: decision, confirmed: true))
+        return .send(decision, reviewed(fresh, decision))
     }
 
-    /// Nothing an approval depends on changed since the card showed it: the review, the target, the credentials,
-    /// the risk, the summary shown first, and the http headers and body.
+    /// The review an approval from the quick prompt is sent with: the broker's (`quick.primary.reviewed`, with
+    /// `confirmed` when it asks a question), else, from an older broker, the request's own review.
+    static func reviewed(_ r: PendingRequest, _ d: Decision) -> Reviewed? {
+        if let p = r.quick?.primary, let digest = p.reviewed {
+            return Reviewed(digest: digest, confirmed: !(p.confirm ?? "").isEmpty)
+        }
+        return r.reviewed(for: d, confirmed: true)
+    }
+
+    /// Nothing an approval depends on changed since the card showed it: the review, the quick prompt, the target,
+    /// the credentials, the risk, the summary shown first, and the http headers and body.
     static func sameFacts(_ a: PendingRequest, _ b: PendingRequest) -> Bool {
-        a.review == b.review && a.target == b.target && a.targetComplete == b.targetComplete && a.credentials == b.credentials
-            && a.risk?.level == b.risk?.level && a.prompt?.risk == b.prompt?.risk
+        a.review == b.review && a.quick == b.quick && a.target == b.target && a.targetComplete == b.targetComplete
+            && a.credentials == b.credentials && a.risk?.level == b.risk?.level && a.prompt?.risk == b.prompt?.risk
             && a.prompt?.description == b.prompt?.description && a.summary == b.summary
             && a.mode == b.mode && a.details == b.details && a.entryUrl == b.entryUrl && a.hold == b.hold
-    }
-
-    /// What the Face ID, Touch ID or passcode prompt says for an approval from the card: the review's question,
-    /// else "Approve: " and the credential.
-    public static func ownerReason(_ r: PendingRequest, _ action: ExpandedAction) -> String {
-        if let q = r.review?.question {
-            return q
-        }
-        return "\(action.title): \(subject(r))"
     }
 
     /// What a request is for, in a few words: its credential, else its credentials, else its kind.
@@ -373,32 +352,15 @@ public enum ExpandedPrompt {
             ?? (r.credentials.isEmpty ? kindLabel(r.mode) : r.credentials.joined(separator: ", "))
     }
 
-    /// The line the card shows when the owner's check did not confirm an approval (nil: it did; send it).
-    public static func ownerRefusal(_ check: OwnerCheck) -> String? {
-        switch check {
-        case .confirmed: return nil
-        case .notConfirmed: return "Not approved: Face ID or the passcode was not confirmed."
-        case .unavailable:
-            return "Not approved: Face ID or the passcode cannot be asked for here. Open the app to approve it."
-        }
-    }
-
-    /// The buttons once the owner's check is unavailable on the card: Decline and More details (to approve it in
-    /// the app).
-    public static func openInAppActions(for r: PendingRequest) -> [ExpandedAction] {
-        var out: [ExpandedAction] = []
-        if r.actions.contains(.deny) {
-            out.append(ExpandedAction(kind: .decide(.deny), title: declineTitle))
-        }
-        out.append(moreDetails)
-        return out
-    }
-
     /// What a decision's result says in the view (and whether it went through).
     public static func outcome(_ result: DecideResult, _ action: ExpandedAction) -> (sent: Bool, text: String) {
         switch result {
         case .ok:
-            return (true, action.decision == .deny ? "Declined." : "Approved.")
+            switch action.decision {
+            case .some(.deny): return (true, "Denied.")
+            case .some(.grant(_, let m)): return (true, "Approved, and allowed for \(ApprovalChoices.long(m)).")
+            default: return (true, "Approved.")
+            }
         case .alreadyDecided, .notFound:
             return (true, settledText(nil))
         case .refused:

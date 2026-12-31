@@ -5,21 +5,25 @@ import ASBApproverKit
 /// The prompt notifications' buttons and what tapping them does. The broker picks each prompt's category
 /// (`secret_broker/apns.py`) with the Mac app's banner rules; this registers the buttons for every category.
 ///
-/// - Approve runs without opening the app, but only on an unlocked iPhone: from the Lock Screen iOS asks for Face ID
-///   or the passcode first (`.authenticationRequired`). There is no extra check on an unlocked iPhone.
-/// - "Allow N min" (design v2, ASB_GRANT_DENY_<N>) is Approve plus a timed approval for N minutes; it needs the same
-///   unlock. Its action identifier carries N; the app sends the request's own offer for N (`notificationGrant`).
-/// - Deny never asks.
+/// - The quick prompt (ASB_Q_*, `QuickCategory`, for a device that registered `quick`): the main button ("Allow for N
+///   min", "Approve" or "Open to enter value"), Deny, More options. The main button sends what the push names
+///   (`asb.q`), once the broker's list says the request still offers it.
+/// - The older categories (a broker without the quick prompt): Approve + Deny, "Allow N min" + Deny
+///   (ASB_GRANT_DENY_<N>, whose action identifier carries N: the app sends the request's own offer for N,
+///   `notificationGrant`), More options + Deny, Open to enter value + Deny.
+/// - Nothing asks for Face ID or the passcode, on the Lock Screen either (Ryan, 2026-12-30: no biometric check on an
+///   approval anywhere).
 @MainActor
 final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let approveAction = Decision.approve.actionID
     static let denyAction = Decision.deny.actionID
     static let reviewAction = "asb.review"
     static let enterValueAction = "asb.enter_value"
+    static let quickAction = QuickCategory.mainAction
 
     /// A button or the notification itself was tapped: (request id, action identifier, what a prompt's notification
-    /// said).
-    var onResponse: ((String, String, NotificationPreview?) async -> Void)?
+    /// said, the quick prompt's main button it was pushed with).
+    var onResponse: ((String, String, NotificationPreview?, PushQuick?) async -> Void)?
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
 
@@ -29,9 +33,9 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     static func categories() -> Set<UNNotificationCategory> {
-        let approve = UNNotificationAction(identifier: approveAction, title: "Approve", options: [.authenticationRequired])
+        let approve = UNNotificationAction(identifier: approveAction, title: "Approve", options: [])
         let deny = UNNotificationAction(identifier: denyAction, title: "Deny", options: [.destructive])
-        let review = UNNotificationAction(identifier: reviewAction, title: "Review…", options: [.foreground])
+        let review = UNNotificationAction(identifier: reviewAction, title: "More options", options: [.foreground])
         let enter = UNNotificationAction(identifier: enterValueAction, title: "Open to enter value",
                                          options: [.foreground])
         // With Show Previews set to Always, a locked iPhone would show the credential names; this is shown instead
@@ -44,9 +48,26 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             category(PromptCategory.grant(minutes: m),
                      [UNNotificationAction(identifier: PromptCategory.grantAction(minutes: m),
                                            title: "Allow " + ApprovalChoices.Duration.minutes(m).label,
-                                           options: [.authenticationRequired]), deny])
+                                           options: []), deny])
         }
-        return Set(grants).union([
+        // The quick prompt: the main button (its title is the category's, what it sends is the push's `asb.q`),
+        // Deny, More options.
+        let quick = QuickCategory.mains.flatMap { main -> [UNNotificationCategory] in
+            var first: UNNotificationAction?
+            if main == QuickCategory.enter {
+                first = enter
+            } else if main == QuickCategory.approve {
+                first = UNNotificationAction(identifier: quickAction, title: ExpandedPrompt.approveTitle, options: [])
+            } else if let m = PromptCategory.grantMinutes.first(where: { QuickCategory.grant(minutes: $0) == main }) {
+                first = UNNotificationAction(identifier: quickAction,
+                                             title: ExpandedPrompt.title(for: .grant(kind: .risk, minutes: m)),
+                                             options: [])
+            }
+            return [true, false].map { withDeny in
+                category(QuickCategory.id(main, deny: withDeny), [first, withDeny ? deny : nil, review].compactMap { $0 })
+            }
+        }
+        return Set(grants).union(quick).union([
             category(PromptCategory.approveDeny, [approve, deny]),
             category(PromptCategory.deny, [deny]),
             category(PromptCategory.none, []),
@@ -116,9 +137,11 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
         let action = response.actionIdentifier
         var requestID: String?
         var preview: NotificationPreview?
+        var quick: PushQuick?
         let content = response.notification.request.content
         if case .prompt(let p) = PushPayload(userInfo: content.userInfo) {
             requestID = p.requestID
+            quick = p.quick
             preview = NotificationPreview(title: content.title, subtitle: content.subtitle, body: content.body)
         } else if let failed = response.notification.request.content.userInfo["asb-failed"] as? String {
             requestID = failed
@@ -129,9 +152,10 @@ final class PromptNotifications: NSObject, UNUserNotificationCenterDelegate {
             return
         }
         let shown = preview
+        let pushed = quick
         // iOS keeps a background launch alive until the handler is called: decide first, then call it.
         Task { @MainActor [weak self] in
-            await self?.onResponse?(id, action, shown)
+            await self?.onResponse?(id, action, shown, pushed)
             completionHandler()
         }
     }

@@ -4,7 +4,7 @@ import ASBApproverKit
 @testable import ASBApprover
 
 /// The expanded card laid out for real (`CardFit`, `ExpandedView`) at iPhone and iPad sizes, upright and on their
-/// side, at the default and large text sizes: every usual request has Approve, Decline and More details whatever its
+/// side, at the default and large text sizes: every usual request has Approve, Deny and More options whatever its
 /// length, and a card too tall for the screen is held to the height that keeps those buttons on it.
 @MainActor
 final class CardFitTests: XCTestCase {
@@ -32,7 +32,7 @@ final class CardFitTests: XCTestCase {
                           iPadMiniLandscape]
     static let textSizes: [UIContentSizeCategory] = [.large, .extraExtraExtraLarge, .accessibilityMedium,
                                                      .accessibilityExtraExtraExtraLarge]
-    static let three = ["Approve", "Decline", "More details"]
+    static let three = ["Approve", "Deny", "More options"]
 
     func available(on d: Device) -> CGFloat {
         CardFit.availableHeight(screen: d.screen, insets: .zero, idiom: d.idiom)
@@ -49,7 +49,7 @@ final class CardFitTests: XCTestCase {
                        client: .init(name: "sheridan-dev-box", id: "c1"), risk: .init(level: "low", reasons: []),
                        target: target, details: details, notified: true, bannerActions: [.deny], actions: actions,
                        review: review.map { Review(text: $0, confirm: confirm, digest: String(repeating: "a", count: 64)) },
-                       grantLabels: ["host": "every remote command on 10.0.1.175 as ryan from sheridan-dev-box"],
+                       grantLabels: ["risk": "remote commands on 10.0.1.175 as ryan rated low or lower"],
                        prompt: .init(credential: "agent-ssh",
                                      description: "Running a script on a remote server over SSH. The script checks "
                                          + "the server's status and prints its hostname and current time.",
@@ -64,8 +64,8 @@ final class CardFitTests: XCTestCase {
             + "\n\n" + Self.warning
     }
 
-    static let hostGrants: [Decision] = [.deny, .approve, .grant(kind: .host, minutes: 15),
-                                         .grant(kind: .host, minutes: 60), .grant(kind: .host, minutes: 240)]
+    static let hostGrants: [Decision] = [.deny, .approve, .grant(kind: .risk, minutes: 15),
+                                         .grant(kind: .risk, minutes: 60), .grant(kind: .risk, minutes: 240)]
 
     /// TestFlight 1701's four-line script.
     func shortScript() -> PendingRequest {
@@ -87,7 +87,7 @@ final class CardFitTests: XCTestCase {
                            confirm: "Run this command as root on sheridan-dev-box?")
         let body = "{\n  \"event\": \"REQUEST_CHANGES\",\n  \"body\": \"Please fix the failing test.\"\n}"
         let http = request("http", review: nil, target: "POST https://api.github.com/repos/example/app/pulls/12/reviews",
-                           actions: [.deny, .approve, .grant(kind: .ceiling, minutes: 15), .always],
+                           actions: [.deny, .approve, .grant(kind: .risk, minutes: 15), .always(kind: .risk)],
                            details: .object([
                                "headers": .array([.array([.string("Authorization"), .string("Bearer {{GITHUB_TOKEN}}")]),
                                                   .array([.string("Accept"), .string("application/vnd.github+json")])]),
@@ -142,19 +142,13 @@ final class CardFitTests: XCTestCase {
         }
     }
 
-    /// A review's question, which approving answers, fits the usual screens; where it cannot be shown whole (a
-    /// budget smaller than the question), the controller withholds Approve.
-    func testTheQuestionFitsOrApproveIsWithheld() {
+    /// A review's question, which approving answers, is the card's first line; how much room it has never takes
+    /// Approve away (Ryan, 2026-12-31: the four facts are what a quick place decides on).
+    func testTheQuestionNeverWithholdsApprove() {
         let sudo = usualKinds().first { $0.mode == "sudo" }!
         XCTAssertNotNil(ExpandedPrompt.questionLine(sudo))
-        for d in [Self.iPhone16Pro, Self.iPhone16ProLandscape, Self.iPhoneSE, Self.iPadPro, Self.iPadProLandscape] {
-            let budget = CardFit.cardBudget(available: available(on: d), buttons: CardFit.buttonRows, contentSize: .large)
-            XCTAssertTrue(CardFit.questionFits(sudo, width: d.width, contentSize: .large, budget: budget), d.name)
-        }
-        XCTAssertFalse(CardFit.questionFits(sudo, width: Self.iPhoneSE.width, contentSize: .large,
-                                            budget: CardFit.minCardHeight))
-        // No question: nothing to fit.
-        XCTAssertTrue(CardFit.questionFits(shortScript(), width: 343, contentSize: .large, budget: 0))
+        XCTAssertEqual(ExpandedPrompt.actions(for: sudo).map(\.title), Self.three)
+        XCTAssertNil(ExpandedPrompt.questionLine(shortScript()))
     }
 
     /// A short script fits an iPhone whole (nothing is cut); a 400-line one does not, on any device.
@@ -212,7 +206,7 @@ final class CardFitTests: XCTestCase {
         let r = shortScript()
         let state = ExpandedState.ready(r, ExpandedPrompt.actions(for: r))
         let w = Self.iPhone16Pro.width
-        let notice = "Not approved: Face ID or the passcode was not confirmed."
+        let notice = "This request changed after it was shown. Read it again."
         let bare = CardFit.height(of: state, width: w, contentSize: .large)
         XCTAssertGreaterThan(CardFit.height(of: state, notice: notice, width: w, contentSize: .large), bare + 10)
         let budget: CGFloat = 200

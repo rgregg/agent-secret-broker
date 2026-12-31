@@ -8,11 +8,12 @@ import ASBApproverKit
 final class ASBApproverTests: XCTestCase {
     func testEveryBrokerCategoryIsRegistered() {
         let ids = Set(PromptNotifications.categories().map(\.identifier))
-        XCTAssertEqual(ids, Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))))
+        XCTAssertEqual(ids, Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))
+                                    + QuickCategory.all))
     }
 
     /// The expanded notification (the Content extension) takes every prompt category, ASB_NONE too (a prompt with
-    /// no banner button, and notices), and leaves taps to the app. Its approvals ask for Face ID.
+    /// no banner button, and notices), and leaves taps to the app. Nothing in it asks for Face ID.
     func testContentExtensionCoversEveryPromptCategory() throws {
         let url = try XCTUnwrap(Bundle.main.builtInPlugInsURL?
             .appendingPathComponent("ASBApproverContent.appex/Info.plist"))
@@ -21,35 +22,38 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(ext["NSExtensionPointIdentifier"] as? String, "com.apple.usernotifications.content-extension")
         let attrs = try XCTUnwrap(ext["NSExtensionAttributes"] as? [String: Any])
         let cats = Set(try XCTUnwrap(attrs["UNNotificationExtensionCategory"] as? [String]))
-        let prompts = Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:)))
+        let prompts = Set(PromptCategory.all + PromptCategory.grantMinutes.map(PromptCategory.grant(minutes:))
+                              + QuickCategory.all)
         XCTAssertEqual(cats, prompts)
-        XCTAssertFalse((plist["NSFaceIDUsageDescription"] as? String ?? "").isEmpty)
+        XCTAssertNil(plist["NSFaceIDUsageDescription"])
         XCTAssertEqual(attrs["UNNotificationExtensionUserInteractionEnabled"] as? Bool, false)
         XCTAssertEqual(attrs["UNNotificationExtensionDefaultContentHidden"] as? Bool, true)
     }
 
-    /// Its Review button is the banner's: the app opens the request for it.
+    /// Its More options button is the banner's: the app opens the request for it.
     func testExpandedOpenIsTheBannersReview() {
         XCTAssertEqual(ExpandedPrompt.openAction, PromptNotifications.reviewAction)
         XCTAssertEqual(ExpandedPrompt.enterValueAction, PromptNotifications.enterValueAction)
     }
 
     func testTheExpandedDemosAreApprovable() {
-        // The screenshots show the card's three buttons: Approve, Decline, More details.
+        // The screenshots show the card's three buttons: Approve, Deny, More options.
         for r in [Demo.expandedHTTP, Demo.execRequest] {
             XCTAssertTrue(ExpandedPrompt.approvable(r))
-            XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.title), ["Approve", "Decline", "More details"])
+            XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.title), ["Approve", "Deny", "More options"])
         }
     }
 
-    /// The card's buttons: Approve asks for the unlocked device (and Face ID after), Decline is destructive, More
-    /// details opens the app on the request (the banner's Review…, which the app's handler opens).
+    /// The card's buttons: nothing asks for the unlocked device or Face ID (Ryan, 2026-12-30), Deny is destructive,
+    /// More options opens the app on the request (the banner's own, which the app's handler opens).
     func testTheCardsButtons() {
         let a = ExpandedPrompt.actions(for: Demo.execRequest)
         XCTAssertEqual(a.map(\.id), ["asb.x.approve", "asb.x.deny", PromptNotifications.reviewAction])
-        XCTAssertEqual(a.map(\.needsUnlock), [true, false, false])
         XCTAssertEqual(a.map(\.destructive), [false, true, false])
         XCTAssertEqual(a.map(\.foreground), [false, false, true])
+        for action in a.map(NotificationViewController.notificationAction) {
+            XCTAssertFalse(action.options.contains(.authenticationRequired), action.identifier)
+        }
     }
 
     @MainActor
@@ -61,22 +65,56 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(actions(PromptCategory.none).map(\.identifier), [])
         XCTAssertEqual(actions(PromptCategory.review).map(\.identifier), ["asb.review", "deny"])
         XCTAssertEqual(actions(PromptCategory.enterValueOnly).map(\.identifier), ["asb.enter_value"])
-        // Approve needs an unlocked iPhone and nothing more, whatever the risk.
+        XCTAssertEqual(actions(PromptCategory.review).map(\.title), ["More options", "Deny"])
+        // No button asks for the unlocked device or Face ID, whatever the risk (Ryan, 2026-12-30).
+        for category in cats.values {
+            for action in category.actions {
+                XCTAssertFalse(action.options.contains(.authenticationRequired), category.identifier)
+            }
+        }
         let approve = try XCTUnwrap(actions(PromptCategory.approveDeny).first)
-        XCTAssertTrue(approve.options.contains(.authenticationRequired))
         XCTAssertFalse(approve.options.contains(.foreground))
         // A locked iPhone that hides previews shows this, never the credential names.
         XCTAssertEqual(Set(cats.values.map(\.hiddenPreviewsBodyPlaceholder)), [PromptNotifications.hiddenPreviewsPlaceholder])
-        // "Allow N min" + Deny: the N in the title and in the action id, unlocked like Approve.
+        // "Allow N min" + Deny: the N in the title and in the action id.
         let allow = actions(PromptCategory.grant(minutes: 30))
         XCTAssertEqual(allow.map(\.identifier), ["asb.grant.30", "deny"])
         XCTAssertEqual(allow.first?.title, "Allow 30 min")
         XCTAssertEqual(actions(PromptCategory.grant(minutes: 60)).first?.title, "Allow 1 hr")
-        XCTAssertTrue(try XCTUnwrap(allow.first).options.contains(.authenticationRequired))
         XCTAssertFalse(try XCTUnwrap(allow.first).options.contains(.foreground))
         let deny = try XCTUnwrap(actions(PromptCategory.deny).first)
-        XCTAssertFalse(deny.options.contains(.authenticationRequired))
         XCTAssertTrue(deny.options.contains(.destructive))
+        // The quick prompt: the main button (one action id, its title the category's), Deny, More options.
+        let quick = actions(QuickCategory.id(QuickCategory.grant(minutes: 30), deny: true))
+        XCTAssertEqual(quick.map(\.identifier), [PromptNotifications.quickAction, "deny", "asb.review"])
+        XCTAssertEqual(quick.map(\.title), ["Allow for 30 min", "Deny", "More options"])
+        XCTAssertEqual(actions(QuickCategory.id(QuickCategory.grant(minutes: 60), deny: true)).first?.title,
+                       "Allow for 1 hr")
+        XCTAssertEqual(actions(QuickCategory.id(QuickCategory.approve, deny: false)).map(\.title),
+                       ["Approve", "More options"])
+        XCTAssertEqual(actions(QuickCategory.id(QuickCategory.enter, deny: true)).map(\.identifier),
+                       ["asb.enter_value", "deny", "asb.review"])
+        XCTAssertEqual(actions(QuickCategory.id(QuickCategory.none, deny: true)).map(\.title), ["Deny", "More options"])
+    }
+
+    /// The quick prompt's main button sends what the push named, only while the broker's quick prompt still names it.
+    func testTheQuickButtonSendsWhatThePushNamed() {
+        let digest = String(repeating: "a", count: 64)
+        var r = Demo.execRequest
+        r.quick = Quick(primary: .init(action: "approve", label: "Approve", reviewed: digest))
+        XCTAssertEqual(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)), .approve)
+        // Another review now, or none named: the request is opened instead.
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: String(repeating: "b", count: 64))))
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve)))
+        // A timed approval the broker no longer names (or does not offer): nothing is sent.
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .grant(kind: .risk, minutes: 15), reviewed: digest)))
+        r.quick = Quick(primary: .init(action: "grant:risk:15", label: "Allow for 15 min", reviewed: digest))
+        XCTAssertEqual(AppModel.quickDecision(r, PushQuick(action: .grant(kind: .risk, minutes: 15), reviewed: digest)),
+                       .grant(kind: .risk, minutes: 15))
+        // Approve once where the broker's category could not name the grant (past 60 minutes).
+        XCTAssertEqual(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)), .approve)
+        r.quick = Quick(primary: nil)
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)))
     }
 
     @MainActor
@@ -143,11 +181,10 @@ final class ASBApproverTests: XCTestCase {
     func testChipsLayoutCompilesForAGrantCard() {
         let r = PendingRequest(id: "r1", mode: "http", created: 0, expires: 60, credentials: ["svc"],
                                client: .init(name: "laptop", id: "c1"), notified: true,
-                               actions: [.deny, .approve, .grant(kind: .exact, minutes: 15)],
-                               grantLabels: ["exact": "this exact request"])
+                               actions: [.deny, .approve, .grant(kind: .risk, minutes: 15), .always(kind: .risk)],
+                               grantLabels: ["risk": "requests like this"])
         let c = ApprovalChoices(request: r)
-        XCTAssertEqual(c.durations, [.once, .minutes(15)])
-        XCTAssertTrue(RequestDetailView.alwaysMessage(r, .always).contains("laptop"))
+        XCTAssertEqual(c.durations, [.once, .minutes(15), .always])
     }
 
     func testOversizeChipGetsTheRowWidth() {

@@ -17,33 +17,31 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
 ## How it works
 
 - The broker's `apns` notify transport pushes each prompt straight to Apple: title and credential names only, as
-  time-sensitive (it gets through Focus). The buttons are the Mac banner's: Approve and Deny where the prompt allows
-  them, Review… or Open to enter value otherwise.
-- Approve from a notification needs the iPhone unlocked (iOS asks for Face ID or the passcode only if it is
-  locked), at every risk level: on an unlocked iPhone a high-risk Approve is one tap. Deny needs no unlock, so anyone
-  holding the locked iPhone can deny a pending request (a plain deny, never Always or a rule); that is accepted.
+  time-sensitive (it gets through Focus). The buttons are the quick prompt, the same in every quick place (the
+  banner, the expanded card, the Mac's banner), decided by the broker (`quick`): **Allow for 30 min** (up to this
+  request's rating, where a timed approval may be a one-tap choice), else **Approve**, or **Open to enter value**
+  for a value typed on the approval page; then **Deny**; then **More options**, which opens the app on the request,
+  where every other choice is.
+- No approval asks for Face ID, Touch ID or the passcode, on the Lock Screen either (Ryan's decision, 2026-12-30):
+  anyone holding the iPhone can approve or deny a pending prompt from its notification. The four facts (credential,
+  host, the AI's description, risk) are what a quick place decides on.
 - On the Lock Screen, iOS's default **Show Previews: When Unlocked** hides the credential names ("Approval needed").
   With **Always**, the names show there, and so does the expanded notification: anyone holding the locked iPhone
   can long-press a prompt and read the whole request (the command, the URL, the review). Keep **When Unlocked** if
-  that matters to you; approving still needs the unlock either way.
+  that matters to you.
 - **Expanded notification.** Long-press a prompt (or pull it down) and it opens in place: the app's Notification
   Content Extension fetches the request from the broker (a spinner until it has it) and shows it in a compact card,
   most important first: what kind of request it is (HTTP, remote command over SSH, root command, session, ...) with
   its risk and the time left, the credential, what it does (the AI's summary, enough on its own), a review's
   question, the client, machine and host, then what an approval is of (the review, else the method and URL with
   headers and body, or the exact command). The notification cannot scroll, so a card too tall for the screen with
-  its buttons shows what fits in that order, cuts the rest, and says **More details** shows all of it; it works the
-  same on an iPhone or an iPad, upright or on its side, and at large text sizes. The buttons are always **Approve**,
-  **Decline** and **More details** (which opens the app on the request); timed and Always approvals are chosen in
-  the app. How long a request is never takes Approve away. Approve needs the device unlocked and then Face ID, Touch
-  ID or the passcode for that approval; nothing is approved without it (cancelled: nothing is sent; not available
-  in the notification: Approve goes, and More details opens the app to approve there). A review that asks a question
-  (a root command's "Run this as root?", a changed host key, a proposal) shows the question on the card, and the
-  approval answers it. Only what the request itself makes the app's has no Approve, with a line saying why: a
-  value to type (**Open to enter value** takes Approve's place), a hold from the broker (a host key being checked),
-  text with characters that could pass for others (anything but printable ASCII), or anything the broker says the
-  card cannot show all of (`target_complete`: headers or a body not sent, a command line cut, a script it runs, a
-  store's allowed hosts, a WebSocket session, a server name that contradicts a pinned host key). The extension sends
+  its buttons shows what fits in that order, cuts the rest, and says **More options** shows all of it; it works the
+  same on an iPhone or an iPad, upright or on its side, and at large text sizes. The buttons are the quick prompt's
+  (the main one, **Deny**, **More options**); other timed approvals, Always and every other choice are in the app.
+  How long a request is never takes the main button away. A review that asks a question (a root command's "Run this
+  as root?", a proposal's "Apply it?") shows the question on the card, and the tap answers it. Only what the broker
+  holds has no main button, with a line saying why: a value to type (**Open to enter value** takes its place), a
+  hold (a host key being checked), a warning about which machine it is. The extension sends
   the decision itself, the way the app does (same session, same `device` label, the review's digest), then removes
   the notification. A request decided elsewhere or expired says so, with no buttons; when the broker cannot be
   reached it says that instead, and the banner's own buttons stay (they go to the app, which posts "Not sent" if it
@@ -85,7 +83,7 @@ are generated, never checked in.
 CI (`.github/workflows/macos.yml`, job `ios`) runs the Kit's tests, the app's unit tests and its UI tests on an iOS
 simulator, and builds the app for a device without signing. The UI tests (`UITests/`) long-press a prompt
 notification the app posts (Debug builds only: `-asb-test-notification`, optionally `exec-script` or
-`exec-script-long`) and check that the expanded notification's card shows with Approve, Decline and More details. They run at
+`exec-script-long`) and check that the expanded notification's card shows with Approve, Deny and More options. They run at
 the default text size, XXXL and accessibility XXXL. `.github/workflows/testflight.yml` signs and uploads it (see Install).
 
 The team and ids are in `macos/Signing.xcconfig`, which the Mac app uses too: `ASB_TEAM_ID` (`2J65944APQ`) and
@@ -215,8 +213,8 @@ a TestFlight install can both be registered.
 
 ## Manual checks
 
-- Lock the iPhone, send a request: Approve asks to unlock before it is sent; Deny does not.
-- Unlocked, a high-risk request: Approve sends at once, with no extra Face ID step.
+- Lock the iPhone, send a request: its main button and Deny are sent at once, with no unlock and no Face ID.
+- A high-risk request: the main button is Approve (once), never a timed approval.
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
 - A slow network (Settings, Developer, Network Link Conditioner, "Very Bad Network" or "High Latency DNS"): tap a
@@ -225,12 +223,13 @@ a TestFlight install can both be registered.
   without it; a fetch that times out says so, with **Try again**. Back on screen, the list's header says
   **Refreshing…** while it fetches.
 - Decide on the dashboard: the iPhone's notification disappears.
-- Long-press a prompt: a spinner, then the whole request and its buttons. Locked, Approve (or Allow) asks for Face
-  ID first; Deny does not. Approve from there: it says Approved and the notification goes; the dashboard shows the
-  decision from `iphone:<name>` (or `ipad:<name>`).
-- A remote command: the expanded view shows the command and offers Allow this host 15 min / 1 hr / 4 hr. A root
-  command shows "Run this command as root on ...?" and offers Run as root and Deny; Run as root asks for Face ID.
-  A credential request offers Open to enter value, with a line saying a value has to be typed.
+- Long-press a prompt: a spinner, then the whole request and its buttons (the main one, Deny, More options). Tap the
+  main one: it says Approved and the notification goes; the dashboard shows the decision from `iphone:<name>` (or
+  `ipad:<name>`).
+- A remote command: the expanded view shows the command and offers Allow for 30 min (or Approve), Deny and More
+  options. A root command shows "Run this command as root on ...? Approving answers yes." and offers Approve, Deny
+  and More options. A credential request offers Open to enter value, with a line saying a value has to be typed.
+- YOLO mode on (the approval site's Settings): the list says so first, with **Turn YOLO mode off**.
 - Decide a request elsewhere, then long-press its (still delivered) notification: "Already approved" (or denied,
   expired) and no buttons. Tailscale off: "Can't reach the broker" and the banner's buttons.
 - Tap the expanded notification's text: the app opens on the request.

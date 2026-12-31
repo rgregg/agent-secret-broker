@@ -23,16 +23,13 @@ final class ExpandedModel: ObservableObject {
     }
     var onChange: (() -> Void)?
     /// The card's height when it is too tall for the screen with its buttons (set by the controller, `CardFit`):
-    /// it shows what fits, AI summary first, and says More details has the rest. Nil: all of it fits.
+    /// it shows what fits, AI summary first, and says More options has the rest. Nil: all of it fits.
     @Published var maxHeight: CGFloat?
-    /// The screen has no room for the review's question with the card's buttons (`CardFit.questionFits`): Approve
-    /// is withheld, since approving answers a question that would not be on screen.
-    @Published var questionTooTall = false
 
     /// The request on screen, if one is.
     var shownRequest: PendingRequest? {
         switch state {
-        case .ready(let r, _), .confirming(let r, _), .sending(let r, _): return r
+        case .ready(let r, _), .sending(let r, _): return r
         case .failed(let r, _): return r
         default: return nil
         }
@@ -40,11 +37,10 @@ final class ExpandedModel: ObservableObject {
 }
 
 /// The expanded notification's content: the request in a compact card (what it is and how risky, what it does in
-/// the AI's words, who asks, then what exactly an approval is of) under a review's question, which comes first
-/// and is never cut while Approve is offered, with the buttons below it
-/// always Approve, Decline and More details. The notification cannot scroll: when the card is too tall for the
-/// screen with its buttons (`ExpandedModel.maxHeight`) it shows what fits in that order, cuts the rest, and says
-/// More details has it. Every string from the broker is attacker-influenced plain text: shown with
+/// the AI's words, who asks, then what exactly an approval is of) under a review's question, which comes first,
+/// with the quick prompt's buttons below it (the main one, Deny, More options). The notification cannot scroll: when
+/// the card is too tall for the screen with its buttons (`ExpandedModel.maxHeight`) it shows what fits in that
+/// order, cuts the rest, and says More options has it. Every string from the broker is attacker-influenced plain text: shown with
 /// `Text(verbatim:)` only, never Markdown. Compiled into the extension and, for its demo screen, into the app's
 /// Debug build.
 struct ExpandedView: View {
@@ -53,16 +49,10 @@ struct ExpandedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch model.state {
-            case .ready(let r, _), .confirming(let r, _), .sending(let r, _):
-                if let line = ExpandedPrompt.questionLine(r), !model.questionTooTall {
-                    // The review's question, which approving answers: first, and before anything else gets room,
-                    // so the card's top-aligned clip never cuts it while Approve is offered (`CardFit.questionFits`
-                    // measures exactly this, the padding and the "More details" line).
+            case .ready(let r, _), .sending(let r, _):
+                if let line = ExpandedPrompt.questionLine(r) {
+                    // The review's question, which approving answers: first, and before anything else gets room.
                     QuestionLine(text: line)
-                        .layoutPriority(20)
-                } else if model.questionTooTall, ExpandedPrompt.questionLine(r) != nil {
-                    StatusLine(symbol: "arrow.up.forward.app", tint: .brand,
-                               text: "No room here for the question approving answers: More details to decide.")
                         .layoutPriority(20)
                 }
                 RequestCard(request: r)
@@ -75,7 +65,7 @@ struct ExpandedView: View {
             }
             if model.maxHeight != nil, model.shownRequest != nil {
                 // Cut to fit: the rest is a tap away.
-                StatusLine(symbol: "text.append", tint: .secondary, text: "More details shows all of it.")
+                StatusLine(symbol: "text.append", tint: .secondary, text: "More options shows all of it.")
                     .foregroundStyle(.secondary)
                     .layoutPriority(10)
             }
@@ -108,7 +98,7 @@ struct ExpandedView: View {
 
     @ViewBuilder private func appReason(_ r: PendingRequest) -> some View {
         if let reason = ExpandedPrompt.appReason(r) {
-            // Why there is no Approve under this card (it is decided in the app: More details).
+            // Why there is no Approve under this card (it is decided in the app: More options).
             StatusLine(symbol: "arrow.up.forward.app", tint: .brand, text: reason)
         }
     }
@@ -124,15 +114,10 @@ struct ExpandedView: View {
             if let notice = model.notice {
                 StatusLine(symbol: "exclamationmark.triangle.fill", tint: .orange, text: notice)
             }
-        case .confirming:
-            HStack(spacing: 8) {
-                ProgressView()
-                Text("Confirm with Face ID or your passcode…").font(.subheadline).foregroundStyle(.secondary)
-            }
         case .sending(_, let action):
             HStack(spacing: 8) {
                 ProgressView()
-                Text(verbatim: action.decision == .deny ? "Declining…" : "Approving…")
+                Text(verbatim: action.decision == .deny ? "Denying…" : "Approving…")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
         case .sent(let text):
@@ -257,7 +242,7 @@ struct RequestCard: View {
         switch level.lowercased() {
         case "low": return .green
         case "medium": return .orange
-        case "high", "critical": return .red
+        case "high": return .red
         default: return .gray
         }
     }

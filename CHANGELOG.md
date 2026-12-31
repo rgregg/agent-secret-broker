@@ -97,6 +97,21 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   plan for less time, pick proposal entries and shorten their expiry. The broker checks them as for the page.
   The Linux app shows them in the expanded row (they go with Approve only, the broker's questions asked first).
 
+- **iOS, iPad and Mac apps: the broker's quick prompt, and no biometric check on an approval.** The iPhone's
+  banner and expanded card and the Mac's banner show the broker's quick prompt (`quick`, approver API level 4):
+  **Allow for 30 min** (up to this request's rating) where a timed approval may be a one-tap choice, else
+  **Approve**, or **Open to enter value**; then **Deny**; then **More options** (the app's full view). The apps no
+  longer decide their own variants: how long a request is, or characters the card cannot show, never take the main
+  button away (Ryan, 2026-12-31: the four facts are what a quick place decides on). A tap answers a review's
+  question only where it is shown: the iPhone's push leaves the main button off such a review, and its expanded card
+  shows the question and adds Approve. Nothing asks
+  for Face ID, Touch ID or the passcode any more: not the iPhone's banner (`.authenticationRequired` is gone), not its
+  expanded card, not the Mac's banner. The iPhone registers the `quick` feature and its `ASB_Q_*` categories. The
+  full views offer the two kinds (up to this rating, everything on the credential), timed and Always, with the
+  broker's words for what each covers and for the question asked first; "Decline" and "More details" are "Deny" and
+  "More options"; "critical" is no longer a risk level the apps know. The iPhone and iPad show YOLO mode while it is
+  on, with Turn YOLO mode off.
+
 - **Every quick place shows the same buttons.** Web push, Home Assistant, Telegram and (from the next app versions)
   the iPhone, iPad, Mac and Linux banners show the same prompt, decided once by the broker: **Allow for 30 min** (up
   to this request's rating) where a timed approval may be a one-tap choice, else **Approve**, or **Open to enter

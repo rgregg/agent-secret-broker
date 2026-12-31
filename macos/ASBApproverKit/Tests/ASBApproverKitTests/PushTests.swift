@@ -78,6 +78,41 @@ final class PushTests: XCTestCase {
         }
     }
 
+    /// The quick prompt's main button (`asb.q`, apns.payload): an approve or a timed approval, with the review's
+    /// digest and whether the tap answers its question; anything odd is no main button, never a malformed prompt.
+    func testParsesTheQuickButton() {
+        let rc = String(repeating: "a", count: 22)
+        let digest = String(repeating: "ab", count: 32)
+        func quick(_ q: Any) -> PushQuick? {
+            guard case .prompt(let p) = prompt(["v": 1, "id": "r1", "dev": "dev12345", "rc": rc, "q": q]) else {
+                XCTFail("the prompt must parse whatever its q")
+                return nil
+            }
+            return p.quick
+        }
+        XCTAssertEqual(quick(["a": "grant:risk:30"]), PushQuick(action: .grant(kind: .risk, minutes: 30)))
+        XCTAssertEqual(quick(["a": "approve", "r": digest, "c": true]),
+                       PushQuick(action: .approve, reviewed: digest, confirmed: true))
+        XCTAssertEqual(quick(["a": "approve", "r": digest, "c": true])?.review, Reviewed(digest: digest, confirmed: true))
+        XCTAssertEqual(quick(["a": "approve", "c": true])?.confirmed, false)        // nothing to confirm
+        XCTAssertNil(quick(["a": "approve"])?.review)
+        for bad: Any in [["a": "deny"], ["a": "always:any"], ["a": "enter"], ["a": "grant:exact:15"], ["x": 1], "approve",
+                         ["a": "approve", "r": "short"], ["a": "approve", "r": String(repeating: "G", count: 64)]] {
+            XCTAssertNil(quick(bad), "\(bad)")
+        }
+    }
+
+    /// The quick categories (apns.quick_category): one per main button, each with a twin without Deny.
+    func testQuickCategories() {
+        XCTAssertEqual(QuickCategory.id(QuickCategory.grant(minutes: 30), deny: true), "ASB_Q_GRANT_30")
+        XCTAssertEqual(QuickCategory.id(QuickCategory.approve, deny: false), "ASB_Q_APPROVE_ND")
+        XCTAssertEqual(QuickCategory.id(QuickCategory.enter, deny: true), "ASB_Q_ENTER")
+        XCTAssertEqual(QuickCategory.id(QuickCategory.none, deny: false), "ASB_Q_NONE_ND")
+        XCTAssertEqual(QuickCategory.all.count, (60 + 3) * 2)
+        XCTAssertEqual(Set(QuickCategory.all).count, QuickCategory.all.count)
+        XCTAssertEqual(DeviceFeatures.quick, "quick")
+    }
+
     // MARK: - Categories
 
     func testCategories() {

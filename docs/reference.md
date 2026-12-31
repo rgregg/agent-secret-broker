@@ -1619,8 +1619,9 @@ The `apns` transport pushes each prompt to every iPhone registered through the a
   the `quick` feature gets the quick prompt (`ASB_Q_*`, see Notifications and `POST /v1/approver/devices`): the main
   button (on a reviewed kind too, answering its review), Deny unless the policy turns it off, More options. An older
   app's buttons follow the Mac app's banner rules (`banner_actions`): Approve and Deny only where both are allowed; a
-  request with a review, or one only a page decides, gets Review… (or Open to enter value) and Deny. Approve needs the iPhone unlocked, and nothing more at any risk
-  level (no extra Face ID step for a high-risk request); Deny works from the Lock Screen.
+  request with a review, or one only a page decides, gets More options (or Open to enter value) and Deny. From the
+  apps of 2026-12-31 no button asks for the unlock or Face ID (Ryan's decision: no biometric check on an approval
+  anywhere); every button works from the Lock Screen.
 - Token-based APNs over HTTP/2 (an ES256 provider token, renewed every 50 minutes), priority 10,
   `interruption-level: time-sensitive`, `apns-expiration` at the request's expiry, `apns-collapse-id` the request's
   tag. Each device's pushes go to the APNs service its token belongs to (sandbox for development builds). A push

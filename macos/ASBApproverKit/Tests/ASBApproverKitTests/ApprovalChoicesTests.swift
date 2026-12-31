@@ -11,80 +11,67 @@ final class ApprovalChoicesTests: XCTestCase {
     }
 
     func testDurationsAndCovers() {
-        let r = request(["deny", "approve", "grant:exact:15", "grant:exact:60", "grant:ceiling:15", "grant:any:15",
-                         "always"],
-                        labels: ["exact": "this exact request", "ceiling": "up to low", "any": "anything"])
+        var r = request(["deny", "approve", "grant:risk:15", "grant:risk:60", "grant:any:15", "always:risk",
+                         "always:any"],
+                        labels: ["risk": "up to low", "any": "everything"], confirm: ["any": "Everything? Sure?"])
+        r.alwaysLabels = ["risk": "always up to low", "any": "always everything"]
+        r.alwaysConfirm = ["risk": "Always up to low?", "any": "Always everything?"]
         let c = ApprovalChoices(request: r)
         XCTAssertEqual(c.durations, [.once, .minutes(15), .minutes(60), .always])
-        XCTAssertEqual(c.covers(for: .minutes(15)).map(\.kind), [.exact, .ceiling, .any])
-        XCTAssertEqual(c.covers(for: .minutes(60)).map(\.kind), [.exact])
+        XCTAssertEqual(c.covers(for: .minutes(15)).map(\.kind), [.risk, .any])
+        XCTAssertEqual(c.covers(for: .minutes(60)).map(\.kind), [.risk])
         XCTAssertEqual(c.covers(for: .once), [])
-        XCTAssertEqual(c.covers(for: .always), [])
-        let any = c.covers(for: .minutes(15))[2]
+        XCTAssertEqual(c.covers(for: .always).map(\.kind), [.risk, .any])
+        let any = c.covers(for: .minutes(15))[1]
         XCTAssertEqual(c.decision(.minutes(15), cover: any), .grant(kind: .any, minutes: 15))
         XCTAssertNil(c.decision(.minutes(60), cover: any))          // not offered for that long
         XCTAssertNil(c.decision(.minutes(15), cover: nil))
         XCTAssertEqual(c.decision(.once, cover: nil), .approve)
-        XCTAssertEqual(c.decision(.always, cover: nil), .always)
-        XCTAssertNil(c.decision(.alwaysScript, cover: nil))
+        let alwaysAny = c.covers(for: .always)[1]
+        XCTAssertEqual(c.decision(.always, cover: alwaysAny), .always(kind: .any))
+        XCTAssertNil(c.decision(.always, cover: nil))
         XCTAssertEqual(c.buttonTitle(.minutes(60), cover: nil), "Allow for 1 hour")
-        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: c.covers(for: .minutes(15))[1]), "Allow for 15 minutes")
-        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: c.covers(for: .minutes(15))[0]),
-                       "Approve this request for 15 minutes")
-        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: any), "Approve anything for 15 minutes")
+        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: c.covers(for: .minutes(15))[0]), "Allow for 15 minutes")
+        XCTAssertEqual(c.buttonTitle(.minutes(15), cover: any), "Approve everything for 15 minutes")
+        XCTAssertEqual(c.buttonTitle(.always, cover: c.covers(for: .always)[0]), "Always allow…")
+        XCTAssertEqual(c.buttonTitle(.always, cover: alwaysAny), "Always approve everything…")
         XCTAssertEqual(c.buttonTitle(.once, cover: nil), "Approve once")
         XCTAssertEqual(c.explanation(.minutes(15), cover: any),
-                       "Approves this request, and for 15 minutes also anything, without asking.")
-        XCTAssertNotNil(any.confirm)        // option 4 asks first
+                       "Approves this request, and for 15 minutes also everything, without asking.")
+        XCTAssertEqual(c.explanation(.always, cover: alwaysAny),
+                       "Approves this request, and from now on also always everything, without asking, until you "
+                           + "revoke it.")
+        // The questions are the broker's.
+        XCTAssertEqual(c.question(.minutes(15), cover: any), "Everything? Sure?")
+        XCTAssertEqual(c.question(.always, cover: alwaysAny), "Always everything?")
+        XCTAssertEqual(c.question(.always, cover: c.covers(for: .always)[0]), "Always up to low?")
+        XCTAssertNil(c.question(.once, cover: nil))
+        XCTAssertNil(c.question(.minutes(15), cover: c.covers(for: .minutes(15))[0]))
     }
 
-    /// A root command offers only a root grant (every root command from that machine): it always asks first, says
-    /// so on its button, and is never the card's default pick.
+    /// A root command offers only `risk` (every root command from that machine), timed only, never as the card's
+    /// default pick (the broker sends no default for it).
     func testRootGrant() {
-        let r = request(["deny", "approve", "grant:root:15", "grant:root:30"],
-                        labels: ["root": "every root command from nas, whatever the command, until it expires"])
+        let r = request(["deny", "approve", "grant:risk:15", "grant:risk:30"],
+                        labels: ["risk": "every root command from nas, whatever the command, until it expires"],
+                        confirm: ["risk": "Approve every root command from nas?"])
         let c = ApprovalChoices(request: r)
         XCTAssertEqual(c.durations, [.once, .minutes(15), .minutes(30)])
         XCTAssertEqual(c.initialSelection.duration, .once)
         let root = c.covers(for: .minutes(30))[0]
-        XCTAssertEqual(root.kind, .root)
-        XCTAssertEqual(c.decision(.minutes(30), cover: root), .grant(kind: .root, minutes: 30))
-        XCTAssertEqual(c.buttonTitle(.minutes(30), cover: root), "Approve every root command for 30 minutes")
-        XCTAssertTrue(root.confirm?.contains("Every root command from this machine") ?? false)
-        XCTAssertEqual(Decision(actionID: "grant:root:15"), .grant(kind: .root, minutes: 15))
+        XCTAssertEqual(c.decision(.minutes(30), cover: root), .grant(kind: .risk, minutes: 30))
+        XCTAssertEqual(c.question(.minutes(30), cover: root), "Approve every root command from nas?")
     }
 
-    /// A remote command's host grant (every command on that server, this client) has its own longer durations, sits
-    /// between option 3 and option 4, always asks first and is offered only at its own durations.
-    func testHostGrant() {
-        let r = request(["deny", "approve", "grant:exact:15", "grant:exact:60", "grant:host:15", "grant:host:60",
-                         "grant:host:240", "grant:any:15"],
-                        labels: ["host": "every remote command on ryan@nas with this credential"])
-        let c = ApprovalChoices(request: r)
-        XCTAssertEqual(c.durations, [.once, .minutes(15), .minutes(60), .minutes(240)])
-        XCTAssertEqual(c.covers(for: .minutes(15)).map(\.kind), [.exact, .host, .any])
-        XCTAssertEqual(c.covers(for: .minutes(240)).map(\.kind), [.host])
-        let host = c.covers(for: .minutes(240))[0]
-        XCTAssertEqual(c.decision(.minutes(240), cover: host), .grant(kind: .host, minutes: 240))
-        XCTAssertEqual(c.buttonTitle(.minutes(240), cover: host), "Approve every command on this host for 4 hours")
-        XCTAssertTrue(host.confirm?.contains("whatever its risk rating") ?? false)
-        XCTAssertEqual(ApprovalChoices.Duration.minutes(240).label, "4 hr")
-        XCTAssertEqual(Decision(actionID: "grant:host:60"), .grant(kind: .host, minutes: 60))
-    }
-
-    /// Design v2: the card opens on "Allow for N min" (the broker's default grant), else Once.
+    /// The card opens on "Allow for N min" (the broker's default grant), else Once.
     func testInitialSelection() {
-        var r = request(["deny", "approve", "grant:exact:15", "grant:exact:30", "grant:ceiling:30", "grant:any:30"])
-        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)       // an older broker
-        r.defaultGrant = .grant(kind: .ceiling, minutes: 30)
-        var pick = ApprovalChoices(request: r).initialSelection
+        var r = request(["deny", "approve", "grant:risk:15", "grant:risk:30", "grant:any:30"])
+        XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)       // a high or unrated one
+        r.defaultGrant = .grant(kind: .risk, minutes: 30)
+        let pick = ApprovalChoices(request: r).initialSelection
         XCTAssertEqual(pick.duration, .minutes(30))
-        XCTAssertEqual(pick.coverID, "ceiling")
-        r.defaultGrant = .grant(kind: .exact, minutes: 15)
-        pick = ApprovalChoices(request: r).initialSelection
-        XCTAssertEqual(pick.duration, .minutes(15))
-        XCTAssertEqual(pick.coverID, "exact")
-        r.defaultGrant = .grant(kind: .ceiling, minutes: 15)      // not offered: no default
+        XCTAssertEqual(pick.coverID, "risk")
+        r.defaultGrant = .grant(kind: .risk, minutes: 60)      // not offered: no default
         XCTAssertEqual(ApprovalChoices(request: r).initialSelection.duration, .once)
     }
 

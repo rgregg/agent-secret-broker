@@ -248,18 +248,18 @@ author). CI only proves the app builds.
 2. **Banner approve.** From an agent, make a low-risk `asb http ...` request. A banner titled with
    the credential, subtitled "Low risk · <machine>", appears with the description first ("AI: ..." when a
    model wrote it), then the method and URL (macOS shows what fits; expand the banner for more). Its
-   buttons are **Approve**, **Decline** and **More details**. Choose Approve: Touch ID (or your password)
-   is asked for first; confirm it and the agent gets its response and the row leaves the popover. Cancel
-   it and nothing is sent: the popover opens on the request with "Not approved". More details opens the
-   popover on the request (where Once, the timed approvals and For… are).
+   buttons are the quick prompt's: **Allow for 30 min** (or **Approve** where there is no quick timed
+   approval), **Deny** and **More options**. Choose the main one: nothing is asked (no Touch ID or password),
+   the agent gets its response and the row leaves the popover. More options opens the popover on the
+   request (where Once, the timed approvals, For… and Always… are).
 3. **Value entry.** Start an `asb request-credential ...` request. Its row shows Deny and
    **Open to enter value** (which opens the page where you type the value); its banner has Open to enter
-   value, Decline and More details.
+   value, Deny and More options.
 4. **Reviewed kinds.** Start an `asb exec` (or a root command, a plan, a `request-credential --ws`
-   change, a rules proposal). Its banner has Approve, Decline and More details, with the review's text
-   after the description, and for a root command, a changed host key, a high plan, a proposal or a
-   widening WebSocket setup, the question ("Approving answers yes"). A long script is cut on the banner
-   and still has Approve. Approve asks for Touch ID first and runs it once; Decline denies it (the row
+   change, a rules proposal). Its banner has the main button, Deny and More options, with the review's
+   text after the description, and for a root command, a high plan, a proposal or a widening WebSocket
+   setup, the question ("Approving answers yes"). A long script is cut on the banner and still has
+   Approve. Approve runs it once, with nothing asked; Deny denies it (the row
    leaves the popover). Quit and relaunch the app with the banner still up: its Approve opens the popover
    on the request instead of approving (the relaunched app does not know what that banner showed).
 5. **Decided elsewhere.** Approve or deny a pending request from a web push notification (or the

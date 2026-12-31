@@ -176,8 +176,6 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ASBAppGroup: $(ASB_APP_GROUP)
-        # An approval from the expanded notification asks for Face ID (or the passcode) first.
-        NSFaceIDUsageDescription: ASB Approver asks for Face ID before an approval from a notification, so only you can approve.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationViewController
@@ -252,6 +250,133 @@ targets:
               - ASB_GRANT_DENY_58
               - ASB_GRANT_DENY_59
               - ASB_GRANT_DENY_60
+              # The quick prompt (QuickCategory, apns.quick_category), each with its twin without Deny.
+              - ASB_Q_GRANT_1
+              - ASB_Q_GRANT_1_ND
+              - ASB_Q_GRANT_2
+              - ASB_Q_GRANT_2_ND
+              - ASB_Q_GRANT_3
+              - ASB_Q_GRANT_3_ND
+              - ASB_Q_GRANT_4
+              - ASB_Q_GRANT_4_ND
+              - ASB_Q_GRANT_5
+              - ASB_Q_GRANT_5_ND
+              - ASB_Q_GRANT_6
+              - ASB_Q_GRANT_6_ND
+              - ASB_Q_GRANT_7
+              - ASB_Q_GRANT_7_ND
+              - ASB_Q_GRANT_8
+              - ASB_Q_GRANT_8_ND
+              - ASB_Q_GRANT_9
+              - ASB_Q_GRANT_9_ND
+              - ASB_Q_GRANT_10
+              - ASB_Q_GRANT_10_ND
+              - ASB_Q_GRANT_11
+              - ASB_Q_GRANT_11_ND
+              - ASB_Q_GRANT_12
+              - ASB_Q_GRANT_12_ND
+              - ASB_Q_GRANT_13
+              - ASB_Q_GRANT_13_ND
+              - ASB_Q_GRANT_14
+              - ASB_Q_GRANT_14_ND
+              - ASB_Q_GRANT_15
+              - ASB_Q_GRANT_15_ND
+              - ASB_Q_GRANT_16
+              - ASB_Q_GRANT_16_ND
+              - ASB_Q_GRANT_17
+              - ASB_Q_GRANT_17_ND
+              - ASB_Q_GRANT_18
+              - ASB_Q_GRANT_18_ND
+              - ASB_Q_GRANT_19
+              - ASB_Q_GRANT_19_ND
+              - ASB_Q_GRANT_20
+              - ASB_Q_GRANT_20_ND
+              - ASB_Q_GRANT_21
+              - ASB_Q_GRANT_21_ND
+              - ASB_Q_GRANT_22
+              - ASB_Q_GRANT_22_ND
+              - ASB_Q_GRANT_23
+              - ASB_Q_GRANT_23_ND
+              - ASB_Q_GRANT_24
+              - ASB_Q_GRANT_24_ND
+              - ASB_Q_GRANT_25
+              - ASB_Q_GRANT_25_ND
+              - ASB_Q_GRANT_26
+              - ASB_Q_GRANT_26_ND
+              - ASB_Q_GRANT_27
+              - ASB_Q_GRANT_27_ND
+              - ASB_Q_GRANT_28
+              - ASB_Q_GRANT_28_ND
+              - ASB_Q_GRANT_29
+              - ASB_Q_GRANT_29_ND
+              - ASB_Q_GRANT_30
+              - ASB_Q_GRANT_30_ND
+              - ASB_Q_GRANT_31
+              - ASB_Q_GRANT_31_ND
+              - ASB_Q_GRANT_32
+              - ASB_Q_GRANT_32_ND
+              - ASB_Q_GRANT_33
+              - ASB_Q_GRANT_33_ND
+              - ASB_Q_GRANT_34
+              - ASB_Q_GRANT_34_ND
+              - ASB_Q_GRANT_35
+              - ASB_Q_GRANT_35_ND
+              - ASB_Q_GRANT_36
+              - ASB_Q_GRANT_36_ND
+              - ASB_Q_GRANT_37
+              - ASB_Q_GRANT_37_ND
+              - ASB_Q_GRANT_38
+              - ASB_Q_GRANT_38_ND
+              - ASB_Q_GRANT_39
+              - ASB_Q_GRANT_39_ND
+              - ASB_Q_GRANT_40
+              - ASB_Q_GRANT_40_ND
+              - ASB_Q_GRANT_41
+              - ASB_Q_GRANT_41_ND
+              - ASB_Q_GRANT_42
+              - ASB_Q_GRANT_42_ND
+              - ASB_Q_GRANT_43
+              - ASB_Q_GRANT_43_ND
+              - ASB_Q_GRANT_44
+              - ASB_Q_GRANT_44_ND
+              - ASB_Q_GRANT_45
+              - ASB_Q_GRANT_45_ND
+              - ASB_Q_GRANT_46
+              - ASB_Q_GRANT_46_ND
+              - ASB_Q_GRANT_47
+              - ASB_Q_GRANT_47_ND
+              - ASB_Q_GRANT_48
+              - ASB_Q_GRANT_48_ND
+              - ASB_Q_GRANT_49
+              - ASB_Q_GRANT_49_ND
+              - ASB_Q_GRANT_50
+              - ASB_Q_GRANT_50_ND
+              - ASB_Q_GRANT_51
+              - ASB_Q_GRANT_51_ND
+              - ASB_Q_GRANT_52
+              - ASB_Q_GRANT_52_ND
+              - ASB_Q_GRANT_53
+              - ASB_Q_GRANT_53_ND
+              - ASB_Q_GRANT_54
+              - ASB_Q_GRANT_54_ND
+              - ASB_Q_GRANT_55
+              - ASB_Q_GRANT_55_ND
+              - ASB_Q_GRANT_56
+              - ASB_Q_GRANT_56_ND
+              - ASB_Q_GRANT_57
+              - ASB_Q_GRANT_57_ND
+              - ASB_Q_GRANT_58
+              - ASB_Q_GRANT_58_ND
+              - ASB_Q_GRANT_59
+              - ASB_Q_GRANT_59_ND
+              - ASB_Q_GRANT_60
+              - ASB_Q_GRANT_60_ND
+              - ASB_Q_APPROVE
+              - ASB_Q_APPROVE_ND
+              - ASB_Q_ENTER
+              - ASB_Q_ENTER_ND
+              - ASB_Q_NONE
+              - ASB_Q_NONE_ND
             UNNotificationExtensionInitialContentSizeRatio: 0.5
             # The view shows the request itself (the push's text only while it loads).
             UNNotificationExtensionDefaultContentHidden: true
@@ -264,8 +389,8 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Tests
-      # The extension's controller, which ContentExtensionTests hosts in a window. Here and not in the app, whose
-      # Release binary must not carry it (LocalAuthentication without the app declaring NSFaceIDUsageDescription).
+      # The extension's controller, which ContentExtensionTests hosts in a window. Here and not in the app: it is the
+      # extension's.
       - path: Sources/Content/NotificationViewController.swift
     dependencies:
       - target: ASBApprover
