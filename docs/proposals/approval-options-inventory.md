@@ -310,7 +310,8 @@ Every lasting approval is one of two kinds, made for N minutes (5/15/30/60, `tim
 - **Root commands** (`sudo`): the `risk` kind is the root grant (stored as kind `root`), every root command from that
   machine for N minutes. There is no `any` and no Always for a root command. It is never the default pick and never a
   quick place's first button (decided with the coordinator 2026-12-30; Ryan may change it).
-- **Unrated requests** get `any` (with its confirmation) or Once only.
+- **Unrated requests** (no model verdict, "treated as high") get `any` (with its confirmation) or Once only, and a
+  `risk` grant never covers one. An SSH login whose server is not verified likewise gets `any` only.
 - **Always** has the same shape with no expiry. It is offered for web calls, run-with-secret, remote commands, SSH
   logins, sessions, held WebSocket messages and requests for several credentials, and replaces the SSH host rule as
   the card's and apps' way to say Always for a host. It is never offered on storing a credential, credential entry,
@@ -345,7 +346,9 @@ Telegram where they can) show the same thing: the credential, the host, the AI d
 **Allow for 30 min** (the `risk` kind at the request's rating, the approver's last duration), **Deny** and **More
 options** (the full request). Where no timed grant exists for the request, the first button is **Approve**, never
 hidden; a credential request that needs a typed value shows **Open to enter value** + Deny + More options; a root
-command shows Approve + Deny + More options. The broker decides this once (a `quick` field in the request view);
+command, and a request rated high (where "up to this rating" covers nearly everything on the credential), show
+Approve + Deny + More options (decided with the coordinator 2026-12-30, pending Ryan; `Broker.quick_grant_ok`). The
+card's default pick follows the same rule. The broker decides this once (a `quick` field in the request view);
 the apps drop their own variants. The operator's notify action policy applies the same way on every quick place.
 
 ### 9.3 Every choice in the apps (to come)

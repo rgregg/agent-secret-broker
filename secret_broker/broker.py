@@ -5958,10 +5958,21 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def _notify_grant(self, req, minutes):
         """(kind, minutes) for a quick "Allow for N min" button, or None. The kind is `risk` (everything with this
         credential from this client rated at or below this request's rating) where the card offers it; never `any`,
-        which needs the card's second confirmation, and never a root grant (never a default pick either)."""
-        if minutes not in self.grant_durations() or req.mode == "sudo":
+        which needs the card's second confirmation (see quick_grant_ok)."""
+        if minutes not in self.grant_durations() or not self.quick_grant_ok(req):
             return None
-        return (grants_mod.RISK_KIND, minutes) if grants_mod.RISK_KIND in self.grant_kinds(req)[0] else None
+        return (grants_mod.RISK_KIND, minutes)
+
+    def quick_grant_ok(self, req):
+        """Whether a timed `risk` grant may be a one-tap choice for `req`: a quick place's "Allow for N min", the
+        card's default pick, the apps' `default_grant` and the older apps' `grant:<minutes>`. Not on a root command
+        (every root command from that machine), and not on a request rated high, where "up to this rating" covers
+        nearly everything on the credential (decided with the coordinator 2026-12-30, pending Ryan): the card
+        still offers it there as a choice."""
+        if req.mode == "sudo" or grants_mod.RISK_KIND not in self.grant_kinds(req)[0]:
+            return False
+        v = self.grant_view(req)
+        return v["rated"] and v["level"] != "high"
 
     def grant_durations(self):
         """Minutes offered on the approval card; empty when grants are off."""
@@ -6008,7 +6019,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
 
     def grant_view(self, req):
         """The request as grant matching sees it (approvalopts.view; an unrated request is `rated` False)."""
-        level = req.risk.get("level") if req.risk else None
+        level = req.risk.get("level") if risk_mod.is_rated(req.risk) else None
         hidden = req.mode == "env" and self._script_not_visible(req.mode, req.spec)
         return aopts_mod.view(req.mode, req.spec, req.names, req.client["id"], level, self.grant_target(req), hidden)
 
@@ -6100,10 +6111,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return None
 
     def _lasting_kinds(self, req, allowed):
-        """Of `allowed`, the kinds `req` can make: `risk` needs a rating and a script the broker can read."""
+        """Of `allowed`, the kinds `req` can make: `risk` needs a real rating, a script the broker can read and, on
+        an SSH login or a remote command, a verified host to pin it to (with none, only `any` and its confirmation:
+        a `risk` grant there would cover every login with the key, unconfirmed)."""
         v = self.grant_view(req)
+        pinned = req.mode not in grants_mod.HOST_MODES or v["target"] is not None
         return [k for k in grants_mod.OFFERED_KINDS if k in allowed
-                and (k != grants_mod.RISK_KIND or (v["rated"] and not v["hidden"]))]
+                and (k != grants_mod.RISK_KIND or (v["rated"] and not v["hidden"] and pinned))]
 
     def _root_grant_problem(self, cid):
         """Why client `cid` can neither be offered nor keep a root grant right now, or None. The same limits as
@@ -9454,7 +9468,7 @@ def _action_card(broker, req, once, before="", after=""):
     cred = "this credential" if one else "these credentials"     # a name shown on a page is a link, never in a label
     root = req.mode == "sudo"
     RISK = grants_mod.RISK_KIND
-    default_kind = RISK if RISK in kinds and not root else None     # never Everything, never a root grant
+    default_kind = RISK if RISK in kinds and broker.quick_grant_ok(req) else None   # never Everything (quick_grant_ok)
     # design v2: the main action is "Allow for N min" (the approver's last duration, any channel) where a timed
     # approval is offered; Once stays the default where it is not (or only Everything is)
     pref = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), mins) if default_kind else None

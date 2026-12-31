@@ -25,6 +25,18 @@ LEVELS = ("low", "medium", "high")
 AUTO_MAX = ("none",) + LEVELS       # values of risk.auto_approve_max
 
 
+UNRATED_REASON = "no model verdict; treated as high"
+
+
+def is_rated(risk):
+    """Whether a request's `risk` ({"level", "model", "reasons"}) is a real rating: a model's verdict, or a level set
+    by code for the mode. False with no risk at all, and for the fallback "no model verdict; treated as high", which
+    is high for every check but is no rating a lasting `risk` approval may be made at or cover."""
+    if not risk or risk.get("level") not in LEVELS:
+        return False
+    return not (risk.get("model") is None and UNRATED_REASON in (risk.get("reasons") or ()))
+
+
 def rank(level):
     return LEVELS.index(level)
 
@@ -95,7 +107,7 @@ def assess(mode, names, spec, analyzer=None, guidance=None):
                 "reasons": ["an SSH signature authenticates as you; always high"]}
     if model_risk is None:
         return {"level": "high", "model": None, **out,
-                "reasons": ["no model verdict; treated as high"]}
+                "reasons": [UNRATED_REASON]}
     return {"level": model_risk, "model": model_risk, **out,
             "reasons": [f"model rated it {model_risk}"]}
 

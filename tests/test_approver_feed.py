@@ -355,7 +355,7 @@ class Views(Base):
         high = self.pushed("/y")
         self.assertEqual(high.risk["level"], "high")
         self.assertIn("always:risk", approver_api.offered_actions(self.broker, high, 4))   # a human may at any risk
-        self.assertIn("grant:15", approver_api.offered_actions(self.broker, high))
+        self.assertNotIn("grant:15", approver_api.offered_actions(self.broker, high))   # no one-tap Allow at high
         self.broker.grants_cfg["enabled"] = False
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 4) if a.startswith("grant:")])
         self.assertIn("always:risk", approver_api.offered_actions(self.broker, req, 4))   # Always does not need them
@@ -683,7 +683,8 @@ class ApprovalOptions(Base):
         self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["any", "risk"])
         self.assertIn("rated high or lower", v["grant_labels"]["risk"])
         self.assertEqual([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")],
-                         ["grant:15", "grant:60"])
+                         [])                                     # an older app's one-tap Allow: never at high
+        self.assertIsNone(v["default_grant"])
         req.risk = None                                          # unrated: everything only, at any level
         self.assertEqual(sorted({a.split(":")[1] for a in approver_api.offered_actions(self.broker, req, 4)
                                  if ":" in a}), ["any"])

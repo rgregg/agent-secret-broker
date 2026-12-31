@@ -1697,8 +1697,9 @@ Which buttons a request gets is decided centrally:
 - `deny` (default `true`).
 - **Allow N min** (the `grant` action, design v2): a notification also offers the timed approval its card's main
   button makes, exactly where it offers Approve (`approve_max_risk` bounds both; the default, `high`, allows every
-  rating). Its kind is `risk` (up to this request's rating; on a root command, the root grant) where the card offers
-  it; never `any`, which needs the card's second confirmation, and never an Always. Its minutes are the approver's last "Allow
+  rating). Its kind is `risk` (up to this request's rating) where the card offers it and may be a one-tap choice
+  (`Broker.quick_grant_ok`: not on a root command, not on a request rated high); never `any`, which needs the card's
+  second confirmation, and never an Always. Its minutes are the approver's last "Allow
   for" duration (any channel; `approver_prefs.json` beside the audit log), or 30 when that is not one of
   `timed_grants.durations`. The broker fixes both when it sends the notification (`req.notify_grant`): a token
   channel never picks either, and the button is refused (403, token not spent) where none was offered. No grant
@@ -2015,7 +2016,7 @@ All on the client listener; all answers are JSON; request bodies are JSON, at mo
 | `GET /v1/approver/history?limit=<n>` | bearer token | The approval site's History as JSON: `{"requests": [...], "total": n}`, the newest `n` finished requests (default 20, at most 100), newest first. Each has `id`, `mode`, `mode_label`, `credentials`, `what` (the History line: method and URL without its query string, the command, the host), `outcome`, `error`, `risk`, `client`, `summary`, `requested` and `decided` (epoch seconds), `decided_by` (a person, a rule, a grant, YOLO mode; null when nobody), `channel` (where the person decided) and `scope` (what the approval covered: `once`, `for 15 min: this exact request`, `always (a standing rule)`, `denied`, ...). 400 for a bad `limit` |
 | `GET /v1/approver/history/request?id=<id>` | bearer token | One finished request as the History pop-over shows it: the row above plus `fields` (`[{"label", "value", "code"?}]`, plain text; never a value, a query string or a purpose), `details` (the retained request details in the pending list's `details` shape, null when none are kept), `details_note` and `timeline` (`[{"event", "ts"}]`). 404 unknown, 409 still pending, 400 bad id. Audited as `request_detail_viewed` (`channel: app`) |
 | `GET /v1/approver/devices` | bearer token | `{"devices": [{"id", "name", "environment", "features", "created", "last_ok", "last_error", "last_receipt"}]}` (only with the `apns` transport; 404 otherwise) |
-| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval is offered (never on a root command) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`; 400 bad body, 409 over 10 devices |
+| `POST /v1/approver/devices` | bearer token | register an iPhone: `{"token": <hex>, "environment": "production"\|"sandbox", "name"?, "features"?}` -> `{"ok": true, "id"}`; the same token again updates it. `features` (a list of strings; unknown ones are dropped): `grant` = the app has the "Allow N min" categories, so its prompts that would be Approve + Deny are **Allow N min** + Deny (`ASB_GRANT_DENY_<N>`, N = the approver's remembered duration, 1-60) where a timed `risk` approval may be a one-tap choice (not on a root command or a high request) and the banner may approve; the button sends the request's `default_grant`. Without it the device keeps `ASB_APPROVE_DENY`; 400 bad body, 409 over 10 devices |
 | `POST /v1/approver/devices/remove` | bearer token | `{"id"}` -> `{"ok": true, "removed": bool}` |
 | `GET /v1/approver/machines` | bearer token | `{"machines": [{"name", "addresses", "fingerprints", "note", "source", "updated_by", "updated_at"}], "proposals": [...]}`, the [machine list](#machine-names-the-machine-list) and the agents' waiting proposals |
 | `POST /v1/approver/machines` | bearer token | save one machine: `{"name", "addresses": [...], "fingerprints"?, "note"?, "replace_from"?}` (exactly these addresses; `replace_from` renames) or, with `"add": true` and one address, add it to the machine (made if missing): **Name this machine**. -> `{"ok": true, "machine": {...}}`; 400 with `error` for a bad name or address |
@@ -3287,7 +3288,7 @@ at most 60) or **Always** (no expiry, until revoked):
 
 | Kind | `kind` | Covers | Offered when |
 | --- | --- | --- | --- |
-| Up to this risk level | `risk` | every use of this credential set by this client rated at or below this request's rating, whatever the method or kind of use (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands); never a script the broker cannot read, never an unrated request | the request has a risk rating and its script (if any) is visible |
+| Up to this risk level | `risk` | every use of this credential set by this client rated at or below this request's rating, whatever the method or kind of use (web calls, run-with-secret, sessions, held WebSocket messages; for an SSH key, SSH logins and remote commands); never a script the broker cannot read, never an unrated request (one with no model verdict, "treated as high") | the request has a risk rating, its script (if any) is visible and, for an SSH login or remote command, its host is verified and pinned |
 | Everything on this credential | `any` | every use of this credential set by this client, whatever its rating. A timed one also covers scripts the broker cannot read (its confirmation says so); an Always never does | always, never the default pick: a confirmation (and on the card a warning) first |
 
 Choosing one approves the current request as usual and creates the approval. Both kinds, timed or Always, are:
@@ -3296,8 +3297,8 @@ Choosing one approves the current request as usual and creates the approval. Bot
   (no "any client" choice);
 - independent of the method or request type, except that a **remote command (`exec`) or SSH login (`ssh_sign`)**
   grant is pinned to the server's verified **host key fingerprint and login account** (never a host name): another
-  server or account asks again. An SSH login whose server was not verified gets timed grants only, which then
-  cover SSH signing with that key only, and no Always;
+  server or account asks again. An SSH login whose server was not verified gets only a timed `any` (with its
+  confirmation), which then covers SSH signing with that key only, and no Always;
 - never made on storing a credential (`store`, `http` with `store_as`), credential entry, plans, policy and guidance
   proposals or enrollment.
 
@@ -3337,7 +3338,8 @@ and the note are under a collapsed **Advanced**.
 - **Covers** (timed and Always): **Up to <rating>** (on a root command, **Every root command**) and **Everything on
   this credential**. Everything is never the default pick, and its short warning shows while a timed duration and it
   are picked; with Always, the note under the chips says what it covers until revoked.
-- **Default pick:** where a timed `risk` grant is offered (not a root grant), the approver's last duration (the same remembered value the
+- **Default pick:** where a timed `risk` grant is offered and may be a one-tap choice (not a root command, not a
+  request rated high: there "up to this rating" covers nearly everything on the credential), the approver's last duration (the same remembered value the
   notifications' **Allow N min** uses; 30 min with none) with **Up to <rating>**. Otherwise **Once**.
 
 Rows that do not apply to the picked How long are hidden. Below them is exactly **one** primary button whose label

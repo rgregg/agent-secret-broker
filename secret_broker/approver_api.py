@@ -26,7 +26,8 @@
 - API level 3 (`/pending?api=3`, the apps of before 2026-12-30, which know the kinds exact, ceiling, host, any and
   root): the same, except that `risk` is offered and decided under the id the app knows, `ceiling` (`root` on a root
   command), with the new words in `grant_labels`, and no Always is offered. Levels 1-2 keep `grant:<minutes>`, which
-  means `risk` and is offered only where it is. The older `always` and `always_script` ids (a standing Always) are no
+  means `risk` and is offered only where it may be a one-tap choice (Broker.quick_grant_ok: not on a root command
+  or a request rated high). The older `always` and `always_script` ids (a standing Always) are no
   longer offered at any level.
 - `target_complete`: whether `target` is the whole of what the broker would show on its page, nothing cut or
   stripped (a command line is kept to 200 characters, every target to TEXT_MAX, control characters are removed),
@@ -448,7 +449,7 @@ def _grant_actions(broker, req, api):
                 + [f"always:{k}" for k in GRANT_KINDS if k in broker.always_kinds(req)[0]])
     if api == 3:
         return [f"grant:{_level3_id(req, k)}:{m}" for k in GRANT_KINDS if k in kinds for m in mins]
-    return [f"grant:{m}" for m in mins] if "risk" in kinds and req.mode != "sudo" else []
+    return [f"grant:{m}" for m in mins] if broker.quick_grant_ok(req) else []     # an older app's one-tap Allow
 
 
 def offered_actions(broker, req, api=1, rv=None, reviewed=True):
@@ -588,12 +589,12 @@ def _prompt_view(broker, req, actions, api=4):
     """The approval prompt's four facts (prompt.facts; design v2), level 3: `prompt` {"credential", "description",
     "short", "ai" (the description is model-written, unverified), "risk", "machine"}; `default_minutes` (the
     approver's last "Allow for" duration, or 30) and `default_grant` (the action id the main "Allow for" button sends,
-    `grant:risk:<minutes>`, at level 3 `grant:ceiling:<minutes>`, when it is offered; never `any`, never a root
-    grant)."""
+    `grant:risk:<minutes>`, at level 3 `grant:ceiling:<minutes>`, where Broker.quick_grant_ok allows it: never `any`,
+    a root grant or a high request)."""
     mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
     f = prompt_mod.facts(req, mins)
     want = f"grant:{'risk' if api >= 4 else _level3_id(req, 'risk')}:{mins}"
-    default = want if want in actions and req.mode != "sudo" else None    # a root grant is never the default
+    default = want if want in actions and broker.quick_grant_ok(req) else None
     return {"prompt": {"credential": clean(f["credential"], 200), "description": clean(f["description"], SUMMARY_MAX),
                        "short": clean(f["short"], SUMMARY_MAX), "ai": f["ai"], "risk": f["risk"],
                        "machine": clean(f["machine"], 200)},

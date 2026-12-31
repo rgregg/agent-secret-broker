@@ -390,15 +390,39 @@ class Using(Base):
         self.broker._by_id[rid].done.wait(10)
         self.assertEqual(self.broker.active_grants()[0]["kind"], "any")
 
-    def test_ssh_sign_offers_both_kinds(self):
-        rid = self.sign()
+    def test_an_unverified_ssh_login_offers_everything_only(self):
+        rid = self.sign()                                         # no verified server: nothing to pin `risk` to
         r = self.broker._by_id[rid]
         self.assertEqual(r.risk["level"], "high")                 # a signature is always rated high
-        self.assertEqual(self.broker.grant_kinds(r)[0], ["risk", "any"])
-        self.assertEqual(self.decide(rid, "approve_grant_risk_client_5")[1], "/?note=grant")
+        self.assertIsNone(self.broker.grant_target(r))
+        self.assertEqual(self.broker.grant_kinds(r)[0], ["any"])  # with its confirmation, never an unconfirmed risk
+        self.assertEqual(self.decide(rid, "approve_grant_risk_client_5")[0], 303)
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual(self.broker.active_grants(), [])
+        self.assertEqual(self.events("grant_refused")[-1]["reason"], "kind_not_offered")
+        with self.assertRaises(ValueError):                       # nor can the store hold one
+            self.broker.grants.add(["deploy"], 5, "risk", "*", "alice", "dashboard", rid, client=r.client["id"],
+                                   origin="ssh_sign", max_risk="high")
+        rid = self.sign()
+        self.assertEqual(self.decide(rid, "approve_grant_any_client_5")[1], "/?note=grant")
+        self.broker._by_id[rid].done.wait(10)
+        self.assertEqual([g["kind"] for g in self.broker.active_grants()], ["any"])
+        self.assertEqual(self.result(self.sign())["status"], "approved")
+
+    def test_no_model_verdict_is_no_rating(self):
+        self.broker.summarizer = _Stub("x", "high")
+        rid = self.http(path="/h", method="DELETE")
+        self.assertEqual(self.broker.grant_kinds(self.broker._by_id[rid])[0], ["risk", "any"])   # control: rated
+        self.assertEqual(self.decide(rid, "approve_grant_risk_client_15")[1], "/?note=grant")
         self.broker._by_id[rid].done.wait(10)
         self.assertEqual([(g["kind"], g["max_risk"]) for g in self.broker.active_grants()], [("risk", "high")])
-        self.assertEqual(self.result(self.sign())["status"], "approved")
+        self.broker.summarizer = None                            # no verdict: "treated as high", but unrated
+        rid = self.http(path="/u", method="DELETE")
+        r = self.broker._by_id[rid]
+        self.assertEqual((r.risk["level"], r.risk["model"]), ("high", None))     # the premise
+        self.assertEqual(r.status, "pending")                     # the high risk grant does not cover it
+        self.assertEqual(self.events("grant_skipped")[-1]["reason"], "risk")
+        self.assertEqual(self.broker.grant_kinds(r)[0], ["any"])  # and only everything can be made on it
 
     def test_a_kind_not_offered_approves_once(self):
         rid = self.http()
@@ -924,11 +948,12 @@ class CardLayout(Base):
         self.assertIn("gwarn-any", card)
         self.assertNotIn("cannot read", card)
 
-    def test_high_risk_card_offers_up_to_high(self):
+    def test_high_risk_card_offers_up_to_high_but_never_as_the_default(self):
         self.broker.summarizer = _Stub("x", "high")
         self.http()
         card = self.card(self.get("/")[1])
-        self.assertIn("value=risk checked", card)
+        self.assertNotIn("value=risk checked", card)                   # a one-tap Allow at high: never
+        self.assertRegex(card, r"name=g_dur id=[^ ]+-d-once value=once checked")
         self.assertIn(">Up to high</label>", card)
         self.assertIn("approve_grant_risk_client_5", card)
         self.assertIn("approve_grant_any_client_5", card)
@@ -944,7 +969,7 @@ class CardLayout(Base):
         self.assertLess(card.index("<span class=slbl>How long</span>"), m.start())   # a disabled How long choice
         self.assertNotIn(" title=", card[card.index("<div class=gcard"):])
         req = next(iter(self.broker._by_id.values()))
-        self.assertEqual(self.broker.grant_kinds(req)[0], ["risk", "any"])
+        self.assertEqual(self.broker.grant_kinds(req)[0], ["any"])          # unverified: only everything
         self.assertNotIn("name=rule_scope", card)
 
     def test_always_is_a_how_long_choice_with_the_same_kinds(self):
