@@ -99,6 +99,17 @@ struct PendingListView: View {
                     Text(verbatim: error).foregroundStyle(.red)
                 }
             }
+            if let yolo = model.yoloLine {
+                // YOLO mode is on: say so first, with the way to turn it off (never on: that is the approval site's).
+                Section {
+                    Label {
+                        Text(verbatim: yolo)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    Button("Turn YOLO mode off", role: .destructive) { model.turnYoloOff() }
+                }
+            }
             if !model.notificationsAllowed || !model.timeSensitiveAllowed || model.pushProblem != nil {
                 Section {
                     NotificationWarnings(model: model)
@@ -412,7 +423,7 @@ struct RiskBadge: View {
         switch level.lowercased() {
         case "low": return .green
         case "medium": return .orange
-        case "high", "critical": return .red
+        case "high": return .red
         default: return .gray
         }
     }

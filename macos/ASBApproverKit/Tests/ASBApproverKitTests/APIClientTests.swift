@@ -54,10 +54,9 @@ final class APIClientTests: XCTestCase {
         _ = try await api.decide(id: "r1", .deny, device: "mac-1")
         _ = try await api.decide(id: "r2", .approve, device: "bad device!")
         _ = try await api.decide(id: "r3", .grant(minutes: 15), device: "mac-1")
-        _ = try await api.decide(id: "r4", .always, device: "mac-1")
-        _ = try await api.decide(id: "r5", .alwaysScript, device: "mac-1")
+        _ = try await api.decide(id: "r4", .always(kind: .risk), device: "mac-1")
         let bodies = s.recorded(path: "/v1/approver/decide").map { $0.json }
-        XCTAssertEqual(bodies.count, 5)
+        XCTAssertEqual(bodies.count, 4)
 
         XCTAssertEqual(bodies[0]["id"] as? String, "r1")
         XCTAssertEqual(bodies[0]["decision"] as? String, "deny")
@@ -74,13 +73,13 @@ final class APIClientTests: XCTestCase {
 
         XCTAssertEqual(bodies[3]["decision"] as? String, "approve")
         XCTAssertEqual(bodies[3]["always"] as? Bool, true)
+        XCTAssertEqual(bodies[3]["grant_kind"] as? String, "risk")
         XCTAssertNil(bodies[3]["grant_minutes"])
 
-        XCTAssertEqual(bodies[4]["decision"] as? String, "approve")
-        XCTAssertEqual(bodies[4]["always"] as? String, "script")
-
-        XCTAssertEqual(APIClient.decideBody(id: "r8", .grant(kind: .exact, minutes: 30), device: "") as NSDictionary,
-                       ["id": "r8", "decision": "approve", "grant_minutes": 30, "grant_kind": "exact"] as NSDictionary)
+        XCTAssertEqual(APIClient.decideBody(id: "r8", .grant(kind: .risk, minutes: 30), device: "") as NSDictionary,
+                       ["id": "r8", "decision": "approve", "grant_minutes": 30, "grant_kind": "risk"] as NSDictionary)
+        XCTAssertEqual(APIClient.decideBody(id: "r9", .always(kind: .any), device: "") as NSDictionary,
+                       ["id": "r9", "decision": "approve", "always": true, "grant_kind": "any"] as NSDictionary)
 
         let reviewed = Reviewed(digest: "d1", confirmed: true)
         XCTAssertEqual(APIClient.decideBody(id: "r6", .approve, device: "", reviewed: reviewed) as NSDictionary,
@@ -108,8 +107,8 @@ final class APIClientTests: XCTestCase {
 
         let recs = s.recorded(path: "/v1/approver/pending")
         XCTAssertEqual(recs.count, 2)
-        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "3"])               // no since: answers at once
-        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "3"]) // the broker caps wait itself
+        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "4"])               // no since: answers at once
+        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "4"]) // the broker caps wait itself
         XCTAssertEqual(recs[0].authorization, "Bearer tok")
         XCTAssertEqual(recs[0].request.httpMethod, "GET")
         XCTAssertGreaterThan(recs[0].request.timeoutInterval, 25)
@@ -179,8 +178,8 @@ final class APIClientTests: XCTestCase {
         let bad = APIClient(baseURL: s.baseURL, tokens: StaticTokens(), session: s.session, device: "bad device!")
         _ = try await bad.pending(since: nil, wait: 0)
         let recs = s.recorded(path: "/v1/approver/pending")
-        XCTAssertEqual(recs[0].query, ["wait": "0", "api": "3", "device": "mac-1"])
-        XCTAssertEqual(recs[1].query, ["wait": "0", "api": "3"])
+        XCTAssertEqual(recs[0].query, ["wait": "0", "api": "4", "device": "mac-1"])
+        XCTAssertEqual(recs[1].query, ["wait": "0", "api": "4"])
     }
 
     func testDisplayedBodyAndAnswer() async throws {

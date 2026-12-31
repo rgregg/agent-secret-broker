@@ -57,10 +57,12 @@ final class ContentExtensionTests: XCTestCase {
                        expires: Date().timeIntervalSince1970 + 300, credentials: ["agent-ssh"],
                        client: .init(name: "sheridan-dev-box", id: "c1"), risk: .init(level: "low", reasons: []),
                        target: "run on 10.0.1.175 as ryan: a script", notified: true, bannerActions: [.deny],
-                       actions: [.deny, .approve, .grant(kind: .host, minutes: 15)],
+                       actions: [.deny, .approve, .grant(kind: .risk, minutes: 15)],
                        review: Review(text: review, confirm: confirm, digest: String(repeating: "a", count: 64)),
                        prompt: .init(credential: "agent-ssh", description: "Runs a short script on 10.0.1.175.",
-                                     short: "Runs a script", ai: true, risk: "low", machine: "sheridan-dev-box"))
+                                     short: "Runs a script", ai: true, risk: "low", machine: "sheridan-dev-box"),
+                       quick: Quick(primary: .init(action: "approve", label: "Approve",
+                                                   reviewed: String(repeating: "a", count: 64), confirm: confirm)))
     }
 
     /// Every state the card shows, a short and a long script, a question: the controller settles (a handful of

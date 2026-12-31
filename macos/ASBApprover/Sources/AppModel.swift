@@ -1,7 +1,6 @@
 import AppKit
 import AuthenticationServices
 import Foundation
-import LocalAuthentication
 import Observation
 import os
 import ASBApproverKit
@@ -473,21 +472,25 @@ final class AppModel {
         decideConfirmed(request, .approve, digest: digest)
     }
 
-    /// `approveConfirmed` for any approving decision the request offers: a timed grant on a request whose review
-    /// asks a question (a root command's "every root command from this machine"), after the popover asked both.
+    /// `approveConfirmed` for any approving decision the request offers, after the popover asked its question(s):
+    /// sent with the review digest the dialog was opened on, `confirmed` when that review asks a question (the
+    /// dialog asked it too). A reviewed kind without a question (a pinned remote command's For… or Always…) is sent
+    /// the same way, its digest pinned.
     func decideConfirmed(_ request: PendingRequest, _ decision: Decision, digest: String) {
-        guard decision != .deny, request.actions.contains(decision), request.review?.confirm != nil else { return }
-        send(id: request.id, decision, fromPopover: true, reviewed: Reviewed(digest: digest, confirmed: true))
+        guard decision != .deny, request.actions.contains(decision), request.review != nil else { return }
+        send(id: request.id, decision, fromPopover: true,
+             reviewed: Reviewed(digest: digest, confirmed: request.review?.confirm != nil))
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the
     /// last pending request.
     @ObservationIgnored var closePopover: (@MainActor () -> Void)?
 
-    /// A banner's Approve or Decline (the card's buttons, `ExpandedPrompt.actions`). Before the first page the list
-    /// is not known yet, so the action is queued (never sent unchecked). Decline is sent if the request still offers
-    /// it. Approve is sent only after Touch ID or the password confirms it (`confirmOwner`, failing closed), and only
-    /// if the request is still as its banner showed it (`ExpandedPrompt.resolve`); otherwise the popover opens on it.
+    /// A banner's main button or Deny (the quick prompt, `ExpandedPrompt.actions`). Before the first page the list
+    /// is not known yet, so the action is queued (never sent unchecked). Deny is sent if the request still offers
+    /// it. An approval is sent only if the request is still as its banner showed it (`ExpandedPrompt.resolve`),
+    /// checked against the broker's list fetched now; otherwise the popover opens on it. No Touch ID or password is
+    /// asked (Ryan, 2026-12-30).
     private func decideFromBanner(id: String, _ action: String) {
         if launched && feed == nil {
             notifications.removeDelivered([id])     // signed out: no page will come
@@ -500,18 +503,18 @@ final class AppModel {
         guard let decision = ExpandedPrompt.decision(fromAction: action) else { return }
         let fresh = requests.first(where: { $0.id == id })
         let shown = notifications.shown[id]
-        // Declining needs nothing shown; an approval needs the banner this process posted.
+        // Denying needs nothing shown; an approval needs the banner this process posted.
         switch ExpandedPrompt.resolve(actionID: action, shown: decision == .deny ? (shown ?? fresh) : shown,
                                       fresh: fresh) {
         case .send(.deny, _):
             send(id: id, .deny)
-        case .unconfirmed:
+        case .send:
             if let shown {
                 approveFromBanner(id: id, action: action, shown: shown)
             }
         case .settled:
             notifications.removeDelivered([id])     // decided elsewhere, expired: drop the stale banner
-        case .changed, .send:
+        case .changed:
             // Not as its banner showed it (or posted before a relaunch): read it in the popover.
             focus(id)
         case .forward:
@@ -519,77 +522,39 @@ final class AppModel {
         }
     }
 
-    /// An Approve from a banner: Touch ID or the password first, then checked again against the broker's list
-    /// fetched now (never the list this app last heard, which can be a poll behind), failing closed: no answer
-    /// from the broker sends nothing and opens the popover.
+    /// An approval from a banner, checked again against the broker's list fetched now (never the list this app
+    /// last heard, which can be a poll behind), failing closed: no answer from the broker sends nothing and opens
+    /// the popover.
     private func approveFromBanner(id: String, action: String, shown: PendingRequest) {
         guard !busyIDs.contains(id), let feed else { return }
-        // macOS shows it as "ASB Approver is trying to <reason>."
-        let reason = shown.review?.question.map { "approve this: " + $0 }
-            ?? "approve " + ExpandedPrompt.subject(shown)
         Task { [weak self] in
-            let check = await Self.confirmOwner(reason: reason)
-            // Signed out, or signed in again (here or at another broker), while Touch ID was up: this approval
-            // belonged to that session; never send it, or act on its errors, under the new one.
-            guard let self, self.feed === feed else { return }
             let fresh: PendingRequest?
-            if check == .confirmed {
-                do {
-                    fresh = try await feed.fetchNow().requests.first(where: { $0.id == id })
-                    guard self.feed === feed else { return }
-                } catch {
-                    guard self.feed === feed else { return }
-                    if (error as? OIDCError) == .signInRequired {
-                        self.handle(.signInRequired)
-                    } else {
-                        self.decideError = "Not approved: the broker could not be asked whether the request is "
-                            + "unchanged. " + Self.describe(error)
-                        self.focus(id)
-                    }
-                    return
+            do {
+                fresh = try await feed.fetchNow().requests.first(where: { $0.id == id })
+            } catch {
+                // Signed out, or signed in again meanwhile: never act on that session's errors under the new one.
+                guard let self, self.feed === feed else { return }
+                if (error as? OIDCError) == .signInRequired {
+                    self.handle(.signInRequired)
+                } else {
+                    self.decideError = "Not approved: the broker could not be asked whether the request is "
+                        + "unchanged. " + Self.describe(error)
+                    self.focus(id)
                 }
-            } else {
-                fresh = self.requests.first(where: { $0.id == id })
+                return
             }
-            switch ExpandedPrompt.resolve(actionID: action, shown: shown, fresh: fresh,
-                                          ownerConfirmed: check == .confirmed) {
+            guard let self, self.feed === feed else { return }
+            switch ExpandedPrompt.resolve(actionID: action, shown: shown, fresh: fresh) {
             case .send(let decision, let reviewed):
                 self.send(id: id, decision, reviewed: reviewed)
             case .settled:
                 self.notifications.removeDelivered([id])
-            case .unconfirmed:
-                self.decideError = check == .unavailable
-                    ? "Not approved: Touch ID or your password could not be asked for. Approve it here instead."
-                    : "Not approved: Touch ID or your password was not confirmed."
-                self.focus(id)
             case .changed:
                 self.decideError = "This request changed after its notification was shown. Read it again."
                 self.focus(id)
             case .forward:
                 break
             }
-        }
-    }
-
-    /// Touch ID, or the Mac's password, for this approval. Fails closed: only a successful evaluation is
-    /// `.confirmed`; a cancel or failed match is `.notConfirmed`, and anything else (no Touch ID and no password
-    /// prompt possible, locked out, any other error) is `.unavailable`.
-    static func confirmOwner(reason: String) async -> OwnerCheck {
-        let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { return .unavailable }
-        do {
-            let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-            return ok ? .confirmed : .notConfirmed
-        } catch let e as LAError {
-            switch e.code {
-            case .userCancel, .appCancel, .systemCancel, .userFallback, .authenticationFailed:
-                return .notConfirmed
-            default:
-                return .unavailable
-            }
-        } catch {
-            return .unavailable
         }
     }
 

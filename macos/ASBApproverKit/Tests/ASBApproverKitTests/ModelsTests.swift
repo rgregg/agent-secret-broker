@@ -23,7 +23,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(low.target, "GET http://api.example.test/v1/files")
         XCTAssertTrue(low.notified)
         XCTAssertEqual(low.bannerActions, [.deny, .approve])
-        XCTAssertEqual(low.actions, [.deny, .approve, .grant(minutes: 15), .grant(minutes: 60), .always])
+        XCTAssertEqual(low.actions, [.deny, .approve, .grant(minutes: 15), .grant(minutes: 60), .always(kind: .risk)])
         XCTAssertEqual(low.browserUrl, URL(string: "https://secrets.example/a/j4pdMDApbb-zmWQOJ4pfquJFfgqXbJ8b"))
         XCTAssertEqual(low.created, 1795719249.4102335, accuracy: 0.001)
         XCTAssertGreaterThan(low.expiresDate, low.createdDate)
@@ -45,7 +45,7 @@ final class ModelsTests: XCTestCase {
 
         let medium = page.requests[2]
         XCTAssertEqual(medium.risk?.level, "medium")
-        XCTAssertTrue(medium.actions.contains(.always))
+        XCTAssertTrue(medium.actions.contains(.always(kind: .risk)))
         XCTAssertTrue(medium.actions.contains(.grant(minutes: 60)))
     }
 
@@ -53,34 +53,45 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(Decision(actionID: "approve"), .approve)
         XCTAssertEqual(Decision(actionID: "deny"), .deny)
         XCTAssertEqual(Decision(actionID: "grant:15"), .grant(minutes: 15))
-        XCTAssertEqual(Decision(actionID: "always"), .always)
-        XCTAssertEqual(Decision(actionID: "always_script"), .alwaysScript)
-        XCTAssertEqual(Decision(actionID: "grant:exact:15"), .grant(kind: .exact, minutes: 15))
+        XCTAssertEqual(Decision(actionID: "always:risk"), .always(kind: .risk))
+        XCTAssertEqual(Decision(actionID: "always:any"), .always(kind: GrantKind.any))
+        XCTAssertEqual(Decision(actionID: "grant:risk:15"), .grant(kind: .risk, minutes: 15))
         XCTAssertEqual(Decision(actionID: "grant:any:60"), .grant(kind: GrantKind.any, minutes: 60))
         for bad in ["grant:", "grant:x", "grant:-5", "grant:0", "grant:1.5", "grant: 5", "Approve", "", "ssh_rule",
-                    "grant:all:15", "grant:any:", "grant:any:0", "grant::15", "grant:any:15:x"] {
+                    "grant:all:15", "grant:any:", "grant:any:0", "grant::15", "grant:any:15:x",
+                    // the ids of before 2026-12-30, which the broker no longer offers at this level
+                    "always", "always_script", "grant:exact:15", "grant:ceiling:15", "grant:host:15", "grant:root:15",
+                    "always:", "always:exact", "always:any:1"] {
             XCTAssertNil(Decision(actionID: bad), bad)
         }
-        for d: Decision in [.approve, .deny, .grant(minutes: 240), .grant(kind: .ceiling, minutes: 5), .always,
-                            .alwaysScript] {
+        for d: Decision in [.approve, .deny, .grant(minutes: 240), .grant(kind: .risk, minutes: 5),
+                            .always(kind: .risk), .always(kind: .any)] {
             XCTAssertEqual(Decision(actionID: d.actionID), d)
         }
     }
 
     func testGrantOptionsGroupByKindWithTheBrokersWords() throws {
         var row = Fixtures.row("g", notified: true,
-                               actions: ["deny", "approve", "grant:any:15", "grant:exact:15", "grant:exact:60"])
-        row["grant_labels"] = ["exact": "this exact request again", "any": "anything with this credential: web calls"]
-        row["grant_confirm"] = ["any": "Approve anything? Really."]
+                               actions: ["deny", "approve", "grant:any:15", "grant:risk:15", "grant:risk:60",
+                                         "always:risk", "always:any"])
+        row["grant_labels"] = ["risk": "web requests rated medium or lower", "any": "everything on this credential"]
+        row["grant_confirm"] = ["any": "Approve everything? Really."]
+        row["always_labels"] = ["risk": "always: rated medium or lower", "any": "always: everything"]
+        row["always_confirm"] = ["risk": "Always approve these?", "any": "Always approve everything?"]
         let data = try JSONSerialization.data(withJSONObject: Fixtures.page(3, [row]))
         let r = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data).requests[0]
-        XCTAssertEqual(r.grantLabels["exact"], "this exact request again")    // dictionary keys stay as sent
+        XCTAssertEqual(r.grantLabels["risk"], "web requests rated medium or lower")    // dictionary keys stay as sent
         let o = r.grantOptions
-        XCTAssertEqual(o.map(\.kind), [.exact, GrantKind.any])
-        XCTAssertEqual(o[0].label, "this exact request again")
+        XCTAssertEqual(o.map(\.kind), [.risk, GrantKind.any])
+        XCTAssertEqual(o[0].label, "web requests rated medium or lower")
         XCTAssertEqual(o[0].minutes, [15, 60])
         XCTAssertNil(o[0].confirm)
-        XCTAssertEqual(o[1].confirm, "Approve anything? Really.")
+        XCTAssertEqual(o[1].confirm, "Approve everything? Really.")
+        // Always, with the broker's words for its question (the app composes none).
+        let a = r.alwaysOptions
+        XCTAssertEqual(a.map(\.kind), [.risk, GrantKind.any])
+        XCTAssertEqual(a.map(\.label), ["always: rated medium or lower", "always: everything"])
+        XCTAssertEqual(a.map(\.confirm), ["Always approve these?", "Always approve everything?"])
     }
 
     func testGrantOptionsFromAnOlderBrokerAndAnyAlwaysAsks() {
@@ -92,6 +103,23 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(o[0].label, "requests like this, up to this risk rating")
         XCTAssertNil(o[0].confirm)
         XCTAssertTrue(o[1].confirm?.contains("whatever its risk rating") ?? false)
+    }
+
+    /// The quick prompt (level 4): decoded as sent; one this version cannot read is none, never a decoding failure.
+    func testDecodesTheQuickPrompt() throws {
+        var row = Fixtures.row("q1", notified: true, actions: ["deny", "approve", "grant:risk:30"])
+        row["quick"] = ["primary": ["action": "approve", "label": "Approve", "reviewed": "d1", "confirm": "Run as root?"],
+                        "deny": "Deny", "more": "More options"] as [String: Any]
+        var bad = Fixtures.row("q2", notified: true, actions: ["deny"])
+        bad["quick"] = ["primary": "nonsense"]
+        var noDeny = Fixtures.row("q3", notified: true, actions: ["deny", "approve"])
+        noDeny["quick"] = ["primary": NSNull(), "deny": NSNull(), "more": "More options"] as [String: Any]
+        let data = try JSONSerialization.data(withJSONObject: Fixtures.page(4, [row, bad, noDeny]))
+        let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data)
+        XCTAssertEqual(page.requests[0].quick,
+                       Quick(primary: .init(action: "approve", label: "Approve", reviewed: "d1", confirm: "Run as root?")))
+        XCTAssertEqual(page.requests[1].quick, Quick(primary: nil, deny: nil))     // unreadable: fails closed
+        XCTAssertEqual(page.requests[2].quick, Quick(primary: nil, deny: nil))
     }
 
     func testDecodesReviewHoldAndEntryURL() throws {
@@ -157,13 +185,13 @@ final class ModelsTests: XCTestCase {
     /// Design v2 (level 3): the four facts, the remembered duration and the default grant; a default the request
     /// does not offer is dropped, and a malformed `prompt` is no prompt (not a decoding failure).
     func testDecodesThePromptFactsAndTheDefaultGrant() throws {
-        var row = Fixtures.row("r1", notified: true, actions: ["deny", "approve", "grant:exact:15", "grant:ceiling:30"])
+        var row = Fixtures.row("r1", notified: true, actions: ["deny", "approve", "grant:risk:15", "grant:risk:30"])
         row["prompt"] = ["credential": "github-token", "description": "Lists open pull requests.",
                          "short": "Lists open pull requests.", "ai": true, "risk": "low",
                          "machine": "laptop (agent-box)"] as [String: Any]
         row["default_minutes"] = 30
-        row["default_grant"] = "grant:ceiling:30"
-        var bad = Fixtures.row("r2", notified: true, actions: ["deny", "approve", "grant:exact:15"])
+        row["default_grant"] = "grant:risk:30"
+        var bad = Fixtures.row("r2", notified: true, actions: ["deny", "approve", "grant:risk:15"])
         bad["prompt"] = "not an object"
         bad["default_grant"] = "grant:any:60"
         let data = try JSONSerialization.data(withJSONObject: Fixtures.page(7, [row, bad]))
@@ -174,9 +202,9 @@ final class ModelsTests: XCTestCase {
                                                        short: "Lists open pull requests.", ai: true, risk: "low",
                                                        machine: "laptop (agent-box)"))
         XCTAssertEqual(r.defaultMinutes, 30)
-        XCTAssertEqual(r.defaultGrant, .grant(kind: .ceiling, minutes: 30))
-        XCTAssertEqual(r.notificationGrant(minutes: 30), .grant(kind: .ceiling, minutes: 30))
-        XCTAssertEqual(r.notificationGrant(minutes: 15), .grant(kind: .exact, minutes: 15))
+        XCTAssertEqual(r.defaultGrant, .grant(kind: .risk, minutes: 30))
+        XCTAssertEqual(r.notificationGrant(minutes: 30), .grant(kind: .risk, minutes: 30))
+        XCTAssertEqual(r.notificationGrant(minutes: 15), .grant(kind: .risk, minutes: 15))
         XCTAssertNil(r.notificationGrant(minutes: 60))
         let b = page.requests[1]
         XCTAssertNil(b.prompt)

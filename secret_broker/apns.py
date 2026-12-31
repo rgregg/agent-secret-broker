@@ -99,7 +99,8 @@ DEVICE_FEATURES = ("grant", "quick")
 #   ASB_Q_ENTER            "Open to enter value"    ASB_Q_NONE     no main button
 # each with a `_ND` twin without Deny (the action policy turned Deny off). The push's `asb.q` is the main button
 # (approver_api.apns_quick): {"a": the action id the app sends as it is, and for a kind with a review "r": the digest
-# it sends as `reviewed`, "c": whether it sends `confirmed: true`}. A device without the feature gets the older
+# it sends as `reviewed`, "c": false (a review with a second question gets no main button: the push cannot show the
+# question; the expanded card does, and adds it)}. A device without the feature gets the older
 # category for the same prompt (`downgrade`).
 QUICK_PREFIX = "ASB_Q_"
 

@@ -181,8 +181,12 @@ class AppQuick(Base):
         self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_GRANT_30", {"a": "grant:risk:30"}))
         self.mutate(req, "sudo")
         rv = approver_review.review(self.broker, req)
-        self.assertEqual(approver_api.apns_quick(self.broker, req.id),
-                         ("ASB_Q_APPROVE", {"a": "approve", "r": rv.digest, "c": True}))
+        self.assertTrue(rv.confirm)       # the push cannot show the question: no main button (the card adds it)
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_NONE", None))
+        self.mutate(req, "exec")
+        rv = approver_review.review(self.broker, req)
+        self.assertIsNone(rv.confirm)     # a pinned host, plain command: the push's Approve answers its review
+        self.assertEqual(approver_api.apns_quick(self.broker, req.id)[1], {"a": "approve", "r": rv.digest, "c": False})
         self.mutate(req, "credential")
         self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_ENTER", {"a": "enter"}))
         self.assertIsNone(approver_api.apns_quick(self.broker, "gone"))

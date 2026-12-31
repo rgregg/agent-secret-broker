@@ -1,21 +1,20 @@
 import Foundation
 
-/// The approval card's settings as chips (the iOS app): **How long** (Once, each offered duration, Always) and,
-/// for a duration, **Covers** (each grant kind offered for it, in the broker's words). The chips only ever compose
-/// a decision the request's `actions` offers.
+/// The full view's approval settings as chips (the iOS app; the Mac's popover uses the same): **How long** (Once,
+/// each offered duration, Always) and, for a duration or Always, **Covers** (each kind offered for it, in the
+/// broker's words: up to this rating, or everything on the credential). The chips only ever compose a decision the
+/// request's `actions` offers.
 public struct ApprovalChoices: Equatable, Sendable {
     public enum Duration: Hashable, Sendable, Identifiable {
         case once
         case minutes(Int)
         case always
-        case alwaysScript
 
         public var id: String {
             switch self {
             case .once: return "once"
             case .minutes(let m): return "m\(m)"
             case .always: return "always"
-            case .alwaysScript: return "always_script"
             }
         }
 
@@ -25,7 +24,6 @@ public struct ApprovalChoices: Equatable, Sendable {
             case .once: return "Once"
             case .minutes(let m): return Self.short(m)
             case .always: return "Always"
-            case .alwaysScript: return "Always (script)"
             }
         }
 
@@ -37,7 +35,7 @@ public struct ApprovalChoices: Equatable, Sendable {
     }
 
     public let request: PendingRequest
-    /// Once first (when Approve is offered), then the offered minutes, shortest first, then Always variants.
+    /// Once first (when Approve is offered), then the offered minutes, shortest first, then Always.
     public let durations: [Duration]
 
     public init(request: PendingRequest) {
@@ -48,17 +46,15 @@ public struct ApprovalChoices: Equatable, Sendable {
         }
         let minutes = Set(request.grantOptions.flatMap(\.minutes)).sorted()
         out += minutes.map { Duration.minutes($0) }
-        if request.actions.contains(.always) {
+        if !request.alwaysOptions.isEmpty {
             out.append(.always)
-        }
-        if request.actions.contains(.alwaysScript) {
-            out.append(.alwaysScript)
         }
         durations = out
     }
 
-    /// The chips picked when the card opens (design v2): the broker's default grant ("Allow for N min": the
-    /// approver's last duration, option 3 else 2) when it offers one, else Once (else the first duration).
+    /// The chips picked when the card opens: the broker's default grant ("Allow for N min" up to this rating, at
+    /// the approver's last duration) when it offers one, else Once (else the first duration). Never `any`, an
+    /// Always or a root grant: the broker leaves those out of the default.
     public var initialSelection: (duration: Duration, coverID: String?) {
         if let g = request.defaultGrant, case .grant(let kind, let m) = g, durations.contains(.minutes(m)),
            let cover = covers(for: .minutes(m)).first(where: { $0.kind == kind }) {
@@ -67,10 +63,13 @@ public struct ApprovalChoices: Equatable, Sendable {
         return (durations.first ?? .once, nil)
     }
 
-    /// The grant kinds offered for `duration`, narrowest first; empty for Once and Always.
+    /// The kinds offered for `duration`, narrowest first; empty for Once.
     public func covers(for duration: Duration) -> [GrantOption] {
-        guard case .minutes(let m) = duration else { return [] }
-        return request.grantOptions.filter { $0.minutes.contains(m) }
+        switch duration {
+        case .once: return []
+        case .minutes(let m): return request.grantOptions.filter { $0.minutes.contains(m) }
+        case .always: return request.alwaysOptions
+        }
     }
 
     /// The decision the chips stand for, or nil when that combination is not offered.
@@ -78,8 +77,9 @@ public struct ApprovalChoices: Equatable, Sendable {
         let d: Decision
         switch duration {
         case .once: d = .approve
-        case .always: d = .always
-        case .alwaysScript: d = .alwaysScript
+        case .always:
+            guard let kind = cover?.kind else { return nil }
+            d = .always(kind: kind)
         case .minutes(let m):
             guard let cover, cover.minutes.contains(m) else { return nil }
             d = .grant(kind: cover.kind, minutes: m)
@@ -92,16 +92,11 @@ public struct ApprovalChoices: Equatable, Sendable {
         switch duration {
         case .once: return request.approveLabel == "Approve" ? "Approve once" : request.approveLabel
         case .minutes(let m):
-            // Option 3 covers more than this request, so it does not say "Approve" (the web card's words).
-            switch cover?.kind {
-            case .some(.any): return "Approve anything for \(Self.long(m))"
-            case .some(.root): return "Approve every root command for \(Self.long(m))"
-            case .some(.host): return "Approve every command on this host for \(Self.long(m))"
-            case .some(.exact): return "Approve this request for \(Self.long(m))"
-            default: return "Allow for \(Self.long(m))"
-            }
-        case .always: return "Always approve…"
-        case .alwaysScript: return "Always approve this script…"
+            // Everything on the credential covers more than this request, so it does not say "Allow" (the web
+            // card's words).
+            return cover?.kind == .any ? "Approve everything for \(Self.long(m))" : "Allow for \(Self.long(m))"
+        case .always:
+            return cover?.kind == .any ? "Always approve everything…" : "Always allow…"
         }
     }
 
@@ -112,9 +107,15 @@ public struct ApprovalChoices: Equatable, Sendable {
         case .minutes(let m):
             guard let cover else { return "" }
             return "Approves this request, and for \(Self.long(m)) also \(cover.label), without asking."
-        case .always: return "Approves this request and every later matching one, without asking."
-        case .alwaysScript: return "Approves this request and every later one from this script, without asking."
+        case .always:
+            guard let cover else { return "" }
+            return "Approves this request, and from now on also \(cover.label), without asking, until you revoke it."
         }
+    }
+
+    /// The question to ask before sending those chips' decision (the broker's words), nil when there is none.
+    public func question(_ duration: Duration, cover: GrantOption?) -> String? {
+        duration == .once ? nil : cover?.confirm
     }
 
     public static func long(_ minutes: Int) -> String {

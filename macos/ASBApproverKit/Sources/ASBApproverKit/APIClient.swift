@@ -139,8 +139,9 @@ public actor APIClient {
     }
 
     /// The approver API level this app speaks: 2 shows reviews (`PendingRequest.review`) and sends `reviewed`;
-    /// 3 offers every approval option (`grant:<kind>:<minutes>`, `PendingRequest.grantOptions`).
-    public static let apiLevel = 3
+    /// 3 offers timed approvals (`grant:<kind>:<minutes>`, `PendingRequest.grantOptions`); 4 the model of
+    /// 2026-12-30 (kinds `risk` and `any`, Always as `always:<kind>`, the quick prompt `PendingRequest.quick`).
+    public static let apiLevel = 4
 
     /// `POST /v1/approver/decide`. 200 `.ok`, 410 `.alreadyDecided`, 404 `.notFound`, 400 `.refused`,
     /// 409 `.changed`; anything else throws. `device` is sent only when it is a valid label (1-64 of
@@ -251,12 +252,10 @@ public actor APIClient {
             if let k = kind {
                 body["grant_kind"] = k.rawValue
             }
-        case .always:
+        case .always(let kind):
             body["decision"] = "approve"
             body["always"] = true
-        case .alwaysScript:
-            body["decision"] = "approve"
-            body["always"] = "script"
+            body["grant_kind"] = kind.rawValue
         }
         if isValidDevice(device) {
             body["device"] = device

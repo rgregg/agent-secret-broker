@@ -11,8 +11,6 @@ struct RequestRow: View {
     let request: PendingRequest
     let model: AppModel
 
-    /// The "Always" variant waiting for confirmation, if any.
-    @State private var pendingAlways: Decision?
     /// The review's confirmation question, while it is being asked, and the digest of the review shown when it
     /// was asked: that review is the one approved (a review that changed meanwhile is refused by the broker).
     @State private var pendingConfirm: PendingConfirm?
@@ -22,14 +20,15 @@ struct RequestRow: View {
         let digest: String
     }
 
-    /// A grant whose kind asks first (option 4, anything with this credential; a root command's every root command
-    /// from this machine), while it is being asked. On a request whose review asks its own question the dialog asks
-    /// both, and `digest` pins the review shown then.
+    /// A lasting approval whose kind asks first (the broker's question: everything on the credential, a root
+    /// command's every root command from this machine, every Always), while it is being asked. On a request whose
+    /// review asks its own question the dialog asks both, and `digest` pins the review shown then.
     @State private var pendingGrant: PendingGrant?
 
     struct PendingGrant: Equatable {
         let decision: Decision
-        let duration: String
+        let title: String
+        let button: String
         let question: String
         var digest: String? = nil
     }
@@ -56,21 +55,6 @@ struct RequestRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(model.focusedRequestID == request.id ? Color.accentColor.opacity(0.08) : Color.clear)
-        .confirmationDialog(Text("Always approve?"),
-                            isPresented: Binding(get: { pendingAlways != nil },
-                                                 set: { if !$0 { pendingAlways = nil } }),
-                            titleVisibility: .visible,
-                            presenting: pendingAlways) { decision in
-            Button("Always approve") {
-                model.decide(request, decision)
-                pendingAlways = nil
-            }
-            Button("Cancel", role: .cancel) {
-                pendingAlways = nil
-            }
-        } message: { decision in
-            Text(verbatim: Self.alwaysMessage(request, decision))
-        }
         .confirmationDialog(Text(verbatim: request.approveLabel + "?"),
                             isPresented: Binding(get: { pendingConfirm != nil },
                                                  set: { if !$0 { pendingConfirm = nil } }),
@@ -88,7 +72,7 @@ struct RequestRow: View {
         } message: { asked in
             Text(verbatim: asked.question)
         }
-        .confirmationDialog(Text("Keep approving?"),
+        .confirmationDialog(Text(verbatim: pendingGrant?.title ?? "Keep approving?"),
                             isPresented: Binding(get: { pendingGrant != nil },
                                                  set: { if !$0 { pendingGrant = nil } }),
                             titleVisibility: .visible,
@@ -101,7 +85,7 @@ struct RequestRow: View {
                 }
                 pendingGrant = nil
             } label: {
-                Text(verbatim: "Approve for \(asked.duration)")
+                Text(verbatim: asked.button)
             }
             Button("Cancel", role: .cancel) {
                 pendingGrant = nil
@@ -259,36 +243,25 @@ struct RequestRow: View {
                 }
             }
             if let allow, case .grant(_, let minutes) = allow {
-                // design v2's main action: the approver's usual duration, option 3 (else 2), never option 4
+                // the main action: the approver's usual duration, up to this rating, never everything
                 Button {
                     model.decide(request, allow)
                 } label: {
-                    Text(verbatim: "Allow " + ApprovalChoices.Duration.minutes(minutes).label)
+                    Text(verbatim: ExpandedPrompt.title(for: .grant(kind: .risk, minutes: minutes)))
                 }
                 .buttonStyle(.borderedProminent)
                 .help(Text(verbatim: grants.first(where: { $0.kind == Self.kind(allow) })?.label ?? ""))
             }
             if !grants.isEmpty {
-                // "Keep approving for…": one section per option (the broker's words), its minutes as items;
-                // option 4 (anything with this credential) asks its question first.
+                // "Keep approving for…": one section per kind (the broker's words), its minutes as items; a kind
+                // with a question (everything on the credential, a root command's) asks it first.
                 Menu("For…") {
                     ForEach(grants) { option in
                         Section {
                             ForEach(option.minutes, id: \.self) { minutes in
                                 Button(Self.durationLabel(minutes)) {
-                                    let decision = Decision.grant(kind: option.kind, minutes: minutes)
-                                    if let question = option.confirm {
-                                        let review = request.review.flatMap { r in
-                                            r.confirm.map { (question: $0, digest: r.digest) }
-                                        }
-                                        pendingGrant = PendingGrant(decision: decision,
-                                                                    duration: Self.durationLabel(minutes),
-                                                                    question: review.map { $0.question + "\n\n" }
-                                                                        .map { $0 + question } ?? question,
-                                                                    digest: review?.digest)
-                                    } else {
-                                        model.decide(request, decision)
-                                    }
+                                    ask(.grant(kind: option.kind, minutes: minutes), question: option.confirm,
+                                        title: "Keep approving?", button: "Approve for \(Self.durationLabel(minutes))")
                                 }
                             }
                         } header: {
@@ -298,15 +271,22 @@ struct RequestRow: View {
                 }
                 .fixedSize()
             }
-            if actions.contains(.always) && !reviewHidden {
-                Button("Always…") {
-                    pendingAlways = .always
+            if !reviewHidden, !request.alwaysOptions.isEmpty {
+                // Always, of either kind, in the broker's words; it always asks first.
+                Menu("Always…") {
+                    ForEach(request.alwaysOptions) { option in
+                        if let kind = option.kind {
+                            Button {
+                                ask(.always(kind: kind),
+                                    question: option.confirm ?? "Always approve \(option.label), without asking?",
+                                    title: "Always approve?", button: "Always approve")
+                            } label: {
+                                Text(verbatim: option.label)
+                            }
+                        }
+                    }
                 }
-            }
-            if actions.contains(.alwaysScript) && !reviewHidden {
-                Button("Always (script)…") {
-                    pendingAlways = .alwaysScript
-                }
+                .fixedSize()
             }
             Spacer(minLength: 0)
             if request.browserUrl != nil {
@@ -319,6 +299,18 @@ struct RequestRow: View {
         .controlSize(.small)
         .disabled(busy)
         .padding(.leading, 18)
+    }
+
+    /// Sends `decision`, or asks first: the review's own question (approving answers it) and `question`, the
+    /// kind's, whichever there are. The review's digest is pinned when the dialog opens.
+    private func ask(_ decision: Decision, question: String?, title: String, button: String) {
+        let message = [request.review?.confirm, question].compactMap { $0 }.filter { !$0.isEmpty }
+        guard !message.isEmpty else {
+            model.decide(request, decision)
+            return
+        }
+        pendingGrant = PendingGrant(decision: decision, title: title, button: button,
+                                    question: message.joined(separator: "\n\n"), digest: request.review?.digest)
     }
 
     // MARK: - Text
@@ -368,30 +360,6 @@ struct RequestRow: View {
         }
         return minutes == 1 ? "1 minute" : "\(minutes) minutes"
     }
-
-    /// The extra line an Always confirmation carries when the request is rated high: the broker lets the human
-    /// choose Always at any risk level, and the rule then covers later requests rated up to that level.
-    static let highRiskAlwaysWarning = "This request is rated high risk: later matching requests will be approved "
-        + "without asking even when they are rated high too."
-
-    static func alwaysMessage(_ r: PendingRequest, _ d: Decision) -> String {
-        let what = credentialLine(r)
-        let who = clientName(r)
-        // A session is high by code and its rule is bounded by the card instead, so it carries no warning.
-        let level = r.risk?.level ?? ""
-        let warn = r.mode != "session" && (level == "high" || level == "critical") ? " " + highRiskAlwaysWarning : ""
-        if d == .alwaysScript {
-            return "Approve \(what) for \(who) now, and every later request from this script, without asking?" + warn
-        }
-        if r.mode == "session" {
-            // The broker stores a session rule bounded by this request and says exactly what it covers (a WebSocket
-            // path also covers the paths below it). A session asking for more asks again.
-            let scope = r.alwaysScope ?? "sessions on the same hosts and methods"
-            return "Approve this session (\(what)) for \(who) now, and open later \(scope), up to these limits, "
-                + "without asking?"
-        }
-        return "Approve \(what) for \(who) now, and every later matching request, without asking?" + warn
-    }
 }
 
 /// The risk level as a small colored badge.
@@ -413,7 +381,7 @@ struct RiskBadge: View {
         switch level.lowercased() {
         case "low": return .green
         case "medium": return .orange
-        case "high", "critical": return .red
+        case "high": return .red
         default: return .gray
         }
     }

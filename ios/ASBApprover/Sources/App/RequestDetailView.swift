@@ -17,7 +17,8 @@ struct RequestDetailView: View {
     @State private var advanced = false
     @State private var picked = false
 
-    /// A question asked before sending (a review's confirm, Always, or a grant of anything with the credential).
+    /// A question asked before sending (a review's confirm, and the broker's question for a lasting approval: an
+    /// Always, everything on the credential, a root command's).
     struct Asking: Identifiable {
         let id = UUID()
         let title: String
@@ -129,7 +130,7 @@ struct RequestDetailView: View {
                         approve: {
                             let c = selectedCover(choices)
                             if let decision = choices.decision(duration, cover: c) {
-                                approve(request, decision, cover: c)
+                                approve(request, decision, duration: duration, cover: c)
                             }
                         },
                         deny: { model.decide(request, .deny) },
@@ -213,46 +214,37 @@ struct RequestDetailView: View {
         }
     }
 
-    private func approve(_ request: PendingRequest, _ decision: Decision, cover: GrantOption?) {
-        if let review = request.review, let question = review.confirm {
-            // A grant that asks its own question too (a root command's "every root command from this machine")
-            // asks both at once; the review's digest is pinned now, as for Approve.
-            if case .grant(_, let minutes) = decision, let grantQuestion = cover?.confirm {
-                asking = Asking(title: "Keep approving?", message: question + "\n\n" + grantQuestion,
-                                button: ApprovalChoices(request: request).buttonTitle(.minutes(minutes), cover: cover),
-                                decision: decision, digest: review.digest)
-            } else {
-                asking = Asking(title: request.approveLabel + "?", message: question, button: request.approveLabel,
-                                decision: decision, digest: review.digest)
-            }
-        } else if decision == .always || decision == .alwaysScript {
-            asking = Asking(title: "Always approve?", message: Self.alwaysMessage(request, decision),
-                            button: "Always approve", decision: decision, digest: nil)
-        } else if case .grant(_, let minutes) = decision, let question = cover?.confirm {
-            asking = Asking(title: "Keep approving?", message: question,
-                            button: ApprovalChoices(request: request).buttonTitle(.minutes(minutes), cover: cover),
-                            decision: decision, digest: nil)
-        } else {
+    /// Sends the chips' decision, or asks first: the review's question (approving answers it; its digest is pinned
+    /// now) and the broker's question for the kind (both at once when there are two). An Always always asks.
+    private func approve(_ request: PendingRequest, _ decision: Decision, duration: ApprovalChoices.Duration,
+                         cover: GrantOption?) {
+        let choices = ApprovalChoices(request: request)
+        let review = request.review.flatMap { r in r.confirm.map { (question: $0, digest: r.digest) } }
+        var kindQuestion = choices.question(duration, cover: cover)
+        if duration == .always, kindQuestion == nil {
+            kindQuestion = "Always approve \(cover?.label ?? "requests like this"), without asking?"
+        }
+        let message = [review?.question, kindQuestion].compactMap { $0 }.filter { !$0.isEmpty }
+        guard review != nil || !message.isEmpty else {
             model.decide(request, decision)
+            return
         }
-    }
-
-    static func alwaysMessage(_ r: PendingRequest, _ d: Decision) -> String {
-        let what = RequestText.credentialLine(r)
-        let who = RequestText.clientName(r)
-        if d == .alwaysScript {
-            return "Approve \(what) for \(who) now, and every later request from this script, without asking?"
+        let title: String
+        let button: String
+        switch duration {
+        case .once:
+            title = request.approveLabel + "?"
+            button = request.approveLabel
+        case .minutes:
+            title = "Keep approving?"
+            button = choices.buttonTitle(duration, cover: cover)
+        case .always:
+            title = "Always approve?"
+            button = "Always approve"
         }
-        if r.mode == "session" {
-            let scope = r.alwaysScope ?? "sessions on the same hosts and methods"
-            return "Approve this session (\(what)) for \(who) now, and open later \(scope), up to these limits, "
-                + "without asking?"
-        }
-        let level = r.risk?.level ?? ""
-        let warn = level == "high" || level == "critical"
-            ? " This request is rated high risk: later matching requests will be approved without asking even "
-                + "when they are rated high too." : ""
-        return "Approve \(what) for \(who) now, and every later matching request, without asking?" + warn
+        // the digest shown now, whether or not the review asks a question
+        asking = Asking(title: title, message: message.joined(separator: "\n\n"), button: button, decision: decision,
+                        digest: request.review?.digest)
     }
 }
 

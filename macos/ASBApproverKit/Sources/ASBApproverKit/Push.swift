@@ -73,9 +73,44 @@ public struct PushPrompt: Equatable, Sendable {
     /// Requests pushed earlier that have settled since (`gone`, newest first): the extension removes their
     /// notifications before this one is shown, in case iOS dropped the background push that should have.
     public var gone: [String] = []
+    /// The quick prompt's main button the push was sent with (`asb.q`, a device that registered `quick`), if any.
+    public var quick: PushQuick? = nil
 
     /// The request ids whose delivered notifications are stale.
     public var staleRequestIDs: Set<String> { Set(gone).subtracting([requestID]) }
+}
+
+/// The quick prompt's main button as a push carries it (`asb.q`): the action id it sends as it is
+/// (`grant:risk:<minutes>`, `approve`), the review's digest it sends as `reviewed` for a kind with a review, and
+/// whether it sends `confirmed: true` (the tap answers the review's question).
+public struct PushQuick: Equatable, Sendable {
+    public var action: Decision
+    public var reviewed: String?
+    public var confirmed: Bool
+
+    public init(action: Decision, reviewed: String? = nil, confirmed: Bool = false) {
+        self.action = action
+        self.reviewed = reviewed
+        self.confirmed = confirmed
+    }
+
+    /// From `asb.q`: an approve or a timed approval, a 64-hex digest when there is one; anything else is nil.
+    init?(_ value: Any?) {
+        guard let q = value as? [String: Any], let a = q["a"] as? String, let d = Decision(actionID: a),
+              d == .approve || d.isQuickGrant else { return nil }
+        let r = q["r"] as? String
+        if let r, !(r.utf8.count == 64 && r.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) })) {
+            return nil
+        }
+        action = d
+        reviewed = r
+        confirmed = (q["c"] as? Bool) == true && r != nil
+    }
+
+    /// The review this tap approves with (nil for a kind without one).
+    public var review: Reviewed? {
+        reviewed.map { Reviewed(digest: $0, confirmed: confirmed) }
+    }
 }
 
 /// A request that settled after its prompt was pushed (a silent background push): remove its notification.
@@ -115,7 +150,8 @@ public enum PushPayload: Equatable, Sendable {
         }
         let risk = asb["risk"] as? String
         self = .prompt(PushPrompt(requestID: id, deviceID: dev, receipt: rc,
-                                  risk: ["low", "medium", "high"].contains(risk ?? "") ? risk : nil, gone: gone))
+                                  risk: ["low", "medium", "high"].contains(risk ?? "") ? risk : nil, gone: gone,
+                                  quick: PushQuick(asb["q"])))
     }
 
     /// The most a `gone` list is read (the broker sends at most 40).
@@ -173,9 +209,33 @@ public enum PromptCategory {
     }
 }
 
+/// The quick prompt's categories (`apns.quick_category`), for a device that registered the `quick` feature: the
+/// main button, then Deny, then More options, one category each, each with a `_ND` twin without Deny. The main
+/// button's action identifier is `mainAction` whatever its title: what it sends is the push's `asb.q`.
+public enum QuickCategory {
+    public static let prefix = "ASB_Q_"
+    public static let mainAction = "asb.q.main"
+    public static let approve = "APPROVE"
+    public static let enter = "ENTER"
+    public static let none = "NONE"
+
+    public static func grant(minutes: Int) -> String { "GRANT_\(minutes)" }
+
+    /// The category id for a main button (`GRANT_<N>`, `APPROVE`, `ENTER`, `NONE`), with or without Deny.
+    public static func id(_ main: String, deny: Bool) -> String { prefix + main + (deny ? "" : "_ND") }
+
+    /// Every main button, in the order the categories are registered.
+    public static let mains: [String] = PromptCategory.grantMinutes.map { grant(minutes: $0) } + [approve, enter, none]
+
+    /// Every quick category id.
+    public static let all: [String] = mains.flatMap { [id($0, deny: true), id($0, deny: false)] }
+}
+
 /// What this app can show, sent when it registers (`features`, approver API version 4).
 public enum DeviceFeatures {
     public static let grant = "grant"
+    /// The quick prompt's categories (`QuickCategory`), with the main button the push names (`asb.q`).
+    public static let quick = "quick"
     /// The first approver API version that takes `features`.
     public static let minimumAPIVersion = 4
 }

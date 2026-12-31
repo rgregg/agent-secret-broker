@@ -37,16 +37,13 @@ public struct ApproverConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, every remote command (or SSH login) on this
-/// server as this account (`host`, on a remote command or an SSH login, with its own longer durations), or anything
-/// with the credential; on a root command only `root`: every root command from that machine. Narrowest first.
+/// What a lasting approval (timed, or Always) keeps approving (API level 4, the model of 2026-12-30): every use of
+/// the credential by that machine rated at or below this request (`risk`; on a root command, every root command from
+/// that machine, timed only), or everything on the credential (`any`). On a remote command or an SSH login both are
+/// pinned to that host and account. Narrowest first.
 public enum GrantKind: String, Hashable, Sendable, Codable, CaseIterable {
-    case exact
-    case ceiling
-    case host
+    case risk
     case `any`
-    case root
 }
 
 /// One way to keep approving a request (see `PendingRequest.grantOptions`).
@@ -67,23 +64,26 @@ public struct GrantOption: Hashable, Sendable, Identifiable {
 
 /// A decision the app may offer and send. On the wire (a request's `actions` and `banner_actions`)
 /// these are the action ids `approve`, `deny`, `grant:<minutes>` (API levels 1-2: up to this rating),
-/// `grant:<kind>:<minutes>` (level 3), `always` and `always_script`.
+/// `grant:<kind>:<minutes>` and `always:<kind>` (level 4).
 public enum Decision: Hashable, Sendable, Codable {
     case approve
     case deny
     /// A timed grant: its kind (nil for a level 1-2 `grant:<minutes>`) and minutes.
     case grant(kind: GrantKind? = nil, minutes: Int)
-    case always
-    case alwaysScript
+    /// An Always of that kind (no end; revoked on the Policies page or in the app).
+    case always(kind: GrantKind)
 
     /// Parses an action id; nil for anything this version does not know.
     public init?(actionID: String) {
         switch actionID {
         case "approve": self = .approve
         case "deny": self = .deny
-        case "always": self = .always
-        case "always_script": self = .alwaysScript
         default:
+            if actionID.hasPrefix("always:") {
+                guard let k = GrantKind(rawValue: String(actionID.dropFirst("always:".count))) else { return nil }
+                self = .always(kind: k)
+                return
+            }
             let prefix = "grant:"
             guard actionID.hasPrefix(prefix) else { return nil }
             let parts = actionID.dropFirst(prefix.count).split(separator: ":", omittingEmptySubsequences: false)
@@ -103,13 +103,26 @@ public enum Decision: Hashable, Sendable, Codable {
         }
     }
 
-    /// The wire action id.
     /// A timed approval (any kind).
     public var isGrant: Bool {
         if case .grant = self { return true }
         return false
     }
 
+    /// A timed approval of the `risk` kind: the only one a single tap (a quick prompt's main button, a banner's
+    /// "Allow for N min", the default grant) may send, its title being "Allow for N min".
+    public var isQuickGrant: Bool {
+        if case .grant(kind: .risk, _) = self { return true }
+        return false
+    }
+
+    /// An Always (any kind).
+    public var isAlways: Bool {
+        if case .always = self { return true }
+        return false
+    }
+
+    /// The wire action id.
     public var actionID: String {
         switch self {
         case .approve: return "approve"
@@ -119,8 +132,7 @@ public enum Decision: Hashable, Sendable, Codable {
                 return "grant:\(k.rawValue):\(minutes)"
             }
             return "grant:\(minutes)"
-        case .always: return "always"
-        case .alwaysScript: return "always_script"
+        case .always(let kind): return "always:\(kind.rawValue)"
         }
     }
 
@@ -195,6 +207,49 @@ public enum BannerButtons: Equatable, Sendable {
     case review(deny: Bool)
     /// Open to enter value, and Deny when `deny`.
     case enterValue(deny: Bool)
+}
+
+/// The quick prompt (API level 4, `quick`): what every quick place (the iPhone's banner and expanded card, the Mac's
+/// banner) shows under the four facts, decided once by the broker. `primary` is the main button: `action` is the
+/// action id it sends as it is (`grant:risk:<minutes>` "Allow for 30 min", `approve`), or `enter` (open the
+/// value-entry page); for a kind with a review it carries `reviewed` (the review's digest, sent with the approval)
+/// and `confirm` (the review's question, which the tap answers: `confirmed: true` is sent when it is set). `deny` is
+/// Deny's title when the policy offers it; `more` opens the app's full view ("More options").
+public struct Quick: Codable, Equatable, Sendable {
+    public struct Primary: Codable, Equatable, Sendable {
+        public var action: String
+        public var label: String
+        public var reviewed: String?
+        public var confirm: String?
+
+        public init(action: String, label: String, reviewed: String? = nil, confirm: String? = nil) {
+            self.action = action
+            self.label = label
+            self.reviewed = reviewed
+            self.confirm = confirm
+        }
+    }
+
+    public var primary: Primary?
+    public var deny: String?
+    public var more: String
+
+    public init(primary: Primary?, deny: String? = "Deny", more: String = "More options") {
+        self.primary = primary
+        self.deny = deny
+        self.more = more
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case primary, deny, more
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        primary = try c.decodeIfPresent(Primary.self, forKey: .primary)
+        deny = try c.decodeIfPresent(String.self, forKey: .deny)
+        more = try c.decodeIfPresent(String.self, forKey: .more) ?? "More options"
+    }
 }
 
 /// The review an approval was made after: sent with the decision.
@@ -328,9 +383,14 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var prompt: Prompt?
     /// API level 3: the approver's last "Allow for" duration (or the broker's default), nil from an older broker.
     public var defaultMinutes: Int?
-    /// API level 3: what the main "Allow for N min" choice sends (option 3, else 2, at `defaultMinutes`), when a
-    /// timed approval is offered; never option 4. Only ever one of `actions`.
+    /// API level 3: what the main "Allow for N min" choice sends (`risk` at `defaultMinutes`), when a quick timed
+    /// approval is offered; never `any`. Only ever one of `actions`.
     public var defaultGrant: Decision?
+    /// API level 4: what each offered Always kind covers, and the question to ask before it (the broker's words).
+    public var alwaysLabels: [String: String]
+    public var alwaysConfirm: [String: String]
+    /// API level 4: the quick prompt (nil from an older broker; one that did not decode has no main button or Deny).
+    public var quick: Quick?
 
     /// The four facts (design v2). Plain text, attacker-influenced like every other field.
     public struct Prompt: Codable, Equatable, Sendable {
@@ -370,7 +430,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, mode, created, expires, credentials, client, summary, summarySource, risk, target, targetComplete,
              details, notified, bannerActions, actions, browserUrl, alwaysScope, review, hold, entryUrl,
-             grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant
+             grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant, alwaysLabels, alwaysConfirm, quick
     }
 
     public init(id: String, mode: String, created: Double, expires: Double, credentials: [String],
@@ -379,7 +439,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
                 bannerActions: [Decision] = [], actions: [Decision] = [.deny], browserUrl: URL? = nil,
                 review: Review? = nil, hold: String? = nil, entryUrl: URL? = nil,
                 grantLabels: [String: String] = [:], grantConfirm: [String: String] = [:], prompt: Prompt? = nil,
-                defaultMinutes: Int? = nil, defaultGrant: Decision? = nil, targetComplete: Bool? = nil) {
+                defaultMinutes: Int? = nil, defaultGrant: Decision? = nil, targetComplete: Bool? = nil,
+                alwaysLabels: [String: String] = [:], alwaysConfirm: [String: String] = [:], quick: Quick? = nil) {
         self.id = id
         self.mode = mode
         self.created = created
@@ -404,6 +465,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         self.prompt = prompt
         self.defaultMinutes = defaultMinutes
         self.defaultGrant = defaultGrant
+        self.alwaysLabels = alwaysLabels
+        self.alwaysConfirm = alwaysConfirm
+        self.quick = quick
     }
 
     public init(from decoder: Decoder) throws {
@@ -439,28 +503,34 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         defaultMinutes = try? c.decodeIfPresent(Int.self, forKey: .defaultMinutes)
         // Lossy, and only an offered grant: a default the request does not offer is no default.
         let grant = (try? c.decodeIfPresent(String.self, forKey: .defaultGrant)).flatMap(Decision.init(actionID:))
-        if let grant, case .grant = grant, actions.contains(grant) {
+        if let grant, grant.isQuickGrant, actions.contains(grant) {
             defaultGrant = grant
         } else {
             defaultGrant = nil
         }
+        alwaysLabels = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysLabels)) ?? [:]
+        alwaysConfirm = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysConfirm)) ?? [:]
+        // A quick prompt this version cannot read (or null) is one with no main button and no Deny: it fails
+        // closed (More options still opens the request). Only an older broker, which sends no `quick`, leaves it nil.
+        if c.contains(.quick) {
+            quick = (try? c.decode(Quick.self, forKey: .quick)) ?? Quick(primary: nil, deny: nil)
+        } else {
+            quick = nil
+        }
     }
 
     /// The decision a notification's "Allow N min" button sends: the default grant when it is for `minutes`, else
-    /// option 3 (then 2) at `minutes` when offered; nil when none is (the app then asks to open the request).
+    /// `risk` at `minutes` when offered; nil when none is (the app then asks to open the request).
     public func notificationGrant(minutes: Int) -> Decision? {
         if let g = defaultGrant, case .grant(_, let m) = g, m == minutes {
             return g
         }
-        for kind in [GrantKind.ceiling, GrantKind.exact] where actions.contains(.grant(kind: kind, minutes: minutes)) {
-            return .grant(kind: kind, minutes: minutes)
-        }
-        return nil
+        let risk = Decision.grant(kind: .risk, minutes: minutes)
+        return actions.contains(risk) ? risk : nil
     }
 
-    /// The ways to keep approving this request offers, narrowest first: its kind (nil: a level 1-2 "up to this
-    /// rating"), what it covers in the broker's words, the minutes (each kind its own: a host grant has longer ones)
-    /// and, for `any`, `host` and `root`, the question to ask first.
+    /// The ways to keep approving for a time this request offers, narrowest first: its kind (nil: a level 1-2 "up
+    /// to this rating"), what it covers and the question to ask first (the broker's words), and the minutes.
     public var grantOptions: [GrantOption] {
         let kinds: [GrantKind?] = [nil] + GrantKind.allCases.map { Optional($0) }
         return kinds.compactMap { kind -> GrantOption? in
@@ -471,31 +541,39 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
                 return nil
             }
             guard !minutes.isEmpty else { return nil }
-            let key = kind?.rawValue ?? GrantKind.ceiling.rawValue
-            let fallback: String
-            switch kind {
-            case .some(.exact): fallback = "this exact request again"
-            case .some(.any): fallback = "anything with this credential"
-            case .some(.root): fallback = "every root command from this machine"
-            case .some(.host): fallback = "every remote command on this server as this account"
-            default: fallback = "requests like this, up to this risk rating"
-            }
-            let label = (grantLabels[key]?.isEmpty == false ? grantLabels[key] : nil) ?? fallback
-            var confirm = grantConfirm[key]
-            if kind == GrantKind.any && confirm == nil {
-                confirm = "Approve \(label) for the chosen time? Every matching request from this machine is approved "
-                    + "without asking until then, whatever its risk rating."
-            }
-            if kind == GrantKind.host && confirm == nil {
-                confirm = "Approve \(label) for the chosen time? Every one this machine asks for is approved "
-                    + "without asking until then, whatever its risk rating."
-            }
-            if kind == GrantKind.root && confirm == nil {
-                confirm = "Approve \(label) for the chosen time? Every root command from this machine is approved "
-                    + "without asking until then, whatever the command."
-            }
-            return GrantOption(kind: kind, label: label, minutes: minutes, confirm: confirm)
+            let key = (kind ?? .risk).rawValue
+            return GrantOption(kind: kind, label: Self.label(grantLabels[key], kind), minutes: minutes,
+                               confirm: Self.question(grantConfirm[key], kind, label: grantLabels[key]))
         }
+    }
+
+    /// The Always kinds this request offers (`always:<kind>`), narrowest first, with the broker's words.
+    public var alwaysOptions: [GrantOption] {
+        GrantKind.allCases.compactMap { kind -> GrantOption? in
+            guard actions.contains(.always(kind: kind)) else { return nil }
+            return GrantOption(kind: kind, label: Self.label(alwaysLabels[kind.rawValue], kind), minutes: [],
+                               confirm: Self.question(alwaysConfirm[kind.rawValue], kind,
+                                                      label: alwaysLabels[kind.rawValue]))
+        }
+    }
+
+    /// What a kind covers: the broker's words, else a few of this app's own.
+    static func label(_ broker: String?, _ kind: GrantKind?) -> String {
+        if let broker, !broker.isEmpty {
+            return broker
+        }
+        return kind == .any ? "everything on this credential" : "requests like this, up to this risk rating"
+    }
+
+    /// The question asked before a lasting approval: the broker's, else (for `any` only, which a second tap must
+    /// always confirm) a plain one of this app's.
+    static func question(_ broker: String?, _ kind: GrantKind?, label: String?) -> String? {
+        if let broker, !broker.isEmpty {
+            return broker
+        }
+        guard kind == .any else { return nil }
+        return "Approve \(Self.label(label, kind))? Every matching request from this machine is approved without asking, "
+            + "whatever its risk rating."
     }
 
     /// The review an approval of this request is sent with (nil for a deny, or a request without one).

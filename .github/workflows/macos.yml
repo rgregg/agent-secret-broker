@@ -141,12 +141,13 @@ jobs:
             | grep -qx com.apple.usernotifications.content-extension
           CATS="$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionCategory json -o - "$C")"
           for K in ASB_NONE ASB_APPROVE_DENY ASB_DENY ASB_REVIEW ASB_REVIEW_ONLY ASB_ENTER_VALUE ASB_ENTER_VALUE_ONLY \
-            ASB_GRANT_DENY_1 ASB_GRANT_DENY_15 ASB_GRANT_DENY_60; do
+            ASB_GRANT_DENY_1 ASB_GRANT_DENY_15 ASB_GRANT_DENY_60 ASB_Q_GRANT_30 ASB_Q_GRANT_60_ND ASB_Q_APPROVE \
+            ASB_Q_ENTER_ND ASB_Q_NONE; do
             echo "$CATS" | grep -q "\"$K\"" || { echo "content extension misses category $K"; exit 1; }
           done
           test "$(plutil -extract NSExtension.NSExtensionAttributes.UNNotificationExtensionUserInteractionEnabled raw -o - "$C")" = false
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :ASBAppGroup' "$APP/Info.plist")"
-          # Face ID is the extension's (it declares NSFaceIDUsageDescription); the app itself must not link
+          # No approval asks for Face ID (no NSFaceIDUsageDescription anywhere); the app must not link
           # LocalAuthentication, or App Store Connect asks for the purpose string (ITMS-90683).
           if otool -L "$APP/ASBApprover" | grep -q LocalAuthentication; then
             echo "the app links LocalAuthentication but declares no NSFaceIDUsageDescription"; exit 1

@@ -38,6 +38,8 @@ final class AppModel {
     var requests: [PendingRequest] = []
     /// Active timed approvals the broker reports, soonest to end first; each can be revoked from the list.
     var grants: [ActiveGrant] = []
+    /// When YOLO mode ends, while the broker reports it on: almost every request is approved without asking.
+    var yoloUntil: Date?
     var brokerURLText: String = ""
     var isSigningIn = false
     /// Sign-in is waiting for the client API, and Cancel can stop it (`cancelSignIn`).
@@ -107,8 +109,8 @@ final class AppModel {
         brokerURLText = UserDefaults.standard.string(forKey: Self.brokerURLKey) ?? ""
         deviceID = shared?.deviceID
         shared?.decisionDevice = device         // the expanded notification's decisions carry it too
-        notifications.onResponse = { [weak self] id, action, preview in
-            await self?.handleNotification(requestID: id, action: action, preview: preview)
+        notifications.onResponse = { [weak self] id, action, preview, quick in
+            await self?.handleNotification(requestID: id, action: action, preview: preview, quick: quick)
         }
     }
 
@@ -318,6 +320,7 @@ final class AppModel {
         oidc = nil
         requests = []
         grants = []
+        yoloUntil = nil
         busyIDs = []
         devices = []
         path = []
@@ -382,13 +385,14 @@ final class AppModel {
         }
     }
 
-    /// Registers with the `grant` feature (this app has the "Allow N min" categories). A broker older than API
-    /// version 4 refuses the unknown key with 400: register again without it (Approve + Deny prompts).
+    /// Registers with the `grant` and `quick` features (this app has the "Allow N min" and quick prompt
+    /// categories). A broker older than API version 4 refuses the unknown key with 400: register again without it
+    /// (Approve + Deny prompts).
     static func register(_ api: APIClient, token: Data, environment: APNsEnvironment, name: String) async throws
         -> String {
         do {
             return try await api.registerDevice(token: token, environment: environment, name: name,
-                                                features: [DeviceFeatures.grant])
+                                                features: [DeviceFeatures.grant, DeviceFeatures.quick])
         } catch let error as APIError where error == .http(status: 400) {
             return try await api.registerDevice(token: token, environment: environment, name: name)
         }
@@ -434,6 +438,7 @@ final class AppModel {
             let settled = !Set(requests.map(\.id)).isSubset(of: ids)
             requests = page.requests
             grants = page.grants
+            yoloUntil = page.yolo?.untilDate
             // The feed orders its pages (and drops stale ones); a lower version is a broker restart, taken as is.
             listVersion = page.version
             for (id, fetch) in lookups {
@@ -464,6 +469,7 @@ final class AppModel {
             state = .signedOut
             requests = []
             grants = []
+            yoloUntil = nil
             busyIDs = []
             path = []
             resetListState()
@@ -497,7 +503,10 @@ final class AppModel {
         if decision == .deny {
             reviewed = nil
         } else if let digest = confirmedDigest {
-            reviewed = Reviewed(digest: digest, confirmed: true)
+            // `confirmed` only when the review asks a question (the dialog asked it); a review without one (a
+            // pinned remote command's For… or Always…) is sent with its digest alone.
+            guard let review = request.review else { return }
+            reviewed = Reviewed(digest: digest, confirmed: review.confirm != nil)
         } else {
             if request.review?.confirm != nil { return }        // only after its question was asked
             reviewed = request.reviewed(for: decision, confirmed: false)
@@ -505,6 +514,31 @@ final class AppModel {
         Task { [weak self] in
             await self?.send(id: request.id, decision, reviewed: reviewed)
         }
+    }
+
+    /// "Turn YOLO mode off": asks the broker to end it now. Off only: nothing in the app can turn it on.
+    func turnYoloOff() {
+        guard let feed else { return }
+        Task { [weak self] in
+            do {
+                _ = try await feed.yoloOff()
+                self?.decideError = nil
+            } catch {
+                if (error as? OIDCError) == .signInRequired {
+                    self?.handle(.signInRequired)
+                } else {
+                    self?.decideError = "Couldn't turn YOLO mode off. Turn it off on the broker's approval site "
+                        + "(Settings)."
+                }
+            }
+        }
+    }
+
+    /// YOLO mode's line while it is on, with the local time it ends.
+    var yoloLine: String? {
+        guard state != .signedOut, let until = yoloUntil else { return nil }
+        let time = until.formatted(date: .omitted, time: .shortened)
+        return "YOLO mode is on until \(time): almost every request is approved without asking."
     }
 
     /// "Revoke" on a timed approval: asks the broker to end it now (audited as revoked by this app's user). One
@@ -556,13 +590,24 @@ final class AppModel {
 
     /// A prompt's notification was tapped or one of its buttons. Called with the app possibly launched in the
     /// background just for this: it checks the request against the broker's current list before deciding.
-    func handleNotification(requestID id: String, action: String, preview: NotificationPreview? = nil) async {
+    func handleNotification(requestID id: String, action: String, preview: NotificationPreview? = nil,
+                            quick: PushQuick? = nil) async {
         switch action {
         case PromptNotifications.denyAction:
             await decideFromNotification(id: id) { _ in .deny }
         case PromptNotifications.approveAction:
-            // Only on an unlocked iPhone: the button asks iOS for that.
             await decideFromNotification(id: id) { _ in .approve }
+        case PromptNotifications.quickAction:
+            // The quick prompt's main button: what the push named (`asb.q`), sent only while the broker's quick
+            // prompt for the request still names it, with the same review.
+            guard let quick else {
+                open(id, preview: preview)
+                PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
+                return
+            }
+            await decideFromNotification(id: id, quick: quick) { request in
+                Self.quickDecision(request, quick)
+            }
         case _ where ExpandedPrompt.decision(fromAction: action) != nil:
             // A button of the expanded notification that reached the app (the extension sends its own decisions;
             // this is the fallback). The app cannot know what the view showed, so only Deny is sent from here; any
@@ -581,7 +626,7 @@ final class AppModel {
             let minutes = PromptCategory.grantMinutes(fromAction: action) ?? 0
             await decideFromNotification(id: id) { $0.notificationGrant(minutes: minutes) }
         default:
-            // The notification itself, Review…, Open to enter value, or a "Not sent" notice: open the request.
+            // The notification itself, More options, Open to enter value, or a "Not sent" notice: open the request.
             // Its screen says "Loading request…" until a list fetched now has come back (`lookUp`).
             let lookup = open(id, preview: preview)
             if action == PromptNotifications.enterValueAction {
@@ -771,11 +816,27 @@ final class AppModel {
         return try await api.historyDetail(id: id)
     }
 
+    /// The decision a quick prompt's main button sends for `request` as the broker lists it now: the push's
+    /// (`quick.action`) while the request's quick prompt still names it with the same review (Approve once also
+    /// when it names a timed approval: the broker's iPhone category for a duration past 60 minutes is Approve);
+    /// nil otherwise (it changed, or the broker no longer offers it: the request is opened instead). Never for a
+    /// review that asks a second question: the banner cannot show it, so the tap cannot answer it (the broker
+    /// leaves such a button off the push; the expanded card, which shows the question, sends its own).
+    static func quickDecision(_ request: PendingRequest, _ quick: PushQuick) -> Decision? {
+        guard !quick.confirmed, (request.quick?.primary?.confirm ?? "").isEmpty else { return nil }
+        guard quick.action == .approve || quick.action.isQuickGrant,
+              let p = request.quick?.primary, let named = Decision(actionID: p.action),
+              named == .approve || named.isQuickGrant,
+              p.reviewed == quick.reviewed, request.actions.contains(quick.action) else { return nil }
+        return named == quick.action || quick.action == .approve ? quick.action : nil
+    }
+
     /// A banner decision: sent only if the request is still listed and offers it on its banner.
     /// `pick` names the decision from the request as the broker lists it now (nil: it no longer offers one).
     /// `expanded`: a button of the expanded notification, which offers what `ExpandedPrompt.actions` lists rather
-    /// than the banner's buttons (`pick` checks that).
-    private func decideFromNotification(id: String, expanded: Bool = false,
+    /// than the banner's buttons (`pick` checks that). `quick`: the quick prompt's main button, which `pick` checks
+    /// against the broker's quick prompt; it is sent with the review the push named.
+    private func decideFromNotification(id: String, expanded: Bool = false, quick: PushQuick? = nil,
                                         _ pick: (PendingRequest) -> Decision?) async {
         guard let api else {
             PromptNotifications.postFailure(requestID: id, "Sign in to ASB Approver to decide.")
@@ -787,16 +848,19 @@ final class AppModel {
                 PromptNotifications.removeDelivered(requestIDs: [id])       // settled already
                 return
             }
-            // A grant stands in for the banner's Approve: it needs the banner to have offered Approve.
+            // The quick prompt's buttons are the broker's own: its main button checked by `pick`; a button without
+            // a quick prompt (Deny, an older category's Approve or Allow for N min) only as the quick prompt offers it.
             guard let decision = pick(request), request.actions.contains(decision),
-                  expanded || request.bannerActions.contains(decision.isGrant ? .approve : decision),
-                  decision == .deny || request.review == nil else {
+                  quick != nil || expanded || ExpandedPrompt.bannerOffers(request, decision),
+                  quick != nil || decision == .deny || request.review == nil else {
                 PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
                 return
             }
-            let result = try await api.decide(id: id, decision, device: device)
+            let result = try await api.decide(id: id, decision, device: device, reviewed: quick?.review)
             if result == .refused || result == .changed {
+                // still pending: it stays in the list, to be looked at again
                 PromptNotifications.postFailure(requestID: id, "The broker refused that decision. Open the app to look again.")
+                return
             }
             await feed?.remove(id: id)
         } catch {

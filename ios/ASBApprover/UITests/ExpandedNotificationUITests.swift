@@ -25,7 +25,7 @@ final class ExpandedNotificationUITests: XCTestCase {
     }
 
     /// A script for a remote host (`asb exec --script`, ASB_REVIEW), as the broker sends it: TestFlight 1901 showed
-    /// only the notification's text and its Review… and Deny for this kind.
+    /// only the notification's text and its Review… and Deny for this kind. Approve is there whatever its length.
     func testAnExecScriptShowsTheCard() throws {
         try showsTheCard(fixture: "exec-script", expect: "Does a thing")
     }
@@ -69,15 +69,15 @@ final class ExpandedNotificationUITests: XCTestCase {
         keep("expanded-later")
         XCTAssertTrue(card.exists, "the card went away after it was shown")
         // The card's three buttons, on screen (not pushed off it by a card too tall for its budget).
-        for title in ["Approve", "Decline", "More details"] {
+        for title in ["Approve", "Deny", "More options"] {
             let button = springboard.buttons[title]
             XCTAssertTrue(button.exists, "the card's \(title) button is missing")
             XCTAssertTrue(button.isHittable, "the card's \(title) button is not on screen")
         }
         if cut {
             let more = springboard.descendants(matching: .any)
-                .matching(NSPredicate(format: "label CONTAINS %@", "More details shows all of it")).firstMatch
-            XCTAssertTrue(more.exists, "the long card was not cut to fit (no \"More details shows all of it\")")
+                .matching(NSPredicate(format: "label CONTAINS %@", "More options shows all of it")).firstMatch
+            XCTAssertTrue(more.exists, "the long card was not cut to fit (no \"More options shows all of it\")")
         }
     }
 
