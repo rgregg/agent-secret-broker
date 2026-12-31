@@ -5909,7 +5909,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return sorted(out)
 
     def apply_server_name(self, req, choice, user, channel):
-        """The approver's "Save this name" choice on a card (dashboard or link page only), whatever the decision.
+        """The approver's "Save this name" choice on a card (dashboard, link page or an approver app), whatever the decision.
         `choice` = {"action": save|add|replace, "name": text, "confirmed": bool}. -> an outcome word, audited."""
         naming = self.server_naming(req)
         if not choice or naming is None:
