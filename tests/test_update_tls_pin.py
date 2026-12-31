@@ -254,6 +254,11 @@ class TypedFingerprint(Base):
         code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])
         self.assertEqual((code, r["error"]), (400, "too many pending requests"))
         self.assertEqual(len(reads), broker_mod.MAX_PENDING)
+        for r_ in list(self.broker._by_id.values()):          # they expire, unswept: no longer pending
+            r_.expires = 0
+        code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])
+        self.assertEqual(code, 202, r)
+        self.assertEqual(len(reads), broker_mod.MAX_PENDING + 1)
         other_secret, other_id = self.enroll_agent("other-agent")
         self.broker.clients.revoke(other_id, "alice")
         self.assertFalse(self.broker.clients.is_active(other_id))                    # the premise
@@ -261,7 +266,7 @@ class TypedFingerprint(Base):
             self.broker._validate_store(["svc"], {"op": "update", "tls_pins": [{"host": self.entry}]},
                                         {"id": other_id, "name": "other-agent"})
         self.assertEqual(str(cm.exception), "this client may not make requests now")
-        self.assertEqual(len(reads), broker_mod.MAX_PENDING)
+        self.assertEqual(len(reads), broker_mod.MAX_PENDING + 1)
 
 
 class SeveralHosts(Base):
