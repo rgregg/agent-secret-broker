@@ -141,15 +141,17 @@ public actor APIClient {
     /// The approver API level this app speaks: 2 shows reviews (`PendingRequest.review`) and sends `reviewed`;
     /// 3 offers timed approvals (`grant:<kind>:<minutes>`, `PendingRequest.grantOptions`); 4 the model of
     /// 2026-12-30 (kinds `risk` and `any`, Always as `always:<kind>`, the quick prompt `PendingRequest.quick`).
-    public static let apiLevel = 4
+    public static let apiLevel = 5
 
     /// `POST /v1/approver/decide`. 200 `.ok`, 410 `.alreadyDecided`, 404 `.notFound`, 400 `.refused`,
     /// 409 `.changed`; anything else throws. `device` is sent only when it is a valid label (1-64 of
     /// `A-Za-z0-9_.:-`); the broker refuses the whole decision otherwise. `reviewed` is the review the
     /// user was shown (API level 2).
-    public func decide(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil) async throws -> DecideResult {
+    public func decide(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil,
+                       choices: PickedChoices? = nil) async throws -> DecideResult {
         let body = try JSONSerialization.data(withJSONObject: Self.decideBody(id: id, d, device: device,
-                                                                             reviewed: reviewed))
+                                                                             reviewed: reviewed,
+                                                                             choices: choices?.wire ?? [:]))
         let base = baseURL
         let (_, resp) = try await authorized { token in
             Self.makeRequest(baseURL: base, method: "POST", path: "/v1/approver/decide", token: token, body: body)
@@ -239,7 +241,9 @@ public actor APIClient {
         return second
     }
 
-    static func decideBody(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil) -> [String: Any] {
+    /// `choices` (level 5, `ChoicePicks.wire`) go with an approval only, never a deny.
+    static func decideBody(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil,
+                           choices: [String: Any] = [:]) -> [String: Any] {
         var body: [String: Any] = ["id": id]
         switch d {
         case .deny:
@@ -265,6 +269,9 @@ public actor APIClient {
             if reviewed.confirmed {
                 body["confirmed"] = true
             }
+        }
+        if !choices.isEmpty, d != .deny {
+            body["choices"] = choices
         }
         return body
     }

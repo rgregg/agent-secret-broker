@@ -18,7 +18,12 @@ struct RequestRow: View {
     struct PendingConfirm: Equatable {
         let question: String
         let digest: String
+        var choices: PickedChoices? = nil
     }
+
+    /// The page's other choices (API level 5), shown expanded: what Approve is sent with.
+    @State private var picks = ChoicePicks(nil)
+    @State private var picksFor: PageChoices?
 
     /// A lasting approval whose kind asks first (the broker's question: everything on the credential, a root
     /// command's every root command from this machine, every Always), while it is being asked. On a request whose
@@ -52,6 +57,8 @@ struct RequestRow: View {
 
             actionBar
         }
+        .onAppear(perform: resetPicks)
+        .onChange(of: request.choices) { resetPicks() }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(model.focusedRequestID == request.id ? Color.accentColor.opacity(0.08) : Color.clear)
@@ -61,7 +68,7 @@ struct RequestRow: View {
                             titleVisibility: .visible,
                             presenting: pendingConfirm) { asked in
             Button(role: .destructive) {
-                model.approveConfirmed(request, digest: asked.digest)
+                model.approveConfirmed(request, digest: asked.digest, choices: asked.choices)
                 pendingConfirm = nil
             } label: {
                 Text(verbatim: request.approveLabel)
@@ -193,11 +200,34 @@ struct RequestRow: View {
                 .background(Color.secondary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             }
+            if let offered = offeredChoices {
+                MacPageChoices(choices: offered, picks: $picks)
+            }
             Text(verbatim: "Mode: \(request.mode)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
         .padding(.leading, 18)
+    }
+
+    /// The page's other choices the broker offers for Approve (API level 5), if any.
+    private var offeredChoices: PageChoices? {
+        guard request.actions.contains(.approve), let c = request.choices, !c.isEmpty else { return nil }
+        return c
+    }
+
+    /// What Approve is sent with: the picks, while the row is expanded (where they are shown).
+    private var picked: PickedChoices? {
+        guard expanded, let c = offeredChoices else { return nil }
+        return PickedChoices(picks, offered: c)
+    }
+
+    /// The page's other choices start at its most literal; new choices from the broker start over.
+    private func resetPicks() {
+        if picksFor != request.choices {
+            picks = ChoicePicks(request.choices)
+            picksFor = request.choices
+        }
     }
 
     /// Buttons for exactly the request's `actions`, plus "Open in browser".
@@ -227,19 +257,25 @@ struct RequestRow: View {
                     Button("Review…") {
                         model.toggleExpanded(request.id)
                     }
-                } else if let review = request.review, let question = review.confirm {
+                } else if let review = request.review, review.confirm != nil {
                     Button {
-                        pendingConfirm = PendingConfirm(question: question, digest: review.digest)
+                        // the picks may ask the broker's question in place of the review's (replacing a key,
+                        // applying only some entries)
+                        let q = picked.map { picks.questions($0.offered, review: review) } ?? [review.confirm ?? ""]
+                        pendingConfirm = PendingConfirm(question: q.joined(separator: "\n\n"), digest: review.digest,
+                                                        choices: picked)
                     } label: {
                         Text(verbatim: request.approveLabel)
                     }
+                    .disabled(!(picked.map { picks.valid($0.offered) } ?? true))
                 } else {
                     Button {
-                        model.decide(request, .approve)
+                        model.decide(request, .approve, choices: picked)
                     } label: {
                         Text(verbatim: allow == nil ? request.approveLabel : "Once")
                     }
                     .help(Text(verbatim: allow == nil ? "" : "Approve this request only"))
+                    .disabled(!(picked.map { picks.valid($0.offered) } ?? true))
                 }
             }
             if let allow, case .grant(_, let minutes) = allow {

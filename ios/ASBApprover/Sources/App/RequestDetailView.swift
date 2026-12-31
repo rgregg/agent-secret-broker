@@ -16,6 +16,9 @@ struct RequestDetailView: View {
     @State private var asking: Asking?
     @State private var advanced = false
     @State private var picked = false
+    /// The page's other choices (API level 5): what Approve once is sent with.
+    @State private var picks = ChoicePicks(nil)
+    @State private var picksFor: PageChoices?
 
     /// A question asked before sending (a review's confirm, and the broker's question for a lasting approval: an
     /// Always, everything on the credential, a root command's).
@@ -26,6 +29,7 @@ struct RequestDetailView: View {
         let button: String
         let decision: Decision
         let digest: String?
+        let choices: PickedChoices?
     }
 
     private var screen: RequestScreen { model.requestScreen(requestID) }
@@ -68,7 +72,7 @@ struct RequestDetailView: View {
                presenting: asking) { ask in
             Button(ask.button, role: .destructive) {
                 if let request {
-                    model.decide(request, ask.decision, confirmedDigest: ask.digest)
+                    model.decide(request, ask.decision, confirmedDigest: ask.digest, choices: ask.choices)
                 }
                 asking = nil
             }
@@ -100,6 +104,9 @@ struct RequestDetailView: View {
                     CodeText(text: review.text, title: "Review", lines: 12)
                 }
             }
+            if let offered = offeredChoices(request) {
+                PageChoicesSection(choices: offered, picks: $picks, appliesNow: duration == .once)
+            }
             Section {
                 Button {
                     withAnimation { advanced.toggle() }
@@ -126,7 +133,8 @@ struct RequestDetailView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             DecisionBar(request: request, busy: model.busyIDs.contains(request.id), error: model.decideError,
                         approveTitle: choices.durations.isEmpty ? nil : choices.buttonTitle(duration, cover: selectedCover(choices)),
-                        approveEnabled: choices.decision(duration, cover: selectedCover(choices)) != nil,
+                        approveEnabled: choices.decision(duration, cover: selectedCover(choices)) != nil
+                            && (duration != .once || offeredChoices(request).map { picks.valid($0) } ?? true),
                         approve: {
                             let c = selectedCover(choices)
                             if let decision = choices.decision(duration, cover: c) {
@@ -143,6 +151,11 @@ struct RequestDetailView: View {
                 advanced = true
             }
             #endif
+            // The page's other choices start at its most literal; new choices from the broker start over.
+            if picksFor != request.choices {
+                picks = ChoicePicks(request.choices)
+                picksFor = request.choices
+            }
             // Once per screen: the broker's default ("Allow for N min"), else Once. A later refresh keeps the pick.
             if !picked || !choices.durations.contains(duration) {
                 let first = choices.initialSelection
@@ -151,6 +164,12 @@ struct RequestDetailView: View {
                 picked = true
             }
         }
+    }
+
+    /// The page's other choices the broker offers for Approve (API level 5), if any.
+    private func offeredChoices(_ request: PendingRequest) -> PageChoices? {
+        guard request.actions.contains(.approve), let c = request.choices, !c.isEmpty else { return nil }
+        return c
     }
 
     private func retry() {
@@ -216,17 +235,22 @@ struct RequestDetailView: View {
 
     /// Sends the chips' decision, or asks first: the review's question (approving answers it; its digest is pinned
     /// now) and the broker's question for the kind (both at once when there are two). An Always always asks.
+    /// Approve once goes with the page's other choices (level 5), whose picks may ask the broker's question in
+    /// place of the review's (replacing a pinned key, applying only some entries).
     private func approve(_ request: PendingRequest, _ decision: Decision, duration: ApprovalChoices.Duration,
                          cover: GrantOption?) {
         let choices = ApprovalChoices(request: request)
-        let review = request.review.flatMap { r in r.confirm.map { (question: $0, digest: r.digest) } }
+        let offered = decision == .approve ? offeredChoices(request) : nil
+        let picked = offered.map { PickedChoices(picks, offered: $0) }
+        let reviewQuestions = offered != nil ? picks.questions(offered, review: request.review)
+            : [request.review?.confirm].compactMap { $0 }
         var kindQuestion = choices.question(duration, cover: cover)
         if duration == .always, kindQuestion == nil {
             kindQuestion = "Always approve \(cover?.label ?? "requests like this"), without asking?"
         }
-        let message = [review?.question, kindQuestion].compactMap { $0 }.filter { !$0.isEmpty }
-        guard review != nil || !message.isEmpty else {
-            model.decide(request, decision)
+        let message = (reviewQuestions + [kindQuestion].compactMap { $0 }).filter { !$0.isEmpty }
+        guard !message.isEmpty else {
+            model.decide(request, decision, choices: picked)
             return
         }
         let title: String
@@ -244,7 +268,7 @@ struct RequestDetailView: View {
         }
         // the digest shown now, whether or not the review asks a question
         asking = Asking(title: title, message: message.joined(separator: "\n\n"), button: button, decision: decision,
-                        digest: request.review?.digest)
+                        digest: request.review?.digest, choices: picked)
     }
 }
 

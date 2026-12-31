@@ -1,0 +1,78 @@
+import SwiftUI
+import ASBApproverKit
+
+/// The page's other choices (approver API level 5) in the request's full view: remember or replace a host key,
+/// shorten a session's limits, approve a plan for less time, pick a proposal's entries and shorten their expiry.
+/// They start at the page's most literal choice and go with Approve once; the broker checks each one again. Every
+/// label is the broker's, shown with `Text(verbatim:)`.
+struct PageChoicesSection: View {
+    let choices: PageChoices
+    @Binding var picks: ChoicePicks
+    /// Approve once is the chosen duration (the choices go with it only).
+    let appliesNow: Bool
+
+    var body: some View {
+        Section {
+            if let ex = choices.execHost {
+                Picker("Host key", selection: $picks.execHost) {
+                    ForEach(ex.options) { o in
+                        Text(verbatim: o.label).tag(o.value)
+                    }
+                }
+                .pickerStyle(.inline)
+                if let why = ex.notOffered, !why.isEmpty {
+                    Text(verbatim: "Remembering it is not offered: \(why).")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if let lim = choices.sessionLimits {
+                Stepper(value: Binding(get: { picks.ttlS ?? lim.ttlS.max }, set: { picks.ttlS = $0 }),
+                        in: lim.ttlS.min...max(lim.ttlS.min, lim.ttlS.max), step: 60) {
+                    Text(verbatim: "Open for at most \(Self.minutes(picks.ttlS ?? lim.ttlS.max))")
+                }
+                Stepper(value: Binding(get: { picks.maxCalls ?? lim.maxCalls.max }, set: { picks.maxCalls = $0 }),
+                        in: lim.maxCalls.min...max(lim.maxCalls.min, lim.maxCalls.max)) {
+                    Text(verbatim: "At most \(picks.maxCalls ?? lim.maxCalls.max) calls")
+                }
+            }
+            if let durs = choices.planDurations, !durs.isEmpty {
+                Picker("Approve for", selection: Binding(get: { picks.planGrantedS ?? durs[0].seconds },
+                                                         set: { picks.planGrantedS = $0 })) {
+                    ForEach(durs) { d in
+                        Text(verbatim: d.label).tag(d.seconds)
+                    }
+                }
+            }
+            if let entries = choices.entries, !entries.isEmpty {
+                ForEach(entries) { e in
+                    Toggle(isOn: Binding(get: { picks.apply.contains(e.index) },
+                                         set: { on in
+                                             if on { picks.apply.insert(e.index) } else { picks.apply.remove(e.index) }
+                                         })) {
+                        Text(verbatim: e.label)
+                    }
+                }
+                if picks.apply.isEmpty {
+                    Text("Pick at least one entry, or deny the proposal.")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+            }
+            if let expiry = choices.rulesExpiry, !expiry.isEmpty {
+                Picker("Expires", selection: $picks.rulesExpiry) {
+                    ForEach(expiry) { o in
+                        Text(verbatim: o.label).tag(o.value)
+                    }
+                }
+            }
+        } header: {
+            Text("Choices")
+        } footer: {
+            Text(appliesNow ? "These go with Approve once." : "These apply to Approve once only.")
+        }
+    }
+
+    static func minutes(_ seconds: Int) -> String {
+        let m = max(1, seconds / 60)
+        return m >= 60 && m % 60 == 0 ? "\(m / 60) hr" : "\(m) min"
+    }
+}

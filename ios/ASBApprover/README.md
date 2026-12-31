@@ -46,6 +46,11 @@ decisions `ipad:<name>` (an iPhone's are `iphone:<name>`).
   the notification. A request decided elsewhere or expired says so, with no buttons; when the broker cannot be
   reached it says that instead, and the banner's own buttons stay (they go to the app, which posts "Not sent" if it
   cannot reach the broker either). Tapping the notification's body opens the app on the request, as before.
+- The request's page has every choice the approval page has but typing a value (approver API level 5, `choices`):
+  remember or replace a remote command's host key (replacing asks the broker's question first), shorten a session's
+  limits, approve a plan for less time, pick which of a proposal's entries to apply (only some asks the broker's
+  question instead of the review's) and shorten their expiry. They start at the page's most literal choice and go
+  with Approve once; the broker checks each one again.
 - The extension uses the app's session: the tokens live in their own Keychain item in the app group (the app copies
   them there the first time it runs after this update, so open the app once after updating). Before a token refresh
   either side takes a short lease in the group's container (a file lock held only while it reads or writes, never

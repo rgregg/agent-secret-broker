@@ -391,6 +391,9 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     public var alwaysConfirm: [String: String]
     /// API level 4: the quick prompt (nil from an older broker; one that did not decode has no main button or Deny).
     public var quick: Quick?
+    /// API level 5: the page's other choices for the full view (nil from an older broker, or unreadable: the full
+    /// view then approves at the page's most literal choice).
+    public var choices: PageChoices?
 
     /// The four facts (design v2). Plain text, attacker-influenced like every other field.
     public struct Prompt: Codable, Equatable, Sendable {
@@ -430,7 +433,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, mode, created, expires, credentials, client, summary, summarySource, risk, target, targetComplete,
              details, notified, bannerActions, actions, browserUrl, alwaysScope, review, hold, entryUrl,
-             grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant, alwaysLabels, alwaysConfirm, quick
+             grantLabels, grantConfirm, prompt, defaultMinutes, defaultGrant, alwaysLabels, alwaysConfirm, quick,
+             choices
     }
 
     public init(id: String, mode: String, created: Double, expires: Double, credentials: [String],
@@ -440,7 +444,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
                 review: Review? = nil, hold: String? = nil, entryUrl: URL? = nil,
                 grantLabels: [String: String] = [:], grantConfirm: [String: String] = [:], prompt: Prompt? = nil,
                 defaultMinutes: Int? = nil, defaultGrant: Decision? = nil, targetComplete: Bool? = nil,
-                alwaysLabels: [String: String] = [:], alwaysConfirm: [String: String] = [:], quick: Quick? = nil) {
+                alwaysLabels: [String: String] = [:], alwaysConfirm: [String: String] = [:], quick: Quick? = nil,
+                choices: PageChoices? = nil) {
         self.id = id
         self.mode = mode
         self.created = created
@@ -468,6 +473,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         self.alwaysLabels = alwaysLabels
         self.alwaysConfirm = alwaysConfirm
         self.quick = quick
+        self.choices = choices
     }
 
     public init(from decoder: Decoder) throws {
@@ -517,6 +523,8 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         } else {
             quick = nil
         }
+        // Lossy: choices this version cannot read are none (Approve is then the page's most literal choice).
+        choices = (try? c.decodeIfPresent(PageChoices.self, forKey: .choices)) ?? nil
     }
 
     /// The decision a notification's "Allow N min" button sends: the default grant when it is for `minutes`, else

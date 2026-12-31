@@ -92,6 +92,11 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   offers the two kinds (up to this rating, everything with the credential), timed and Always, with the broker's
   words and questions; "critical" is no longer a risk level it knows.
 
+- **iOS, iPad and Mac apps: every choice but typing a value (approver API level 5).** The request's full view has
+  the page's other choices (`choices`): remember or replace a host key, shorten a session's limits, approve a plan
+  for less time, pick a proposal's entries and shorten their expiry. They start at the page's most literal choice
+  and go with Approve once; replacing a key or applying only some entries asks the broker's question first.
+
 - **Every choice but typing a value can be made in the apps (approver API level 5).** Rows carry `choices` and
   `/decide` takes them: remember or replace a host key on a remote command, shorten a session's limits, approve a
   plan for less time, pick proposal entries and shorten their expiry. The broker checks them as for the page.

@@ -251,7 +251,9 @@ author). CI only proves the app builds.
    buttons are the quick prompt's: **Allow for 30 min** (or **Approve** where there is no quick timed
    approval), **Deny** and **More options**. Choose the main one: nothing is asked (no Touch ID or password),
    the agent gets its response and the row leaves the popover. More options opens the popover on the
-   request (where Once, the timed approvals, For… and Always… are).
+   request (where Once, the timed approvals, For… and Always… are). Expanded, a row also has every choice the
+   approval page has but typing a value (API level 5): a host key to remember or replace, a session's limits, a
+   plan's length, a proposal's entries and their expiry; they go with Approve.
 3. **Value entry.** Start an `asb request-credential ...` request. Its row shows Deny and
    **Open to enter value** (which opens the page where you type the value); its banner has Open to enter
    value, Deny and More options.

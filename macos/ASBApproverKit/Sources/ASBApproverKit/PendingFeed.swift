@@ -89,8 +89,8 @@ public actor PendingFeed {
     /// fetched again at once, so the new review (or its hold) shows without waiting for the long poll.
     @discardableResult
     public func decide(id: String, _ decision: Decision, device: String,
-                       reviewed: Reviewed? = nil) async throws -> DecideResult {
-        let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed)
+                       reviewed: Reviewed? = nil, choices: PickedChoices? = nil) async throws -> DecideResult {
+        let result = try await api.decide(id: id, decision, device: device, reviewed: reviewed, choices: choices)
         switch result {
         case .ok, .alreadyDecided, .notFound:
             remove(id: id)

@@ -107,8 +107,8 @@ final class APIClientTests: XCTestCase {
 
         let recs = s.recorded(path: "/v1/approver/pending")
         XCTAssertEqual(recs.count, 2)
-        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "4"])               // no since: answers at once
-        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "4"]) // the broker caps wait itself
+        XCTAssertEqual(recs[0].query, ["wait": "25", "api": "5"])               // no since: answers at once
+        XCTAssertEqual(recs[1].query, ["since": "3", "wait": "40", "api": "5"]) // the broker caps wait itself
         XCTAssertEqual(recs[0].authorization, "Bearer tok")
         XCTAssertEqual(recs[0].request.httpMethod, "GET")
         XCTAssertGreaterThan(recs[0].request.timeoutInterval, 25)
@@ -178,8 +178,8 @@ final class APIClientTests: XCTestCase {
         let bad = APIClient(baseURL: s.baseURL, tokens: StaticTokens(), session: s.session, device: "bad device!")
         _ = try await bad.pending(since: nil, wait: 0)
         let recs = s.recorded(path: "/v1/approver/pending")
-        XCTAssertEqual(recs[0].query, ["wait": "0", "api": "4", "device": "mac-1"])
-        XCTAssertEqual(recs[1].query, ["wait": "0", "api": "4"])
+        XCTAssertEqual(recs[0].query, ["wait": "0", "api": "5", "device": "mac-1"])
+        XCTAssertEqual(recs[1].query, ["wait": "0", "api": "5"])
     }
 
     func testDisplayedBodyAndAnswer() async throws {
