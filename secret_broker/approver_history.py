@@ -194,6 +194,7 @@ def _fields(r, evs):
         add("Hosts added", r.get("hosts_added") or [])
         add("Hosts removed", r.get("hosts_removed") or [])
         if r.get("tls_mode"):
+            add("TLS", "stop pinning; verify the certificate chain" if r["tls_mode"] == "ca" else "change the pin")
             add("Pinned before", ["sha256:" + f for f in r.get("pins_before") or []] or ["none"])
             add("Pinned after", ["sha256:" + f for f in r.get("pins_after") or []] or ["none"])
     elif mode == "sudo":

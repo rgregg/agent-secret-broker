@@ -627,7 +627,7 @@ def _target_partial(broker, req):
       headers or a body (they are then in no field the card sees);
     - env: the command line was cut (`Broker._what` keeps 200 characters), or it runs a script (its text is not in
       `target`), or its script is not visible;
-    - store: a new or updated value with allowed hosts (`_what` leaves them out);
+    - store: a new or updated value with allowed hosts (`_what` leaves them out); a TLS pin change is whole;
     - session: a WebSocket session (its path, port and message policy are on the page only);
     - ssh_sign: the server's name disagrees with a pinned host key, or with the key saved under that name in the
       server directory (the page's red warning is not in `target`)."""
@@ -642,6 +642,8 @@ def _target_partial(broker, req):
         return bool(sp.get("scripts") or broker._script_not_visible(req.mode, sp)
                     or len(" ".join(sp.get("argv") or [])) > 200)
     if req.mode == "store":
+        if sp.get("tls_change") is not None:
+            return False        # tlspin.what: the credential, every host, each new pin and its source, old and after
         return sp.get("hosts_after") is None and bool(sp.get("allowed_hosts"))
     if req.mode == "session":
         return sp.get("kind") == "ws"

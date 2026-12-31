@@ -1980,11 +1980,20 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return done("failed", label, label)
         return done("ok", "", details=crededitor_mod.cert_details(der))
 
-    def _cert_fetch_allowed(self):
-        """True (and counted) unless the broker read FP_RATE[0] certificates in the last FP_RATE[1] seconds."""
+    def _cert_fetch_allowed(self, bucket="editor"):
+        """True (and counted) unless FP_RATE[0] certificates were read for `bucket` in the last FP_RATE[1] seconds.
+        The credential editor (the human) and each agent client (a pin change) have their own budget, so an
+        agent cannot use up the human's."""
         now = time.time()
         with self._lock:
-            times = self._fp_times = [t for t in getattr(self, "_fp_times", []) if now - t < self.FP_RATE[1]]
+            all_ = getattr(self, "_fp_times_by", None)
+            if all_ is None:
+                all_ = self._fp_times_by = {}
+            for k in list(all_):
+                all_[k] = [t for t in all_[k] if now - t < self.FP_RATE[1]]
+                if not all_[k]:
+                    del all_[k]
+            times = all_.setdefault(bucket, [])
             if len(times) >= self.FP_RATE[0]:
                 return False
             times.append(now)
@@ -2421,7 +2430,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             elif mode == "rules":
                 self._validate_rules_proposal(names, spec)
             elif mode == "store":
-                self._validate_store(names, spec)
+                self._validate_store(names, spec, client)
                 self._deny_internal(mode, names, spec, source, peer, client)    # defaults are filled in now
             elif mode == "credential":
                 self._validate_credential(names, spec)
@@ -3645,7 +3654,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             return (410 if code in (404, 410) else code), req, [], values
         return 200, done, [], values
 
-    def _validate_store(self, names, spec):
+    def _validate_store(self, names, spec, client=None):
         """Validate (and fill defaults for) a request to create/update a credential."""
         if len(names) != 1 or not _NAME_RE.match(names[0]):
             raise ValueError("secret name must be 1-41 chars of a-z 0-9 _ - ")
@@ -3666,7 +3675,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise ValueError("tls_pins, keep_old_pins and tls_verify apply to an update")
             if add or rem:
                 raise ValueError("a TLS pin change and a host change are separate updates")
-            return self._validate_tls_change(name, spec, pins, keep, verify)
+            return self._validate_tls_change(name, spec, pins, keep, verify, client)
         if op == "update" and (add or rem):
             return self._validate_host_change(name, spec, add, rem)
         if add or rem:
@@ -3840,12 +3849,17 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         spec.update(op="update", add_hosts=add, remove_hosts=rem, hosts_before=sorted(before), hosts_after=after,
                     item=sc["_item"], field=ref.get("field") or "auto", value=None, value_bytes=0)
 
-    def _validate_tls_change(self, name, spec, pins, keep, verify):
+    def _validate_tls_change(self, name, spec, pins, keep, verify, client=None):
         """An update that changes how the broker checks a credential's server certificate, and nothing else
         (see tlspin.py): new pins, read from the server by the broker (`{"host"}`, preferred: the agent then
-        cannot choose the pin) or typed by the agent (`{"fingerprint", "host"?}`), or `tls_verify: "ca"` to drop
-        the pins and verify the normal certificate chain. Always a human decision, rated high: the pin is what
-        keeps a credential from being sent to whatever answers on the credential's address."""
+        cannot choose the pin) or given by the agent and confirmed by the server (`{"fingerprint", "host"?}`),
+        or `tls_verify: "ca"` to drop the pins and verify the normal certificate chain. Always a human decision,
+        rated high: the pin is what keeps a credential from being sent to whatever answers on its address.
+
+        It re-pins a pinned credential (or pins one whose verification is off); it never turns a credential that
+        verifies the certificate chain into a pinned one (that drops the CA and host name checks: a human does it
+        in the credential editor). Every entry is checked before the broker reads any certificate, and the reads
+        are refused for a client that may not make a request now."""
         secrets_cfg = self.cfg["secrets"]
         if name not in secrets_cfg or name in self._internal_secrets()[0]:
             raise ValueError("unknown secret name")
@@ -3872,17 +3886,25 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                 raise ValueError(f"{name} already verifies the certificate chain (it has no pin)")
             tc = {"mode": "ca", "pins": [], "keep_old": False, "after": []}
         else:
+            if not before and verify_before:
+                raise ValueError(f"{name} verifies the certificate chain and has no pin; pinning it would turn "
+                                 "that check off, so only a human does it (in the credential editor)")
             if not isinstance(pins, list) or not 1 <= len(pins) <= tlspin_mod.MAX_CHANGE:
                 raise ValueError(f"tls_pins must be a list of 1 to {tlspin_mod.MAX_CHANGE} entries")
-            out = [self._tls_pin_entry(name, hosts, p) for p in pins]
             keep = bool(keep)
-            seen = {(p["host"], p["port"]) for p in out}
-            if len(seen) != len(out):
+            if keep and not before:
+                raise ValueError(f"{name} has no pin to keep; leave out keep_old_pins")
+            asked = [self._tls_pin_parse(name, hosts, p) for p in pins]     # every entry first, then any read
+            if len({(p["host"], p["port"]) for p in asked}) != len(asked):
                 raise ValueError("a host is named twice")
-            uncovered = sorted(destguard.host_parts(hosts) - {p["host"] for p in out})
+            named = {(p["host"], p["port"]) for p in asked}
+            uncovered = sorted(e for e in _host_list(hosts)
+                               if (destguard.split_entry(e)[0].lower(), destguard.split_entry(e)[1] or 443) not in named)
             if uncovered and not keep:
                 raise ValueError(f"the new pins would not cover {', '.join(uncovered)} (an allowed host of {name}); "
                                  "pin it too, or keep the current pins as well (keep_old_pins)")
+            self._tls_read_precheck(client)
+            out = [self._tls_pin_read(p, hosts, client) for p in asked]
             after = sorted(set(before) | {p["fp"] for p in out}) if keep else sorted({p["fp"] for p in out})
             if after == before:
                 raise ValueError(f"{name} is already pinned to {tlspin_mod.shows(before)}; nothing would change")
@@ -3895,10 +3917,11 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         spec.update(op="update", tls_change=tc, item=sc["_item"], field=ref.get("field") or "auto", value=None,
                     value_bytes=0)
 
-    def _tls_pin_entry(self, name, hosts, p):
-        """One entry of a pin change, checked: the host is one of the credential's (port: the one its entry
-        names, else 443), and the fingerprint is the one the broker read from it, or the agent's own (refused
-        when the server presents a different one; marked unchecked when the server cannot be read)."""
+    def _tls_pin_parse(self, name, hosts, p):
+        """One entry of a pin change, checked without any network access -> {"host", "port", "typed"}. The host
+        is one of the credential's; the port is one its entries name for that host, or 443 for a bare entry
+        (never another port of a bare host name: a read happens before anyone approves, so it reaches only an
+        address and port a human listed). Without a port, the one its entry names, else 443."""
         if not isinstance(p, dict) or set(p) - {"host", "fingerprint"}:
             raise ValueError('each tls_pins entry is {"host"} or {"fingerprint", "host"}')
         typed = None
@@ -3910,37 +3933,51 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         if entry is None:
             if typed is None:
                 raise ValueError('each tls_pins entry is {"host"} or {"fingerprint", "host"}')
-            if len(destguard.host_parts(hosts)) != 1:
+            if len(hosts) != 1:
                 raise ValueError(f"{name} has several hosts; name the one this fingerprint is for (host)")
             entry = hosts[0]
         host, port = destguard.split_entry(entry) if isinstance(entry, str) else (None, None)
         if host is None:
             raise ValueError("a tls_pins host is a host or host:port from the credential's allowed hosts")
         host = host.lower()
+        ents = [str(e).lower() for e in hosts]
         if port is None:
-            ports = sorted({q for e in hosts for h, q in [destguard.split_entry(e)] if h and h.lower() == host})
-            port = ports[0] if len(ports) == 1 and ports[0] is not None else 443
-        if host not in destguard.host_parts(hosts) or not destguard.entry_allows(hosts, host, port):
-            raise ValueError(f"{host}:{port} is not an allowed host of {name}")
-        if self.dest_guard.entry_problem(entry, from_store=False):
+            ports = sorted({q for e in ents for h, q in [destguard.split_entry(e)] if h == host and q is not None})
+            port = 443 if host in ents or len(ports) != 1 else ports[0]
+        if not (f"{host}:{port}" in ents or (port == 443 and host in ents)):
+            raise ValueError(f"{host}:{port} is not an allowed host of {name} (a certificate is read only from a "
+                             "host:port its allowed hosts name, or port 443 of a host they name)")
+        if self.dest_guard.entry_problem(f"{host}:{port}", from_store=False):
             raise ValueError("that host is not allowed as a destination")
-        out = {"host": host, "port": port}
-        if not self._cert_fetch_allowed():
-            if typed is None:
-                raise ValueError("too many certificate reads; wait a minute")
-            return {**out, "fp": typed, "source": "agent", "check": "rate_limited"}
+        return {"host": host, "port": port, "typed": typed}
+
+    def _tls_read_precheck(self, client):
+        """Refuse a certificate read for a client that could not make this request now (revoked, disabled, or too
+        many requests pending), so a refused client cannot make the broker connect anywhere."""
+        if client is None:
+            return
+        with self._lock:
+            if not self.clients.is_active(client["id"]):
+                raise ValueError("this client may not make requests now")
+            if sum(r.status == "pending" and r.mode not in ("guidance", "rules", "plan")
+                   for r in self._by_id.values()) >= MAX_PENDING:
+                raise ValueError("too many pending requests")
+
+    def _tls_pin_read(self, p, hosts, client):
+        """The entry with the fingerprint the server presents now: read by the broker (`source` "read"), or the
+        agent's own when the server presents exactly it (`source` "agent"). Fails closed: a fingerprint the
+        server does not confirm (another one, unreachable, or no read allowed now) is refused, never shown."""
+        host, port, typed = p["host"], p["port"], p["typed"]
+        if not self._cert_fetch_allowed(("agent", (client or {}).get("id"))):
+            raise ValueError("too many certificate reads; wait a minute")
         try:
             seen = hashlib.sha256(self._peer_certificate(host, port, hosts)).hexdigest()
         except (OSError, ValueError) as e:
             label = errclass.public(errclass.classify(e))
-            if typed is None:
-                raise ValueError(f"could not read the certificate of {host}:{port}: {label}") from None
-            return {**out, "fp": typed, "source": "agent", "check": label}
-        if typed is None:
-            return {**out, "fp": seen, "source": "read"}
-        if typed != seen:
+            raise ValueError(f"could not read the certificate of {host}:{port}: {label}") from None
+        if typed is not None and typed != seen:
             raise ValueError(f"{host}:{port} presents {tlspin_mod.show(seen)}, not the fingerprint given")
-        return {**out, "fp": typed, "source": "agent", "check": "same"}
+        return {"host": host, "port": port, "fp": seen, "source": "read" if typed is None else "agent"}
 
     def _validate_ssh_sign(self, names, spec):
         if len(names) != 1 or not self.cfg["secrets"][names[0]].get("ssh"):
@@ -7072,11 +7109,10 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
                     raise BackendError(stale)
             except ValueError:
                 raise BackendError(stale) from None
+            # a pin makes tls_verify false unnecessary (and ca drops both): the result is a pin set, or neither
             meta = {k: v for k, v in base.items() if k not in ("tls_fingerprint", "tls_verify")}
             if tc["mode"] == "pin":
                 meta["tls_fingerprint"] = [tlspin_mod.show(f) for f in tc["after"]]
-                if base.get("tls_verify") is not None:
-                    meta["tls_verify"] = base["tls_verify"]
             meta.update(name=name, tls_changed={"by": by, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
             _, entry = self._entry(sc["_item"], meta)        # refuse a result the catalog would not accept
             if self._backend_can("edit_item"):
@@ -7086,8 +7122,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             self._cfg_gen += 1      # a refresh that read the vault before this write must not swap the old pins in
             after = self._vault_meta(sc["_item"])
             try:
-                kept = after is not None and state(after)[0] == tc["after"] and (
-                    tc["mode"] == "pin" or after.get("tls_verify", True) is not False)
+                kept = (after is not None and "tls_verify" not in after
+                        and state(after) == (tc["after"], True, tc["hosts"]))
             except ValueError:
                 kept = False
             if not kept:
@@ -7770,7 +7806,10 @@ def _mask(text, values):
 
 
 def _private_host(host):
-    """True for addresses/names that only exist on a private network."""
+    """True for addresses/names that only exist on a private network (an allowed_hosts `host:port` entry is judged
+    by its host)."""
+    h_, _ = destguard.split_entry(host)
+    host = h_ if h_ is not None else host
     try:
         ip = ipaddress.ip_address(host)
         return ip.is_private or ip.is_loopback or ip.is_link_local
@@ -9144,10 +9183,12 @@ def _describe_tls(name, tc):
     """(what_html, note_html) of a TLS pin change: the credential, each host with its new pin and where the pin
     came from, the pins now and after. Every part is a validated host or 64 hex digits."""
     e = html.escape
+    now = (f"<code>{e(tlspin_mod.shows(tc['before']))}</code>" if tc["before"] else
+           "none (verification is off)" if tc["verify_before"] is False else "none")
     if tc["mode"] == "ca":
         return (f"<b>STOP PINNING THE TLS CERTIFICATE</b> of {credlinks_mod.link(name)}<br>"
                 f"Hosts: {e(', '.join(tc['hosts']))}<br>"
-                f"Pinned now: <code>{e(tlspin_mod.shows(tc['before']))}</code><br>"
+                f"Pinned now: {now}<br>"
                 "After: no pin; the certificate must be signed by a certificate authority this broker trusts and "
                 "match the host name",
                 "A self-signed certificate (most home devices) will then be refused. Approve only if the server "
@@ -9155,13 +9196,12 @@ def _describe_tls(name, tc):
                 "not change. This will not run without your approval.")
     rows = "".join(
         f"<br>{e(tlspin_mod.entry_text(p))}: new pin <code>{e(tlspin_mod.show(p['fp']))}</code> "
-        f"({'<b>' if p['source'] == 'agent' and p.get('check') != 'same' else ''}"
-        f"{e(tlspin_mod.source_text(p))}{'</b>' if p['source'] == 'agent' and p.get('check') != 'same' else ''})"
-        for p in tc["pins"])
+        f"({e(tlspin_mod.source_text(p))})" for p in tc["pins"])
     keep = "<br>The current pins are kept as well" if tc["keep_old"] else ""
     return (f"<b>CHANGE THE TLS PIN</b> of {credlinks_mod.link(name)}{rows}<br>"
-            f"Pinned now: <code>{e(tlspin_mod.shows(tc['before']))}</code><br>"
-            f"Pinned after: <code>{e(tlspin_mod.shows(tc['after']))}</code>{keep}",
+            f"Pinned now: {now}<br>"
+            f"Pinned after: <code>{e(tlspin_mod.shows(tc['after']))}</code>{keep}<br>"
+            f"Every host of this credential accepts the pins after: {e(', '.join(tc['hosts']))}",
             "The broker will send this credential only to a server that presents one of the pinned certificates. "
             "Approve if you expected this server's certificate to change (it was renewed or replaced); check the "
             "fingerprint against the device if you can. The value does not change. This will not run without "
@@ -9302,8 +9342,10 @@ def _facts_html(req):
         where = where[len("Connected from "):]
     mach = (f"<b>{e(who)}</b>" + (f" <span class=muted>at</span> {where}" if where else "")) if who else (
         where or e(f["machine"]))
+    tc = (req.spec or {}).get("tls_change") if req.mode == "store" else None
+    pins = f"<div class=box>{_describe_tls(req.names[0], tc)[0]}</div>" if tc is not None else ""
     return (f"<div class=facts>{badge}<p class=fdesc>{desc}</p>"
-            f"<p class=fmach><span class=flab>Machine</span> {mach}</p></div>")
+            f"<p class=fmach><span class=flab>Machine</span> {mach}</p>{pins}</div>")
 
 
 def _advanced_html(inner):

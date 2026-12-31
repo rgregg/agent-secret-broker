@@ -147,8 +147,13 @@ class PinFrom(Base):
         self.assertIn("your approval", note)
         self.assertNotIn("phone", note)
         f = prompt_mod.facts(req)
-        self.assertEqual((f["description"], f["ai"]), ("Change the TLS pin of svc", False))
+        self.assertEqual((f["description"], f["ai"]), (f"Change the TLS pin of svc for {self.entry}", False))
         self.assertFalse(approver_api._target_partial(self.broker, req))   # an app may approve from `target`
+        self.assertIn("hosts: " + self.entry, what)
+        # the web card shows the pins with the facts, not only under Advanced
+        facts_html = broker_mod._facts_html(req)
+        self.assertIn(f"Pinned now: <code>sha256:{STALE}</code>", facts_html)
+        self.assertIn(f"new pin <code>sha256:{self.fp}</code>", facts_html)
         events = {e["event"]: e for e in self.events("requested")}
         self.assertEqual((events["requested"]["pins_before"], events["requested"]["pins_after"]), ([STALE], [self.fp]))
         _, out = self.api("GET", f"/v1/audit?request={r['id']}")
@@ -159,9 +164,24 @@ class PinFrom(Base):
         self.decision = None
         _, r = self.ask(tls_pins=[{"host": self.entry}])
         req = self.broker._by_id[r["id"]]
+        self.assertEqual((req.risk["model"], req.summary), (None, None))    # no model rated or described it
         req.summary = "Harmless routine change"
-        self.assertEqual(prompt_mod.facts(req)["description"], "Change the TLS pin of svc")
+        self.assertEqual(prompt_mod.facts(req)["description"], f"Change the TLS pin of svc for {self.entry}")
         self.assertFalse(prompt_mod.facts(req)["ai"])
+
+    def test_no_quick_place_approves_it_but_the_full_view_does(self):
+        """Like a changed host key: the old and new pins are compared on the full view, never on a banner."""
+        self.decision = None
+        _, r = self.ask(tls_pins=[{"host": self.entry}])
+        req = self.broker._by_id[r["id"]]
+        q = approver_api.quick_view(self.broker, req)
+        self.assertEqual((q["primary"], q["deny"]), (None, "Deny"))
+        self.assertIn("approve", approver_api.offered_actions(self.broker, req, approver_api.API_LEVELS[-1]))
+        self.assertIsNone(req.notify_grant)
+        sent = [n for n in self.notifier.sent if r["id"][:8] in str(n.get("tag", ""))] or self.notifier.sent
+        self.assertTrue(sent)                                                       # it was notified
+        self.assertNotIn("approve", [a if isinstance(a, str) else getattr(a, "id", a)
+                                     for n in sent for a in (n.get("actions") or [])])
 
     def test_the_port_comes_from_the_credentials_entry(self):
         self.decision = None
@@ -184,8 +204,9 @@ class TypedFingerprint(Base):
         code, r = self.ask(tls_pins=[{"fingerprint": "SHA256:" + self.fp.upper()}])     # one host: it is for that
         self.assertEqual(code, 202, r)
         pin = self.broker._by_id[r["id"]].spec["tls_change"]["pins"][0]
-        self.assertEqual((pin["fp"], pin["source"], pin["check"]), (self.fp, "agent", "same"))
-        self.assertIn("given by the agent; the server presents it now", self.broker._what(self.broker._by_id[r["id"]]))
+        self.assertEqual((pin["fp"], pin["source"]), (self.fp, "agent"))
+        self.assertIn("given by the agent; the broker saw the server present it",
+                      self.broker._what(self.broker._by_id[r["id"]]))
 
     def test_one_the_server_contradicts_is_refused_and_the_refusal_names_the_real_one(self):
         code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + "2" * 64, "host": self.entry}])
@@ -193,25 +214,57 @@ class TypedFingerprint(Base):
         self.assertEqual(r["error"], f"{self.entry} presents sha256:{self.fp}, not the fingerprint given")
         self.assertEqual(self.broker.cfg["secrets"]["svc"]["_tls"]["fingerprint"], (STALE,))
 
-    def test_an_unreachable_server_is_marked_not_checked(self):
+    def test_one_that_cannot_be_checked_is_refused(self):
         self.up_tls.shutdown()
         self.up_tls.server_close()
-        self.decision = None
         code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + "3" * 64, "host": self.entry}])
-        self.assertEqual(code, 202, r)
-        req = self.broker._by_id[r["id"]]
-        self.assertEqual(req.spec["tls_change"]["pins"][0]["check"], "connection")
-        self.assertIn("NOT checked", self.broker._what(req))
-        self.assertIn("<b>given by the agent; NOT checked", broker_mod._describe(req)[0])
+        self.assertEqual((code, r["error"]), (400, f"could not read the certificate of {self.entry}: connection"))
+        self.assertEqual(self.events("requested"), [])
+
+    def test_a_used_up_read_budget_refuses_rather_than_skipping_the_check(self):
+        self.broker.FP_RATE = (1, 60)
+        self.assertTrue(self.broker._cert_fetch_allowed(("agent", self.agent_id)))     # the budget is used up
+        code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + "3" * 64, "host": self.entry}])
+        self.assertEqual((code, r["error"]), (400, "too many certificate reads; wait a minute"))
+        self.assertTrue(self.broker._cert_fetch_allowed())          # the human's editor has its own budget
+        self.assertEqual(self.events("requested"), [])
+
+    def test_a_client_that_may_not_ask_now_makes_the_broker_read_nothing(self):
+        reads = []
+        real = self.broker._peer_certificate
+        self.broker._peer_certificate = lambda *a: reads.append(a) or real(*a)
+        self.decision = None
+        for _ in range(broker_mod.MAX_PENDING):         # the pending cap is full (each of these read once)
+            self.assertEqual(self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])[0], 202)
+        self.assertEqual(len(reads), broker_mod.MAX_PENDING)
+        code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])
+        self.assertEqual((code, r["error"]), (400, "too many pending requests"))
+        self.assertEqual(len(reads), broker_mod.MAX_PENDING)
+        other_secret, other_id = self.enroll_agent("other-agent")
+        self.broker.clients.revoke(other_id, "alice")
+        self.assertFalse(self.broker.clients.is_active(other_id))                    # the premise
+        with self.assertRaises(ValueError) as cm:
+            self.broker._validate_store(["svc"], {"op": "update", "tls_pins": [{"host": self.entry}]},
+                                        {"id": other_id, "name": "other-agent"})
+        self.assertEqual(str(cm.exception), "this client may not make requests now")
+        self.assertEqual(len(reads), broker_mod.MAX_PENDING)
 
 
 class SeveralHosts(Base):
     extra_hosts = ("localhost:{port}",)
 
+    def test_two_ports_of_one_host_are_each_covered(self):
+        self.broker.cfg["secrets"]["svc"]["allowed_hosts"] = [self.entry, "127.0.0.1:9"]
+        code, r = self.ask(tls_pins=[{"host": self.entry}])
+        self.assertEqual(code, 400)
+        self.assertIn("would not cover 127.0.0.1:9", r["error"])
+        code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])
+        self.assertIn("name the one this fingerprint is for", r["error"])
+
     def test_every_host_must_be_covered_unless_the_old_pins_are_kept(self):
         code, r = self.ask(tls_pins=[{"host": self.entry}])
         self.assertEqual(code, 400)
-        self.assertIn("would not cover localhost", r["error"])
+        self.assertIn(f"would not cover localhost:{self.port}", r["error"])
         code, r = self.ask(tls_pins=[{"fingerprint": "sha256:" + self.fp}])
         self.assertEqual(code, 400)
         self.assertIn("name the one this fingerprint is for", r["error"])
@@ -225,6 +278,24 @@ class SeveralHosts(Base):
         self.assertEqual(code, 202, r)
         self.assertEqual(self.settle(r["id"])["stored"]["tls"]["pins"], ["sha256:" + self.fp])
         self.assertEqual(self.disk_pins(), ["sha256:" + self.fp])
+
+
+class BareHost(Base):
+    """A bare host name allows any port for a call, but a certificate is read (before anyone approves) only from
+    port 443 of it, or a port an entry names."""
+    extra_hosts = ("localhost",)
+
+    def test_another_port_of_a_bare_name_is_not_read(self):
+        reads = []
+        real = self.broker._peer_certificate
+        self.broker._peer_certificate = lambda *a: reads.append(a) or real(*a)
+        code, r = self.ask(tls_pins=[{"host": self.entry}, {"host": f"localhost:{self.port}"}])
+        self.assertEqual(code, 400)
+        self.assertIn(f"localhost:{self.port} is not an allowed host of svc", r["error"])
+        self.assertEqual(reads, [])
+        code, r = self.ask(tls_pins=[{"host": self.entry}], keep_old_pins=True)      # 127.0.0.1:PORT is named
+        self.assertEqual(code, 202, r)
+        self.assertEqual([a[:2] for a in reads], [("127.0.0.1", self.port)])
 
 
 class VerifyCa(Base):
@@ -248,29 +319,30 @@ class VerifyCa(Base):
 
 class Refusals(Base):
     def test_refusals(self):
+        e = self.entry
         bad = {
-            "empty list": {"tls_pins": []},
-            "not a list": {"tls_pins": {"host": "x"}},
-            "not an entry": {"tls_pins": ["127.0.0.1"]},
-            "unknown key": {"tls_pins": [{"host": "127.0.0.1", "value": "x"}]},
-            "neither host nor fingerprint": {"tls_pins": [{}]},
-            "bad fingerprint": {"tls_pins": [{"fingerprint": "sha256:xyz"}]},
-            "another host": {"tls_pins": [{"host": "evil.example.com"}]},
-            "another port": {"tls_pins": [{"host": "127.0.0.1:9"}]},
-            "a url": {"tls_pins": [{"host": "https://127.0.0.1/"}]},
-            "twice": {"tls_pins": [{"host": self.entry}, {"host": "127.0.0.1"}]},
-            "too many": {"tls_pins": [{"host": self.entry}] * 11},
-            "verify other": {"tls_verify": "off"},
-            "verify with pins": {"tls_verify": "ca", "tls_pins": [{"host": self.entry}]},
-            "keep not bool": {"tls_pins": [{"host": self.entry}], "keep_old_pins": "yes"},
-            "with a value": {"tls_pins": [{"host": self.entry}], "value": "x"},
-            "with a var": {"tls_pins": [{"host": self.entry}], "var": "SVC_TOKEN"},
-            "with a host change": {"tls_pins": [{"host": self.entry}], "add_hosts": ["c.example.com"]},
-            "already pinned to it": {"tls_pins": [{"fingerprint": "sha256:" + STALE}], "keep_old_pins": True},
+            "empty list": ({"tls_pins": []}, "tls_pins must be a list of 1 to 10 entries"),
+            "not a list": ({"tls_pins": {"host": "x"}}, "tls_pins must be a list"),
+            "not an entry": ({"tls_pins": ["127.0.0.1"]}, 'each tls_pins entry is {"host"}'),
+            "unknown key": ({"tls_pins": [{"host": "127.0.0.1", "value": "x"}]}, 'each tls_pins entry is {"host"}'),
+            "neither host nor fingerprint": ({"tls_pins": [{}]}, 'each tls_pins entry is {"host"}'),
+            "bad fingerprint": ({"tls_pins": [{"fingerprint": "sha256:xyz"}]}, "a fingerprint is sha256:"),
+            "another host": ({"tls_pins": [{"host": "evil.example.com"}]}, "evil.example.com:443 is not an allowed"),
+            "another port": ({"tls_pins": [{"host": "127.0.0.1:9"}]}, "127.0.0.1:9 is not an allowed host"),
+            "a url": ({"tls_pins": [{"host": "https://127.0.0.1/"}]}, "a tls_pins host is a host or host:port"),
+            "twice": ({"tls_pins": [{"host": e}, {"host": "127.0.0.1"}]}, "a host is named twice"),
+            "too many": ({"tls_pins": [{"host": e}] * 11}, "tls_pins must be a list of 1 to 10 entries"),
+            "verify other": ({"tls_verify": "off"}, 'tls_verify must be "ca"'),
+            "verify with pins": ({"tls_verify": "ca", "tls_pins": [{"host": e}]}, "tls_verify ca drops every pin"),
+            "keep not bool": ({"tls_pins": [{"host": e}], "keep_old_pins": "yes"}, "keep_old_pins must be true"),
+            "with a value": ({"tls_pins": [{"host": e}], "value": "x"}, "carries only tls_pins"),
+            "with a var": ({"tls_pins": [{"host": e}], "var": "SVC_TOKEN"}, "carries only tls_pins"),
+            "with a host change": ({"tls_pins": [{"host": e}], "add_hosts": ["c.example.com"]}, "are separate updates"),
         }
-        for label, body in bad.items():
+        for label, (body, why) in bad.items():
             code, out = self.ask(**body)
             self.assertEqual(code, 400, f"{label}: {out}")
+            self.assertIn(why, out["error"], label)
         code, _ = self.api("POST", "/v1/requests", {"mode": "store", "names": ["svc"], "op": "create", "value": "v",
                                                     "allowed_hosts": ["c.example.com"], "tls_verify": "ca"})
         self.assertEqual(code, 400)
@@ -281,16 +353,56 @@ class Refusals(Base):
         self.assertEqual(self.events("stored"), [])
 
 
-class NotPinned(Base):
+class AlreadyPinned(Base):
     pins = ()
 
-    def test_ca_on_a_credential_without_a_pin_is_refused_and_a_pin_can_be_added(self):
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        cfg["secrets"]["svc"]["tls_fingerprint"] = "sha256:" + self.fp      # the server's own certificate
+
+    def test_a_change_that_changes_nothing_is_refused(self):
+        code, r = self.ask(tls_pins=[{"host": self.entry}])
+        self.assertEqual((code, r["error"]), (400, f"svc is already pinned to sha256:{self.fp}; nothing would change"))
+        self.assertEqual(self.events("requested"), [])
+
+
+class NotPinned(Base):
+    """A credential that verifies the certificate chain is never pinned by an agent: a pin turns the CA and host
+    name checks off. Only a human does that, in the credential editor."""
+    pins = ()
+
+    def test_neither_ca_nor_a_pin_is_accepted(self):
+        reads = []
+        real = self.broker._peer_certificate
+        self.broker._peer_certificate = lambda *a: reads.append(a) or real(*a)
         code, r = self.ask(tls_verify="ca")
         self.assertEqual((code, r["error"]), (400, "svc already verifies the certificate chain (it has no pin)"))
+        for body in ({"tls_pins": [{"host": self.entry}]}, {"tls_pins": [{"fingerprint": "sha256:" + self.fp}]}):
+            code, r = self.ask(**body)
+            self.assertEqual(code, 400)
+            self.assertIn("verifies the certificate chain and has no pin", r["error"])
+        self.assertEqual(reads, [])
+        self.assertEqual(self.events("requested"), [])
+
+
+class VerifyOff(Base):
+    """Verification off (a private host): pinning it is a step up, so an agent may ask for it."""
+    pins = ()
+
+    def tweak(self, cfg):
+        super().tweak(cfg)
+        cfg["secrets"]["svc"]["tls_verify"] = False
+
+    def test_a_pin_can_be_added_and_keeps_nothing_old(self):
+        self.assertEqual(self.broker.cfg["secrets"]["svc"]["_tls"], {"fingerprint": None, "verify": False})
+        code, r = self.ask(tls_pins=[{"host": self.entry}], keep_old_pins=True)
+        self.assertEqual((code, r["error"]), (400, "svc has no pin to keep; leave out keep_old_pins"))
         code, r = self.ask(tls_pins=[{"host": self.entry}])
         self.assertEqual(code, 202, r)
         self.assertEqual(self.settle(r["id"])["stored"]["tls"]["pins"], ["sha256:" + self.fp])
-        self.assertEqual((self.call()["status"]), "approved")
+        self.assertEqual(self.disk_pins(), ["sha256:" + self.fp])
+        self.assertNotIn("tls_verify", self.disk()["secrets"]["svc"])     # the pin replaces verification off
+        self.assertEqual(self.call()["status"], "approved")
 
 
 class Applied(Base):
@@ -423,9 +535,16 @@ class Cli(Base):
         for args in (("--tls-verify", "off"), ("--tls-verify", "ca", "--pin-from", self.entry),
                      ("--host", self.entry), ("--tls-fingerprint", ""), ("--pin-from", ""),
                      ("--pin-from", self.entry, "--var", "SVC_TOKEN"), ("--keep-old-pins",),
-                     ("--pin-from", self.entry, "--add-host", "c.example.com")):
+                     ("--pin-from", self.entry, "--add-host", "c.example.com"),
+                     ("--pin-from", self.entry, "--pin-from", self.entry), ("--pin-from", f"{self.entry},"),
+                     ("--tls-fingerprint", "sha256:" + self.fp, "--host", ""),
+                     ("--pin-from", self.entry, "--keep-old-pins", "--keep-old-pins"),
+                     ("--pin-from", self.entry, "--keep-old-pins", "--ssh")):
             p = self.run_cli("update", "svc", *args)
             self.assertEqual(p.returncode, 2, (args, p.stdout, p.stderr))
+        p = self.run_cli("update", "--keep-old-pins", "--keep-old-pins")        # no NAME: a usage error, no crash
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("panicked", p.stderr)
         self.assertEqual(self.events("requested"), [])
         self.assertEqual(self.disk_pins(), ["sha256:" + STALE])
 

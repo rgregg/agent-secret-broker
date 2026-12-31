@@ -28,7 +28,8 @@ Two kinds of place (`place`):
   `action` is the notification action id (`grant`, `approve`, `enter`).
 
 A request with a warning about which machine it is (`identity_warning`: a host key changed or not yet pinned, a
-machine or server name that disagrees) gets no main button anywhere: the warning is read on the full view.
+machine or server name that disagrees, a TLS pin change) gets no main button anywhere: the warning is read on the
+full view.
 """
 from . import execmode as exec_mod
 from . import prompt as prompt_mod
@@ -80,9 +81,13 @@ def identity_warning(broker, req):
     """The request carries a warning about which machine it is: a remote command whose host key changed or is not
     pinned, or whose machine name disagrees with its address; an SSH login whose machine name disagrees, whose session
     bind is invalid or for an earlier hop, or whose server name disagrees with a pinned host key or the server
-    directory. (A login whose server is merely unverified, with no warning, is not one.) No quick place approves it: the warning is read on the full view."""
+    directory; a change to a credential's TLS pin (a server's certificate changed: its old and new fingerprints are
+compared, as a changed host key is). (A login whose server is merely unverified, with no warning, is not one.) No quick
+place approves it: the warning is read on the full view."""
     if host_unsettled(req) or (req.mode == "exec" and (req.spec or {}).get("machine_mismatch")):
         return True
+    if req.mode == "store" and (req.spec or {}).get("tls_change") is not None:
+        return True     # a server's certificate changed: the old and new pins are compared on the full view
     if req.mode == "ssh_sign":
         host = (req.spec or {}).get("host") or {}
         if host.get("machine_mismatch") or host.get("bind_invalid") or host.get("chain_mismatch"):

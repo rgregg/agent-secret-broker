@@ -2028,6 +2028,11 @@ class TlsPolicyRules(unittest.TestCase):
             self.entry(tls_verify=False, allowed_hosts=["10.0.0.5", "api.example.com"])
         self.assertEqual(self.entry(tls_verify=False, allowed_hosts=["10.0.0.5", "pikvm.lan"])["_tls"],
                          {"fingerprint": None, "verify": False})
+        # a host:port entry is judged by its host (it was refused as public before)
+        self.assertEqual(self.entry(tls_verify=False, allowed_hosts=["10.0.0.5:8006", "pikvm.lan:8443"])["_tls"],
+                         {"fingerprint": None, "verify": False})
+        with self.assertRaises(ValueError):
+            self.entry(tls_verify=False, allowed_hosts=["10.0.0.5:8006", "api.example.com:8443"])
 
     def test_several_fingerprints_are_all_accepted_and_normalised(self):
         a, b = "ab" * 32, "cd" * 32

@@ -8,15 +8,15 @@ change are the new ones only (every allowed host must then be covered), or, with
 The change itself lives in a store request's `spec["tls_change"]`:
 
     {"mode": "pin" | "ca",
-     "pins": [{"host": "h", "port": 443, "fp": "<64 hex>", "source": "read" | "agent", "check": "same" | <label>}],
+     "pins": [{"host": "h", "port": 443, "fp": "<64 hex>", "source": "read" | "agent"}],
      "keep_old": bool,
      "before": ["<64 hex>", ...], "verify_before": bool,     # what the credential had when asked
      "after": ["<64 hex>", ...],                              # [] for mode "ca"
      "hosts": ["h", ...]}                                     # its allowed hosts when asked (sorted, lower case)
 
 `source` "read": the broker connected to the host and read the fingerprint itself (the agent supplied only the host).
-"agent": the agent typed the fingerprint; `check` says whether the broker saw the host present it ("same") or could
-not read the host (a fixed label from errclass). A typed fingerprint the host contradicts is refused, not shown.
+"agent": the agent typed the fingerprint and the broker saw the host present exactly it. Fails closed: a typed
+fingerprint the host contradicts, or that cannot be checked (unreachable, no read allowed now), is refused.
 
 Nothing here is agent prose: hosts are validated entries, fingerprints are 64 hex digits.
 """
@@ -68,27 +68,28 @@ def entry_text(p):
 
 def what(name, tc):
     """The one-line text a notification and an app's `target` show (complete: credential, hosts, old, new)."""
+    now = shows(tc["before"]) if tc["before"] else ("none (verification off)" if tc["verify_before"] is False
+                                                   else "none")
     if tc["mode"] == "ca":
         return (f"stop pinning {name}'s TLS certificate and verify it with the normal certificate authorities "
-                f"(pinned now: {shows(tc['before'])})")
+                f"(hosts: {', '.join(tc['hosts'])}; pinned now: {now}; a self-signed certificate will then be "
+                "refused)")
     per = "; ".join(f"{entry_text(p)}: {show(p['fp'])} ({source_text(p)})" for p in tc["pins"])
-    return (f"change the TLS pin of {name}: {per}; pinned now: {shows(tc['before'])}; "
-            f"pinned after: {shows(tc['after'])}")
+    return (f"change the TLS pin of {name}: {per}; pinned now: {now}; pinned after: {shows(tc['after'])}"
+            f"{' (the current pins are kept)' if tc['keep_old'] else ''}; hosts: {', '.join(tc['hosts'])}")
 
 
 def source_text(p):
     if p["source"] == "read":
         return "read from the server by the broker"
-    if p.get("check") == "same":
-        return "given by the agent; the server presents it now"
-    return f"given by the agent; NOT checked, the server could not be read ({p.get('check')})"
+    return "given by the agent; the broker saw the server present it"
 
 
 def headline(name, tc):
     """The prompt's code-built line (no fingerprint: those are on the card and in `target`)."""
     if tc["mode"] == "ca":
         return f"Stop pinning the TLS certificate of {name}"
-    return f"Change the TLS pin of {name}"
+    return f"Change the TLS pin of {name} for {', '.join(entry_text(p) for p in tc['pins'])}"
 
 
 def mismatch_text(fp):

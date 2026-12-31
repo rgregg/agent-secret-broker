@@ -805,7 +805,7 @@ defaults (next section). The object looks like this:
   and hostname are not consulted; `asb fingerprint HOST[:PORT]` prints
   one), or `"tls_verify": false` turns verification off, which is only
   accepted when every allowed host is a private address or `.lan`/`.local`
-  name. Prefer the pin: it still fails loudly against an impersonator. A
+  name (a `host:port` entry is judged by its host). Prefer the pin: it still fails loudly against an impersonator. A
   request using several secrets with different TLS settings gets the strict
   default. When a pinned certificate is replaced (a renewal), the call fails
   `release failed: tls (certificate changed; new fingerprint sha256:<hex>; ...)`:
@@ -2414,24 +2414,37 @@ creating a new one does not unless `store.create` is `prompt` (below):
   `tls_pins: [{"host"} | {"fingerprint", "host"?}]`, `keep_old_pins` or
   `tls_verify: "ca"`). Like a host change it is always a human decision: never
   auto-approved by `approval: allow`, an `auto_approve` rule, an Always or a timed
-  grant, or YOLO mode; always rated high; and the prompt's line is code-built
-  ("Change the TLS pin of NAME"), never a model summary. With `--pin-from` the
+  grant, or YOLO mode; always rated high, by code (no model rates or describes
+  it); and the prompt's line is code-built ("Change the TLS pin of NAME for
+  HOST:PORT"). Like a changed SSH host key it is an identity warning
+  (`quickprompt.identity_warning`): no quick place (banner, notification, an
+  app's quick prompt) offers Approve, only Deny and More options; it is approved
+  on the full view, where the old and new pins are side by side (on the web card
+  next to the facts, not under Advanced). With `--pin-from` the
   broker connects to the host itself (through the destination guard, rate-limited
   like the credential editor's certificate fetch, nothing sent) and proposes the
   sha256 of the certificate it presents, so the agent never chooses the pin; this
-  is the preferred form. The host must be one of the credential's allowed hosts;
-  without a port, the port its entry names (else 443). A fingerprint the agent
-  gives (`--tls-fingerprint`, for the one host, or the one named by `--host`) is
-  checked the same way: refused if the server presents a different one (the
-  refusal names the one it presents), and shown on the card as **not checked**
-  when the server cannot be reached. Pins are one set per credential (any host may
-  present any of them), so the new pins replace the old ones and must cover every
-  allowed host; `--keep-old-pins` keeps the current pins as well. `--tls-verify ca`
+  is the preferred form. The read happens before anyone approves, so it reaches
+  only a `host:port` the credential's allowed hosts name, or port 443 of a host
+  they name (never another port of a bare name), and only for a client that may
+  make a request now (active, under the pending cap); each client has its own
+  read budget, apart from the credential editor's. Without a port, the port the
+  host's entry names (else 443). A fingerprint the agent gives (`--tls-fingerprint`,
+  for the one host, or the one named by `--host`) is checked the same way and the
+  check fails closed: refused if the server presents a different one (the refusal
+  names the one it presents) or cannot be read. An agent re-pins a pinned
+  credential (or pins one whose `tls_verify` is false); it cannot pin a credential
+  that verifies the certificate chain, since that would turn the CA and host name
+  checks off (a human does that in the credential editor). Pins are one set per
+  credential (any host may present any of them), so the new pins replace the old
+  ones and must cover every allowed host; `--keep-old-pins` keeps the current pins
+  as well. `--tls-verify ca`
   drops every pin (and `tls_verify: false`): the certificate must then chain to a
   certificate authority the broker trusts and match the host name; the card warns
   that a self-signed certificate will then be refused. The card and an app's
   `target` show the credential, each host with its new pin and where it came from,
-  the pins now and the pins after. The change applies only if the credential's
+  the pins now and the pins after, and every host of the credential (all of them
+  accept the pins after). A pin replaces `tls_verify: false`. The change applies only if the credential's
   pins, verification and hosts are what they were when the agent asked, is written
   to what the vault holds then (with `tls_changed: {by, at}`), and is reported done
   only when a fresh read of the vault shows it; the client prints

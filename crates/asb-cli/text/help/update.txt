@@ -13,7 +13,10 @@ TLS pin (Rust asb only; no value is read; always a human decision, never by a ru
 sha256 as the new pin (preferred: you never choose the pin). The host must be one of the
 credential's allowed hosts; the port defaults to the one its entry names, else 443.
 --tls-fingerprint: a pin you give; with several allowed hosts name the one it is for with
---host. The broker checks the host presents it and refuses if it presents another.
+--host. The broker checks the host presents it, and refuses if it does not or cannot be read.
+A certificate is read only from a host:port the allowed hosts name, or port 443 of a host
+they name. A credential with no pin that verifies the certificate chain is not pinned this
+way (that would turn the check off); ask the human.
 The new pins replace the old ones, so name every allowed host; --keep-old-pins keeps the
 current pins as well. --tls-verify ca drops every pin: the certificate must then be
 signed by a trusted certificate authority and match the host name (for a server that now
