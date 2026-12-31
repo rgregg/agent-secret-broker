@@ -312,7 +312,9 @@ enum Demo {
         prompt: .init(credential: "agent-ssh", description: "Restarts the nginx service on the NAS.",
                       short: "Restarts the nginx service on the NAS.", ai: true, risk: "medium",
                       machine: "codex (laptop)"),
-        defaultMinutes: 15)
+        defaultMinutes: 15,
+        // a level-4 broker's quick prompt for a reviewed kind: Approve, answering the review
+        quick: Quick(primary: .init(action: "approve", label: "Approve", reviewed: String(repeating: "a", count: 64))))
 }
 
 /// The expanded notification as the demo shows it: the extension's view in a notification card, the push's text

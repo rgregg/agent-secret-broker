@@ -472,11 +472,14 @@ final class AppModel {
         decideConfirmed(request, .approve, digest: digest)
     }
 
-    /// `approveConfirmed` for any approving decision the request offers: a timed grant on a request whose review
-    /// asks a question (a root command's "every root command from this machine"), after the popover asked both.
+    /// `approveConfirmed` for any approving decision the request offers, after the popover asked its question(s):
+    /// sent with the review digest the dialog was opened on, `confirmed` when that review asks a question (the
+    /// dialog asked it too). A reviewed kind without a question (a pinned remote command's For… or Always…) is sent
+    /// the same way, its digest pinned.
     func decideConfirmed(_ request: PendingRequest, _ decision: Decision, digest: String) {
-        guard decision != .deny, request.actions.contains(decision), request.review?.confirm != nil else { return }
-        send(id: request.id, decision, fromPopover: true, reviewed: Reviewed(digest: digest, confirmed: true))
+        guard decision != .deny, request.actions.contains(decision), request.review != nil else { return }
+        send(id: request.id, decision, fromPopover: true,
+             reviewed: Reviewed(digest: digest, confirmed: request.review?.confirm != nil))
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the

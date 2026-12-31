@@ -821,9 +821,11 @@ final class AppModel {
     /// leaves such a button off the push; the expanded card, which shows the question, sends its own).
     static func quickDecision(_ request: PendingRequest, _ quick: PushQuick) -> Decision? {
         guard !quick.confirmed, (request.quick?.primary?.confirm ?? "").isEmpty else { return nil }
-        guard let p = request.quick?.primary, let named = Decision(actionID: p.action),
+        guard quick.action == .approve || quick.action.isQuickGrant,
+              let p = request.quick?.primary, let named = Decision(actionID: p.action),
+              named == .approve || named.isQuickGrant,
               p.reviewed == quick.reviewed, request.actions.contains(quick.action) else { return nil }
-        return named == quick.action || (quick.action == .approve && named.isGrant) ? quick.action : nil
+        return named == quick.action || quick.action == .approve ? quick.action : nil
     }
 
     /// A banner decision: sent only if the request is still listed and offers it on its banner.

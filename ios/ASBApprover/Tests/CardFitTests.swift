@@ -54,7 +54,11 @@ final class CardFitTests: XCTestCase {
                                      description: "Running a script on a remote server over SSH. The script checks "
                                          + "the server's status and prints its hostname and current time.",
                                      short: "Runs a script", ai: true, risk: "low", machine: "sheridan-dev-box"),
-                       targetComplete: complete)
+                       targetComplete: complete,
+                       // a level-4 broker's quick prompt: Approve, answering the review (and its question) if any
+                       quick: Quick(primary: .init(action: "approve", label: "Approve",
+                                                   reviewed: review.map { _ in String(repeating: "a", count: 64) },
+                                                   confirm: confirm)))
     }
 
     func script(_ body: String) -> String {

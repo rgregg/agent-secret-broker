@@ -389,7 +389,7 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
     /// API level 4: what each offered Always kind covers, and the question to ask before it (the broker's words).
     public var alwaysLabels: [String: String]
     public var alwaysConfirm: [String: String]
-    /// API level 4: the quick prompt (nil from an older broker, or when it did not decode).
+    /// API level 4: the quick prompt (nil from an older broker; one that did not decode has no main button or Deny).
     public var quick: Quick?
 
     /// The four facts (design v2). Plain text, attacker-influenced like every other field.
@@ -510,10 +510,10 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         }
         alwaysLabels = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysLabels)) ?? [:]
         alwaysConfirm = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysConfirm)) ?? [:]
-        // A quick prompt this version cannot read (or null) is one with no main button: it fails closed. Only an
-        // older broker, which sends no `quick`, leaves it nil.
+        // A quick prompt this version cannot read (or null) is one with no main button and no Deny: it fails
+        // closed (More options still opens the request). Only an older broker, which sends no `quick`, leaves it nil.
         if c.contains(.quick) {
-            quick = (try? c.decode(Quick.self, forKey: .quick)) ?? Quick(primary: nil)
+            quick = (try? c.decode(Quick.self, forKey: .quick)) ?? Quick(primary: nil, deny: nil)
         } else {
             quick = nil
         }

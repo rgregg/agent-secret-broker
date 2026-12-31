@@ -137,7 +137,8 @@ public enum ExpandedPrompt {
         }
         guard let q = r.quick else {
             // the older broker's banner rule: no Approve on a reviewed kind, a held one or one the policy keeps off
-            return r.bannerActions.contains(.approve) && r.actions.contains(.approve) && r.hold == nil ? approve : nil
+            return r.bannerActions.contains(.approve) && r.actions.contains(.approve) && r.hold == nil
+                && r.review == nil ? approve : nil
         }
         guard let p = q.primary else { return nil }
         if p.action == "enter" {

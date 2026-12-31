@@ -118,7 +118,7 @@ final class ModelsTests: XCTestCase {
         let page = try JSONDecoder.approverAPI().decode(PendingPage.self, from: data)
         XCTAssertEqual(page.requests[0].quick,
                        Quick(primary: .init(action: "approve", label: "Approve", reviewed: "d1", confirm: "Run as root?")))
-        XCTAssertEqual(page.requests[1].quick, Quick(primary: nil))       // unreadable: fails closed
+        XCTAssertEqual(page.requests[1].quick, Quick(primary: nil, deny: nil))     // unreadable: fails closed
         XCTAssertEqual(page.requests[2].quick, Quick(primary: nil, deny: nil))
     }
 
