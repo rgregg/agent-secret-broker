@@ -93,7 +93,9 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   `"decision": "grant"`). A notification no longer shows both Allow and Approve. Kinds a notification cannot show
   in full (root commands, plans, proposals, held WebSocket messages, credential entry, remote scripts and long
   command lines, a host key to compare) now get Deny on web push, Home Assistant and Telegram, still never Approve:
-  a remote command with a script or a long line can no longer be approved from those. The approver API's level 4
+  a remote command with a script or a command line over 60 characters (what the prompt shows whole) can no longer
+  be approved from those. The apps' quick places approve a root or remote command only when it is shown whole;
+  everything else with a review is approved in the app's full view. The approver API's level 4
   rows carry `quick`, and an iPhone that registers the `quick` feature gets the new `ASB_Q_*` categories. Web push's
   "Review" button is "More options" (service worker 18).
 

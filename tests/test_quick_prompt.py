@@ -54,9 +54,15 @@ class Unit(unittest.TestCase):
             self.assertFalse(quickprompt.token_may_approve(R(mode, {})), mode)
         for spec in ({**ok, "host_state": "changed"}, {**ok, "host_state": "new"},
                      {**ok, "script": {"text": "uptime\n", "interpreter": "/bin/sh"}},
-                     {**ok, "command": "echo " + "x" * 200}, {**ok, "command": "env TOKEN=abcdefgh1234 ./run"}):
+                     {**ok, "command": "echo" + " ab" * 19}, {**ok, "command": "env TOKEN=abcdefgh1234 ./run"},
+                     {**ok, "machine_mismatch": {"x": 1}}):
             self.assertFalse(quickprompt.token_may_approve(R("exec", spec)), spec)
-        self.assertTrue(quickprompt.token_may_approve(R("exec", {**ok, "command": "echo" + " ab" * 65})))
+            self.assertFalse(quickprompt.shown_whole(R("exec", spec)), spec)
+        self.assertTrue(quickprompt.token_may_approve(R("exec", {**ok, "command": "echo" + " ab" * 18})))  # 58: whole
+        self.assertTrue(quickprompt.shown_whole(R("sudo", {"argv": ["/usr/bin/systemctl", "restart", "nginx"]})))
+        self.assertFalse(quickprompt.shown_whole(R("sudo", {"argv": ["/usr/bin/echo"] + ["ab"] * 20})))
+        for mode in ("plan", "guidance", "rules", "ws_message", "credential", "http"):
+            self.assertFalse(quickprompt.shown_whole(R(mode, {})), mode)
 
     def test_apns_categories(self):
         q = apns.quick_category
@@ -116,6 +122,16 @@ class AppQuick(Base):
         self.assertEqual(approver_api.decide(self.broker, req.id, {**body, "reviewed": "0" * 64}, "alice", "p", "j"),
                          (409, {"ok": False}))
         self.assertEqual(req.status, "pending")
+
+    def test_a_review_the_prompt_cannot_show_whole_gets_no_main_button(self):
+        req = self.pushed()
+        for mode, extra in (("sudo", {"argv": ["/usr/bin/echo"] + ["ab"] * 30}),
+                            ("exec", {"script": {"text": "uptime\n", "interpreter": "/bin/sh", "sha256": "0" * 64}}),
+                            ("exec", {"command": "echo " + "x" * 80})):
+            self.mutate(req, mode, **extra)
+            self.assertIn("approve", approver_api.offered_actions(self.broker, req, 4), (mode, extra))   # full view
+            self.assertEqual(self.quick(req), {"primary": None, "deny": "Deny", "more": "More options"}, (mode, extra))
+            self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_NONE", None))
 
     def test_a_held_review_gets_no_main_button(self):
         req = self.pushed()

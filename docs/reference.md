@@ -1723,13 +1723,15 @@ A root command and a request rated high or unrated get **Approve** (once), never
 button. A remote command whose host key changed, or whose host is not pinned yet, gets no main button anywhere: the
 key is compared on the full view.
 
-The approver apps (signed in, and they show a reviewed kind's question) offer the main button wherever their full
-view may approve; a tap answers the review shown. A notification that carries the request's single-use token (web
-push, Home Assistant, Telegram) never approves these kinds, whose text a banner cannot show: a root command, a plan, a policy
-or guidance proposal, a held WebSocket message, a credential request or WebSocket setup change, a remote command
-with a script, a command line over 200 characters or one with something that looks like a secret in it, or a changed
-or new host key. It shows **Deny** and **More options** for those, and its token cannot approve them (403, not
-spent; `decide_via`).
+The approver apps (signed in) offer the main button wherever their full view may approve, except on a kind with a
+review (a root or remote command, a plan, a proposal, a held WebSocket message, a WebSocket setup change) whose whole
+subject the prompt's line does not show: only a root or remote command of at most 60 characters, with no script, no
+host key to compare, no machine-name warning and nothing in it that looks like a secret, may be approved from an
+app's quick place, the tap answering its review. Everything else is approved in the full view, after reading it. A
+notification that carries the request's single-use token (web push, Home Assistant, Telegram) never approves a root
+command, a plan, a policy or guidance proposal, a held WebSocket message, a credential request or WebSocket setup
+change, or a remote command the prompt does not show whole (the same rule). It shows **Deny** and **More options**
+for those, and its token cannot approve them (403, not spent; `decide_via`).
 
 Every prompt leads with four facts (`prompt.py`): the **credential**, what the agent is trying to do (the model's
 description where the kind may show agent-influenced text, else a line built from the request: "Read authentik:
@@ -2309,7 +2311,7 @@ once as `telegram_poll_error` `conflict`). Config, inside the `telegram` entry:
 - Buttons follow the usual action policy; a per-entry `actions` object narrows
   Telegram alone, e.g. `{"approve_max_risk": "medium"}` for Deny only on high risk.
   The kinds no notification approves (root commands, plans, proposals, held
-  WebSocket messages, credential entry, remote scripts and long command lines, a
+  WebSocket messages, credential entry, remote scripts and command lines over 60 characters, a
   host key to compare) get Deny only. A tap never creates an Always or SSH rule;
   **Allow for N min** makes exactly the timed approval the broker put on the message.
 - Button data is `ASB|<grant|approve|deny>|<rid>|<token>` with the same single-use
