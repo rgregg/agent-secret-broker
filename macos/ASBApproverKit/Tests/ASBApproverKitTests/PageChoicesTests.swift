@@ -134,6 +134,13 @@ final class PageChoicesTests: XCTestCase {
         q.apply = [0]
         XCTAssertEqual(q.questions(props, review: all), ["Apply only the entries you picked?"])
         XCTAssertEqual(ChoicePicks(nil).questions(nil, review: nil), [])
+        // both at once (no broker sends that today): both are asked
+        let both = PageChoices(execHost: ex.execHost, entries: props.entries, applyConfirm: props.applyConfirm)
+        var b = ChoicePicks(both)
+        b.execHost = "replace"
+        b.apply = [1]
+        XCTAssertEqual(b.questions(both, review: review),
+                       ["Replace it and run this command?", "Apply only the entries you picked?"])
     }
 
     func testTheDecideBodyCarriesChoicesWithAnApprovalOnly() {

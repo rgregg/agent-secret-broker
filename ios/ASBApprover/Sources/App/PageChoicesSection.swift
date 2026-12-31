@@ -52,7 +52,7 @@ struct PageChoicesSection: View {
                         Text(verbatim: e.label)
                     }
                 }
-                if picks.apply.isEmpty {
+                if picks.picked(choices).isEmpty {
                     Text("Pick at least one entry, or deny the proposal.")
                         .font(.footnote).foregroundStyle(.orange)
                 }

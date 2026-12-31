@@ -16,6 +16,8 @@ struct RequestRow: View {
     @State private var pendingConfirm: PendingConfirm?
 
     struct PendingConfirm: Equatable {
+        /// Approve's title when the dialog opened (the picks' words), its title and button.
+        let title: String
         let question: String
         let digest: String
         var choices: PickedChoices? = nil
@@ -66,7 +68,7 @@ struct RequestRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(model.focusedRequestID == request.id ? Color.accentColor.opacity(0.08) : Color.clear)
-        .confirmationDialog(Text(verbatim: approveTitle + "?"),
+        .confirmationDialog(Text(verbatim: (pendingConfirm?.title ?? approveTitle) + "?"),
                             isPresented: Binding(get: { pendingConfirm != nil },
                                                  set: { if !$0 { pendingConfirm = nil } }),
                             titleVisibility: .visible,
@@ -75,7 +77,7 @@ struct RequestRow: View {
                 model.approveConfirmed(request, digest: asked.digest, choices: asked.choices)
                 pendingConfirm = nil
             } label: {
-                Text(verbatim: approveTitle)
+                Text(verbatim: asked.title)
             }
             Button("Cancel", role: .cancel) {
                 pendingConfirm = nil
@@ -283,7 +285,8 @@ struct RequestRow: View {
                     Button {
                         // the picks may ask the broker's question in place of the review's (replacing a key,
                         // applying only some entries); the review's digest is pinned now
-                        pendingConfirm = PendingConfirm(question: approveQuestions.joined(separator: "\n\n"),
+                        pendingConfirm = PendingConfirm(title: approveTitle,
+                                                        question: approveQuestions.joined(separator: "\n\n"),
                                                         digest: review.digest, choices: picked)
                     } label: {
                         Text(verbatim: approveTitle)

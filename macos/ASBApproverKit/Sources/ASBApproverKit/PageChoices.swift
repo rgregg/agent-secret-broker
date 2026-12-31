@@ -184,17 +184,20 @@ public struct ChoicePicks: Equatable, Sendable {
     }
 
     /// The questions to ask before approving with these picks: the review's own, except that replacing a pinned
-    /// key asks `replaceConfirm` and picking only some entries asks `applyConfirm` in its place (`confirmed: true`
-    /// answers either, as on the page).
+    /// key asks `replaceConfirm` and picking only some entries asks `applyConfirm` in its place (both, should both
+    /// apply; `confirmed: true` answers either, as on the page).
     public func questions(_ c: PageChoices?, review: Review?) -> [String] {
-        var base = review?.confirm
+        var asked: [String] = []
         if let c, replacing(c), let q = c.execHost?.replaceConfirm {
-            base = q
+            asked.append(q)
         }
         if let c, partial(c), let q = c.applyConfirm, !q.isEmpty {
-            base = q
+            asked.append(q)
         }
-        return [base].compactMap { $0 }.filter { !$0.isEmpty }
+        if asked.isEmpty, let q = review?.confirm {
+            asked.append(q)
+        }
+        return asked.filter { !$0.isEmpty }
     }
 
     /// The Approve button's title for these picks: the host-key option's own words ("Approve and remember"), or
