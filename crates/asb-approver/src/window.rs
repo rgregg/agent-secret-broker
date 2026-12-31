@@ -7,7 +7,7 @@ use crate::app::App;
 use crate::desktop;
 use adw::prelude::*;
 use asb_approver_core::choices::{ttl_label, PageChoices};
-use asb_approver_core::session::{Phase, Settled};
+use asb_approver_core::session::{ApprovePin, Phase, Settled};
 use asb_approver_core::{text, update, ActiveGrant, Decision, PendingRequest};
 use gtk::{glib, pango};
 use std::cell::{Cell, RefCell};
@@ -998,28 +998,28 @@ fn sync_approve(app: &App, r: &PendingRequest, buttons: &ApproveButtons) {
 }
 
 fn approve_clicked(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest) {
-    let questions = app.approve_questions(&r.id);
-    if questions.is_empty() {
+    let Some(pin) = app.approve_pin(&r.id) else {
+        return;
+    };
+    if pin.questions.is_empty() {
         app.decide(&r.id, Decision::Approve);
     } else {
-        confirm_review(app, window, r, questions);
+        confirm_review(app, window, r, pin);
     }
 }
 
 /// Approving asks the questions due first (the review's, or the broker's for the picks). The review's digest is
 /// captured now, so the approval is of the review this dialog was opened on (a review that changed meanwhile is
-/// refused with 409), and it is sent only while the same questions are due (`Session::approve_asked`).
-fn confirm_review(
-    app: &App,
-    window: &adw::ApplicationWindow,
-    r: &PendingRequest,
-    questions: Vec<String>,
-) {
+/// refused with 409), and it is sent only while it would ask and send the same (`Session::approve_asked`).
+fn confirm_review(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, pin: ApprovePin) {
     let Some(digest) = r.review.as_ref().map(|v| v.digest.clone()) else {
         return;
     };
     let label = approve_title(app, r);
-    let dialog = adw::AlertDialog::new(Some(&format!("{label}?")), Some(&questions.join("\n\n")));
+    let dialog = adw::AlertDialog::new(
+        Some(&format!("{label}?")),
+        Some(&pin.questions.join("\n\n")),
+    );
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("approve", &label);
     dialog.set_response_appearance("approve", adw::ResponseAppearance::Destructive);
@@ -1028,7 +1028,7 @@ fn confirm_review(
     let (a, id) = (app.clone(), r.id.clone());
     dialog.connect_response(None, move |_, response| {
         if response == "approve" {
-            a.approve_asked(&id, &digest, &questions);
+            a.approve_asked(&id, &digest, &pin);
         }
     });
     dialog.present(Some(window));

@@ -125,6 +125,15 @@ pub enum Effect {
     PresentWindow,
 }
 
+/// What a window approval asks and sends (`Session::approve_pin`): the questions, the broker's choices and the
+/// picks' `/decide` choices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovePin {
+    pub questions: Vec<String>,
+    choices: Option<crate::choices::PageChoices>,
+    wire: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 #[derive(Debug)]
 pub struct Session {
     pub phase: Phase,
@@ -226,6 +235,7 @@ impl Session {
         self.grants.clear();
         self.focused = None;
         self.posted.clear();
+        self.picks.clear();
         fx.push(Effect::StopFeed);
         fx.push(Effect::WithdrawAll);
         fx
@@ -310,6 +320,7 @@ impl Session {
                 self.requests.clear();
                 self.expanded.clear();
                 self.busy.clear();
+                self.picks.clear();
                 fx.extend(self.drop_queued());
                 // The stopped feed delivers no page: later banner actions find no row and are dropped.
                 self.received_first_page = true;
@@ -406,24 +417,27 @@ impl Session {
         self.decide_confirmed(id, Decision::Approve, digest)
     }
 
-    /// `approve_confirmed` after the window's dialog asked `asked`: sent only while those are still the questions
-    /// (the picks or the broker's choices did not change while the dialog was open).
-    pub fn approve_asked(&mut self, id: &str, digest: &str, asked: &[String]) -> Vec<Effect> {
-        match self.requests.iter().find(|r| r.id == id) {
-            Some(r) if self.questions(r, Decision::Approve) == asked => {
-                self.approve_confirmed(id, digest)
-            }
-            _ => vec![],
-        }
+    /// What approving request `id` with the window's picks asks and sends, pinned when a dialog opens (None: not
+    /// listed, or picks that cannot be approved).
+    pub fn approve_pin(&self, id: &str) -> Option<ApprovePin> {
+        let r = self.requests.iter().find(|r| r.id == id)?;
+        Some(ApprovePin {
+            questions: self.questions(r, Decision::Approve),
+            choices: r.choices.clone(),
+            wire: self.choices_for(r, Decision::Approve)?,
+        })
     }
 
-    /// The questions asked before approving request `id` with the window's picks (none for a request not listed).
-    pub fn approve_questions(&self, id: &str) -> Vec<String> {
-        self.requests
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| self.questions(r, Decision::Approve))
-            .unwrap_or_default()
+    /// `approve_confirmed` after the window's dialog asked `pin.questions`: sent only while approving would ask
+    /// and send exactly what the dialog was opened on (the broker's choices and the picks did not change). A
+    /// dialog left open on a stale pin sends nothing and says so.
+    pub fn approve_asked(&mut self, id: &str, digest: &str, pin: &ApprovePin) -> Vec<Effect> {
+        if self.approve_pin(id).as_ref() != Some(pin) {
+            self.decide_error =
+                Some("The request changed while you were deciding; look again.".into());
+            return vec![];
+        }
+        self.approve_confirmed(id, digest)
     }
 
     /// `approve_confirmed` for any approving decision the request offers on a request with a review, after the
@@ -1180,16 +1194,16 @@ mod tests {
         };
         assert_eq!(choices.as_ref().unwrap()["apply"], serde_json::json!([1]));
         s.busy.clear();
-        // the question changed while the dialog was open: not sent
-        assert_eq!(
-            s.approve_asked("a", "d1", &["Another?".to_string()]),
-            vec![]
-        );
-        assert_eq!(
-            s.approve_questions("a"),
-            vec!["Apply only the entries you picked?"]
-        );
-        assert_eq!(s.approve_questions("zzz"), Vec::<String>::new());
+        // the picks changed while the dialog was open (same question): not sent
+        let pin = s.approve_pin("a").unwrap();
+        assert_eq!(pin.questions, vec!["Apply only the entries you picked?"]);
+        let mut p2 = p.clone();
+        p2.ttl_s = Some(900);
+        s.set_picks("a", p2);
+        assert_eq!(s.approve_asked("a", "d1", &pin), vec![]);
+        assert!(s.decide_error.is_some());
+        s.set_picks("a", p.clone());
+        assert_eq!(s.approve_pin("zzz"), None);
         // none picked: nothing to approve
         p.apply = [].into();
         s.set_picks("a", p);
@@ -1205,6 +1219,12 @@ mod tests {
         other.apply_confirm = Some("Another question?".into());
         s.requests[0].choices = Some(other);
         assert_eq!(s.picks("a").apply, [0, 1].into());
+        // picks never outlive the session
+        let mut p = s.picks("a");
+        p.ttl_s = Some(120);
+        s.set_picks("a", p);
+        s.end_session();
+        assert!(s.picks.is_empty());
     }
 
     #[test]

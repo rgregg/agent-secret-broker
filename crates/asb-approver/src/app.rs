@@ -950,14 +950,19 @@ impl App {
         self.session.borrow().picks(id)
     }
 
-    /// The questions asked before approving request `id` with the window's picks (see `Session::questions`).
-    pub fn approve_questions(&self, id: &str) -> Vec<String> {
-        self.session.borrow().approve_questions(id)
+    /// What approving request `id` with the window's picks asks and sends (see `Session::approve_pin`).
+    pub fn approve_pin(&self, id: &str) -> Option<asb_approver_core::session::ApprovePin> {
+        self.session.borrow().approve_pin(id)
     }
 
-    /// An approval after the user answered yes to `asked` (see `Session::approve_asked`).
-    pub fn approve_asked(&self, id: &str, digest: &str, asked: &[String]) {
-        let fx = self.session.borrow_mut().approve_asked(id, digest, asked);
+    /// An approval after the user answered yes to `pin.questions` (see `Session::approve_asked`).
+    pub fn approve_asked(
+        &self,
+        id: &str,
+        digest: &str,
+        pin: &asb_approver_core::session::ApprovePin,
+    ) {
+        let fx = self.session.borrow_mut().approve_asked(id, digest, pin);
         self.apply(fx);
     }
 
