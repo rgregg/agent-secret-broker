@@ -342,8 +342,8 @@ class TokenQuick(Base):
         self.assertEqual(req.notify_grant, ("risk", 30))
         self.assertEqual(approver_api.apns_quick(self.broker, req.id), ("ASB_Q_GRANT_30", {"a": "grant:risk:30"}))
         v = approver_api.request_view(self.broker, req, api=4)
-        self.assertNotIn("risk", v["grant_confirm"])                # "up to high" asks no second question
-        self.assertNotIn("risk", v.get("always_confirm") or {})
+        self.assertEqual(list(v["grant_confirm"]), ["any"])         # "up to high" asks no second question
+        self.assertEqual(list(v["always_confirm"]), ["any"])
         code = self.broker.telegram_tap({"rid": req.id, "decision": "grant", "token": n.action_token, "user": 7,
                                          "refused": None})
         self.assertEqual(code, 200)

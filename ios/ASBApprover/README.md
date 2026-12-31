@@ -219,7 +219,7 @@ a TestFlight install can both be registered.
 ## Manual checks
 
 - Lock the iPhone, send a request: its main button and Deny are sent at once, with no unlock and no Face ID.
-- A high-risk request: the main button is Approve (once), never a timed approval.
+- A high-risk request: the main button is **Allow for 30 min** (up to high), as on any other; a root command or an unrated request gets Approve (once).
 - A Focus (Sleep) on: the prompt still shows (Time Sensitive).
 - Tailscale off, away from Wi-Fi: the prompt arrives; Approve posts "Not sent"; the app shows Can't reach the broker.
 - A slow network (Settings, Developer, Network Link Conditioner, "Very Bad Network" or "High Latency DNS"): tap a
