@@ -291,20 +291,19 @@ class Decisions(CardBase):
         self.assertEqual(self.broker.plans.get_view(r["plan"])["state"], "active")
         self.assertEqual(self.post("/plans/decide", {"nonce": req.nonce, "decision": "approve"})[0], 404)
 
-    def test_no_notification_channel_can_decide(self):
+    def test_no_notification_channel_can_approve(self):
         fake = FakeNotifier(supports_actions=("approve", "deny"))
         self.broker.notifier = fake
         r = self.submit()
         self.broker.flush_notifications(10)
         n = fake.notifications[-1]
-        self.assertEqual((n.actions, n.action_token), ([], None))
-        self.assertTrue(all(v == [] for v in n.transport_actions.values()))
+        self.assertEqual([a.id for a in n.actions], ["deny"])          # the quick prompt: Deny, never Approve
+        self.assertTrue(all([a.id for a in v] == ["deny"] for v in n.transport_actions.values()))
         req = self.card(r["id"])
-        self.assertEqual(req.offered, frozenset())
-        self.assertIsNone(req.action_hash)
-        # every token channel is refused, with a made-up token and with the real nonce as a token
+        self.assertEqual(req.offered, frozenset({"deny"}))
+        # every token channel is refused, with a made-up token, the real nonce as a token, and the real token
         for channel in ("push", "ha"):
-            for tok in ("x" * 22, req.nonce, n.tag):
+            for tok in ("x" * 22, req.nonce, n.tag, n.action_token):
                 code, done = self.broker.decide_via(channel, r["id"], "approve", "ha:dev", token=tok)
                 self.assertIn(code, (403, 410), (channel, tok))
                 self.assertIsNone(done)

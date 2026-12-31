@@ -474,8 +474,9 @@ class Notification(Unpinned):
             self.assertIn("approval page", n.text)
             for fp in FP.values():
                 self.assertNotIn(fp, n.text + n.title)
-            self.assertEqual((n.actions, n.action_token), ([], None), state)
-            self.assertEqual((req.offered, req.action_hash), (frozenset(), None), state)
+            self.assertEqual([a.id for a in n.actions], ["deny"], state)    # the quick prompt: Deny, never Approve
+            self.assertEqual(req.offered, frozenset({"deny"}), state)
+            self.assertEqual(self.broker.decide_via("push", rid, "approve", "u", token=n.action_token)[0], 403)
             self.assertNotIn("SHA256", json.dumps(self.broker.notifier.sent))
             if state == "changed":
                 self.assertIn("CHANGED", n.text + n.title)

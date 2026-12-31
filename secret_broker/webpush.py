@@ -414,6 +414,8 @@ class WebPushNotifier:
             f = {"credential": n.credential, "risk": n.risk, "short": n.short, "machine": n.machine, "ai": n.ai}
             title, body = prompt_mod.push_title(f), prompt_mod.push_body(f)
         payload = {"title": title, "body": body[:200], "tag": n.tag}
+        if getattr(n, "entry", False):
+            payload["entry"] = True     # the value is typed on the approval page: "Open to enter value" leads
         if n.actions and n.action_token and n.rid:
             payload.update(actions=[a.id for a in n.actions], rid=n.rid, token=n.action_token)
             if any(a.id == "grant" for a in n.actions) and getattr(n, "grant_label", ""):

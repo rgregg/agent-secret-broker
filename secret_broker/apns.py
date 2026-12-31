@@ -91,11 +91,30 @@ CATEGORIES = {
 # without the feature gets ASB_APPROVE_DENY for the same prompt (downgrade).
 GRANT_PREFIX = "ASB_GRANT_DENY_"
 GRANT_MINUTES_MAX = 60
-DEVICE_FEATURES = ("grant",)
+DEVICE_FEATURES = ("grant", "quick")
+
+# The quick prompt (quickprompt), for an app that registered with the `quick` feature: the main button, then Deny,
+# then "More options" (opens the app on the request), in one category each:
+#   ASB_Q_GRANT_<minutes>  "Allow for N min"        ASB_Q_APPROVE  "Approve"
+#   ASB_Q_ENTER            "Open to enter value"    ASB_Q_NONE     no main button
+# each with a `_ND` twin without Deny (the action policy turned Deny off). The push's `asb.q` is the main button's
+# action id (approver_api.quick_view): the app sends exactly that. A device without the feature gets the older
+# category for the same prompt (`downgrade`).
+QUICK_PREFIX = "ASB_Q_"
 
 
 def grant_category(minutes):
     return f"{GRANT_PREFIX}{int(minutes)}" if 1 <= int(minutes) <= GRANT_MINUTES_MAX else None
+
+
+def quick_category(action, deny=True):
+    """The quick prompt's category for main action id `action` (`grant:risk:<minutes>`, `approve`, `enter`, None)."""
+    if action and action.startswith("grant:"):
+        m = int(action.rsplit(":", 1)[1])
+        main = f"GRANT_{m}" if 1 <= m <= GRANT_MINUTES_MAX else "APPROVE"
+    else:
+        main = {"approve": "APPROVE", "enter": "ENTER"}.get(action, "NONE")
+    return f"{QUICK_PREFIX}{main}{'' if deny else '_ND'}"
 
 
 def downgrade(category, device):
@@ -459,6 +478,7 @@ class ApnsNotifier:
         self._log = None
         self.action_policy = None       # None: the global notify_actions (notify.build sets the app banner policy)
         self.category_for = None        # (rid, action ids) -> category id; set by attach
+        self.quick_for = None           # rid -> (quick category, main action id) or None; set by attach
         self.is_request = None          # rid -> whether it is a request the broker knows; set by attach
         self._lock = threading.Lock()
         # (rid, device id) -> {"nonce", "t", "attempt", "n", "category", "watch", "checked", "open", "status"}:
@@ -475,6 +495,7 @@ class ApnsNotifier:
         from . import approver_api
         self._log = broker.log
         self.category_for = lambda rid, ids: approver_api.apns_category(broker, rid, ids)
+        self.quick_for = lambda rid: approver_api.apns_quick(broker, rid, self.action_policy)
         self.is_request = lambda rid: rid in broker._by_id
 
     def log(self, event, **fields):
@@ -505,7 +526,16 @@ class ApnsNotifier:
                 pass
         return category_for_buttons(ids)
 
-    def payload(self, n, device_id, nonce, category):
+    def quick(self, n):
+        """(category, main action id) of the quick prompt for `n`, or None (then every device gets `category`)."""
+        if self.quick_for is None:
+            return None
+        try:
+            return self.quick_for(n.rid)
+        except Exception:   # noqa: BLE001 -- a failure here falls back to the older categories
+            return None
+
+    def payload(self, n, device_id, nonce, category, quick_action=None):
         body = ", ".join(n.names) if n.names else "Waiting for your approval: open it to read and decide"
         alert = {"title": n.title[:120], "body": body[:200]}
         if getattr(n, "description", "") and getattr(n, "credential", ""):
@@ -518,7 +548,8 @@ class ApnsNotifier:
                         "interruption-level": "time-sensitive", "mutable-content": 1, "thread-id": "asb",
                         "sound": "default"},
                 "asb": {"v": 1, "id": n.rid, "dev": device_id, "rc": nonce,
-                        "risk": n.risk if n.risk in notify.RISK_LEVELS else None, **self._gone_field(n.rid)}}
+                        "risk": n.risk if n.risk in notify.RISK_LEVELS else None, **self._gone_field(n.rid),
+                        **({"q": quick_action} if category.startswith(QUICK_PREFIX) and quick_action else {})}}
 
     def gone(self, now=None):
         """The ids of pushed requests that settled in the last GONE_KEEP_S, newest first."""
@@ -597,12 +628,16 @@ class ApnsNotifier:
                 raise notify.NotifyError("no registered iPhone accepted the push")
             return
         best = self.category(n)
+        quick = self.quick(n)
         ok = []
         for d in devices:
-            category = downgrade(best, d)                   # an older app has no "Allow N min" category
+            if quick is not None and "quick" in (d.get("features") or ()):
+                category, qa = quick                        # the quick prompt (quickprompt)
+            else:
+                category, qa = downgrade(best, d), None     # an older app has no "Allow N min" category
             nonce = secrets.token_urlsafe(16)
-            w = self._expect(n, d, nonce, category)         # before the send: a fast receipt may beat Apple's 200
-            if self._push_one(d, n.rid, self.payload(n, d["id"], nonce, category), n.expires_at, n.tag, 1):
+            w = self._expect(n, d, nonce, category, quick_action=qa)    # before the send: a fast receipt may win
+            if self._push_one(d, n.rid, self.payload(n, d["id"], nonce, category, qa), n.expires_at, n.tag, 1):
                 ok.append(d["id"])
             else:
                 with self._lock:
@@ -617,10 +652,10 @@ class ApnsNotifier:
                 self._sent.popitem(last=False)
         self._start()
 
-    def _expect(self, n, device, nonce, category, attempt=1):
+    def _expect(self, n, device, nonce, category, attempt=1, quick_action=None):
         # Only a device whose receipts reach the broker (one has armed it) is watched; any other keeps its nonce
         # only so that a receipt is recognised (and arms it).
-        w = {"nonce": nonce, "t": self._clock(), "attempt": attempt, "n": n, "category": category,
+        w = {"nonce": nonce, "t": self._clock(), "attempt": attempt, "n": n, "category": category, "q": quick_action,
              "watch": attempt > 1 or bool(device.get("watched")), "checked": False, "open": True, "status": None}
         key = (n.rid, device["id"])
         with self._lock:
@@ -761,7 +796,7 @@ class ApnsNotifier:
             return
         dev = self.store.get(did)
         n = w["n"]
-        ok = dev is not None and self._push_one(dev, rid, self.payload(n, did, w["nonce"], w["category"]),
+        ok = dev is not None and self._push_one(dev, rid, self.payload(n, did, w["nonce"], w["category"], w.get("q")),
                                                 n.expires_at, n.tag, 2)
         with self._lock:
             if not ok and self._waiting.get(key) is w2:

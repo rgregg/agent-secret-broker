@@ -68,8 +68,8 @@ import time
 import urllib.parse
 
 from . import apns as apns_mod
+from . import quickprompt as quick_mod
 from . import approver_review as review_mod
-from . import execmode as exec_mod
 from . import machines as machines_mod
 from . import prompt as prompt_mod
 from . import notify, oidc
@@ -426,13 +426,8 @@ def browser_only(req):
 
 
 def _exec_hidden_at_level_1(req):
-    """A remote command a level 1 app could not show exactly: a script (its `target` is the hash, not the body), or a
-    command its `target` line clips or scrubs (execmode.push_text)."""
-    sp = req.spec
-    if "script" in sp:
-        return True
-    text = exec_mod.display_text(sp)
-    return len(text) > 200 or exec_mod.scrub(text) != text
+    """A remote command a level 1 app could not show exactly (quickprompt.exec_hidden)."""
+    return quick_mod.exec_hidden(req)
 
 
 def _level3_id(req, kind):
@@ -503,6 +498,44 @@ def apns_category(broker, rid, ids):
     return cat
 
 
+def app_policy(broker):
+    """The action policy of the approver apps' banners: `approver_api.actions`, else the global `notify_actions`."""
+    for leaf in notify.leaves(broker.notifier) if broker.notifier is not None else ():
+        if isinstance(leaf, AppNotifier) and leaf.action_policy:
+            return leaf.action_policy
+    return broker.action_policy or notify.DEFAULT_POLICY
+
+
+def quick_view(broker, req, actions=None, policy=None):
+    """The quick prompt (quickprompt) an approver app shows for `req` on its banner and expanded card: its main button's
+    `action` is a level-4 action id the app sends as it is (`grant:risk:<minutes>`, `approve`), or `enter` (open
+    `entry_url`). `actions`: offered_actions at level 4 (computed when not given); `policy`: the banner's action
+    policy (app_policy when not given). A kind with a review offers its main button only while the review has text;
+    the tap answers that review (the app sends its digest as `reviewed`)."""
+    actions = offered_actions(broker, req, API_LEVELS[-1]) if actions is None else actions
+    pol = policy or app_policy(broker)
+    risk = req.risk.get("level") if req.risk and req.mode != "plan" else None
+    allowed = notify.action_ids_for(pol, risk, ("approve", "deny"))
+    may = ("approve" in allowed and "approve" in actions and not quick_mod.host_unsettled(req))
+    mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
+    g = broker._notify_grant(req, mins) if may else None
+    gm = g[1] if g and f"grant:{g[0]}:{g[1]}" in actions else None
+    return quick_mod.view(may_approve=may, deny="deny" in allowed and "deny" in actions,
+                          entry=quick_mod.needs_value(req), grant_minutes=gm, place="app")
+
+
+def apns_quick(broker, rid, policy=None):
+    """(category, main action id or None) for an iPhone that registered the `quick` feature (apns.quick_category), or
+    None when the request is gone."""
+    with broker._lock:
+        req = broker._by_id.get(rid)
+    if req is None:
+        return None
+    q = quick_view(broker, req, policy=policy)
+    p = q["primary"]
+    return apns_mod.quick_category(p and p["action"], deny=q["deny"] is not None), (p["action"] if p else None)
+
+
 def _details(broker, req):
     """The masked request details, with bidi and zero-width characters shown as `?` (as on the approval card)."""
     from .approver_history import displayable      # it imports this module
@@ -547,6 +580,7 @@ def request_view(broker, req, api=1):
         "browser_url": broker._approve_url(req),
         **(_grant_view(broker, req, actions, api) if api >= 3 else {}),
         **(_prompt_view(broker, req, actions, api) if api >= 3 else {}),
+        **({"quick": quick_view(broker, req, actions)} if api >= 4 else {}),
         **({"review": rv.view() if rv is not None else None,
             "hold": rv.hold if rv is not None else None,
             "entry_url": review_mod.entry_url(broker, req) if review_mod.needs_value(req) else None}

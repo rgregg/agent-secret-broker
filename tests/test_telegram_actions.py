@@ -105,21 +105,21 @@ class Buttons(Base):
         t.send(n)
         body = calls("sendMessage")[0]
         self.assertEqual(body["reply_markup"], {"inline_keyboard": [
-            [{"text": "Review request", "url": "https://secrets.example/a/NONCE"}]]})
+            [{"text": "More options", "url": "https://secrets.example/a/NONCE"}]]})
         self.assertNotIn("callback_data", json.dumps(body))
 
     def test_buttons_carry_rid_and_token(self):
         t = self.tg()
-        self.assertEqual(t.supports_actions, ("approve", "deny"))
+        self.assertEqual(t.supports_actions, ("grant", "approve", "deny"))
         self.assertTrue(t.actions_enabled)
         n = self.note(t)
         self.assertTrue(n.action_token)
         t.send(n)
         kb = calls("sendMessage")[0]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(kb, [
-            [{"text": "Deny", "callback_data": f"ASB|deny|{RID}|{n.action_token}"},
-             {"text": "Approve", "callback_data": f"ASB|approve|{RID}|{n.action_token}"}],
-            [{"text": "Review request", "url": "https://secrets.example/a/NONCE"}]])
+        self.assertEqual(kb, [       # the quick prompt: the main button, Deny, then More options
+            [{"text": "Approve", "callback_data": f"ASB|approve|{RID}|{n.action_token}"},
+             {"text": "Deny", "callback_data": f"ASB|deny|{RID}|{n.action_token}"}],
+            [{"text": "More options", "url": "https://secrets.example/a/NONCE"}]])
         for b in kb[0]:
             self.assertLessEqual(len(b["callback_data"].encode()), 64)
 
@@ -154,7 +154,7 @@ class Buttons(Base):
         t.send(n)
         body = calls("sendMessage")[0]
         self.assertEqual(body["reply_markup"]["inline_keyboard"],
-                         [[{"text": "Review request", "url": "https://secrets.example/a/NONCE"}]])
+                         [[{"text": "More options", "url": "https://secrets.example/a/NONCE"}]])
         self.assertNotIn(n.action_token, json.dumps(body))
 
 
@@ -410,7 +410,7 @@ class BrokerTaps(t.Harness):
         (ref,) = self.events("telegram_decide_refused")
         self.assertEqual((ref["reason"], ref["status"], ref["rid"]), ("status", 404, "Unknown_rid"))
 
-    def test_no_buttons_for_page_only_modes(self):
+    def test_deny_only_for_page_only_modes(self):
         code, body = self.api("POST", "/v1/requests", {
             "mode": "credential", "names": ["newapi"], "kind": "token", "purpose": "S3CR3T-purpose-text",
             "hosts": ["127.0.0.1"]})
@@ -418,13 +418,18 @@ class BrokerTaps(t.Harness):
         rid = json.loads(body)["id"]
         sent = calls("sendMessage")[-1]
         self.assertIn("Credential requested", sent["text"])              # premise: this is the credential card
-        self.assertNotIn("callback_data", json.dumps(sent))
-        req_ = self.broker._by_id[rid]
-        self.assertIsNone(req_.notification.action_token)
-        st = self.broker.telegram_tap({"rid": rid, "decision": "approve", "token": "x" * 22, "user": USER,
-                                       "refused": None})
-        self.assertEqual(st, 403)
-        self.assertEqual(self.status(rid, wait=0), "pending")
+        # the quick prompt: "Open to enter value" (the page), then Deny; never an Approve
+        (row,) = sent["reply_markup"]["inline_keyboard"]
+        self.assertEqual([b["text"] for b in row], ["Open to enter value", "Deny"])
+        self.assertTrue(row[0]["url"].startswith("https://"))
+        tok = row[1]["callback_data"].split("|")[3]
+        for t in ("x" * 22, tok):
+            st = self.broker.telegram_tap({"rid": rid, "decision": "approve", "token": t, "user": USER,
+                                           "refused": None})
+            self.assertEqual(st, 403)
+            self.assertEqual(self.status(rid, wait=0), "pending")
+        st = self.broker.telegram_tap({"rid": rid, "decision": "deny", "token": tok, "user": USER, "refused": None})
+        self.assertEqual((st, self.status(rid, wait=0)), (200, "denied"))
 
     def test_telegram_cannot_create_always(self):
         self.assertTrue(CHANNELS["telegram"].token_required)

@@ -117,8 +117,8 @@ class Notified(t.Dashboard):
     def test_the_button_makes_exactly_the_offered_grant(self):
         rid = self.ask()
         d = self.pushed()
-        self.assertEqual(d["actions"], ["deny", "grant", "approve"])
-        self.assertEqual(d["grant_label"], "Allow 30 min")
+        self.assertEqual(d["actions"], ["deny", "grant"])
+        self.assertEqual(d["grant_label"], "Allow for 30 min")
         self.assertEqual(d["title"], "svc · Low risk")
         self.assertTrue(d["body"].startswith("AI: "))         # the model's text is marked next to the buttons
         self.assertEqual(self.pd({"rid": rid, "token": d["token"], "decision": "grant"}), 200)
@@ -138,7 +138,7 @@ class Notified(t.Dashboard):
     def test_the_last_duration_leads_the_next_button(self):
         self.broker.grant_prefs.remember("alice", 60)
         self.ask()
-        self.assertEqual(self.pushed()["grant_label"], "Allow 1 hr")
+        self.assertEqual(self.pushed()["grant_label"], "Allow for 1 hr")
 
     def test_a_token_cannot_grant_where_none_was_offered(self):
         rid = self.ask()
@@ -183,7 +183,7 @@ class Enrolled(t.Dashboard):
         self.ask()
         _fast.wait_until(lambda: sender.calls, 5, "the push")
         d = json.loads(sender.calls[0]["data"])
-        self.assertEqual(d["actions"], ["deny", "grant", "approve"])
+        self.assertEqual(d["actions"], ["deny", "grant"])
         self.assertIn("grant_label", d)
 
 

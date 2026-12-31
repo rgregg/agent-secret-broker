@@ -569,7 +569,7 @@ class PushDecide(t.Dashboard):
         rid = self.ask("/path-with-detail?token=SEKRIT")
         d = self.pushed()
         self.assertEqual(sorted(d), ["actions", "body", "grant_label", "receipt", "rid", "tag", "title", "token"])
-        self.assertEqual(d["actions"], ["deny", "grant", "approve"])     # an enrolled client: a timed grant is offered
+        self.assertEqual(d["actions"], ["deny", "grant"])     # an enrolled client: a timed grant is offered
         self.assertEqual(d["rid"], rid)
         self.assertEqual(d["body"], "AI: Reads things From test-agent.")
         self.assertNotIn("SEKRIT", json.dumps(d))
@@ -581,7 +581,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.set_actions(deny=False)
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["grant", "approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["grant"])     # the quick prompt: one main button
 
     def test_risk_ordering_gates_approve(self):
         self.set_actions(approve_max_risk="low")
@@ -590,7 +590,7 @@ class PushDecide(t.Dashboard):
         self.assertEqual(self.pushed(1)["actions"], ["deny"])
         self.broker.summarizer = t._Stub("Reads things", "low")
         self.ask("/y")
-        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant", "approve"])
+        self.assertEqual(self.pushed(2)["actions"], ["deny", "grant"])
 
     def test_no_actions_means_no_token_in_the_payload(self):
         self.set_actions(approve_max_risk="none", deny=False)
@@ -724,8 +724,8 @@ class PushDecide(t.Dashboard):
         import urllib.request
         js = urllib.request.urlopen(urllib.request.Request(
             self.abase + "/sw.js", headers={"X-authentik-username": "alice"})).read().decode()
-        self.assertEqual(broker_mod.SW_VERSION, "17")
-        self.assertIn("SW_VERSION='17'", js)
+        self.assertEqual(broker_mod.SW_VERSION, "18")
+        self.assertIn("SW_VERSION='18'", js)
         for needle in ("/push/decide", "X-Requested-With", "credentials:'same-origin'",
                        "redirect:'manual'", "action_click", "action_decide",
                        "Could not '+verb+' - tap to review", "'Approved'", "'Denied'",
@@ -796,14 +796,18 @@ new Function(src).call(global);
     def beacon_kinds(self, out):
         return [json.loads(f.split(" ", 1)[1]) for f in out["fetches"] if f.startswith("/push/event ")]
 
-    def test_worker_renders_buttons_deny_first_and_caps_to_browser_max(self):
+    def test_worker_renders_the_quick_prompt_and_caps_to_browser_max(self):
         out = self.run_worker("ok", "open")
-        self.assertEqual(out["first"]["actions"], ["deny", "approve"])
+        self.assertEqual(out["first"]["actions"], ["approve", "deny"])     # the main button, then Deny
         self.assertEqual(out["first"]["data"]["token"], "TOK")
         out1 = self.run_worker("ok", "open", maxa=1)
-        self.assertEqual(out1["first"]["actions"], ["deny"])
+        self.assertEqual(out1["first"]["actions"], ["approve"])
         out3 = self.run_worker("ok", "open", maxa=3)
-        self.assertEqual(out3["first"]["actions"], ["deny", "approve", "open"])
+        self.assertEqual(out3["first"]["actions"], ["approve", "deny", "open"])     # then More options
+        js = broker_mod._SERVICE_WORKER
+        self.assertIn("title:'More options'", js)
+        self.assertIn("if(d.entry)acts.push({action:'open',title:'Open to enter value'})", js)
+        self.assertNotIn("title:'Review'", js)
 
     MAC_CHROME = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
@@ -1348,8 +1352,8 @@ new Function(src).call(global);
         self.assertTrue(n["o"]["silent"])
 
     def test_version_bumped_and_old_version_gone(self):
-        self.assertEqual(broker_mod.SW_VERSION, "17")
-        self.assertIn("SW_VERSION='17'", broker_mod._SERVICE_WORKER)
+        self.assertEqual(broker_mod.SW_VERSION, "18")
+        self.assertIn("SW_VERSION='18'", broker_mod._SERVICE_WORKER)
         self.assertNotIn("SW_VERSION='9'", broker_mod._SERVICE_WORKER)
 
     def test_source_has_replace_then_close_logic(self):

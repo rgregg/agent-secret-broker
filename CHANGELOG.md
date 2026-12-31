@@ -85,6 +85,18 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Every quick place shows the same buttons.** Web push, Home Assistant, Telegram and (from the next app versions)
+  the iPhone, iPad, Mac and Linux banners show the same prompt, decided once by the broker: **Allow for 30 min** (up
+  to this request's rating) where a timed approval may be a one-tap choice, else **Approve**, or **Open to enter
+  value** for a value typed on the page; then **Deny**; then **More options** (the approval page, or the app's full
+  view). Home Assistant and Telegram now get the timed button too (`ASB|grant|...`; the HA hook takes
+  `"decision": "grant"`). A notification no longer shows both Allow and Approve. Kinds a notification cannot show
+  in full (root commands, plans, proposals, held WebSocket messages, credential entry, remote scripts and long
+  command lines, a host key to compare) now get Deny on web push, Home Assistant and Telegram, still never Approve:
+  a remote command with a script or a long line can no longer be approved from those. The approver API's level 4
+  rows carry `quick`, and an iPhone that registers the `quick` feature gets the new `ASB_Q_*` categories. Web push's
+  "Review" button is "More options" (service worker 18).
+
 - **Lasting approvals have two kinds, for N minutes or Always.** "Up to this risk level" (every use of the
   credential by that machine rated at or below this request) and "Everything on this credential" (a second
   confirmation), whatever the method or kind of use; for remote commands and SSH logins still pinned to the host key

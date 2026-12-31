@@ -43,9 +43,11 @@ class NotifyError(Exception):
 
 RISK_LEVELS = ("low", "medium", "high")
 APPROVE_MAX_RISK = ("none",) + RISK_LEVELS
-ACTION_LABELS = {"deny": "Deny", "grant": "Allow", "approve": "Approve"}      # display order
-# "grant": the timed "Allow N min" button (its label carries the minutes: Notification.grant_label). Offered exactly
-# where Approve is (the policy's approve_max_risk bounds both; the default, high, allows every rating).
+ACTION_LABELS = {"deny": "Deny", "grant": "Allow", "approve": "Approve"}      # the wire order (banner_actions)
+SHOWN_ORDER = ("grant", "approve", "deny")      # the order a transport shows them in (quickprompt)
+# "grant": the timed "Allow for N min" button (its label carries the minutes: Notification.grant_label). It takes
+# Approve's place where a quick timed approval is offered (quickprompt): one main button, then Deny, then the link
+# ("More options", or "Open to enter value" for a value typed on the page). The policy's approve_max_risk bounds both.
 DEFAULT_POLICY = {"approve_max_risk": "high", "deny": True}
 
 
@@ -81,7 +83,8 @@ class Notification:
     description: str = ""
     ai: bool = False
     default_minutes: int = 0
-    grant_label: str = ""           # "Allow 30 min" when the grant action is offered
+    grant_label: str = ""           # "Allow for 30 min" when the grant action is offered
+    entry: bool = False             # the value is typed on the approval page: its link reads "Open to enter value"
 
     def for_transport(self, transport):
         """The notification as `transport` should see it: only the actions it can carry."""
@@ -124,6 +127,17 @@ def action_ids_for(policy, risk, supported):
     return out
 
 
+def shown(actions):
+    """`actions` in the order a transport shows them: the main button, then Deny (quickprompt)."""
+    return sorted(actions, key=lambda a: SHOWN_ORDER.index(a.id) if a.id in SHOWN_ORDER else len(SHOWN_ORDER))
+
+
+def link_label(n):
+    """The link button of a notification: "Open to enter value" for a value typed on the page, else "More options"."""
+    from . import quickprompt
+    return quickprompt.ENTER if getattr(n, "entry", False) else quickprompt.MORE
+
+
 def leaves(transport):
     """The individual transports behind a (possibly fan-out) notifier."""
     inner = getattr(transport, "transports", None)
@@ -135,18 +149,25 @@ def leaves(transport):
 
 
 def make_notification(*, rid, tag, title, text, names, risk, url, source, summary,
-                      expires_at, transport, default_policy=None, facts=None, grant_minutes=None):
+                      expires_at, transport, default_policy=None, facts=None, grant_minutes=None,
+                      approvable=True, entry=False):
     """Build the Notification for a request, in one place, applying the action
     policy per transport: policy = the transport's own `action_policy` if set,
     else `default_policy` (the global `notify_actions`), else the defaults. A
-    token is created only if at least one transport will carry actions."""
+    token is created only if at least one transport will carry actions.
+
+    The buttons are the quick prompt's (quickprompt): `approvable` False (a kind a notification may not approve,
+    quickprompt.token_may_approve) drops Approve everywhere and keeps Deny; `grant_minutes` puts "Allow for N min" in
+    Approve's place on a transport that can show it; `entry` makes the link "Open to enter value"."""
     per = {}
     for leaf in leaves(transport):
         pol = getattr(leaf, "action_policy", None) or default_policy or DEFAULT_POLICY
         sup = tuple(getattr(leaf, "supports_actions", ()) or ())
         ids = action_ids_for(pol, risk, sup)
+        if not approvable or entry:
+            ids = [i for i in ids if i != "approve"]
         if grant_minutes and "grant" in sup and "approve" in ids:    # never past the policy's approve_max_risk
-            ids = [i for i in ACTION_LABELS if i in ids or i == "grant"]
+            ids = ["grant" if i == "approve" else i for i in ids]
         per[id(leaf)] = [Action(i, ACTION_LABELS[i]) for i in ids]
     # the shared token (and so what it may decide) covers only transports that carry it; a leaf
     # with `carries_token = False` (the approver app) keeps its own entry in `per` only
@@ -160,12 +181,13 @@ def make_notification(*, rid, tag, title, text, names, risk, url, source, summar
         action_token=secrets.token_urlsafe(16) if union else None,   # 128 bits
         transport_actions=per, credential=f.get("credential", ""), machine=f.get("machine", ""),
         short=f.get("short", ""), description=f.get("description", ""), ai=bool(f.get("ai")),
-        default_minutes=f.get("default_minutes") or 0,
-        grant_label=f"Allow {_fmt_minutes(grant_minutes)}" if grant_minutes else "")
+        default_minutes=f.get("default_minutes") or 0, entry=bool(entry),
+        grant_label=_grant_label(grant_minutes) if grant_minutes else "")
 
 
-def _fmt_minutes(m):
-    return f"{m // 60} hr" if m >= 60 and m % 60 == 0 else f"{m} min"
+def _grant_label(minutes):
+    from . import quickprompt
+    return quickprompt.grant_label(minutes)
 
 
 class LegacyAdapter:
@@ -298,12 +320,13 @@ def send_to(transports, n, on_undelivered=None):
 
 class TickerNotifier:
     """ticker.notify. With `actions_enabled` (the broker has an `ha_hook`) it
-    can render Approve/Deny buttons whose action id is
-    `ASB|<decision>|<rid>|<token>`; without a hook it supports no actions."""
+    can render the quick prompt's buttons ("Allow for N min" or Approve, then Deny) whose action id is
+    `ASB|<grant|approve|deny>|<rid>|<token>`, then a "More options" link (`URI`) to the approval page;
+    without a hook it supports no actions."""
     type_name = "ticker"
 
     def __init__(self, ha_url, ha_token, category="general", timeout=15, actions_enabled=False):
-        self.supports_actions = ("approve", "deny") if actions_enabled else ()
+        self.supports_actions = ("grant", "approve", "deny") if actions_enabled else ()
         self._url = ha_url.rstrip("/")
         self._token = ha_token
         self._category = category
@@ -319,16 +342,22 @@ class TickerNotifier:
             return json.load(r)
 
     def action_list(self, n):
-        """Companion-app actions for this notification (Deny first), or [].
+        """Companion-app actions for this notification in the quick prompt's order, or [].
         Ids are `ASB|<decision>|<rid>|<token>`; rid and token are url-safe, and
         anything else (never expected) drops the buttons rather than risk a
-        malformed id."""
+        malformed id. The link (`URI`, "More options" or "Open to enter value") comes last, and first for a value
+        typed on the page, whose decision buttons are Deny at most."""
         if not self.supports_actions or not n.actions or not n.action_token:
             return []
         if not (_ID_RE.match(n.rid or "") and _ID_RE.match(n.action_token)):
             return []
-        return [{"action": f"ASB|{a.id}|{n.rid}|{n.action_token}", "title": a.label}
-                for a in n.actions if a.id in self.supports_actions]
+        out = [{"action": f"ASB|{a.id}|{n.rid}|{n.action_token}",
+                "title": (n.grant_label or a.label) if a.id == "grant" else a.label}
+               for a in shown(n.actions) if a.id in self.supports_actions]
+        if out and n.url:
+            link = {"action": "URI", "title": link_label(n), "uri": n.url}
+            out = [link] + out if n.entry else out + [link]
+        return out
 
     def send(self, n):
         """Send the push and confirm Ticker actually delivered it to a device.
@@ -400,7 +429,7 @@ class TelegramNotifier:
         self._by_rid = {}               # rid -> (message id, action ids rendered), while the request is open
         self._settled = collections.OrderedDict()   # rid -> message id, after resolved(); bounded
         self.allowed_users = tuple(allowed_users)
-        self.supports_actions = ("approve", "deny") if self.allowed_users else ()
+        self.supports_actions = ("grant", "approve", "deny") if self.allowed_users else ()
         self._offset = None
         self._stop = threading.Event()
         self._sleep = self._stop.wait   # injectable (tests)
@@ -431,25 +460,31 @@ class TelegramNotifier:
         return out["result"]
 
     def _buttons(self, n):
+        """The quick prompt's decision buttons ("Allow for N min" or Approve, then Deny) as one row, or []."""
         if not (self.actions_enabled and n.action_token and n.actions):
             return []
-        row = [{"text": a.label, "callback_data": f"ASB|{a.id}|{n.rid}|{n.action_token}"}
-               for a in n.actions if a.id in self.supports_actions]
+        row = [{"text": (n.grant_label or a.label) if a.id == "grant" else a.label,
+                "callback_data": f"ASB|{a.id}|{n.rid}|{n.action_token}"}
+               for a in shown(n.actions) if a.id in self.supports_actions]
         if any(len(b["callback_data"].encode()) > MAX_CALLBACK_BYTES for b in row):
             return []                   # cannot carry it: link only
-        return [row] if row else []
+        return row
 
     def send(self, n):
         text = f"{n.title}\n\n{n.text}"
-        kb = self._buttons(n) + [[{"text": "Review request", "url": n.url}]]
+        row = self._buttons(n)
+        if n.entry:                     # the value is typed on the page: that link leads, then Deny
+            kb = [[{"text": link_label(n), "url": n.url}] + row]
+        else:
+            kb = ([row] if row else []) + [[{"text": link_label(n), "url": n.url}]]
         res = self._call("sendMessage", {
             "chat_id": self._chat, "text": text, "disable_web_page_preview": True,
             "reply_markup": {"inline_keyboard": kb}})
         with self._lock:
             self._msg_ids[n.tag], self._texts[n.tag] = res["message_id"], text
-            if len(kb) > 1:
+            if row:
                 self._by_rid[n.rid] = (res["message_id"],
-                                       frozenset(b["callback_data"].split("|")[1] for b in kb[0]))
+                                       frozenset(b["callback_data"].split("|")[1] for b in row))
 
     def resolved(self, n, status):
         with self._lock:
@@ -474,7 +509,7 @@ class TelegramNotifier:
         data, msg = cq.get("data"), cq.get("message")
         parts = (data.split("|") if isinstance(data, str) and len(data.encode()) <= MAX_CALLBACK_BYTES
                  else None)
-        if (parts is None or len(parts) != 4 or parts[0] != "ASB" or parts[1] not in ("approve", "deny")
+        if (parts is None or len(parts) != 4 or parts[0] != "ASB" or parts[1] not in ("grant", "approve", "deny")
                 or not _TG_ID_RE.fullmatch(parts[2]) or not _TG_ID_RE.fullmatch(parts[3])
                 or not isinstance(msg, dict) or not isinstance(msg.get("chat"), dict)):
             tap["refused"] = "malformed"

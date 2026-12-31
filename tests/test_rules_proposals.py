@@ -271,7 +271,8 @@ class Safety(Base):
         self.broker.notifier = FakeNotifier(supports_actions=("approve", "deny"))
         rid = self.one()
         n = self.broker._by_id[rid].notification
-        self.assertEqual((n.actions, n.action_token), ([], None))
+        self.assertEqual([a.id for a in n.actions], ["deny"])      # the quick prompt: Deny, never Approve
+        self.assertEqual(self.broker.decide_via("push", rid, "approve", "u", token=n.action_token)[0], 403)
         sent = self.broker.notifier.sent
         self.assertEqual(sent[0]["message"].split("\n")[0],
                          "Policy change proposed: 1 rule, 1 read-only command, 1 guidance entry")
