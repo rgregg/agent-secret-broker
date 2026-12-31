@@ -246,6 +246,24 @@ public enum ExpandedPrompt {
         return out
     }
 
+    /// Whether a banner button that carries no quick prompt (an older category's Approve, Allow for N min or Deny)
+    /// may send `d` for `r` as the broker lists it now: only what the quick prompt offers (Approve also in place of
+    /// its timed approval), never on a review (the banner sends no digest) or an answer to a question it did not
+    /// show. An unreadable quick prompt offers nothing.
+    public static func bannerOffers(_ r: PendingRequest, _ d: Decision) -> Bool {
+        guard r.actions.contains(d) else { return false }
+        let offered = actions(for: r).compactMap { a -> Decision? in
+            if case .decide(let x) = a.kind { return x }
+            return nil
+        }
+        if d == .deny {
+            return offered.contains(.deny)
+        }
+        guard r.review == nil, r.hold == nil, (r.quick?.primary?.confirm ?? "").isEmpty,
+              r.quick?.primary?.reviewed == nil else { return false }
+        return offered.contains(d) || (d == .approve && offered.contains { $0.isQuickGrant })
+    }
+
     public static let approveTitle = "Approve"
     public static let denyTitle = "Deny"
     public static let moreOptionsTitle = "More options"

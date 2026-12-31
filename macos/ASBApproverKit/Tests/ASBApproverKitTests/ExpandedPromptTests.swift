@@ -79,6 +79,32 @@ final class ExpandedPromptTests: XCTestCase {
     }
 
     /// A one-tap button is never wider than "Allow for N min" says: an `any` grant there is no main button.
+    /// A banner button without a quick prompt (Deny, an older category's Approve or Allow for N min) sends only
+    /// what the broker's quick prompt offers now.
+    func testBannerOffersOnlyTheQuickPrompt() {
+        let g30 = Decision.grant(kind: .risk, minutes: 30)
+        let r = http(["deny", "approve", "grant:risk:30"], quick: Self.grant30)
+        XCTAssertTrue(ExpandedPrompt.bannerOffers(r, .deny))
+        XCTAssertTrue(ExpandedPrompt.bannerOffers(r, g30))
+        XCTAssertTrue(ExpandedPrompt.bannerOffers(r, .approve))         // narrower than the timed approval
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(r, .grant(kind: .risk, minutes: 60)))
+        // Approve does not stand in for a timed approval
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(http(["deny", "approve", "grant:risk:30"]), g30))
+        // no main button (an identity warning) or an unreadable quick prompt: nothing approves; no Deny either
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(http(["deny", "approve"], quick: Quick(primary: nil)), .approve))
+        let unreadable = http(["deny", "approve"], quick: Quick(primary: nil, deny: nil))
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(unreadable, .approve))
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(unreadable, .deny))
+        // a reviewed kind or a question: not from a banner without the quick prompt
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(sudo(), .approve))
+        XCTAssertTrue(ExpandedPrompt.bannerOffers(sudo(), .deny))
+        // an older broker: its banner actions, never on a hold or a review
+        XCTAssertTrue(ExpandedPrompt.bannerOffers(http(["deny", "approve"], quick: nil), .approve))
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(http(["deny", "approve"], quick: nil, hold: "Not yet."), .approve))
+        let reviewed = http(["deny", "approve"], quick: nil, review: Review(text: "t", confirm: nil, digest: "d1"))
+        XCTAssertFalse(ExpandedPrompt.bannerOffers(reviewed, .approve))
+    }
+
     func testAQuickGrantIsOfTheRiskKindOnly() {
         let any = http(["deny", "approve", "grant:any:30"],
                        quick: Quick(primary: .init(action: "grant:any:30", label: "Allow for 30 min")))

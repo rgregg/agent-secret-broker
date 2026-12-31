@@ -503,7 +503,10 @@ final class AppModel {
         if decision == .deny {
             reviewed = nil
         } else if let digest = confirmedDigest {
-            reviewed = Reviewed(digest: digest, confirmed: true)
+            // `confirmed` only when the review asks a question (the dialog asked it); a review without one (a
+            // pinned remote command's For… or Always…) is sent with its digest alone.
+            guard let review = request.review else { return }
+            reviewed = Reviewed(digest: digest, confirmed: review.confirm != nil)
         } else {
             if request.review?.confirm != nil { return }        // only after its question was asked
             reviewed = request.reviewed(for: decision, confirmed: false)
@@ -845,11 +848,10 @@ final class AppModel {
                 PromptNotifications.removeDelivered(requestIDs: [id])       // settled already
                 return
             }
-            // A grant stands in for the banner's Approve: it needs the banner to have offered Approve. The quick
-            // prompt's buttons are the broker's own (its main button checked by `pick`, its Deny by `quick.deny`).
+            // The quick prompt's buttons are the broker's own: its main button checked by `pick`; a button without
+            // a quick prompt (Deny, an older category's Approve or Allow for N min) only as the quick prompt offers it.
             guard let decision = pick(request), request.actions.contains(decision),
-                  quick != nil || expanded || request.bannerActions.contains(decision.isGrant ? .approve : decision)
-                      || (decision == .deny && request.quick?.deny != nil),
+                  quick != nil || expanded || ExpandedPrompt.bannerOffers(request, decision),
                   quick != nil || decision == .deny || request.review == nil else {
                 PromptNotifications.postFailure(requestID: id, "Open ASB Approver to decide this request.")
                 return
