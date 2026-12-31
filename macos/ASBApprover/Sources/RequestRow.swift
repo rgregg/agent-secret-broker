@@ -59,10 +59,14 @@ struct RequestRow: View {
         }
         .onAppear(perform: resetPicks)
         .onChange(of: request.choices) { resetPicks() }
+        .onChange(of: request.review?.digest) {           // a dialog open on another review is dismissed
+            pendingConfirm = nil
+            pendingGrant = nil
+        }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(model.focusedRequestID == request.id ? Color.accentColor.opacity(0.08) : Color.clear)
-        .confirmationDialog(Text(verbatim: request.approveLabel + "?"),
+        .confirmationDialog(Text(verbatim: approveTitle + "?"),
                             isPresented: Binding(get: { pendingConfirm != nil },
                                                  set: { if !$0 { pendingConfirm = nil } }),
                             titleVisibility: .visible,
@@ -71,7 +75,7 @@ struct RequestRow: View {
                 model.approveConfirmed(request, digest: asked.digest, choices: asked.choices)
                 pendingConfirm = nil
             } label: {
-                Text(verbatim: request.approveLabel)
+                Text(verbatim: approveTitle)
             }
             Button("Cancel", role: .cancel) {
                 pendingConfirm = nil
@@ -216,18 +220,36 @@ struct RequestRow: View {
         return c
     }
 
-    /// What Approve is sent with: the picks, while the row is expanded (where they are shown).
+    /// What Approve is sent with: the picks, expanded or not (a row collapsed after shortening a limit still
+    /// sends the shorter one; picks left as they started send nothing).
     private var picked: PickedChoices? {
-        guard expanded, let c = offeredChoices else { return nil }
-        return PickedChoices(picks, offered: c)
+        offeredChoices.map { PickedChoices(picks, offered: $0) }
     }
 
-    /// The page's other choices start at its most literal; new choices from the broker start over.
+    /// The page's other choices start at its most literal; new choices from the broker start over, and a question
+    /// asked about the old ones is dismissed.
     private func resetPicks() {
         if picksFor != request.choices {
             picks = ChoicePicks(request.choices)
             picksFor = request.choices
+            pendingConfirm = nil
         }
+    }
+
+    /// Approve's title for the picks ("Approve and remember", "Apply 1 of 3"), else the review's label.
+    private var approveTitle: String {
+        picks.approveLabel(offeredChoices, fallback: request.approveLabel)
+    }
+
+    /// The questions Approve asks first: the review's, or the broker's in its place for the picks.
+    private var approveQuestions: [String] {
+        picked.map { picks.questions($0.offered, review: request.review) }
+            ?? [request.review?.confirm].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    /// The picks can be approved (always, without choices).
+    private var picksValid: Bool {
+        picked.map { picks.valid($0.offered) } ?? true
     }
 
     /// Buttons for exactly the request's `actions`, plus "Open in browser".
@@ -257,25 +279,25 @@ struct RequestRow: View {
                     Button("Review…") {
                         model.toggleExpanded(request.id)
                     }
-                } else if let review = request.review, review.confirm != nil {
+                } else if !approveQuestions.isEmpty, let review = request.review {
                     Button {
                         // the picks may ask the broker's question in place of the review's (replacing a key,
-                        // applying only some entries)
-                        let q = picked.map { picks.questions($0.offered, review: review) } ?? [review.confirm ?? ""]
-                        pendingConfirm = PendingConfirm(question: q.joined(separator: "\n\n"), digest: review.digest,
-                                                        choices: picked)
+                        // applying only some entries); the review's digest is pinned now
+                        pendingConfirm = PendingConfirm(question: approveQuestions.joined(separator: "\n\n"),
+                                                        digest: review.digest, choices: picked)
                     } label: {
-                        Text(verbatim: request.approveLabel)
+                        Text(verbatim: approveTitle)
                     }
-                    .disabled(!(picked.map { picks.valid($0.offered) } ?? true))
+                    .disabled(!picksValid)
                 } else {
                     Button {
                         model.decide(request, .approve, choices: picked)
                     } label: {
-                        Text(verbatim: allow == nil ? request.approveLabel : "Once")
+                        Text(verbatim: allow == nil ? approveTitle : "Once")
                     }
                     .help(Text(verbatim: allow == nil ? "" : "Approve this request only"))
-                    .disabled(!(picked.map { picks.valid($0.offered) } ?? true))
+                    // a question with no review to pin it to is never skipped: nothing to approve here
+                    .disabled(!picksValid || !approveQuestions.isEmpty)
                 }
             }
             if let allow, case .grant(_, let minutes) = allow {

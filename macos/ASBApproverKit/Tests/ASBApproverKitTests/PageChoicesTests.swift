@@ -61,9 +61,57 @@ final class PageChoicesTests: XCTestCase {
         XCTAssertEqual(w["rules_expiry"] as? String, "30")
         p.execHost = "replace"                          // not offered here
         XCTAssertNil(p.wire(c)["exec_host"])
+        XCTAssertFalse(p.valid(c))
+        p.execHost = "once"
         p.apply = []
         XCTAssertFalse(p.valid(c))
         XCTAssertNil(p.wire(c)["apply"])
+        p.apply = [1, 99]                               // an entry it does not offer is dropped
+        XCTAssertEqual(p.wire(c)["apply"] as? [Int], [1])
+        XCTAssertTrue(p.valid(c))
+        p.apply = [99]
+        XCTAssertFalse(p.valid(c))
+        // Limits the broker sent the wrong way round never trap.
+        var odd = c
+        odd.sessionLimits = .init(ttlS: .init(min: 900, max: 60), maxCalls: .init(min: 5, max: 1))
+        var q = ChoicePicks(odd)
+        q.ttlS = 900
+        q.maxCalls = 5
+        XCTAssertNil(q.wire(odd)["session_limits"])
+    }
+
+    /// Replacing a key is sent only with the broker's question to ask first.
+    func testAReplaceNeedsItsQuestion() {
+        let review = Review(text: "t", confirm: "The host key CHANGED. Approve once anyway?", digest: "d")
+        for q: String? in [nil, ""] {
+            let ex = PageChoices(execHost: .init(options: [.init(value: "once", label: "Once"),
+                                                           .init(value: "replace", label: "Replace")],
+                                                 replaceConfirm: q))
+            var p = ChoicePicks(ex)
+            p.execHost = "replace"
+            XCTAssertTrue(p.wire(ex).isEmpty)
+            XCTAssertFalse(p.valid(ex))
+            XCTAssertEqual(p.questions(ex, review: review), ["The host key CHANGED. Approve once anyway?"])
+        }
+    }
+
+    func testLabels() {
+        XCTAssertEqual(PageChoices.ttlLabel(30), "30 s")
+        XCTAssertEqual(PageChoices.ttlLabel(90), "1 min 30 s")       // never rounded down to "1 min"
+        XCTAssertEqual(PageChoices.ttlLabel(900), "15 min")
+        XCTAssertEqual(PageChoices.ttlLabel(7200), "2 hr")
+        XCTAssertEqual(PageChoices.ttlLabel(3659), "60 min 59 s")
+        let c = PageChoices(execHost: .init(options: [.init(value: "once", label: "Approve once"),
+                                                      .init(value: "remember", label: "Approve and remember")]),
+                            entries: [.init(index: 0, label: "a"), .init(index: 1, label: "b"), .init(index: 2, label: "c")])
+        var p = ChoicePicks(c)
+        XCTAssertEqual(p.approveLabel(c, fallback: "Approve once"), "Approve once")
+        p.execHost = "remember"
+        XCTAssertEqual(p.approveLabel(c, fallback: "Approve once"), "Approve and remember")
+        p.execHost = "once"
+        p.apply = [2]
+        XCTAssertEqual(p.approveLabel(c, fallback: "Apply all 3"), "Apply 1 of 3")
+        XCTAssertEqual(p.approveLabel(nil, fallback: "Approve"), "Approve")
     }
 
     /// Replacing a pinned key asks the broker's replace question, and picking only some entries asks the broker's
@@ -94,6 +142,11 @@ final class PageChoicesTests: XCTestCase {
         XCTAssertEqual(body["choices"] as? [String: [Int]], ["apply": [1]])
         XCTAssertNil(APIClient.decideBody(id: "r1", .deny, device: "mac-1", choices: ["apply": [1]])["choices"])
         XCTAssertNil(APIClient.decideBody(id: "r1", .approve, device: "mac-1")["choices"])
+        // never with a timed grant or an Always
+        XCTAssertNil(APIClient.decideBody(id: "r1", .grant(kind: .risk, minutes: 15), device: "mac-1",
+                                          choices: ["apply": [1]])["choices"])
+        XCTAssertNil(APIClient.decideBody(id: "r1", .always(kind: .risk), device: "mac-1",
+                                          choices: ["apply": [1]])["choices"])
         XCTAssertEqual(APIClient.apiLevel, 5)
     }
 }

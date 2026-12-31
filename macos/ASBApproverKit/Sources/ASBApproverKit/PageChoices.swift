@@ -119,32 +119,51 @@ public struct ChoicePicks: Equatable, Sendable {
         rulesExpiry = ""
     }
 
+    /// The picked entries the request offers (a pick it no longer offers is dropped).
+    public func picked(_ c: PageChoices) -> Set<Int> {
+        apply.intersection((c.entries ?? []).map(\.index))
+    }
+
     /// Only some of the entries are picked.
     public func partial(_ c: PageChoices) -> Bool {
         let all = Set((c.entries ?? []).map(\.index))
-        return !all.isEmpty && apply != all
+        return !all.isEmpty && picked(c) != all
     }
 
-    /// Whether these picks can be approved (at least one entry when there are entries).
+    /// Replacing the pinned key is picked, offered, and has the broker's question to ask first (without it, it
+    /// is never sent).
+    func replacing(_ c: PageChoices) -> Bool {
+        guard execHost == "replace", let ex = c.execHost, ex.options.contains(where: { $0.value == "replace" })
+        else { return false }
+        return !(ex.replaceConfirm ?? "").isEmpty
+    }
+
+    /// Whether these picks can be approved: at least one offered entry when there are entries, and a host-key
+    /// pick the request offers.
     public func valid(_ c: PageChoices) -> Bool {
-        (c.entries ?? []).isEmpty || !apply.isEmpty
+        let entriesOK = (c.entries ?? []).isEmpty || !picked(c).isEmpty
+        let hostOK = execHost == "once" || (execHost == "replace" ? replacing(c)
+            : c.execHost?.options.contains(where: { $0.value == execHost }) ?? false)
+        return entriesOK && hostOK
     }
 
     /// The `/decide` body's `choices`: only what differs from the page's most literal choice (empty: none).
     public func wire(_ c: PageChoices) -> [String: Any] {
         var out: [String: Any] = [:]
-        if let ex = c.execHost, execHost != "once", ex.options.contains(where: { $0.value == execHost }) {
-            out["exec_host"] = execHost
-            if execHost == "replace" {
+        if execHost == "replace" {
+            if replacing(c) {
+                out["exec_host"] = "replace"
                 out["confirm_replace"] = true       // the dialog asked `replaceConfirm` (`questions`)
             }
+        } else if let ex = c.execHost, execHost != "once", ex.options.contains(where: { $0.value == execHost }) {
+            out["exec_host"] = execHost
         }
         if let lim = c.sessionLimits {
             var l: [String: Any] = [:]
-            if let t = ttlS, t != lim.ttlS.max, (lim.ttlS.min...lim.ttlS.max).contains(t) {
+            if let t = ttlS, t != lim.ttlS.max, t >= lim.ttlS.min, t <= lim.ttlS.max {
                 l["ttl_s"] = t
             }
-            if let m = maxCalls, m != lim.maxCalls.max, (lim.maxCalls.min...lim.maxCalls.max).contains(m) {
+            if let m = maxCalls, m != lim.maxCalls.max, m >= lim.maxCalls.min, m <= lim.maxCalls.max {
                 l["max_calls"] = m
             }
             if !l.isEmpty {
@@ -155,8 +174,8 @@ public struct ChoicePicks: Equatable, Sendable {
            durs.contains(where: { $0.seconds == s }) {
             out["plan_granted_s"] = s
         }
-        if partial(c), !apply.isEmpty {
-            out["apply"] = apply.sorted()
+        if partial(c), !picked(c).isEmpty {
+            out["apply"] = picked(c).sorted()
         }
         if let ex = c.rulesExpiry, !rulesExpiry.isEmpty, ex.contains(where: { $0.value == rulesExpiry }) {
             out["rules_expiry"] = rulesExpiry
@@ -169,13 +188,43 @@ public struct ChoicePicks: Equatable, Sendable {
     /// answers either, as on the page).
     public func questions(_ c: PageChoices?, review: Review?) -> [String] {
         var base = review?.confirm
-        if let c, execHost == "replace", let q = c.execHost?.replaceConfirm {
+        if let c, replacing(c), let q = c.execHost?.replaceConfirm {
             base = q
         }
-        if let c, partial(c), let q = c.applyConfirm {
+        if let c, partial(c), let q = c.applyConfirm, !q.isEmpty {
             base = q
         }
         return [base].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    /// The Approve button's title for these picks: the host-key option's own words ("Approve and remember"), or
+    /// "Apply N of M" for some of a proposal's entries; else `fallback` (the review's label).
+    public func approveLabel(_ c: PageChoices?, fallback: String) -> String {
+        guard let c else { return fallback }
+        if execHost != "once", let o = c.execHost?.options.first(where: { $0.value == execHost }) {
+            return o.label
+        }
+        if partial(c) {
+            return "Apply \(picked(c).count) of \((c.entries ?? []).count)"
+        }
+        return fallback
+    }
+}
+
+extension PageChoices {
+    /// A session's time limit as the approver reads it: whole minutes or hours when it is one, else minutes and
+    /// seconds (never rounded down, so the label is never shorter than what is approved).
+    public static func ttlLabel(_ seconds: Int) -> String {
+        if seconds < 60 {
+            return "\(seconds) s"
+        }
+        if seconds % 3600 == 0 {
+            return "\(seconds / 3600) hr"
+        }
+        if seconds % 60 == 0 {
+            return "\(seconds / 60) min"
+        }
+        return "\(seconds / 60) min \(seconds % 60) s"
     }
 }
 

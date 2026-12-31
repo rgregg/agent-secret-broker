@@ -132,7 +132,8 @@ struct RequestDetailView: View {
         .readableWidth()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             DecisionBar(request: request, busy: model.busyIDs.contains(request.id), error: model.decideError,
-                        approveTitle: choices.durations.isEmpty ? nil : choices.buttonTitle(duration, cover: selectedCover(choices)),
+                        approveTitle: choicesTitle(request)
+                            ?? (choices.durations.isEmpty ? nil : choices.buttonTitle(duration, cover: selectedCover(choices))),
                         approveEnabled: choices.decision(duration, cover: selectedCover(choices)) != nil
                             && (duration != .once || offeredChoices(request).map { picks.valid($0) } ?? true),
                         approve: {
@@ -145,17 +146,15 @@ struct RequestDetailView: View {
                         enterValue: { model.openEntry(request) },
                         openSite: { model.openInBrowser(request) })
         }
+        .onChange(of: request.choices) { resetPicks(request) }
+        .onChange(of: request.review?.digest) { asking = nil }      // the dialog asked about another review
         .onAppear {
             #if DEBUG
             if Demo.expandAdvanced {
                 advanced = true
             }
             #endif
-            // The page's other choices start at its most literal; new choices from the broker start over.
-            if picksFor != request.choices {
-                picks = ChoicePicks(request.choices)
-                picksFor = request.choices
-            }
+            resetPicks(request)
             // Once per screen: the broker's default ("Allow for N min"), else Once. A later refresh keeps the pick.
             if !picked || !choices.durations.contains(duration) {
                 let first = choices.initialSelection
@@ -164,6 +163,23 @@ struct RequestDetailView: View {
                 picked = true
             }
         }
+    }
+
+    /// The page's other choices start at its most literal; new choices from the broker start over, and a question
+    /// asked about the old ones is dismissed.
+    private func resetPicks(_ request: PendingRequest) {
+        if picksFor != request.choices {
+            picks = ChoicePicks(request.choices)
+            picksFor = request.choices
+            asking = nil
+        }
+    }
+
+    /// Approve once's title for the picks ("Approve and remember", "Apply 1 of 3"), when the picks change it.
+    private func choicesTitle(_ request: PendingRequest) -> String? {
+        guard duration == .once, let offered = offeredChoices(request) else { return nil }
+        let label = picks.approveLabel(offered, fallback: request.approveLabel)
+        return label == request.approveLabel ? nil : label
     }
 
     /// The page's other choices the broker offers for Approve (API level 5), if any.
@@ -257,8 +273,9 @@ struct RequestDetailView: View {
         let button: String
         switch duration {
         case .once:
-            title = request.approveLabel + "?"
-            button = request.approveLabel
+            let label = offered.map { picks.approveLabel($0, fallback: request.approveLabel) } ?? request.approveLabel
+            title = label + "?"
+            button = label
         case .minutes:
             title = "Keep approving?"
             button = choices.buttonTitle(duration, cover: cover)

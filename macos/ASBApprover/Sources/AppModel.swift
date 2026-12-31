@@ -583,13 +583,15 @@ final class AppModel {
     private func send(id: String, _ decision: Decision, fromPopover: Bool = false, reviewed: Reviewed? = nil,
                       choices: PickedChoices? = nil) {
         guard let feed, !busyIDs.contains(id) else { return }
+        // the page's choices go with Approve (once) only, and only picks that can be approved
+        if decision == .approve, let choices, !choices.picks.valid(choices.offered) { return }
         busyIDs.insert(id)
         decideError = nil
         let device = self.device
         Task { [weak self] in
             do {
                 let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed,
-                                                   choices: decision == .deny ? nil : choices)
+                                                   choices: decision == .approve ? choices : nil)
                 guard let self else { return }
                 self.busyIDs.remove(id)
                 switch result {

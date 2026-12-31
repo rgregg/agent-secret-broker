@@ -241,7 +241,8 @@ public actor APIClient {
         return second
     }
 
-    /// `choices` (level 5, `ChoicePicks.wire`) go with an approval only, never a deny.
+    /// `choices` (level 5, `ChoicePicks.wire`) go with Approve (once) only: never a deny, a timed grant or an
+    /// Always.
     static func decideBody(id: String, _ d: Decision, device: String, reviewed: Reviewed? = nil,
                            choices: [String: Any] = [:]) -> [String: Any] {
         var body: [String: Any] = ["id": id]
@@ -270,7 +271,7 @@ public actor APIClient {
                 body["confirmed"] = true
             }
         }
-        if !choices.isEmpty, d != .deny {
+        if !choices.isEmpty, d == .approve {
             body["choices"] = choices
         }
         return body

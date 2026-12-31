@@ -512,7 +512,9 @@ final class AppModel {
             if request.review?.confirm != nil { return }        // only after its question was asked
             reviewed = request.reviewed(for: decision, confirmed: false)
         }
-        let picked = decision == .deny ? nil : choices
+        // the page's choices go with Approve (once) only, and only picks that can be approved
+        if decision == .approve, let choices, !choices.picks.valid(choices.offered) { return }
+        let picked = decision == .approve ? choices : nil
         Task { [weak self] in
             await self?.send(id: request.id, decision, reviewed: reviewed, choices: picked)
         }

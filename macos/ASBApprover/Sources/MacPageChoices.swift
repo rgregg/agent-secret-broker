@@ -30,7 +30,7 @@ struct MacPageChoices: View {
             if let lim = choices.sessionLimits {
                 Stepper(value: Binding(get: { picks.ttlS ?? lim.ttlS.max }, set: { picks.ttlS = $0 }),
                         in: lim.ttlS.min...max(lim.ttlS.min, lim.ttlS.max), step: 60) {
-                    Text(verbatim: "Open for at most \(Self.minutes(picks.ttlS ?? lim.ttlS.max))")
+                    Text(verbatim: "Open for at most \(PageChoices.ttlLabel(picks.ttlS ?? lim.ttlS.max))")
                 }
                 Stepper(value: Binding(get: { picks.maxCalls ?? lim.maxCalls.max }, set: { picks.maxCalls = $0 }),
                         in: lim.maxCalls.min...max(lim.maxCalls.min, lim.maxCalls.max)) {
@@ -80,10 +80,5 @@ struct MacPageChoices: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 4))
-    }
-
-    static func minutes(_ seconds: Int) -> String {
-        let m = max(1, seconds / 60)
-        return m >= 60 && m % 60 == 0 ? "\(m / 60) hr" : "\(m) min"
     }
 }
