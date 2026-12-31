@@ -94,7 +94,8 @@ pub fn banner_body(r: &PendingRequest) -> String {
     }
 }
 
-fn banner_facts(r: &PendingRequest) -> String {
+/// The banner body without a review's question: what a settled note and the Missed list show.
+pub fn banner_facts(r: &PendingRequest) -> String {
     match &r.prompt {
         Some(p) => {
             let head = format!("{} · {}", risk_word(p.risk.as_deref()), machine(r));
@@ -168,10 +169,8 @@ pub fn quick_question(r: &PendingRequest) -> Option<String> {
     if !matches!(quick_main(r), Some(QuickMain::Decide(_))) {
         return None;
     }
-    let q = match &r.quick {
-        Some(q) => q.primary.as_ref()?.confirm.clone()?,
-        None => return None, // an older broker's banner never approves a reviewed kind
-    };
+    // (no `quick`: an older broker's banner never approves a reviewed kind)
+    let q = r.quick.as_ref()?.primary.as_ref()?.confirm.clone()?;
     (!q.is_empty()).then(|| format!("{q} Approving answers yes."))
 }
 
@@ -734,6 +733,11 @@ mod tests {
         assert_eq!(
             banner_body(&r),
             "Run this as root? Approving answers yes.\nMedium risk · claude (build-01)\nPosts a review comment on PR 1234."
+        );
+        // A settled note has no button, so no question either.
+        assert_eq!(
+            banner_facts(&r),
+            "Medium risk · claude (build-01)\nPosts a review comment on PR 1234."
         );
         r.quick = Some(quick(Some(("approve", Some("d1"), None)), true));
         assert_eq!(quick_reviewed(&r).map(|v| v.confirmed), Some(false));

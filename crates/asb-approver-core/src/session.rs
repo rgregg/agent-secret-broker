@@ -72,7 +72,7 @@ impl Settled {
             id: r.id.clone(),
             outcome,
             title: format!("{}: {}", outcome.label(), text::credential_line(r)),
-            body: text::banner_body(r),
+            body: text::banner_facts(r), // the facts only: there is no button to answer a question
             at,
         }
     }
@@ -438,12 +438,12 @@ impl Session {
                     "This request changed after it was shown, or can no longer be approved here. Read it again."
                         .into(),
                 );
-                vec![]
+                self.refused_from_banner(id, from_window)
             }
             Ok(DecideResult::Refused) => {
                 self.decide_error =
                     Some("The broker refused that decision (it no longer offers it).".into());
-                vec![]
+                self.refused_from_banner(id, from_window)
             }
             Err(Error::SignInRequired) => self.handle(FeedEvent::SignInRequired),
             Err(e) => {
@@ -453,6 +453,16 @@ impl Session {
                 ));
                 vec![]
             }
+        }
+    }
+
+    /// A banner's decision the broker refused (409 or 400): the request is still pending and the banner is gone,
+    /// so the window opens on it, with the error, instead of the press being lost.
+    fn refused_from_banner(&mut self, id: &str, from_window: bool) -> Vec<Effect> {
+        if from_window {
+            vec![]
+        } else {
+            self.focus(id)
         }
     }
 
@@ -989,6 +999,23 @@ mod tests {
                 }),
             }]
         );
+    }
+
+    /// A banner approval the broker refused (the review changed, or the offer did) opens the window on the request,
+    /// which is still pending; from the window it only shows the error.
+    #[test]
+    fn a_refused_banner_decision_opens_the_window() {
+        let mut s = ready();
+        s.handle(page(&["a"]));
+        for r in [DecideResult::Changed, DecideResult::Refused] {
+            s.decision_done("a", true, Ok(r));
+            assert!(s.decide_error.is_some());
+            assert_eq!(
+                s.decision_done("a", false, Ok(r)),
+                vec![Effect::PresentWindow]
+            );
+            assert_eq!(s.focused.as_deref(), Some("a"));
+        }
     }
 
     #[test]

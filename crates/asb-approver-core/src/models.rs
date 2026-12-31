@@ -118,11 +118,12 @@ fn more_options() -> String {
 }
 
 impl Quick {
-    /// No main button: what an unreadable quick prompt is (it fails closed).
+    /// No main button and no Deny: what an unreadable quick prompt is (it fails closed; More options still opens
+    /// the request).
     pub fn none() -> Quick {
         Quick {
             primary: None,
-            deny: Some("Deny".into()),
+            deny: None,
             more: more_options(),
         }
     }
