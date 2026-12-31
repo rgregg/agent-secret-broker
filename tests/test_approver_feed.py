@@ -355,7 +355,7 @@ class Views(Base):
         high = self.pushed("/y")
         self.assertEqual(high.risk["level"], "high")
         self.assertIn("always:risk", approver_api.offered_actions(self.broker, high, 4))   # a human may at any risk
-        self.assertNotIn("grant:15", approver_api.offered_actions(self.broker, high))   # no one-tap Allow at high
+        self.assertIn("grant:15", approver_api.offered_actions(self.broker, high))   # high is as any other
         self.broker.grants_cfg["enabled"] = False
         self.assertFalse([a for a in approver_api.offered_actions(self.broker, req, 4) if a.startswith("grant:")])
         self.assertIn("always:risk", approver_api.offered_actions(self.broker, req, 4))   # Always does not need them
@@ -682,9 +682,9 @@ class ApprovalOptions(Base):
         v = approver_api.request_view(self.broker, req, api=4)
         self.assertEqual(sorted({a.split(":")[1] for a in v["actions"] if a.startswith("grant:")}), ["any", "risk"])
         self.assertIn("rated high or lower", v["grant_labels"]["risk"])
-        self.assertEqual([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")],
-                         [])                                     # an older app's one-tap Allow: never at high
-        self.assertIsNone(v["default_grant"])
+        # treated as any other request (Ryan, 2026-12-31): an older app's one-tap Allow, and the default
+        self.assertTrue([a for a in approver_api.offered_actions(self.broker, req, 2) if a.startswith("grant:")])
+        self.assertTrue(v["default_grant"].startswith("grant:risk:"))
         req.risk = {k: v for k, v in __import__("secret_broker.risk", fromlist=["x"]).assess(req.mode, req.names, req.spec).items()
                     if k in ("level", "model", "reasons")}     # what no model verdict gives: "treated as high"
         self.assertEqual(req.risk["level"], "high")              # unrated: everything only, at any level
@@ -765,4 +765,9 @@ class ApprovalOptions(Base):
         self.assertIn("grant:risk:15", acts)
         self.assertIn("grant:any:60", acts)
         self.assertIn("always:risk", acts)
+        # a session is rated high by code, and treated as any other request (Ryan, 2026-12-31)
+        self.assertEqual(req.risk["level"], "high")
+        v = approver_api.request_view(self.broker, req, api=4)
+        self.assertEqual(v["quick"]["primary"]["action"], v["default_grant"])
+        self.assertTrue(v["default_grant"].startswith("grant:risk:"))
 

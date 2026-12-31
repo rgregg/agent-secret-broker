@@ -6,8 +6,8 @@ and at most three buttons, in this order:
 
 1. the main one, at most one of:
    - "Allow for N min": a timed `risk` approval (up to this request's rating, for its client only), where
-     Broker.quick_grant_ok allows it as a one-tap choice (never on a root command, an unrated request or a request
-     rated high);
+     Broker.quick_grant_ok allows it as a one-tap choice (never on a root command, an unrated request or one with a warning
+     about which machine it is; a request rated high is treated as any other);
    - "Approve": once, where an approval may be made from this place but no timed one may be the default;
    - "Open to enter value": a credential whose value is typed on the approval page (it opens that page);
    - nothing, where this place may not approve (the action policy's `approve_max_risk`, or a kind it cannot show);

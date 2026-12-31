@@ -26,8 +26,8 @@
 - API level 3 (`/pending?api=3`, the apps of before 2026-12-30, which know the kinds exact, ceiling, host, any and
   root): the same, except that `risk` is offered and decided under the id the app knows, `ceiling` (`root` on a root
   command), with the new words in `grant_labels`, and no Always is offered. Levels 1-2 keep `grant:<minutes>`, which
-  means `risk` and is offered only where it may be a one-tap choice (Broker.quick_grant_ok: not on a root command
-  or a request rated high). The older `always` and `always_script` ids (a standing Always) are no
+  means `risk` and is offered only where it may be a one-tap choice (Broker.quick_grant_ok: not on a root command,
+  an unrated request or one with a warning about which machine it is). The older `always` and `always_script` ids (a standing Always) are no
   longer offered at any level.
 - API level 5 (`/pending?api=5`): rows also carry `choices` (appchoices: remembering or replacing a host key, a
   session's shorter limits, a plan's shorter duration, proposal entries and their expiry), and `/decide` takes them as
@@ -656,7 +656,7 @@ def _prompt_view(broker, req, actions, api=4):
     "short", "ai" (the description is model-written, unverified), "risk", "machine"}; `default_minutes` (the
     approver's last "Allow for" duration, or 30) and `default_grant` (the action id the main "Allow for" button sends,
     `grant:risk:<minutes>`, at level 3 `grant:ceiling:<minutes>`, where Broker.quick_grant_ok allows it: never `any`,
-    a root grant or a high request)."""
+    a root grant, an unrated request or one with a machine warning; a request rated high as any other)."""
     mins = broker.grant_prefs.minutes(broker.cfg.get("allowed_user"), broker.grant_durations())
     f = prompt_mod.facts(req, mins)
     want = f"grant:{'risk' if api >= 4 else _level3_id(req, 'risk')}:{mins}"

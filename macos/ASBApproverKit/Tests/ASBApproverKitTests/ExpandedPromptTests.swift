@@ -35,7 +35,7 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.id),
                        ["asb.x.grant:risk:30", "asb.x.deny", "asb.review"])
         XCTAssertEqual(ExpandedPrompt.actions(for: r).first?.decision, .grant(kind: .risk, minutes: 30))
-        // Approve where there is no quick timed approval (high, unrated, grants off: the broker decides).
+        // Approve where there is no quick timed approval (a root command, unrated, grants off: the broker decides).
         XCTAssertEqual(ExpandedPrompt.actions(for: http(["deny", "approve"])).map(\.title),
                        ["Approve", "Deny", "More options"])
         // An hour is "1 hr", as the broker says it.

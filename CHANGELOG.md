@@ -85,6 +85,12 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **A request rated high is treated as any other.** Its quick places' main button is **Allow for 30 min** (up to
+  high, for this machine), the card and the apps' full views pick that by default, older apps get their "Allow N min"
+  button, and "up to high" asks no second question (Ryan, 2026-12-31). This includes every SSH login and session.
+  Root commands keep Approve once as the quick button (the root grant only under More options, never the default);
+  unrated requests, scripts the broker cannot read and host-key warnings are unchanged.
+
 - **Linux app: the broker's quick prompt (approver API level 4).** Its banner shows the broker's `quick`: **Allow
   for 30 min**, **Approve** or **Open to enter value**, then **Deny**, then **More options** (the window). A reviewed
   kind (root and remote commands, plans, proposals, held WebSocket messages) is approved from the banner with its

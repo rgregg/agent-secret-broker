@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from secret_broker import destguard as _destguard  # noqa: E402
+from secret_broker import approver_api, destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import grants as grants_mod  # noqa: E402
 from secret_broker.clients import ANY  # noqa: E402
@@ -463,6 +463,32 @@ class Using(Base):
         self.broker._by_id[rid].done.wait(10)
         self.assertEqual([g["kind"] for g in self.broker.active_grants()], ["any"])
         self.assertEqual(self.result(self.sign())["status"], "approved")
+
+    def test_a_verified_ssh_login_gets_the_one_tap_allow_as_any_other(self):
+        # rated high by code, and treated as any other request (Ryan, 2026-12-31) once its server is verified
+        rid = self.sign()
+        r = self.broker._by_id[rid]
+        self.assertFalse(self.broker.quick_grant_ok(r))           # unverified: only everything, never one tap
+        with mock.patch.object(type(self.broker), "grant_target", lambda b, req: ("SHA256:" + "A" * 43, "git")):
+            self.assertEqual(self.broker.grant_kinds(r)[0], ["risk", "any"])
+            self.assertTrue(self.broker.quick_grant_ok(r))
+            self.assertEqual(self.broker._notify_grant(r, 15), ("risk", 15))
+            # a warning about which machine it is: never one tap, on any place (the card picks Once)
+            for flag in ("machine_mismatch", "bind_invalid", "chain_mismatch"):
+                with self.subTest(flag=flag):
+                    r.spec.setdefault("host", {})[flag] = True
+                    self.assertFalse(self.broker.quick_grant_ok(r))
+                    self.assertIsNone(self.broker._notify_grant(r, 15))
+                    v = approver_api.request_view(self.broker, r, api=4)
+                    self.assertIsNone(v["default_grant"])
+                    self.assertFalse([a for a in approver_api.offered_actions(self.broker, r, 2)
+                                      if a.startswith("grant:")])
+                    del r.spec["host"][flag]
+            for key in ("pinned_mismatch", "mismatch"):
+                with self.subTest(key=key), mock.patch.object(type(self.broker), "server_naming",
+                                                              lambda b, req, k=key: {k: True}):
+                    self.assertFalse(self.broker.quick_grant_ok(r))
+            self.assertTrue(self.broker.quick_grant_ok(r))         # control: the warning was the reason
 
     def test_no_model_verdict_is_no_rating(self):
         self.broker.summarizer = _Stub("x", "high")
@@ -1003,12 +1029,13 @@ class CardLayout(Base):
         self.assertIn("gwarn-any", card)
         self.assertNotIn("cannot read", card)
 
-    def test_high_risk_card_offers_up_to_high_but_never_as_the_default(self):
+    def test_high_risk_card_defaults_to_up_to_high_as_any_other(self):
+        # Ryan, 2026-12-31: a request rated high is treated as any other: "up to high" is the default pick
         self.broker.summarizer = _Stub("x", "high")
         self.http()
         card = self.card(self.get("/")[1])
-        self.assertNotIn("value=risk checked", card)                   # a one-tap Allow at high: never
-        self.assertRegex(card, r"name=g_dur id=[^ ]+-d-once value=once checked")
+        self.assertIn("value=risk checked", card)
+        self.assertNotRegex(card, r"name=g_dur id=[^ ]+-d-once value=once checked")
         self.assertIn(">Up to high</label>", card)
         self.assertIn("approve_grant_risk_client_5", card)
         self.assertIn("approve_grant_any_client_5", card)
