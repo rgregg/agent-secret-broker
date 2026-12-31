@@ -10506,7 +10506,8 @@ def approval_handler(broker):
                      "gbusy": "A retry for that proposal is already running.",
                      "gstale": "Nothing to retry: the failed entries are gone (they are kept in memory "
                                "for one proposal lifetime and lost on a broker restart).",
-                     "always": "Approved, and always approved from now on (this kind of request only).",
+                     "always": "Approved, and always approved from now on, as the card said. Revoke it on the "
+                               "credential's Policies page.",
                      "grant": "Approved, and further requests are approved for a while.",
                      "sshrule": "Approved, and this key is always approved for that account on that server.",
                      "norule": "No standing rule was created; the request is still waiting.",
@@ -12026,7 +12027,7 @@ def approval_handler(broker):
             rule = sshrules_mod.parse_decision(decision, form)
             exec_host = _exec_host_choice(decision)
             parsed = (("approve", False, None) if rule or exec_host else _parse_decision(decision))
-            if parsed is None and decision.startswith("approve") and rule is not False:   # (False: a bad SSH rule, 404)
+            if nonce and parsed is None and decision.startswith("approve") and rule is not False:   # (False: a bad SSH rule, 404)
                 # an approve value no current card sends (an older kind or a forged one): refused, never read as Deny
                 return _page(self, 400, "<h1>That choice is not available</h1><p>Go back and use one of the "
                              "buttons on the card. The request is still waiting.</p>")

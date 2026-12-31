@@ -178,8 +178,8 @@ class AlwaysScope(Base):
     def test_ssh_has_no_always_and_creates_none(self):
         rid = self.sign()
         page = self.card(rid)
-        self.assertNotIn("approve_always", page)
-        self.assertNotIn("Always approve", page)
+        self.assertNotRegex(page, r"approve_always|_client_always")      # unverified server: no Always at all
+        self.assertIn("approve_grant_any_client_5", page)                 # control: the card has its choices
         code, _ = self.broker.decide_via("dashboard", rid, "approve", "alice", always=True)
         self.assertEqual(code, 200)
         self.assertEqual(self.standing("deploy"), [])

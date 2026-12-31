@@ -953,7 +953,9 @@ class ClientsMixin:
         rules. Returns {"removed": {...}, "failed": n}. A vault write that fails leaves the
         rule in place but harmless (client ids are never reused) and is reported."""
         removed, failed = {"timed": 0, "always": 0, "ssh": 0}, 0
-        removed["timed"] = len(self.grants.revoke_client(cid))
+        gone = self.grants.revoke_client(cid)
+        removed["timed"] = sum(g.get("expires_at") is not None for g in gone)
+        removed["always"] = len(gone) - removed["timed"]          # Always grants; standing entries add below
         with self._cfg_lock:
             for name, sc in list(self.cfg["secrets"].items()):
                 entries = sc.get("standing") or []

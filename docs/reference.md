@@ -3312,8 +3312,9 @@ logins, sessions, held WebSocket messages and requests for several credentials, 
 as the card's and the apps' way to say Always for a host. It is **not offered** (the card's disabled Always chip says
 why) on an internal credential, an SSH key set to `ssh_agent: ask`, a request a grant can never cover (above), a
 client set to never auto-approve or whose `risk.auto_approve_max` is `none`, an env request whose script is not
-visible, an `http`/`env` request whose mode is not in the credential's effective `auto_modes`, a root command, and a
-remote command or SSH login whose host key is not pinned (or whose server is not verified). An unrated request is
+visible, an `http`/`env` request whose mode is not in the credential's effective `auto_modes`, a root command, a
+remote command or SSH login whose host key is not pinned (or whose server is not verified), and an SSH login to a
+server that is not on the key's `ssh_hosts.allowed` (when that is set). An unrated request is
 offered `any` only. An Always is used only while the same holds for the request it covers (`auto_approve_max` not
 `none` for that client; the mode in `auto_modes` for http and env); the operator cap `timed_grants.max_risk` and
 `timed_grants.enabled` apply to timed grants only.
