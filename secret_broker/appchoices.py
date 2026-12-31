@@ -18,6 +18,7 @@ choose more than the page could.
 - `rules_expiry` (a policy proposal): `[{"value", "label"}]`; `""` keeps the expiry each entry proposes, a number of
   days only shortens it.
 """
+from . import approver_review as review_mod
 from . import execmode as exec_mod
 from . import execprobe as execprobe_mod
 from . import plans as plans_mod
@@ -33,7 +34,9 @@ REPLACE_CONFIRM = ("I expect this server's key to have changed, and I want to re
 
 
 def _clean(s):
-    s = "".join(c if c.isprintable() else " " for c in str(s or ""))
+    """A label as the review and the approval page show agent-written text: every character but printable ASCII as
+    `<U+XXXX>` (no look-alike letters, no invisible or right-to-left ones), capped."""
+    s = review_mod.one_line(s or "")
     return s if len(s) <= LABEL_MAX else s[:LABEL_MAX - 1] + "…"
 
 
@@ -110,10 +113,12 @@ def parse(raw):
         return {}
     if not isinstance(raw, dict) or set(raw) - KEYS:
         return None
+    if any(v is None for v in raw.values()):
+        return None                     # a key sent is a choice made: null is none of its values
     eh, cr = raw.get("exec_host"), raw.get("confirm_replace", False)
     if eh is not None and eh not in ("once", "remember", "replace"):
         return None
-    if not isinstance(cr, bool) or (cr and eh != "replace"):
+    if not isinstance(cr, bool) or (cr and eh != "replace") or ("confirm_replace" in raw and eh is None):
         return None
     lim = raw.get("session_limits")
     if lim is not None:

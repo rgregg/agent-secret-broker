@@ -31,8 +31,17 @@ class Shapes(unittest.TestCase):
                     {"exec_host": "remember", "confirm_replace": True}, {"session_limits": {}},
                     {"session_limits": {"ttl_s": "60"}}, {"session_limits": {"ttl_s": True}},
                     {"session_limits": {"x": 1}}, {"plan_granted_s": 1.5}, {"apply": []}, {"apply": [1, 1]},
-                    {"apply": ["0"]}, {"apply": 0}, {"rules_expiry": 30}):
+                    {"apply": ["0"]}, {"apply": 0}, {"rules_expiry": 30}, {"session_limits": None},
+                    {"apply": None}, {"exec_host": None}, {"rules_expiry": None}, {"plan_granted_s": None},
+                    {"confirm_replace": False}, {"exec_host": None, "confirm_replace": False}):
             self.assertIsNone(appchoices.parse(bad), bad)
+
+    def test_labels_are_one_plain_line(self):
+        label = appchoices._entry_label({"kind": "guidance", "name": "be\u0074a\u200b\nx"})
+        self.assertNotIn("\u200b", label)
+        self.assertNotIn("\n", label)
+        self.assertTrue(label.startswith("Guidance for "))
+        self.assertLessEqual(len(appchoices._clean("a" * 500)), appchoices.LABEL_MAX)
 
     def test_a_choice_for_another_kind_is_refused(self):
         class R:

@@ -10,7 +10,8 @@ access. On first start (no file) it is seeded from every SSH key's known_hosts l
 Name resolution for a request, strongest first: pinned (a known_hosts line on THIS key gives the verified
 fingerprint) > saved (this directory) > suggested (a name the client sent, never verified) > none.
 
-Only an approver on the dashboard or the approval link page writes it (with a tick: "I compared the fingerprint");
+Only an approver on the dashboard, the approval link page or an approver app's full view writes it (with a tick: "I
+compared the fingerprint");
 the agent API has no write path, and nothing here is in list, which, status or the agent audit view.
 """
 import ipaddress

@@ -12,7 +12,7 @@ Invariants (enforced in broker.py and here, tested in tests/test_sessions.py):
   * a session is opened by a human: the open request is HIGH by code (no model call),
     never auto-approved by policy allow, Always, timed grants or SSH rules; a human decides it on
     the approval site, a notification button (push, Home Assistant, Telegram) or the approver app,
-    and only the approval site can shorten its limits. The one other
+    and only the approval site (or an app's full view, approver API level 5) can shorten its limits. The one other
     way in is an explicit `http_session` / `ws_session` rule (sessionrules.py) that bounds the
     whole manifest and caps the limits; an Always on the session card (approval site or app, never a
     notification) stores such a rule bounded by exactly that card (`_session_always_create`);

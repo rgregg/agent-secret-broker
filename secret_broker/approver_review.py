@@ -216,7 +216,7 @@ def _exec(broker, req):
             lines += [f"HOST KEY CHANGED for {where}", f"Presented now: {fp}{kind}", f"Pinned: {sp.get('pinned_fp')}",
                       exec_mod.CHANGED_TEXT]
             confirm = (f"The host key of {where} CHANGED. Approve this command once anyway? Nothing is pinned; "
-                       "to replace the pinned key, choose that instead.")
+                       "to replace the pinned key, choose that in the app's full view or on the approval page.")
         elif st == "same_key_elsewhere":
             lines += [f"A host and port this key has not pinned: {where}. Same key as {sp.get('same_as') or '?'}.",
                       f"Key presented: {fp}{kind}", exec_mod.FIRST_USE]
@@ -283,7 +283,8 @@ def _guidance(broker, req):
         return _held(_STALE)
     n = len(ents)
     text = "\n\n".join([f"Guidance proposal: {n} credential{'' if n == 1 else 's'}", proposals_mod.WARNING]
-                       + blocks + ["Apply all applies every entry above. You can pick entries instead."])
+                       + blocks + ["Apply all applies every entry above. To pick entries, use the app's full view or the "
+                                    "approval page."])
     return _ready(req, text, f"Apply all {n}", confirm=_guidance_confirm(ents))
 
 
@@ -317,8 +318,8 @@ def _rules(broker, req):
     head = [f"Policy proposal: {rulesprop_mod.summary(ents)}", rulesprop_mod.WARNING]
     if req.spec.get("note"):
         head.append("Agent's note (unverified): " + one_line(req.spec["note"]))
-    tail = (f"Apply all applies all {n} entr{'y' if n == 1 else 'ies'} with the expiry each proposes. You can "
-            "pick entries or shorten the expiry instead.")
+    tail = (f"Apply all applies all {n} entr{'y' if n == 1 else 'ies'} with the expiry each proposes. To pick "
+            "entries or shorten the expiry, use the app's full view or the approval page.")
     forever = sum(1 for e in ents if e["kind"] != "guidance" and e.get("expiry") == "never")
     confirm = (f"Apply all {n}: {rulesprop_mod.summary(ents)}"
                + (f", {forever} never expiring" if forever else "")
@@ -354,7 +355,7 @@ def _plan(broker, req):
         lines.append(f"description: {one_line(sp['description'])}")
     lines += [f"Manifest {sp['manifest_hash'][:8]}.", "",
               "No standing approval, Always or timed grant can cover a plan; approve only a plan you expected. "
-              "You can approve it for less time instead."]
+              "To approve it for less time, use the app's full view or the approval page."]
     confirm = (f"This plan can {'; '.join(sp['flags'])}. Approve anyway?" if sp["tier"] == "high" else None)
     return _ready(req, "\n".join(lines), f"Approve plan: {n} rule{'' if n == 1 else 's'}", confirm=confirm)
 

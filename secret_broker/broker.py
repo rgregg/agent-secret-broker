@@ -9393,8 +9393,8 @@ def _decision_controls(broker, req):
                   f"<label>{'Max frames' if ws else 'Max calls'} <input type=number name=session_max_calls step=1 "
                   f"min=1 max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>")
         return _action_card(broker, req, ("approve", "Approve session"), before=limits,
-                            after="<p class=scope><small class=muted>A notification or app Approve opens it with the "
-                                  "limits above. Revoke it any time on the Clients tab.</small></p>")
+                            after="<p class=scope><small class=muted>A notification or quick app Approve opens it with "
+                                  "the limits above. Revoke it any time on the Clients tab.</small></p>")
     if req.mode == "ws_message":    # Send once, timed, Always, or Deny
         return _action_card(broker, req, ("approve", "Send once"))
     if req.mode == "exec" and req.spec.get("probe") == "checking":

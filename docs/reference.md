@@ -264,8 +264,8 @@ key's known_hosts lines. It holds **labels only**: no rule, grant, pin, `allowed
 entry or SSH host rule reads it, and losing the file loses names, never access.
 
 - **Save this name.** When the server proved its host key and the client suggested a name
-  the directory does not have for it, the card (dashboard or link page only, never a
-  notification button or app) offers to save it with the decision, approve or deny. The
+  the directory does not have for it, the card (dashboard, link page or an approver app's full
+  view, never a notification button) offers to save it with the decision, approve or deny. The
   name can be edited. Saving needs the tick "I compared the fingerprint". Names are ASCII
   host names (letters, digits, `.`, `-`) or IP literals, lower case; anything else (Unicode
   lookalikes, `_`, wildcards, a port) cannot be saved, and a suggestion that fails is shown
@@ -1981,7 +1981,7 @@ Anything running as you on the computer where an approver app is signed in can a
 - The app's banner shows only the same title and text line as a Web Push notification, never the
   request details. Request text in the app is shown as plain text.
 - `session` requests (HTTP and WebSocket sessions) get Deny and Approve; Approve opens the session
-  with the limits the agent asked for (shorten them on the approval site). They also get `always` when an
+  with the limits the agent asked for (shorten them on the approval site, or in an app at API level 5: `choices`). They also get `always` when an
   [Always on the session card](#always-on-a-session-card) is possible: it opens the session and stores a session rule
   bounded by that request.
 - Every kind of request can be approved in the app, except a credential request whose value you type. For the kinds
@@ -1991,9 +1991,9 @@ Anything running as you on the computer where an approver app is signed in can a
   The app shows it, and Approve is accepted only with the review's `digest`, so the app approves what it showed;
   if the request changed since, the answer is 409 and nothing is claimed. See "Reviews" below.
 - What Approve means for those kinds is the page's most literal choice: a root or remote command runs once as shown
-  (an unpinned host key is used once and pinned nowhere; pinning stays on the page), a held message is sent once,
-  a proposal applies every entry with the expiry each proposes, a plan runs for the time it asked for. Shorter
-  times, picking entries, Always on a message type and remembering a host key stay on the approval page. A root
+  (an unpinned host key is used once and pinned nowhere), a held message is sent once, a proposal applies every
+  entry with the expiry each proposes, a plan runs for the time it asked for. Shorter times, picking entries and
+  remembering or replacing a host key are an app's at API level 5 (`choices`, below), else the approval page's. A root
   command, a changed host key, a high plan, every guidance or policy proposal (Apply all), and a WebSocket setup
   change that lets any message type through more easily than now (compared type by type: refused becomes held or
   sent, held becomes sent; turning WebSocket on counts, and so does replacing a preset's blocked types) ask a second
@@ -2168,9 +2168,10 @@ review's `digest`, so a review that changed while the dialog was open is refused
 
 `decide` body: `id`, `decision` (`approve` or `deny`), and optionally `grant_minutes` with `grant_kind` (`risk` or
 `any`, level 4; `ceiling`, `root` or `any`, level 3; without it a grant is `risk`), `always: true` with `grant_kind`
-(an Always of that kind, level 4), `rule_scope` (ignored: every lasting choice is for this client), `device`, `reviewed` (the row's `review.digest`) and
-`confirmed` (`true` once the app asked the review's `confirm` question). Unknown keys, `grant_minutes`
-together with `always`, and any of them, `reviewed` or `confirmed` with `deny` are refused (400). An approval of a
+(an Always of that kind, level 4), `rule_scope` (ignored: every lasting choice is for this client), `device`, `reviewed` (the row's `review.digest`),
+`confirmed` (`true` once the app asked the review's `confirm` question) and `choices` (level 5, below). Unknown keys,
+`grant_minutes` together with `always`, and any of them, `reviewed`, `confirmed` or `choices` with `deny` are refused
+(400). An approval of a
 row with a review needs `reviewed`, and `confirmed` when the review has a question (400 otherwise); a `reviewed`
 that no longer matches is 409. It goes through `decide_via("app", ...)` with the same checks as the page.
 
@@ -4774,8 +4775,8 @@ credential) or **Everything** (`any`), for the chosen minutes or Always, and thi
 Always, which stored a session rule bounded by the card, is no longer offered (see
 [Always on a session card](#always-on-a-session-card)). A human decides it on the approval site, with a notification button (push, Home Assistant,
 Telegram; the usual `notify_actions` policy applies, and the request is always high) or in the approver app.
-A button or app Approve opens the session with the limits the agent asked for; only the approval site can shorten
-them. The one exception is an explicit `http_session` rule that bounds the whole manifest
+A button or app Approve opens the session with the limits the agent asked for; only the approval site, or an app's
+full view at API level 5 (`choices.session_limits`), can shorten them. The one exception is an explicit `http_session` rule that bounds the whole manifest
 ([Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session)). It follows the other approval requests' rules for pending caps (3 requests, 2 session requests per
 client), the deny cooldown per credential and the request TTL (`ttl_seconds`).
 
@@ -4922,7 +4923,7 @@ by code with no model call, never auto-approved by policy `allow`, a single-call
 [Auto-approving sessions](#auto-approving-sessions-http_session-and-ws_session); the card's Always chip stores one, see
 [Always on a session card](#always-on-a-session-card)). A human decides it on the approval
 site, with a notification button or in the approver app; a button or app Approve opens it with the requested limits, and
-only the approval site can shorten them. The card names the credential,
+only the approval site, or an app's full view at API level 5, can shorten them. The card names the credential,
 `scheme://host:port`, how the credential signs in, the time limit (fixed from approval, never extended) and the caps; the
 approver may shorten the time and frame cap, never lengthen them. The agent supplies no purpose text (it is refused); the
 path and query it chose are shown escaped and labelled unverified, and are not in the notification. The session is the
