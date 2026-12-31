@@ -37,10 +37,10 @@ final class ASBApproverTests: XCTestCase {
     }
 
     func testTheExpandedDemosAreApprovable() {
-        // The screenshots show the card's three buttons: Approve, Deny, More options.
-        for r in [Demo.expandedHTTP, Demo.execRequest] {
+        // The screenshots show the card's three buttons: the broker's main one, Deny, More options.
+        for (r, main) in [(Demo.expandedHTTP, "Allow for 15 min"), (Demo.execRequest, "Approve")] {
             XCTAssertTrue(ExpandedPrompt.approvable(r))
-            XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.title), ["Approve", "Deny", "More options"])
+            XCTAssertEqual(ExpandedPrompt.actions(for: r).map(\.title), [main, "Deny", "More options"])
         }
     }
 

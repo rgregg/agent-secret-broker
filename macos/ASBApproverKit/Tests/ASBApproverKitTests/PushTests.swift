@@ -96,7 +96,7 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(quick(["a": "approve", "r": digest, "c": true])?.review, Reviewed(digest: digest, confirmed: true))
         XCTAssertEqual(quick(["a": "approve", "c": true])?.confirmed, false)        // nothing to confirm
         XCTAssertNil(quick(["a": "approve"])?.review)
-        for bad: Any in [["a": "deny"], ["a": "always:any"], ["a": "enter"], ["a": "grant:exact:15"], ["x": 1], "approve",
+        for bad: Any in [["a": "deny"], ["a": "always:any"], ["a": "enter"], ["a": "grant:exact:15"], ["a": "grant:any:30"], ["x": 1], "approve",
                          ["a": "approve", "r": "short"], ["a": "approve", "r": String(repeating: "G", count: 64)]] {
             XCTAssertNil(quick(bad), "\(bad)")
         }

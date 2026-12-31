@@ -854,7 +854,9 @@ final class AppModel {
             }
             let result = try await api.decide(id: id, decision, device: device, reviewed: quick?.review)
             if result == .refused || result == .changed {
+                // still pending: it stays in the list, to be looked at again
                 PromptNotifications.postFailure(requestID: id, "The broker refused that decision. Open the app to look again.")
+                return
             }
             await feed?.remove(id: id)
         } catch {

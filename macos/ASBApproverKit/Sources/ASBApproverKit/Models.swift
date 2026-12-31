@@ -109,6 +109,13 @@ public enum Decision: Hashable, Sendable, Codable {
         return false
     }
 
+    /// A timed approval of the `risk` kind: the only one a single tap (a quick prompt's main button, a banner's
+    /// "Allow for N min", the default grant) may send, its title being "Allow for N min".
+    public var isQuickGrant: Bool {
+        if case .grant(kind: .risk, _) = self { return true }
+        return false
+    }
+
     /// An Always (any kind).
     public var isAlways: Bool {
         if case .always = self { return true }
@@ -496,15 +503,20 @@ public struct PendingRequest: Codable, Identifiable, Equatable, Sendable {
         defaultMinutes = try? c.decodeIfPresent(Int.self, forKey: .defaultMinutes)
         // Lossy, and only an offered grant: a default the request does not offer is no default.
         let grant = (try? c.decodeIfPresent(String.self, forKey: .defaultGrant)).flatMap(Decision.init(actionID:))
-        if let grant, case .grant = grant, actions.contains(grant) {
+        if let grant, grant.isQuickGrant, actions.contains(grant) {
             defaultGrant = grant
         } else {
             defaultGrant = nil
         }
         alwaysLabels = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysLabels)) ?? [:]
         alwaysConfirm = (try? c.decodeIfPresent([String: String].self, forKey: .alwaysConfirm)) ?? [:]
-        // Lossy: a quick prompt this version cannot read is none (the card then offers what `actions` has).
-        quick = (try? c.decodeIfPresent(Quick.self, forKey: .quick)) ?? nil
+        // A quick prompt this version cannot read (or null) is one with no main button: it fails closed. Only an
+        // older broker, which sends no `quick`, leaves it nil.
+        if c.contains(.quick) {
+            quick = (try? c.decode(Quick.self, forKey: .quick)) ?? Quick(primary: nil)
+        } else {
+            quick = nil
+        }
     }
 
     /// The decision a notification's "Allow N min" button sends: the default grant when it is for `minutes`, else

@@ -301,17 +301,16 @@ struct RequestRow: View {
         .padding(.leading, 18)
     }
 
-    /// Sends `decision`, or asks `question` first (with the review's own question, when it has one, and its
-    /// digest pinned now).
+    /// Sends `decision`, or asks first: the review's own question (approving answers it) and `question`, the
+    /// kind's, whichever there are. The review's digest is pinned when the dialog opens.
     private func ask(_ decision: Decision, question: String?, title: String, button: String) {
-        guard let question else {
+        let message = [request.review?.confirm, question].compactMap { $0 }.filter { !$0.isEmpty }
+        guard !message.isEmpty else {
             model.decide(request, decision)
             return
         }
-        let review = request.review.flatMap { r in r.confirm.map { (question: $0, digest: r.digest) } }
         pendingGrant = PendingGrant(decision: decision, title: title, button: button,
-                                    question: review.map { $0.question + "\n\n" + question } ?? question,
-                                    digest: review?.digest)
+                                    question: message.joined(separator: "\n\n"), digest: request.review?.digest)
     }
 
     // MARK: - Text

@@ -97,7 +97,7 @@ public struct PushQuick: Equatable, Sendable {
     /// From `asb.q`: an approve or a timed approval, a 64-hex digest when there is one; anything else is nil.
     init?(_ value: Any?) {
         guard let q = value as? [String: Any], let a = q["a"] as? String, let d = Decision(actionID: a),
-              d == .approve || d.isGrant else { return nil }
+              d == .approve || d.isQuickGrant else { return nil }
         let r = q["r"] as? String
         if let r, !(r.utf8.count == 64 && r.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) })) {
             return nil

@@ -70,6 +70,19 @@ final class ExpandedPromptTests: XCTestCase {
         XCTAssertEqual(ExpandedPrompt.actions(for: http(["deny", "approve"], quick: nil, hold: "Not yet.")).map(\.title),
                        ["Deny", "More options"])
         XCTAssertEqual(ExpandedPrompt.actions(for: http(["deny"], quick: nil)).map(\.title), ["Deny", "More options"])
+        // Its banner rule holds: a root command (banner Deny only) gets no Approve, whatever `actions` has.
+        var root = sudo()
+        root.quick = nil
+        XCTAssertEqual(ExpandedPrompt.actions(for: root).map(\.title), ["Deny", "More options"])
+        root.bannerActions = []
+        XCTAssertEqual(ExpandedPrompt.actions(for: root).map(\.title), ["More options"])
+    }
+
+    /// A one-tap button is never wider than "Allow for N min" says: an `any` grant there is no main button.
+    func testAQuickGrantIsOfTheRiskKindOnly() {
+        let any = http(["deny", "approve", "grant:any:30"],
+                       quick: Quick(primary: .init(action: "grant:any:30", label: "Allow for 30 min")))
+        XCTAssertEqual(ExpandedPrompt.actions(for: any).map(\.title), ["Deny", "More options"])
     }
 
     func testValueEntryAndHold() {
@@ -225,11 +238,12 @@ final class ExpandedPromptTests: XCTestCase {
         plain.quick = Quick(primary: .init(action: "approve", label: "Approve", reviewed: "d1"))
         XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: plain, fresh: plain),
                        .send(.approve, Reviewed(digest: "d1", confirmed: false)))
-        // An older broker (no quick): the request's own review, answered by the tap.
+        // An older broker (no quick): its banner approves no reviewed kind, so the tap is not offered.
         var old = sudo()
         old.quick = nil
-        XCTAssertEqual(ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: old, fresh: old),
-                       .send(.approve, Reviewed(digest: "d1", confirmed: true)))
+        guard case .changed = ExpandedPrompt.resolve(actionID: "asb.x.approve", shown: old, fresh: old) else {
+            return XCTFail("an older broker's reviewed kind must not be approved from the card")
+        }
     }
 
     func testOutcome() {

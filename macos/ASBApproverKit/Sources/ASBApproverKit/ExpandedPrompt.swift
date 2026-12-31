@@ -129,20 +129,21 @@ public enum ExpandedPrompt {
     }
 
     /// The quick prompt's main button for `r`: Open to enter value for a value typed on the page, else the broker's
-    /// (`quick.primary`, a decision the request offers), else, from an older broker without `quick`, Approve when it
-    /// is offered and the request is not held. Nil: no main button (Deny and More options only).
+    /// (`quick.primary`, Approve or a `risk` timed approval the request offers), else, from an older broker without
+    /// `quick`, Approve when its banner may approve. Nil: no main button (Deny and More options only).
     public static func primary(_ r: PendingRequest) -> ExpandedAction? {
         if r.entryUrl != nil {
             return enterValue
         }
         guard let q = r.quick else {
-            return r.actions.contains(.approve) && r.hold == nil ? approve : nil
+            // the older broker's banner rule: no Approve on a reviewed kind, a held one or one the policy keeps off
+            return r.bannerActions.contains(.approve) && r.actions.contains(.approve) && r.hold == nil ? approve : nil
         }
         guard let p = q.primary else { return nil }
         if p.action == "enter" {
             return enterValue
         }
-        guard let d = Decision(actionID: p.action), d == .approve || d.isGrant, r.actions.contains(d) else {
+        guard let d = Decision(actionID: p.action), d == .approve || d.isQuickGrant, r.actions.contains(d) else {
             return nil
         }
         if case .grant(_, let m) = d, m > grantMinutesMax {
@@ -237,7 +238,7 @@ public enum ExpandedPrompt {
         if let first = primary(r) {
             out.append(first)
         }
-        if r.actions.contains(.deny), r.quick == nil || r.quick?.deny != nil {
+        if r.actions.contains(.deny), r.quick.map({ $0.deny != nil }) ?? r.bannerActions.contains(.deny) {
             out.append(deny)
         }
         out.append(moreOptions)
@@ -328,12 +329,13 @@ public enum ExpandedPrompt {
     }
 
     /// The review an approval from the quick prompt is sent with: the broker's (`quick.primary.reviewed`, with
-    /// `confirmed` when it asks a question), else, from an older broker, the request's own review.
+    /// `confirmed` when it asks a question), else, from an older broker, the request's own review, never confirmed
+    /// (its banner approves no reviewed kind).
     static func reviewed(_ r: PendingRequest, _ d: Decision) -> Reviewed? {
         if let p = r.quick?.primary, let digest = p.reviewed {
             return Reviewed(digest: digest, confirmed: !(p.confirm ?? "").isEmpty)
         }
-        return r.reviewed(for: d, confirmed: true)
+        return r.reviewed(for: d, confirmed: false)
     }
 
     /// Nothing an approval depends on changed since the card showed it: the review, the quick prompt, the target,

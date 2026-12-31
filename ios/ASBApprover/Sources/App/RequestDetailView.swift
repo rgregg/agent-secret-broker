@@ -242,8 +242,9 @@ struct RequestDetailView: View {
             title = "Always approve?"
             button = "Always approve"
         }
+        // the digest shown now, whether or not the review asks a question
         asking = Asking(title: title, message: message.joined(separator: "\n\n"), button: button, decision: decision,
-                        digest: review?.digest)
+                        digest: request.review?.digest)
     }
 }
 
