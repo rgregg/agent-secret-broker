@@ -26,7 +26,8 @@ MAX_NAME_LEN = 253
 _FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 _NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 _KEYTYPE_RE = re.compile(r"[a-z0-9@.-]{1,64}")
-CHANNELS = ("dashboard", "link")     # where a name may be saved: never a notification button or a token channel
+CHANNELS = ("dashboard", "link", "app")     # where a name may be saved: a signed-in human, never a notification button
+#                                              or a token channel ("app": the approver apps, behind their OIDC sign-in)
 ACTIONS = ("save", "add", "replace")
 
 

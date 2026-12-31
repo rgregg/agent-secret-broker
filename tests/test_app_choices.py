@@ -89,6 +89,8 @@ class ExecHost(AppMixin, bare(tu.Run)):
         req.done.wait(20)
         self.assertEqual(self.lines("nas.example.com"), [f"nas.example.com {req.spec['presented_key']}"])
         self.assertEqual(self.events("exec_host_replaced")[-1]["channel"], "app")
+        if getattr(self.broker, "servers", None) is not None:           # the directory's name moved to the new key
+            self.assertEqual(self.broker.servers.keys_for("nas.example.com"), [req.spec["presented_fp"]])
 
     def test_a_key_that_cannot_store_it_offers_once_only(self):
         rid = self.pending(**self.new())
