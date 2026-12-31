@@ -338,19 +338,25 @@ impl App {
     }
 
     fn install_actions(&self) {
-        let decide =
-            gio::SimpleAction::new("banner-decide", Some(glib::VariantTy::new("(ss)").unwrap()));
+        let decide = gio::SimpleAction::new(
+            "banner-decide",
+            Some(glib::VariantTy::new("(sss)").unwrap()),
+        );
         let a = self.clone();
         decide.connect_activate(move |_, param| {
-            let Some((id, action)) = param.and_then(|p| p.get::<(String, String)>()) else {
+            // (request id, action id, the review digest the main button was posted with or "")
+            let Some((id, action, digest)) =
+                param.and_then(|p| p.get::<(String, String, String)>())
+            else {
                 return;
             };
-            // Only the buttons a banner can carry (Approve or "Allow N min", and Deny); anything else is ignored.
-            // The session checks a grant is exactly the request's default grant.
+            // Only the buttons a banner can carry (Approve or "Allow for N min", and Deny); anything else is
+            // ignored. The session checks it against the request's quick prompt now.
             if let Some(d @ (Decision::Approve | Decision::Deny | Decision::Grant(..))) =
                 Decision::from_action_id(&action)
             {
-                let fx = a.session.borrow_mut().decide_from_banner(&id, d);
+                let digest = (!digest.is_empty()).then_some(digest.as_str());
+                let fx = a.session.borrow_mut().decide_from_banner(&id, d, digest);
                 a.apply(fx);
             }
         });
@@ -946,11 +952,12 @@ impl App {
     // ---- Notifications ----
 
     /// A banner (design v2): title the credential, body "<Risk> risk · <machine>" and what the agent is trying to do
-    /// (`text::banner_title` / `banner_body`), an opening button when the request needs one (Review…, or Open to
-    /// enter value) and the request's banner buttons (Approve, or "Allow N min" where the broker offers a default
-    /// grant, and Deny). Clicking it opens the window on the request.
+    /// (`text::banner_title` / `banner_body`, a review's question first when the main button answers one), and the
+    /// broker's quick prompt as its buttons: the main one ("Allow for 30 min", Approve, or Open to enter value),
+    /// Deny, and More options (the window on the request). Clicking it opens the window on the request too. No
+    /// password or other check is asked before an approval (Ryan, 2026-12-30).
     ///
-    /// An approval prompt is someone waiting on you, so it is posted at critical urgency (`Urgent`): GNOME shows it
+    /// An approval prompt is someone waiting on you, so it is posted at `Urgent` priority: GNOME shows it
     /// even with Do Not Disturb on. Then the broker is told it was posted (a display ack, `linux_alert`), which is
     /// what lets it keep the phone's notification back while you are here.
     fn post(&self, r: &PendingRequest) {
@@ -958,20 +965,30 @@ impl App {
         n.set_body(Some(&text::banner_body(r)));
         n.set_priority(gio::NotificationPriority::Urgent);
         n.set_default_action_and_target_value("app.focus", Some(&r.id.to_variant()));
-        if let Some(link) = text::banner_link(r) {
-            let action = match link {
-                text::BannerLink::Review => "app.focus",
-                text::BannerLink::EnterValue => "app.open-entry",
-            };
-            n.add_button_with_target_value(link.label(), action, Some(&r.id.to_variant()));
+        if text::quick_main(r) == Some(text::QuickMain::EnterValue) {
+            n.add_button_with_target_value(
+                text::ENTER_VALUE,
+                "app.open-entry",
+                Some(&r.id.to_variant()),
+            );
         }
+        // the main button answers the review it is posted with (its digest checked again when pressed)
+        let digest = text::quick_reviewed(r)
+            .map(|v| v.digest)
+            .unwrap_or_default();
         for d in text::banner_buttons(r) {
+            let digest = if d == Decision::Deny {
+                String::new()
+            } else {
+                digest.clone()
+            };
             n.add_button_with_target_value(
                 &text::banner_label(d),
                 "app.banner-decide",
-                Some(&(r.id.clone(), d.action_id()).to_variant()),
+                Some(&(r.id.clone(), d.action_id(), digest).to_variant()),
             );
         }
+        n.add_button_with_target_value(text::MORE_OPTIONS, "app.focus", Some(&r.id.to_variant()));
         self.app.send_notification(Some(&r.id), &n);
         self.shown.borrow_mut().insert(r.id.clone());
         let alert = asb_approver_core::presence::linux_alert(

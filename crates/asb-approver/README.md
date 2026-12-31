@@ -3,7 +3,8 @@
 A tray app for GNOME on Ubuntu 24.04 or later that does what the macOS app does
 ([macos/ASBApprover](../../macos/ASBApprover/README.md)):
 - it shows the broker's pending requests;
-- it posts a notification with **Approve** and **Deny** when one needs you;
+- it posts a notification with the broker's quick prompt when one needs you: **Allow for 30 min** (or **Approve**,
+  or **Open to enter value**), **Deny** and **More options**;
 - it lets you decide in its window, including **For…**, **Always…** and **Open in browser**.
 
 It talks to the broker's approver API (`approver_api`, see `docs/reference.md`, "Approver app API") and signs you
@@ -108,19 +109,27 @@ with each click, and the app passes it to GTK.
 Banners come from the app itself (GNotification), so GNOME lists **ASB Approver** under Settings > Notifications.
 The title is the credential and the body is "<Risk> risk · <machine>" then what the agent is trying to do ("AI: "
 first when a model wrote it); from a broker without the approval prompt fields, "Secret request [RISK]" /
-"<credentials> from <client>". A banner has at most two buttons, from the request's `banner_actions`: Deny and
-Approve, or **Allow N min** in place of Approve where the broker offers a default timed approval (`default_grant`:
-your last duration, this kind of request up to its rating, else this request again). The window shows exactly the
-request's `actions`, with **Allow N min** as the main button and **Once** beside it.
+"<credentials> from <client>". The buttons are the broker's quick prompt (`quick`, approver API level 4), the same
+in every quick place (the iPhone's banner, the Mac's banner, this one):
+- the main button: **Allow for 30 min** (your last duration; requests like this up to this one's rating) where a timed
+  approval may be a one-tap choice, else **Approve** (a root command, a high or unrated request, a reviewed kind), or
+  **Open to enter value** for a credential whose value you type, which opens that page in the browser;
+- **Deny**, unless the broker's banner policy turned it off (`approver_api.actions`);
+- **More options**, which opens the window on the request: every choice the broker offers and all of the request.
 
-A request the page used to decide alone (a root or remote command, a held WebSocket message, a guidance or policy
-proposal, a plan, a WebSocket setup change) has a banner with **Review…** and Deny. Review… opens the window on it;
-expand it to read the exact text the approval page shows, then press its Approve button (for example
-**Run as root**). A root command, a changed host key, a high plan, a guidance or policy proposal and a WebSocket
-setup that sends more without asking ask once more before approving; that question approves the text it was opened
-on, so if the request changed meanwhile the broker refuses it and the window shows the new text. A credential
-request whose value you type gets **Open to enter value**, which opens that page in the browser. Deny is on these
-banners whenever the broker's banner policy allows it (`approver_api.actions`), and it is sent like any other Deny. A banner button
+Nothing asks for a password or any other check before an approval. How long a request is never takes the main button
+away: the banner shows the four facts (credential, machine, risk, what the agent is trying to do). For a kind that
+used to need the approval page (a root or remote command, a held WebSocket message, a proposal, a plan, a WebSocket
+setup change), the main button answers the broker's review: it is sent with the review's digest, and when the review
+asks a question (a root command, a changed host key, all of a proposal, a high plan) that question is the first
+line of the banner, the tap being its yes. If the request or its review changed since the banner was posted, the
+press opens the window instead. The window shows exactly the request's `actions`, with **Allow for N min** as the
+main button and **Once** beside it; a request with a review shows **Review…**, which expands the exact text the
+approval page shows, then its Approve button (for example **Run as root**), asking the review's question first.
+**For…** and **Always…** offer the two kinds (up to this rating, everything with the credential), in the broker's
+words and with its questions.
+
+A banner button
 works even after the app was quit, because GNOME starts it over D-Bus. The action is held until the first page of
 requests arrives and is checked against it.
 ### Missed approval prompts and the app's log

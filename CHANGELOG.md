@@ -85,6 +85,13 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Linux app: the broker's quick prompt (approver API level 4).** Its banner shows the broker's `quick`: **Allow
+  for 30 min**, **Approve** or **Open to enter value**, then **Deny**, then **More options** (the window). A reviewed
+  kind (root and remote commands, plans, proposals, held WebSocket messages) is approved from the banner with its
+  review's digest, its question first in the banner; a review that changed since opens the window. The window
+  offers the two kinds (up to this rating, everything with the credential), timed and Always, with the broker's
+  words and questions; "critical" is no longer a risk level it knows.
+
 - **Every choice but typing a value can be made in the apps (approver API level 5).** Rows carry `choices` and
   `/decide` takes them: remember or replace a host key on a remote command, shorten a session's limits, approve a
   plan for less time, pick proposal entries and shorten their expiry. The broker checks them as for the page.

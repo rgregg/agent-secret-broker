@@ -656,7 +656,7 @@ impl Ui {
 
 /// One pending request. Collapsed: design v2's four facts (credential, risk badge, the machine asking, and what
 /// the agent is trying to do, marked AI when a model wrote it). Expanded (the advanced view): also the target, the
-/// risk reasons, the masked details and the mode. The main action is "Allow N min" where the broker offers one. Returns the row, its first button and its age label.
+/// risk reasons, the masked details and the mode. The main action is "Allow for N min" where the broker offers one. Returns the row, its first button and its age label.
 fn request_row(
     app: &App,
     window: &adw::ApplicationWindow,
@@ -704,7 +704,7 @@ fn request_row(
         badge.add_css_class(match level.to_ascii_lowercase().as_str() {
             "low" => "risk-low",
             "medium" => "risk-medium",
-            "high" | "critical" => "risk-high",
+            "high" => "risk-high",
             _ => "risk-other",
         });
         badge.set_valign(gtk::Align::Center);
@@ -850,12 +850,12 @@ fn request_row(
             let (a, req, w) = (app.clone(), r.clone(), window.clone());
             b.connect_clicked(move |_| confirm_review(&a, &w, &req, &question));
             push(b.upcast());
-        } else if let Some(g @ Decision::Grant(_, m)) = r.default_grant {
-            // Design v2's main action: the approver's usual duration (option 3, else 2; never 4). Once stays.
+        } else if let Some(g @ Decision::Grant(..)) = r.default_grant {
+            // Design v2's main action: the approver's usual duration (a `risk` grant only). Once stays.
             let once = decide_button("Once", Decision::Approve);
             once.set_tooltip_text(Some("Approve this request only"));
             push(once.upcast());
-            let b = decide_button(&format!("Allow {}", text::short_duration(m)), g);
+            let b = decide_button(&text::quick_title(g), g);
             b.add_css_class("suggested-action");
             push(b.upcast());
         } else {
@@ -872,8 +872,8 @@ fn request_row(
         text::grant_options(r)
     };
     if !grants.is_empty() {
-        // "Keep approving for…": one section per option (the broker's words), its minutes as buttons;
-        // option 4 (anything with this credential) asks its question first.
+        // "Keep approving for…": one section per kind (the broker's words), its minutes as buttons; `any`
+        // (everything with this credential), and any kind the broker asks about, asks its question first.
         let popover = gtk::Popover::new();
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         for opt in grants {
@@ -909,16 +909,37 @@ fn request_row(
             .build();
         push(mb.upcast());
     }
-    for (d, label) in [
-        (Decision::Always, "Always…"),
-        (Decision::AlwaysScript, "Always (script)…"),
-    ] {
-        if r.actions.contains(&d) && !reviewed_hidden {
-            let b = gtk::Button::with_label(label);
-            let (a, req, w) = (app.clone(), r.clone(), window.clone());
-            b.connect_clicked(move |_| confirm_always(&a, &w, &req, d));
-            push(b.upcast());
+    let always = if reviewed_hidden {
+        vec![]
+    } else {
+        text::always_options(r)
+    };
+    if !always.is_empty() {
+        // "Always…": one button per kind, in the broker's words; each asks the broker's question first.
+        let popover = gtk::Popover::new();
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for opt in always {
+            let b = gtk::Button::with_label(&opt.label);
+            b.add_css_class("flat");
+            if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+                l.set_wrap(true);
+                l.set_max_width_chars(48);
+                l.set_xalign(0.0);
+            }
+            let d = Decision::Always(opt.kind);
+            let (a, req, p, w) = (app.clone(), r.clone(), popover.clone(), window.clone());
+            b.connect_clicked(move |_| {
+                p.popdown();
+                confirm_always(&a, &w, &req, d, &opt.confirm);
+            });
+            list.append(&b);
         }
+        popover.set_child(Some(&list));
+        let mb = gtk::MenuButton::builder()
+            .label("Always…")
+            .popover(&popover)
+            .build();
+        push(mb.upcast());
     }
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -993,9 +1014,23 @@ fn confirm_grant(
     dialog.present(Some(window));
 }
 
-/// "Always…" asks first.
-fn confirm_always(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest, d: Decision) {
-    let dialog = adw::AlertDialog::new(Some("Always approve?"), Some(&text::always_message(r, d)));
+/// "Always…" asks the broker's question first (with the review's own, and its digest pinned now, when it has one).
+fn confirm_always(
+    app: &App,
+    window: &adw::ApplicationWindow,
+    r: &PendingRequest,
+    d: Decision,
+    question: &str,
+) {
+    let review = r
+        .review
+        .as_ref()
+        .and_then(|v| v.confirm.clone().map(|q| (q, v.digest.clone())));
+    let message = match &review {
+        Some((q, _)) => format!("{q}\n\n{question}"),
+        None => question.to_string(),
+    };
+    let dialog = adw::AlertDialog::new(Some("Always approve?"), Some(&message));
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("always", "Always approve");
     dialog.set_response_appearance("always", adw::ResponseAppearance::Suggested);
@@ -1004,7 +1039,10 @@ fn confirm_always(app: &App, window: &adw::ApplicationWindow, r: &PendingRequest
     let (a, id) = (app.clone(), r.id.clone());
     dialog.connect_response(None, move |_, response| {
         if response == "always" {
-            a.decide(&id, d);
+            match &review {
+                Some((_, digest)) => a.decide_confirmed(&id, d, digest),
+                None => a.decide(&id, d),
+            }
         }
     });
     dialog.present(Some(window));

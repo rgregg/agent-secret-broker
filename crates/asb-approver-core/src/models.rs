@@ -17,43 +17,29 @@ pub struct ApproverConfig {
     pub web_url: Option<String>,
 }
 
-/// What a timed grant keeps approving (API level 3; docs/proposals/approval-options.md): this exact request
-/// again, anything of this kind of use up to this request's rating, every remote command (or SSH login) on this
-/// server as this account (`Host`, on a remote command or an SSH login, with its own longer durations), or anything
-/// with the credential; on a root command only `Root`: every root command from that machine.
+/// What a lasting approval (timed or Always) covers (API level 4): `Risk`, requests like this one up to this
+/// request's rating (on a root command: root commands from that machine; on a remote command or SSH login: that
+/// server as that account), or `Any`, everything with the credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GrantKind {
-    Exact,
-    Ceiling,
-    Host,
+    Risk,
     Any,
-    Root,
 }
 
 impl GrantKind {
     /// Narrowest first.
-    pub const ALL: [GrantKind; 5] = [
-        GrantKind::Exact,
-        GrantKind::Ceiling,
-        GrantKind::Host,
-        GrantKind::Any,
-        GrantKind::Root,
-    ];
+    pub const ALL: [GrantKind; 2] = [GrantKind::Risk, GrantKind::Any];
 
     pub fn as_str(&self) -> &'static str {
         match self {
-            GrantKind::Exact => "exact",
-            GrantKind::Ceiling => "ceiling",
-            GrantKind::Host => "host",
+            GrantKind::Risk => "risk",
             GrantKind::Any => "any",
-            GrantKind::Root => "root",
         }
     }
 
-    /// A kind whose grant covers more than one kind of request at any risk rating: never the default "Allow N min"
-    /// grant, and always asked about first.
+    /// Everything with the credential, at any rating: never a one-tap choice, and always asked about first.
     pub fn asks_first(&self) -> bool {
-        matches!(self, GrantKind::Any | GrantKind::Host | GrantKind::Root)
+        matches!(self, GrantKind::Any)
     }
 
     pub fn parse(s: &str) -> Option<GrantKind> {
@@ -62,16 +48,15 @@ impl GrantKind {
 }
 
 /// A decision the app may offer and send. On the wire (a request's `actions` and `banner_actions`) these are
-/// the action ids `approve`, `deny`, `grant:<minutes>` (API levels 1-2: "up to this rating"),
-/// `grant:<kind>:<minutes>` (level 3), `always` and `always_script`.
+/// the action ids `approve`, `deny`, `grant:<kind>:<minutes>` and `always:<kind>` (API level 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Decision {
     Approve,
     Deny,
-    /// A timed grant: its kind (`None` for a level 1-2 `grant:<minutes>`) and minutes.
-    Grant(Option<GrantKind>, u32),
-    Always,
-    AlwaysScript,
+    /// A timed grant: its kind and minutes.
+    Grant(GrantKind, u32),
+    /// An Always rule of that kind.
+    Always(GrantKind),
 }
 
 fn minutes(s: &str) -> Option<u32> {
@@ -88,16 +73,12 @@ impl Decision {
         match id {
             "approve" => Some(Decision::Approve),
             "deny" => Some(Decision::Deny),
-            "always" => Some(Decision::Always),
-            "always_script" => Some(Decision::AlwaysScript),
             _ => {
-                let rest = id.strip_prefix("grant:")?;
-                match rest.split_once(':') {
-                    None => Some(Decision::Grant(None, minutes(rest)?)),
-                    Some((kind, m)) => {
-                        Some(Decision::Grant(Some(GrantKind::parse(kind)?), minutes(m)?))
-                    }
+                if let Some(kind) = id.strip_prefix("always:") {
+                    return Some(Decision::Always(GrantKind::parse(kind)?));
                 }
+                let (kind, m) = id.strip_prefix("grant:")?.split_once(':')?;
+                Some(Decision::Grant(GrantKind::parse(kind)?, minutes(m)?))
             }
         }
     }
@@ -107,12 +88,58 @@ impl Decision {
         match self {
             Decision::Approve => "approve".into(),
             Decision::Deny => "deny".into(),
-            Decision::Grant(None, m) => format!("grant:{m}"),
-            Decision::Grant(Some(k), m) => format!("grant:{}:{m}", k.as_str()),
-            Decision::Always => "always".into(),
-            Decision::AlwaysScript => "always_script".into(),
+            Decision::Grant(k, m) => format!("grant:{}:{m}", k.as_str()),
+            Decision::Always(k) => format!("always:{}", k.as_str()),
         }
     }
+
+    /// A timed approval of the `risk` kind: the only one a single tap (a banner's "Allow for N min", the default
+    /// grant) may send.
+    pub fn is_quick_grant(&self) -> bool {
+        matches!(self, Decision::Grant(GrantKind::Risk, _))
+    }
+}
+
+/// The broker's quick prompt for a request (API level 4, `quick`): the one set of buttons every quick place shows.
+/// `primary` is the main button (`None`: Deny and More options only); `deny` is Deny's label (`None`: the action
+/// policy turned Deny off); `more` opens the window.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Quick {
+    #[serde(default)]
+    pub primary: Option<QuickPrimary>,
+    #[serde(default)]
+    pub deny: Option<String>,
+    #[serde(default = "more_options")]
+    pub more: String,
+}
+
+fn more_options() -> String {
+    "More options".into()
+}
+
+impl Quick {
+    /// No main button: what an unreadable quick prompt is (it fails closed).
+    pub fn none() -> Quick {
+        Quick {
+            primary: None,
+            deny: Some("Deny".into()),
+            more: more_options(),
+        }
+    }
+}
+
+/// The quick prompt's main button: `action` is `approve`, `grant:risk:<minutes>` or `enter` (open the page to type
+/// a value). For a kind with a review, `reviewed` is the digest the tap answers, and `confirm` the review's
+/// question (the tap is its yes, so it is shown with the button).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QuickPrimary {
+    pub action: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub reviewed: Option<String>,
+    #[serde(default)]
+    pub confirm: Option<String>,
 }
 
 /// `POST /v1/approver/decide` outcome. Other statuses are errors.
@@ -210,12 +237,18 @@ pub struct PendingRequest {
     pub grant_labels: BTreeMap<String, String>,
     /// API level 3: the question to ask before a grant of that kind (`any`), plain text.
     pub grant_confirm: BTreeMap<String, String>,
+    /// API level 4: what an Always of each offered kind covers, in the broker's words.
+    pub always_labels: BTreeMap<String, String>,
+    /// API level 4: the question to ask before an Always of that kind.
+    pub always_confirm: BTreeMap<String, String>,
+    /// API level 4: the quick prompt (`None` only from an older broker that sends none).
+    pub quick: Option<Quick>,
     /// API level 3 (design v2): the four facts an approver decides on; `None` from an older broker.
     pub prompt: Option<Prompt>,
     /// API level 3: the approver's last "Allow for" duration (or the broker's default).
     pub default_minutes: Option<u32>,
-    /// API level 3: what the main "Allow for N min" choice sends (option 3, else 2), when the request offers a
-    /// timed approval; never option 4, and only ever one of `actions`.
+    /// API level 3: what the main "Allow for N min" choice sends, when the request offers a timed approval: only
+    /// ever a `risk` grant, and one of `actions`.
     pub default_grant: Option<Decision>,
 }
 
@@ -294,6 +327,13 @@ struct RawRequest {
     grant_labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
     grant_confirm: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    always_labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    always_confirm: Option<BTreeMap<String, String>>,
+    /// Present (even null) from a level-4 broker: `Some(Value::Null)` then, `None` when absent.
+    #[serde(default, deserialize_with = "present")]
+    quick: Option<Value>,
     // Lossy: a malformed value is no value, never a failure of the whole page.
     #[serde(default)]
     prompt: Option<Value>,
@@ -301,6 +341,11 @@ struct RawRequest {
     default_minutes: Option<Value>,
     #[serde(default)]
     default_grant: Option<Value>,
+}
+
+/// A field that is present, even as null, is `Some` (serde's default makes null and absent both `None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 fn lossy(ids: Option<Vec<String>>) -> Vec<Decision> {
@@ -320,9 +365,7 @@ impl<'de> Deserialize<'de> for PendingRequest {
             .as_ref()
             .and_then(Value::as_str)
             .and_then(Decision::from_action_id)
-            .filter(|g| {
-                matches!(g, Decision::Grant(Some(k), _) if !k.asks_first()) && actions.contains(g)
-            });
+            .filter(|g| g.is_quick_grant() && actions.contains(g));
         Ok(PendingRequest {
             id: r.id,
             mode: r.mode,
@@ -345,6 +388,12 @@ impl<'de> Deserialize<'de> for PendingRequest {
             entry_url: r.entry_url,
             grant_labels: r.grant_labels.unwrap_or_default(),
             grant_confirm: r.grant_confirm.unwrap_or_default(),
+            always_labels: r.always_labels.unwrap_or_default(),
+            always_confirm: r.always_confirm.unwrap_or_default(),
+            // a quick prompt this version cannot read (or null) has no main button: it fails closed
+            quick: r
+                .quick
+                .map(|v| serde_json::from_value(v).unwrap_or_else(|_| Quick::none())),
             prompt: r.prompt.and_then(|v| serde_json::from_value(v).ok()),
             default_minutes: r
                 .default_minutes
@@ -385,6 +434,9 @@ impl PendingRequest {
             entry_url: None,
             grant_labels: BTreeMap::new(),
             grant_confirm: BTreeMap::new(),
+            always_labels: BTreeMap::new(),
+            always_confirm: BTreeMap::new(),
+            quick: None,
             prompt: None,
             default_minutes: None,
             default_grant: None,
@@ -493,15 +545,14 @@ pub struct OidcEndpoints {
 mod tests {
     use super::*;
 
-    /// Design v2 (level 3): the four facts and the default grant. A default the request does not offer, option 4,
-    /// or a malformed value is no default; a malformed `prompt` is no prompt, not a failure of the page.
+    /// Design v2: the four facts and the default grant. A default the request does not offer, an `any` grant, or a
+    /// malformed value is no default; a malformed `prompt` is no prompt, not a failure of the page.
     #[test]
     fn prompt_facts_and_default_grant_decode_lossily() {
         let row = |prompt: Value, grant: Value, minutes: Value| {
             serde_json::from_value::<PendingRequest>(serde_json::json!({
                 "id": "r", "mode": "http", "created": 0.0, "expires": 1.0,
-                "actions": ["deny", "approve", "grant:exact:15", "grant:ceiling:30", "grant:any:30",
-                            "grant:host:240"],
+                "actions": ["deny", "approve", "grant:risk:30", "grant:any:30", "always:risk"],
                 "prompt": prompt, "default_grant": grant, "default_minutes": minutes,
             }))
             .unwrap()
@@ -509,7 +560,7 @@ mod tests {
         let r = row(
             serde_json::json!({"credential": "gh", "description": "Lists PRs.", "short": "Lists PRs.",
                                "ai": true, "risk": "low", "machine": "laptop (agent-box)"}),
-            "grant:ceiling:30".into(),
+            "grant:risk:30".into(),
             30.into(),
         );
         let p = r.prompt.clone().unwrap();
@@ -518,14 +569,11 @@ mod tests {
             ("gh", true, "laptop (agent-box)")
         );
         assert_eq!(r.default_minutes, Some(30));
-        assert_eq!(
-            r.default_grant,
-            Some(Decision::Grant(Some(GrantKind::Ceiling), 30))
-        );
+        assert_eq!(r.default_grant, Some(Decision::Grant(GrantKind::Risk, 30)));
         for bad in [
             "grant:any:30",
-            "grant:host:240",
-            "grant:ceiling:60",
+            "grant:risk:60",
+            "always:risk",
             "approve",
             "grant:30",
         ] {
@@ -547,12 +595,10 @@ mod tests {
         for id in [
             "approve",
             "deny",
-            "always",
-            "always_script",
-            "grant:15",
-            "grant:1440",
-            "grant:exact:15",
-            "grant:ceiling:60",
+            "always:risk",
+            "always:any",
+            "grant:risk:15",
+            "grant:risk:1440",
             "grant:any:5",
         ] {
             assert_eq!(Decision::from_action_id(id).unwrap().action_id(), id);
@@ -570,6 +616,13 @@ mod tests {
             "grant:any:0",
             "grant::15",
             "grant:any:15:x",
+            "grant:15",
+            "grant:exact:15",
+            "grant:ceiling:60",
+            "always",
+            "always_script",
+            "always:",
+            "always:exact",
             "Approve",
             "nope",
         ] {
@@ -586,7 +639,7 @@ mod tests {
             "risk": {"level": "low", "reasons": ["read only"]}, "target": "GET https://api.github.com/user",
             "details": {"headers_total": 3}, "notified": true,
             "banner_actions": ["approve", "deny", "future_thing"],
-            "actions": ["deny", "approve", "grant:60", "always", "later"],
+            "actions": ["deny", "approve", "grant:risk:60", "always:any", "always", "later"],
             "browser_url": "https://approve.example/r/r1", "always_scope": null
         }]}"#;
         let page: PendingPage = serde_json::from_str(json).unwrap();
@@ -599,8 +652,8 @@ mod tests {
             vec![
                 Decision::Deny,
                 Decision::Approve,
-                Decision::Grant(None, 60),
-                Decision::Always
+                Decision::Grant(GrantKind::Risk, 60),
+                Decision::Always(GrantKind::Any)
             ]
         );
         // free-form keys are kept as the broker sent them (the Swift decoder camel-cases them)
@@ -609,12 +662,14 @@ mod tests {
     }
 
     #[test]
-    fn decodes_level_3_grant_options() {
+    fn decodes_level_4_grant_options() {
         let json = r#"{"version": 3, "requests": [{
             "id": "r1", "mode": "http", "created": 1, "expires": 2,
-            "actions": ["deny", "approve", "grant:exact:15", "grant:any:60", "grant:later:5"],
-            "grant_labels": {"exact": "this exact request again", "any": "anything with this credential: web calls"},
-            "grant_confirm": {"any": "Approve anything with this credential for the chosen time?"}
+            "actions": ["deny", "approve", "grant:risk:15", "grant:any:60", "grant:later:5", "always:risk"],
+            "grant_labels": {"risk": "web calls with github rated medium or lower", "any": "anything with this credential: web calls"},
+            "grant_confirm": {"any": "Approve anything with this credential for the chosen time?"},
+            "always_labels": {"risk": "web calls with github rated medium or lower"},
+            "always_confirm": {"risk": "Always approve web calls with github rated medium or lower?"}
         }]}"#;
         let page: PendingPage = serde_json::from_str(json).unwrap();
         let r = &page.requests[0];
@@ -623,12 +678,15 @@ mod tests {
             vec![
                 Decision::Deny,
                 Decision::Approve,
-                Decision::Grant(Some(GrantKind::Exact), 15),
-                Decision::Grant(Some(GrantKind::Any), 60)
+                Decision::Grant(GrantKind::Risk, 15),
+                Decision::Grant(GrantKind::Any, 60),
+                Decision::Always(GrantKind::Risk)
             ]
         );
-        assert_eq!(r.grant_labels["exact"], "this exact request again");
+        assert!(r.grant_labels["risk"].starts_with("web calls"));
         assert!(r.grant_confirm["any"].starts_with("Approve anything"));
+        assert!(r.always_confirm["risk"].starts_with("Always approve"));
+        assert_eq!(r.always_labels.len(), 1);
     }
 
     #[test]
@@ -728,6 +786,47 @@ mod tests {
             PendingRequest::sample("x").reviewed_for(Decision::Approve, true),
             None
         );
+    }
+
+    /// The quick prompt (level 4): read as sent; present but unreadable (or null) is one with no main button, so
+    /// it fails closed; absent (an older broker) is `None`.
+    #[test]
+    fn decodes_the_quick_prompt_failing_closed() {
+        let row = |quick: Option<Value>| {
+            let mut v = serde_json::json!({"id": "q", "mode": "sudo", "created": 1, "expires": 2,
+                                           "actions": ["deny", "approve"]});
+            if let Some(q) = quick {
+                v["quick"] = q;
+            }
+            serde_json::from_value::<PendingRequest>(v).unwrap().quick
+        };
+        let q = row(Some(serde_json::json!({
+            "primary": {"action": "approve", "label": "Approve", "reviewed": "d1", "confirm": "Run as root?"},
+            "deny": "Deny", "more": "More options"})))
+        .unwrap();
+        let p = q.primary.unwrap();
+        assert_eq!(
+            (
+                p.action.as_str(),
+                p.reviewed.as_deref(),
+                p.confirm.as_deref()
+            ),
+            ("approve", Some("d1"), Some("Run as root?"))
+        );
+        assert_eq!(q.deny.as_deref(), Some("Deny"));
+        let no_deny = row(Some(serde_json::json!({"primary": null, "deny": null}))).unwrap();
+        assert_eq!(
+            (no_deny.primary, no_deny.deny, no_deny.more.as_str()),
+            (None, None, "More options")
+        );
+        for bad in [
+            serde_json::json!({"primary": "nonsense"}),
+            serde_json::json!(7),
+            Value::Null,
+        ] {
+            assert_eq!(row(Some(bad.clone())), Some(Quick::none()), "{bad}");
+        }
+        assert_eq!(row(None), None);
     }
 
     #[test]

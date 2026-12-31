@@ -149,7 +149,7 @@ pub struct Session {
     /// False until the current feed delivers its first page. Banner actions that arrive before then (the app
     /// started by a banner button, or any launch race) wait in `queued` and are checked against that page.
     received_first_page: bool,
-    queued: Vec<(String, Decision)>,
+    queued: Vec<(String, Decision, Option<String>)>,
     /// Banners this run posted and has not removed.
     posted: HashSet<String>,
     /// Requests that expired with a banner up and nobody answering, newest first (at most `MAX_MISSED`).
@@ -271,8 +271,8 @@ impl Session {
                 if !self.received_first_page {
                     self.received_first_page = true;
                     let queued = std::mem::take(&mut self.queued);
-                    for (id, d) in queued {
-                        fx.extend(self.decide_from_banner(&id, d));
+                    for (id, d, digest) in queued {
+                        fx.extend(self.decide_from_banner(&id, d, digest.as_deref()));
                     }
                 }
             }
@@ -350,25 +350,43 @@ impl Session {
         self.send(id, d, true, reviewed)
     }
 
-    /// A banner button. The banner offered only the request's `banner_actions` (a timed approval in place of its
-    /// Approve: `banner_may`). Before the first page the list
-    /// is not known yet, so the action is queued (never sent unchecked).
-    pub fn decide_from_banner(&mut self, id: &str, d: Decision) -> Vec<Effect> {
+    /// A banner button: the broker's quick prompt (`text::banner_buttons`). `digest` is the review the banner's main
+    /// button was posted with (it answers that review, its question shown in the banner). The decision is sent only
+    /// while the request's quick prompt still offers it with that same review; a main button that changed opens
+    /// the request instead. Before the first page the list is not known yet, so the action is queued (never sent
+    /// unchecked).
+    pub fn decide_from_banner(
+        &mut self,
+        id: &str,
+        d: Decision,
+        digest: Option<&str>,
+    ) -> Vec<Effect> {
         if self.launched && !self.has_feed {
             return self.withdraw(vec![id.to_string()]); // signed out: no page will come
         }
         if !self.received_first_page {
-            self.queued.push((id.to_string(), d));
+            self.queued
+                .push((id.to_string(), d, digest.map(str::to_string)));
             return vec![];
         }
-        match self.requests.iter().find(|r| r.id == id) {
-            // A request with a review is approved only in the window, where the review is shown.
-            Some(r) if r.review.is_some() && d != Decision::Deny => self.focus(id),
-            Some(r) if banner_may(r, d) && r.actions.contains(&d) => self.send(id, d, false, None),
-            // "Allow N min" whose offer changed since the banner was posted: show the request instead.
-            Some(_) if matches!(d, Decision::Grant(..)) => self.focus(id),
+        let Some(r) = self.requests.iter().find(|r| r.id == id) else {
             // Not shown any more (decided elsewhere, expired): drop the stale banner.
-            _ => self.withdraw(vec![id.to_string()]),
+            return self.withdraw(vec![id.to_string()]);
+        };
+        if d == Decision::Deny {
+            return if text::quick_deny(r) {
+                self.send(id, d, false, None)
+            } else {
+                self.withdraw(vec![id.to_string()])
+            };
+        }
+        if text::quick_main(r) != Some(text::QuickMain::Decide(d)) {
+            return self.focus(id); // its offer changed since the banner was posted: show the request
+        }
+        match (text::quick_reviewed(r), digest) {
+            (Some(rv), Some(posted)) if rv.digest == posted => self.send(id, d, false, Some(rv)),
+            (None, None) if r.review.is_none() => self.send(id, d, false, None),
+            _ => self.focus(id), // the review changed since (or the banner had none): read it in the window
         }
     }
 
@@ -477,7 +495,7 @@ impl Session {
     fn drop_queued(&mut self) -> Vec<Effect> {
         let ids: Vec<String> = std::mem::take(&mut self.queued)
             .into_iter()
-            .map(|(id, _)| id)
+            .map(|(id, _, _)| id)
             .collect();
         self.withdraw(ids)
     }
@@ -490,17 +508,6 @@ impl Session {
             self.posted.remove(id);
         }
         vec![Effect::Withdraw(ids)]
-    }
-}
-
-/// Whether a banner may send `d` for `r`: one of its `banner_actions`, or (design v2's "Allow N min") exactly the
-/// request's default grant (option 3 or 2, never 4) where the banner offers Approve.
-fn banner_may(r: &PendingRequest, d: Decision) -> bool {
-    match d {
-        Decision::Grant(..) => {
-            r.default_grant == Some(d) && r.banner_actions.contains(&Decision::Approve)
-        }
-        _ => r.banner_actions.contains(&d),
     }
 }
 
@@ -611,8 +618,8 @@ mod tests {
     #[test]
     fn banner_actions_before_the_first_page_are_queued_then_checked() {
         let mut s = ready();
-        assert_eq!(s.decide_from_banner("a", Decision::Approve), vec![]);
-        assert_eq!(s.decide_from_banner("gone", Decision::Deny), vec![]);
+        assert_eq!(s.decide_from_banner("a", Decision::Approve, None), vec![]);
+        assert_eq!(s.decide_from_banner("gone", Decision::Deny, None), vec![]);
         let fx = s.handle(page(&["a"]));
         assert_eq!(
             fx,
@@ -628,25 +635,26 @@ mod tests {
         let mut s = ready();
         s.handle(page(&["a"]));
         s.requests[0].banner_actions = vec![Decision::Deny];
+        // not sent: the banner's offer changed, so the request is shown instead
         assert_eq!(
-            s.decide_from_banner("a", Decision::Approve),
-            vec![Effect::Withdraw(vec!["a".into()])]
+            s.decide_from_banner("a", Decision::Approve, None),
+            vec![Effect::PresentWindow]
         );
         assert_eq!(
-            s.decide_from_banner("a", Decision::Deny),
+            s.decide_from_banner("a", Decision::Deny, None),
             vec![send("a", Decision::Deny, false)]
         );
         // busy: a second press sends nothing
-        assert_eq!(s.decide_from_banner("a", Decision::Deny), vec![]);
+        assert_eq!(s.decide_from_banner("a", Decision::Deny, None), vec![]);
     }
 
     #[test]
     fn without_a_session_banner_actions_only_remove_the_banner() {
         let mut s = Session::new();
-        s.decide_from_banner("q", Decision::Approve);
+        s.decide_from_banner("q", Decision::Approve, None);
         assert_eq!(s.no_session(), vec![Effect::Withdraw(vec!["q".into()])]);
         assert_eq!(
-            s.decide_from_banner("a", Decision::Approve),
+            s.decide_from_banner("a", Decision::Approve, None),
             vec![Effect::Withdraw(vec!["a".into()])]
         );
     }
@@ -655,7 +663,10 @@ mod tests {
     fn window_decisions_need_an_offered_action() {
         let mut s = ready();
         s.handle(page(&["a"]));
-        assert_eq!(s.decide_from_window("a", Decision::Always), vec![]);
+        assert_eq!(
+            s.decide_from_window("a", Decision::Always(crate::models::GrantKind::Risk)),
+            vec![]
+        );
         assert_eq!(s.decide_from_window("zzz", Decision::Approve), vec![]);
         assert_eq!(
             s.decide_from_window("a", Decision::Approve),
@@ -793,7 +804,7 @@ mod tests {
         let mut s = ready();
         s.handle(page(&["a"]));
         s.handle(FeedEvent::NewlyNotified(vec![PendingRequest::sample("a")]));
-        assert_eq!(s.decide_from_banner("a", Decision::Deny).len(), 1);
+        assert_eq!(s.decide_from_banner("a", Decision::Deny, None).len(), 1);
         assert_eq!(
             s.handle(page_settled(&[], &[("a", "denied")])),
             vec![Effect::Withdraw(vec!["a".into()])]
@@ -880,7 +891,7 @@ mod tests {
         assert_eq!(s.phase, Phase::SignedOut);
         assert!(!s.needs_sign_in_again);
         assert_eq!(
-            s.decide_from_banner("a", Decision::Approve),
+            s.decide_from_banner("a", Decision::Approve, None),
             vec![Effect::Withdraw(vec!["a".into()])]
         );
     }
@@ -929,13 +940,54 @@ mod tests {
         let mut s = ready();
         s.handle(reviewed_page());
         assert_eq!(
-            s.decide_from_banner("s", Decision::Approve),
+            s.decide_from_banner("s", Decision::Approve, None),
             vec![Effect::PresentWindow]
         );
         assert_eq!(s.focused.as_deref(), Some("s"));
         assert_eq!(
             s.decide_from_window("s", Decision::Deny),
             vec![send("s", Decision::Deny, true)]
+        );
+    }
+
+    /// The broker's quick prompt approves a reviewed kind from the banner (its question shown there): the tap
+    /// sends the digest the banner was posted with, confirmed; another digest, or none, opens the request.
+    #[test]
+    fn a_quick_approve_answers_the_review_the_banner_was_posted_with() {
+        let mut s = ready();
+        let FeedEvent::Page(mut page) = reviewed_page() else {
+            unreachable!()
+        };
+        page.requests[0].quick = Some(crate::models::Quick {
+            primary: Some(crate::models::QuickPrimary {
+                action: "approve".into(),
+                label: "Approve".into(),
+                reviewed: Some("d1".into()),
+                confirm: Some("Run this command as root on h?".into()),
+            }),
+            deny: Some("Deny".into()),
+            more: "More options".into(),
+        });
+        s.handle(FeedEvent::Page(page));
+        assert_eq!(
+            s.decide_from_banner("s", Decision::Approve, Some("d0")),
+            vec![Effect::PresentWindow]
+        );
+        assert_eq!(
+            s.decide_from_banner("s", Decision::Approve, None),
+            vec![Effect::PresentWindow]
+        );
+        assert_eq!(
+            s.decide_from_banner("s", Decision::Approve, Some("d1")),
+            vec![Effect::Send {
+                id: "s".into(),
+                decision: Decision::Approve,
+                from_window: false,
+                reviewed: Some(Reviewed {
+                    digest: "d1".into(),
+                    confirmed: true
+                }),
+            }]
         );
     }
 
@@ -946,7 +998,7 @@ mod tests {
         let mut s = ready();
         s.handle(reviewed_page());
         assert_eq!(
-            s.decide_from_banner("s", Decision::Deny),
+            s.decide_from_banner("s", Decision::Deny, None),
             vec![send("s", Decision::Deny, false)]
         );
     }
@@ -983,7 +1035,7 @@ mod tests {
         let FeedEvent::Page(mut page) = reviewed_page() else {
             unreachable!()
         };
-        let root = Decision::Grant(Some(crate::models::GrantKind::Root), 30);
+        let root = Decision::Grant(crate::models::GrantKind::Risk, 30); // a root command's own risk grant
         page.requests[0].actions.push(root);
         s.handle(FeedEvent::Page(page));
         assert_eq!(s.decide_from_window("s", root), vec![]); // never without both questions answered
@@ -999,7 +1051,7 @@ mod tests {
                 }),
             }]
         );
-        let other = Decision::Grant(Some(crate::models::GrantKind::Any), 30);
+        let other = Decision::Grant(crate::models::GrantKind::Any, 30);
         assert_eq!(s.decide_confirmed("s", other, "d1"), vec![]); // not offered
         assert_eq!(s.decide_confirmed("s", Decision::Deny, "d1"), vec![]);
     }
@@ -1030,23 +1082,26 @@ mod tests {
     #[test]
     fn a_banner_grant_is_exactly_the_default_grant() {
         use crate::models::GrantKind;
-        let g = Decision::Grant(Some(GrantKind::Ceiling), 30);
-        let other = Decision::Grant(Some(GrantKind::Exact), 30);
+        let g = Decision::Grant(GrantKind::Risk, 30);
+        let other = Decision::Grant(GrantKind::Risk, 60);
         let mut s = ready();
         s.handle(page(&["a"]));
         s.requests[0].actions.extend([g, other]);
         s.requests[0].default_grant = Some(g);
         assert!(s
-            .decide_from_banner("a", other)
+            .decide_from_banner("a", other, None)
             .contains(&Effect::PresentWindow));
-        assert_eq!(s.decide_from_banner("a", g), vec![send("a", g, false)]);
+        assert_eq!(
+            s.decide_from_banner("a", g, None),
+            vec![send("a", g, false)]
+        );
         let mut s = ready();
         s.handle(page(&["b"]));
         s.requests[0].actions.push(g);
         s.requests[0].default_grant = Some(g);
         s.requests[0].banner_actions = vec![Decision::Deny];
         assert!(s
-            .decide_from_banner("b", g)
+            .decide_from_banner("b", g, None)
             .contains(&Effect::PresentWindow));
     }
 }

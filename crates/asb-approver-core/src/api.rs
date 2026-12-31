@@ -252,8 +252,9 @@ fn send(transport: &dyn Transport, req: &Request) -> Result<Response, Error> {
     transport.send(req).map_err(|_| Error::Network)
 }
 
-/// The approver API level this app speaks: 2 shows reviews (`PendingRequest::review`) and sends `reviewed`.
-pub const API_LEVEL: u32 = 3;
+/// The approver API level this app speaks: 2 shows reviews (`PendingRequest::review`) and sends `reviewed`; 4 has
+/// the two kinds (`risk`, `any`), timed or Always, and the quick prompt (`PendingRequest::quick`).
+pub const API_LEVEL: u32 = 4;
 
 pub fn decide_body(
     id: &str,
@@ -270,20 +271,15 @@ pub fn decide_body(
         Decision::Approve => {
             body.insert("decision".into(), "approve".into());
         }
-        Decision::Grant(kind, m) => {
+        Decision::Grant(k, m) => {
             body.insert("decision".into(), "approve".into());
             body.insert("grant_minutes".into(), m.into());
-            if let Some(k) = kind {
-                body.insert("grant_kind".into(), k.as_str().into());
-            }
+            body.insert("grant_kind".into(), k.as_str().into());
         }
-        Decision::Always => {
+        Decision::Always(k) => {
             body.insert("decision".into(), "approve".into());
             body.insert("always".into(), true.into());
-        }
-        Decision::AlwaysScript => {
-            body.insert("decision".into(), "approve".into());
-            body.insert("always".into(), "script".into());
+            body.insert("grant_kind".into(), k.as_str().into());
         }
     }
     if is_valid_device(device) {
@@ -398,7 +394,7 @@ mod tests {
         let req = &t.requests()[0];
         assert_eq!(
             req.url,
-            "https://b.example:8800/v1/approver/pending?since=2&wait=25&api=3"
+            "https://b.example:8800/v1/approver/pending?since=2&wait=25&api=4"
         );
         assert_eq!(req.header_value("authorization"), Some("Bearer old"));
         assert_eq!(req.timeout, Duration::from_secs(40));
@@ -500,31 +496,28 @@ mod tests {
 
     #[test]
     fn decide_bodies() {
-        let v = decide_body("r1", Decision::Grant(None, 60), "my-pc", None);
+        use crate::models::GrantKind;
+        let v = decide_body("r1", Decision::Grant(GrantKind::Risk, 60), "my-pc", None);
         assert_eq!(
             v,
-            serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 60, "device": "my-pc"})
+            serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 60, "grant_kind": "risk",
+                               "device": "my-pc"})
         );
-        let v = decide_body(
-            "r1",
-            Decision::Grant(Some(crate::models::GrantKind::Any), 15),
-            "my-pc",
-            None,
-        );
+        let v = decide_body("r1", Decision::Grant(GrantKind::Any, 15), "my-pc", None);
         assert_eq!(
             v,
             serde_json::json!({"id": "r1", "decision": "approve", "grant_minutes": 15, "grant_kind": "any",
                                "device": "my-pc"})
         );
-        let v = decide_body("r1", Decision::Always, "bad device!", None);
+        let v = decide_body("r1", Decision::Always(GrantKind::Any), "bad device!", None);
         assert_eq!(
             v,
-            serde_json::json!({"id": "r1", "decision": "approve", "always": true})
+            serde_json::json!({"id": "r1", "decision": "approve", "always": true, "grant_kind": "any"})
         );
-        let v = decide_body("r1", Decision::AlwaysScript, "", None);
+        let v = decide_body("r1", Decision::Always(GrantKind::Risk), "", None);
         assert_eq!(
             v,
-            serde_json::json!({"id": "r1", "decision": "approve", "always": "script"})
+            serde_json::json!({"id": "r1", "decision": "approve", "always": true, "grant_kind": "risk"})
         );
         let rv = Reviewed {
             digest: "d1".into(),
@@ -579,7 +572,7 @@ mod tests {
         api.pending(None, 0).unwrap();
         assert_eq!(
             t.requests()[0].url,
-            "https://b/v1/approver/pending?wait=0&api=3&device=my-pc"
+            "https://b/v1/approver/pending?wait=0&api=4&device=my-pc"
         );
         assert!(api.displayed("r1", "my-pc", Alert::BreaksFocus).unwrap());
         let req = &t.requests()[1];
@@ -595,7 +588,7 @@ mod tests {
         assert_eq!(t.requests().len(), 2);
         let plain = ApiClient::new("https://b", tok(false), t.clone()).with_device("bad label!");
         plain.pending(None, 0).unwrap();
-        assert!(t.requests()[2].url.ends_with("/pending?wait=0&api=3"));
+        assert!(t.requests()[2].url.ends_with("/pending?wait=0&api=4"));
         assert_eq!(Alert::Silenced.as_str(), "silenced");
         assert_eq!(Alert::Unknown.as_str(), "unknown");
         assert_eq!(Alert::Shown.as_str(), "shown");
