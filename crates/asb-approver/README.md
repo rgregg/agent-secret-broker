@@ -129,6 +129,14 @@ approval page shows, then its Approve button (for example **Run as root**), aski
 **For…** and **Always…** offer the two kinds (up to this rating, everything with the credential), in the broker's
 words and with its questions.
 
+The page's other choices are in the expanded row too (approver API level 5, the broker's `choices`), under
+**Choices (these go with Approve)**: remember or replace a host key on a remote command, shorten a WebSocket
+session's time and call limits, approve a plan for less time, pick some of a proposal's entries and shorten their
+expiry. They start at the page's most literal choice, go with Approve only (never with Deny or a timed grant) and
+are checked again by the broker. Approve takes the picks' title ("Apply 2 of 3", the host-key option's words) and is
+off while nothing can be approved (no entry picked); replacing a key or picking only some entries asks the broker's
+question in place of the review's. Only typing a value still needs the approval page.
+
 A banner button
 works even after the app was quit, because GNOME starts it over D-Bus. The action is held until the first page of
 requests arrives and is checked against it.

@@ -244,6 +244,9 @@ pub struct PendingRequest {
     pub always_confirm: BTreeMap<String, String>,
     /// API level 4: the quick prompt (`None` only from an older broker that sends none).
     pub quick: Option<Quick>,
+    /// API level 5: the page's other choices for the window (`None` from an older broker, or unreadable: Approve is
+    /// then the page's most literal choice).
+    pub choices: Option<crate::choices::PageChoices>,
     /// API level 3 (design v2): the four facts an approver decides on; `None` from an older broker.
     pub prompt: Option<Prompt>,
     /// API level 3: the approver's last "Allow for" duration (or the broker's default).
@@ -335,6 +338,8 @@ struct RawRequest {
     /// Present (even null) from a level-4 broker: `Some(Value::Null)` then, `None` when absent.
     #[serde(default, deserialize_with = "present")]
     quick: Option<Value>,
+    #[serde(default)]
+    choices: Option<Value>,
     // Lossy: a malformed value is no value, never a failure of the whole page.
     #[serde(default)]
     prompt: Option<Value>,
@@ -395,6 +400,7 @@ impl<'de> Deserialize<'de> for PendingRequest {
             quick: r
                 .quick
                 .map(|v| serde_json::from_value(v).unwrap_or_else(|_| Quick::none())),
+            choices: r.choices.and_then(|v| serde_json::from_value(v).ok()),
             prompt: r.prompt.and_then(|v| serde_json::from_value(v).ok()),
             default_minutes: r
                 .default_minutes
@@ -438,6 +444,7 @@ impl PendingRequest {
             always_labels: BTreeMap::new(),
             always_confirm: BTreeMap::new(),
             quick: None,
+            choices: None,
             prompt: None,
             default_minutes: None,
             default_grant: None,

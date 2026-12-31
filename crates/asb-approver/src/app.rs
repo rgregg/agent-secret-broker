@@ -887,7 +887,8 @@ impl App {
                     decision,
                     from_window,
                     reviewed,
-                } => self.send(id, decision, from_window, reviewed),
+                    choices,
+                } => self.send(id, decision, from_window, reviewed, choices),
                 Effect::StopFeed => {
                     // The session is over (the OIDC client already forgot its tokens, keyring included): stop
                     // polling and presence.
@@ -909,13 +910,20 @@ impl App {
         self.refresh();
     }
 
-    fn send(&self, id: String, decision: Decision, from_window: bool, reviewed: Option<Reviewed>) {
+    fn send(
+        &self,
+        id: String,
+        decision: Decision,
+        from_window: bool,
+        reviewed: Option<Reviewed>,
+        choices: Option<serde_json::Map<String, serde_json::Value>>,
+    ) {
         let Some(feed) = self.live.borrow().as_ref().map(|l| l.feed.clone()) else {
             return;
         };
         let (gen, tx, device) = (self.gen.get(), self.tx.clone(), self.device.clone());
         spawn_worker(move || {
-            let result = feed.decide(&id, decision, &device, reviewed.as_ref());
+            let result = feed.decide(&id, decision, &device, reviewed.as_ref(), choices.as_ref());
             let _ = tx.send_blocking(Msg::Decided {
                 gen,
                 id,
@@ -930,18 +938,37 @@ impl App {
         self.apply(fx);
     }
 
-    /// An approval after the user answered yes to the review's confirmation question; `digest` is the review
-    /// the dialog was opened on (see `Session::approve_confirmed`).
-    pub fn approve_confirmed(&self, id: &str, digest: &str) {
-        let fx = self.session.borrow_mut().approve_confirmed(id, digest);
-        self.apply(fx);
-    }
-
     /// A timed grant after the user answered yes to both the review's question and the grant's (see
     /// `Session::decide_confirmed`).
     pub fn decide_confirmed(&self, id: &str, d: Decision, digest: &str) {
         let fx = self.session.borrow_mut().decide_confirmed(id, d, digest);
         self.apply(fx);
+    }
+
+    /// The window's picks for a request's level-5 choices (see `Session::picks`).
+    pub fn picks(&self, id: &str) -> asb_approver_core::choices::ChoicePicks {
+        self.session.borrow().picks(id)
+    }
+
+    /// What approving request `id` with the window's picks asks and sends (see `Session::approve_pin`).
+    pub fn approve_pin(&self, id: &str) -> Option<asb_approver_core::session::ApprovePin> {
+        self.session.borrow().approve_pin(id)
+    }
+
+    /// An approval after the user answered yes to `pin.questions` (see `Session::approve_asked`).
+    pub fn approve_asked(
+        &self,
+        id: &str,
+        digest: &str,
+        pin: &asb_approver_core::session::ApprovePin,
+    ) {
+        let fx = self.session.borrow_mut().approve_asked(id, digest, pin);
+        self.apply(fx);
+    }
+
+    /// The window's picks for a request's level-5 choices changed (see `Session::set_picks`).
+    pub fn set_picks(&self, id: &str, picks: asb_approver_core::choices::ChoicePicks) {
+        self.session.borrow_mut().set_picks(id, picks);
     }
 
     pub fn toggle_expanded(&self, id: &str) {

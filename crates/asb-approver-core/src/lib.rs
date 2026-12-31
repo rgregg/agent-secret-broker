@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod applog;
+pub mod choices;
 pub mod error;
 pub mod feed;
 pub mod http;
