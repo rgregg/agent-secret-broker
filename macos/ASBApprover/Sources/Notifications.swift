@@ -9,8 +9,8 @@ import ASBApproverKit
 /// or password is asked (Ryan, 2026-12-30), and how long the request is never takes the main button away.
 ///
 /// Banner text: title the credential, subtitle "<Risk> risk · <machine>", body the card's compact text
-/// (`ExpandedPrompt.compactText`): what the agent is trying to do first ("AI: " in front when a model wrote it),
-/// then a review's question, then what an approval is of. macOS shows as much of it as fits and cuts the rest; More
+/// (`ExpandedPrompt.compactText`): a review's question first (the main button answers it, so it is never the part
+/// cut), then what the agent is trying to do ("AI: " in front when a model wrote it), then what an approval is of. macOS shows as much of it as fits and cuts the rest; More
 /// options has all of it. From an older broker (no `prompt`): title "Secret request [RISK]".
 ///
 /// Every banner here is an approval prompt, someone waiting on an answer, so it is posted as

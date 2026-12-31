@@ -116,13 +116,14 @@ final class ExpandedPromptTests: XCTestCase {
                        "ASB_CARD:asb.x.approve,asb.x.deny,asb.review")
     }
 
-    /// The Mac's banner body: the summary first, then a review's question, then what is approved.
+    /// The Mac's banner body: a review's question first (a cut banner still shows it), then the summary, then what
+    /// is approved.
     func testCompactText() {
         var r = sudo()
         r.prompt = .init(credential: "root", description: "Reboots the laptop.", short: "Reboots", ai: true,
                          risk: "high", machine: "laptop")
         XCTAssertEqual(ExpandedPrompt.compactText(r),
-                       "AI: Reboots the laptop.\n\nRun this as root? Approving answers yes.\n\n"
+                       "Run this as root? Approving answers yes.\n\nAI: Reboots the laptop.\n\n"
                            + "Run as root on laptop:\n\nreboot")
         // A summary without a prompt (an older broker), marked when a model wrote it.
         var old = http(["deny", "approve"], quick: nil)

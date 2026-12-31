@@ -115,6 +115,12 @@ final class ASBApproverTests: XCTestCase {
         XCTAssertEqual(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)), .approve)
         r.quick = Quick(primary: nil)
         XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)))
+        // A review with a second question: a banner cannot show it, so its tap never answers it.
+        r.quick = Quick(primary: .init(action: "approve", label: "Approve", reviewed: digest,
+                                       confirm: "The host key CHANGED. Approve this command once anyway?"))
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest)))
+        r.quick = Quick(primary: .init(action: "approve", label: "Approve", reviewed: digest))
+        XCTAssertNil(AppModel.quickDecision(r, PushQuick(action: .approve, reviewed: digest, confirmed: true)))
     }
 
     @MainActor

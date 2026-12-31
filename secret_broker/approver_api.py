@@ -542,13 +542,19 @@ def quick_view(broker, req, actions=None, policy=None, rv=None):
 def apns_quick(broker, rid, policy=None):
     """(category, main button or None) for an iPhone that registered the `quick` feature (apns.quick_category), or
     None when the request is gone. The main button is {"a": the action id to send, and for a kind with a review "r":
-    its digest (`reviewed`) and "c": whether to send `confirmed: true`}; it is the push's `asb.q`."""
+    its digest (`reviewed`) and "c": false}; it is the push's `asb.q`. A main button whose review asks a second question
+    is left off the push (ASB_Q_NONE): the banner cannot show the question its tap would answer."""
     with broker._lock:
         req = broker._by_id.get(rid)
     if req is None:
         return None
     q = quick_view(broker, req, policy=policy)
     p = q["primary"]
+    if p is not None and p.get("confirm"):
+        # the push's own text cannot show the review's second question (a changed host key, all of a proposal, a
+        # high plan, root), and the tap would answer it: the push has no main button, and the expanded card, which
+        # shows the question, adds it from the request as the broker lists it then
+        p = None
     cat = apns_mod.quick_category(p and p["action"], deny=q["deny"] is not None)
     if p is None:
         return cat, None

@@ -287,10 +287,12 @@ public enum ExpandedPrompt {
     }
 
     /// The card's text as one string, for a platform that shows plain text and cuts what does not fit (the Mac's
-    /// banner body): what the request does first (the AI's summary is enough on its own, "AI: " in front when a
-    /// model wrote it), then a review's question, then what an approval is of, else the target.
+    /// banner body): a review's question first (the main button answers it), then what the request does (the AI's
+    /// summary is enough on its own, "AI: " in front when a model wrote it), then what an approval is of, else the
+    /// target.
     public static func compactText(_ r: PendingRequest) -> String {
-        var parts: [String] = []
+        // the question first: the main button's tap answers it, and a banner that cuts the rest still shows it
+        var parts: [String] = questionLine(r).map { [$0] } ?? []
         if let p = r.prompt, !p.description.isEmpty {
             parts.append((p.ai ? "AI: " : "") + p.description)
         } else if let s = r.summary, !s.isEmpty {
@@ -298,9 +300,6 @@ public enum ExpandedPrompt {
         } else {
             let names = r.credentials.isEmpty ? kindLabel(r.mode) : r.credentials.joined(separator: ", ")
             parts.append("\(names) from \(r.client.name ?? r.client.id ?? "an unknown client")")
-        }
-        if let q = questionLine(r) {
-            parts.append(q)
         }
         if approvable(r), let text = approvalText(r), !text.isEmpty {
             parts.append(text)

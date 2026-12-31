@@ -816,8 +816,11 @@ final class AppModel {
     /// The decision a quick prompt's main button sends for `request` as the broker lists it now: the push's
     /// (`quick.action`) while the request's quick prompt still names it with the same review (Approve once also
     /// when it names a timed approval: the broker's iPhone category for a duration past 60 minutes is Approve);
-    /// nil otherwise (it changed, or the broker no longer offers it: the request is opened instead).
+    /// nil otherwise (it changed, or the broker no longer offers it: the request is opened instead). Never for a
+    /// review that asks a second question: the banner cannot show it, so the tap cannot answer it (the broker
+    /// leaves such a button off the push; the expanded card, which shows the question, sends its own).
     static func quickDecision(_ request: PendingRequest, _ quick: PushQuick) -> Decision? {
+        guard !quick.confirmed, (request.quick?.primary?.confirm ?? "").isEmpty else { return nil }
         guard let p = request.quick?.primary, let named = Decision(actionID: p.action),
               p.reviewed == quick.reviewed, request.actions.contains(quick.action) else { return nil }
         return named == quick.action || (quick.action == .approve && named.isGrant) ? quick.action : nil
