@@ -457,29 +457,30 @@ final class AppModel {
     /// Sends a decision from the popover. Only decisions the request offers are sent. An approval of
     /// a request with a review carries that review's digest; one whose review asks a `confirm` question is sent
     /// only by `approveConfirmed`.
-    func decide(_ request: PendingRequest, _ decision: Decision) {
+    func decide(_ request: PendingRequest, _ decision: Decision, choices: PickedChoices? = nil) {
         guard request.actions.contains(decision) else { return }
         // A confirmed approval goes through approveConfirmed, with the digest the dialog showed.
         if decision != .deny, request.review?.confirm != nil { return }
         send(id: request.id, decision, fromPopover: true,
-             reviewed: request.reviewed(for: decision, confirmed: false))
+             reviewed: request.reviewed(for: decision, confirmed: false), choices: choices)
     }
 
     /// The user answered yes to a review's `confirm` question. `digest` is the review the dialog was opened on
     /// (pinned then): it is sent as is, so if the review changed while the dialog was open the broker answers
     /// 409 and nothing is approved under text the user did not see.
-    func approveConfirmed(_ request: PendingRequest, digest: String) {
-        decideConfirmed(request, .approve, digest: digest)
+    func approveConfirmed(_ request: PendingRequest, digest: String, choices: PickedChoices? = nil) {
+        decideConfirmed(request, .approve, digest: digest, choices: choices)
     }
 
     /// `approveConfirmed` for any approving decision the request offers, after the popover asked its question(s):
     /// sent with the review digest the dialog was opened on, `confirmed` when that review asks a question (the
     /// dialog asked it too). A reviewed kind without a question (a pinned remote command's For… or Always…) is sent
     /// the same way, its digest pinned.
-    func decideConfirmed(_ request: PendingRequest, _ decision: Decision, digest: String) {
+    func decideConfirmed(_ request: PendingRequest, _ decision: Decision, digest: String,
+                         choices: PickedChoices? = nil) {
         guard decision != .deny, request.actions.contains(decision), request.review != nil else { return }
         send(id: request.id, decision, fromPopover: true,
-             reviewed: Reviewed(digest: digest, confirmed: request.review?.confirm != nil))
+             reviewed: Reviewed(digest: digest, confirmed: request.review?.confirm != nil), choices: choices)
     }
 
     /// Closes the popover (StatusBarController sets it). Called when a popover decision settled the
@@ -579,14 +580,18 @@ final class AppModel {
         notifications.removeDelivered(ids)
     }
 
-    private func send(id: String, _ decision: Decision, fromPopover: Bool = false, reviewed: Reviewed? = nil) {
+    private func send(id: String, _ decision: Decision, fromPopover: Bool = false, reviewed: Reviewed? = nil,
+                      choices: PickedChoices? = nil) {
         guard let feed, !busyIDs.contains(id) else { return }
+        // the page's choices go with Approve (once) only, and only picks that can be approved
+        if decision == .approve, let choices, !choices.picks.valid(choices.offered) { return }
         busyIDs.insert(id)
         decideError = nil
         let device = self.device
         Task { [weak self] in
             do {
-                let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed)
+                let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed,
+                                                   choices: decision == .approve ? choices : nil)
                 guard let self else { return }
                 self.busyIDs.remove(id)
                 switch result {

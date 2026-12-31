@@ -496,8 +496,9 @@ final class AppModel {
 
     /// A decision from the request's page (the app is open, so the iPhone is unlocked: nothing more is asked). An
     /// approval of a request with a review carries its digest; `confirmedDigest` is the review a confirmation
-    /// dialog showed.
-    func decide(_ request: PendingRequest, _ decision: Decision, confirmedDigest: String? = nil) {
+    /// dialog showed. `choices` (level 5) are the full view's picks, sent with an approval.
+    func decide(_ request: PendingRequest, _ decision: Decision, confirmedDigest: String? = nil,
+                choices: PickedChoices? = nil) {
         guard request.actions.contains(decision), !busyIDs.contains(request.id) else { return }
         let reviewed: Reviewed?
         if decision == .deny {
@@ -511,8 +512,11 @@ final class AppModel {
             if request.review?.confirm != nil { return }        // only after its question was asked
             reviewed = request.reviewed(for: decision, confirmed: false)
         }
+        // the page's choices go with Approve (once) only, and only picks that can be approved
+        if decision == .approve, let choices, !choices.picks.valid(choices.offered) { return }
+        let picked = decision == .approve ? choices : nil
         Task { [weak self] in
-            await self?.send(id: request.id, decision, reviewed: reviewed)
+            await self?.send(id: request.id, decision, reviewed: reviewed, choices: picked)
         }
     }
 
@@ -559,13 +563,15 @@ final class AppModel {
         }
     }
 
-    private func send(id: String, _ decision: Decision, reviewed: Reviewed? = nil) async {
+    private func send(id: String, _ decision: Decision, reviewed: Reviewed? = nil,
+                      choices: PickedChoices? = nil) async {
         guard let feed, !busyIDs.contains(id) else { return }
         busyIDs.insert(id)
         decideError = nil
         defer { busyIDs.remove(id) }
         do {
-            let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed)
+            let result = try await feed.decide(id: id, decision, device: device, reviewed: reviewed,
+                                               choices: choices)
             switch result {
             case .ok, .alreadyDecided, .notFound:
                 PromptNotifications.removeDelivered(requestIDs: [id])
