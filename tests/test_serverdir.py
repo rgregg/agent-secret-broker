@@ -93,7 +93,7 @@ class Store(unittest.TestCase):
 
     def test_token_channels_bad_names_and_full_entries_are_refused(self):
         self.store.load()
-        for ch in ("push", "ha", "telegram", "app", "agent"):
+        for ch in ("push", "ha", "telegram", "agent"):
             self.assertIsNone(self.store.save(FP1, "nas.lan", "alice", ch))
         self.assertIsNone(self.store.save(FP1, "nаs.lan", "alice", "dashboard"))
         self.assertIsNone(self.store.save("SHA256:short", "nas.lan", "alice", "dashboard"))
@@ -301,10 +301,13 @@ class CardUnknownServer(_Card):
     def test_token_channels_cannot_save(self):
         rid = self.ask(claimed="deploy@nas.lan:22")
         r = self.broker._by_id[rid]
-        for ch in ("push", "ha", "telegram", "app"):
+        for ch in ("push", "ha", "telegram"):
             self.assertEqual(self.broker.apply_server_name(
                 r, {"action": "save", "name": "nas.lan", "confirmed": True}, "alice", ch), "refused")
         self.assertEqual(self.broker.servers.names(self.host.fp), [])
+        self.assertNotEqual(self.broker.apply_server_name(      # the apps are a signed-in human, like the dashboard
+            r, {"action": "save", "name": "nas.lan", "confirmed": True}, "alice", "app"), "refused")
+        self.assertEqual(self.broker.servers.names(self.host.fp), ["nas.lan"])
 
     def test_an_unverified_login_offers_no_save(self):
         rid = self.ask(claimed="deploy@nas.lan:22", binds=False)

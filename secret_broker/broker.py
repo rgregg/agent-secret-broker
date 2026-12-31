@@ -5909,7 +5909,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         return sorted(out)
 
     def apply_server_name(self, req, choice, user, channel):
-        """The approver's "Save this name" choice on a card (dashboard or link page only), whatever the decision.
+        """The approver's "Save this name" choice on a card (dashboard or link page; an approver app only
+        through a host-key replace, which moves the name with the key), whatever the decision.
         `choice` = {"action": save|add|replace, "name": text, "confirmed": bool}. -> an outcome word, audited."""
         naming = self.server_naming(req)
         if not choice or naming is None:
@@ -9393,8 +9394,8 @@ def _decision_controls(broker, req):
                   f"<label>{'Max frames' if ws else 'Max calls'} <input type=number name=session_max_calls step=1 "
                   f"min=1 max='{sp['max_calls']}' value='{sp['max_calls']}'></label></div>")
         return _action_card(broker, req, ("approve", "Approve session"), before=limits,
-                            after="<p class=scope><small class=muted>A notification or app Approve opens it with the "
-                                  "limits above. Revoke it any time on the Clients tab.</small></p>")
+                            after="<p class=scope><small class=muted>A notification or quick app Approve opens it with "
+                                  "the limits above. Revoke it any time on the Clients tab.</small></p>")
     if req.mode == "ws_message":    # Send once, timed, Always, or Deny
         return _action_card(broker, req, ("approve", "Send once"))
     if req.mode == "exec" and req.spec.get("probe") == "checking":

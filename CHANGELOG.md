@@ -85,6 +85,10 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **Every choice but typing a value can be made in the apps (approver API level 5).** Rows carry `choices` and
+  `/decide` takes them: remember or replace a host key on a remote command, shorten a session's limits, approve a
+  plan for less time, pick proposal entries and shorten their expiry. The broker checks them as for the page.
+
 - **Every quick place shows the same buttons.** Web push, Home Assistant, Telegram and (from the next app versions)
   the iPhone, iPad, Mac and Linux banners show the same prompt, decided once by the broker: **Allow for 30 min** (up
   to this request's rating) where a timed approval may be a one-tap choice, else **Approve**, or **Open to enter

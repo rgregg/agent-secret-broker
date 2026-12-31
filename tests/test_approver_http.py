@@ -144,7 +144,7 @@ class Routes(Base):
         code, hdrs, got = self.app("GET", P + "/config", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(got, {"issuer": self.issuer.url, "client_id": CLIENT,
-                               "scopes": ["openid", "profile", "offline_access"], "api_version": 6,
+                               "scopes": ["openid", "profile", "offline_access"], "api_version": 7,
                                "web_url": "https://secrets.example"})
         self.assertEqual(hdrs.get("Content-Type"), "application/json")
 
@@ -428,7 +428,7 @@ class Grants(Base):
         self.assertTrue(row["covers"].startswith("everything with this credential"), row["covers"])
         self.assertEqual(row["client"], g["client"])
         self.assertTrue(row["client_name"])
-        self.assertEqual(self.app("GET", P + "/config", token=None)[2]["api_version"], 6)
+        self.assertEqual(self.app("GET", P + "/config", token=None)[2]["api_version"], 7)
 
     def test_the_app_revokes_it_and_the_next_request_asks(self):
         g = self.grant()
