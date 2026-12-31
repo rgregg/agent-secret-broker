@@ -5971,11 +5971,13 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     def quick_grant_ok(self, req):
         """Whether a timed `risk` grant may be a one-tap choice for `req`: a quick place's "Allow for N min", the
         card's default pick, the apps' `default_grant` and the older apps' `grant:<minutes>`. Not on a root command
-        (every root command from that machine) and not on an unrated request. A request rated high is treated as
-        any other (Ryan, 2026-12-31): "up to high" is the one-tap choice there too, with no second tap."""
+        (every root command from that machine), not on an unrated request, and not on a request with a warning about
+        which machine it is (quickprompt.identity_warning: read on the full view, where Once is the pick). A request
+        rated high is treated as any other (Ryan, 2026-12-31): "up to high" is the one-tap choice there too, with no
+        second tap."""
         if req.mode == "sudo" or grants_mod.RISK_KIND not in self.grant_kinds(req)[0]:
             return False
-        return self.grant_view(req)["rated"]
+        return self.grant_view(req)["rated"] and not quick_mod.identity_warning(self, req)
 
     def grant_durations(self):
         """Minutes offered on the approval card; empty when grants are off."""

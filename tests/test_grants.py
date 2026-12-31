@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from secret_broker import destguard as _destguard  # noqa: E402
+from secret_broker import approver_api, destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import grants as grants_mod  # noqa: E402
 from secret_broker.clients import ANY  # noqa: E402
@@ -473,6 +473,22 @@ class Using(Base):
             self.assertEqual(self.broker.grant_kinds(r)[0], ["risk", "any"])
             self.assertTrue(self.broker.quick_grant_ok(r))
             self.assertEqual(self.broker._notify_grant(r, 15), ("risk", 15))
+            # a warning about which machine it is: never one tap, on any place (the card picks Once)
+            for flag in ("machine_mismatch", "bind_invalid", "chain_mismatch"):
+                with self.subTest(flag=flag):
+                    r.spec.setdefault("host", {})[flag] = True
+                    self.assertFalse(self.broker.quick_grant_ok(r))
+                    self.assertIsNone(self.broker._notify_grant(r, 15))
+                    v = approver_api.request_view(self.broker, r, api=4)
+                    self.assertIsNone(v["default_grant"])
+                    self.assertFalse([a for a in approver_api.offered_actions(self.broker, r, 2)
+                                      if a.startswith("grant:")])
+                    del r.spec["host"][flag]
+            for key in ("pinned_mismatch", "mismatch"):
+                with self.subTest(key=key), mock.patch.object(type(self.broker), "server_naming",
+                                                              lambda b, req, k=key: {k: True}):
+                    self.assertFalse(self.broker.quick_grant_ok(r))
+            self.assertTrue(self.broker.quick_grant_ok(r))         # control: the warning was the reason
 
     def test_no_model_verdict_is_no_rating(self):
         self.broker.summarizer = _Stub("x", "high")
