@@ -241,7 +241,9 @@ jobs:
   release:
     name: release
     needs: [test, cli-binaries]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # !cancelled() plus explicit results: without a status function the implicit success() also looks at test's own
+    # needs, and image-check (pull requests only) is skipped on a push, so this job would be skipped too.
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.cli-binaries.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -357,7 +359,9 @@ jobs:
     needs: test
     # main and v* tags publish on push; any branch can be built on demand with
     # `gh workflow run ci.yml --ref BRANCH` (tags: sha-<short> and the branch name, no release tag)
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
+    # !cancelled() plus needs.test.result: as for release, the implicit success() would skip this job on every push,
+    # because image-check (an ancestor through test) is skipped outside pull requests.
+    if: ${{ !cancelled() && needs.test.result == 'success' && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
