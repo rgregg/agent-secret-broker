@@ -83,7 +83,7 @@ That allows:
 
 - **Configuration and inventory**: clients, broker build and settings that are not policy, and credential metadata.
   None of it changes with how a request is decided.
-- **Failures that happen before policy is consulted**: authentication failures, malformed requests (`bad_request`),
+- **Failures that happen before policy is consulted**: authentication failures,
   and `rejected` records whose reason is a plain input error found during validation (a bad URL, a host the
   credential does not allow, an unknown placeholder or credential). The same request gets the same
   refusal whatever the policy says, and the human is never involved.
@@ -224,7 +224,7 @@ the credential does not have", or "a client is failing authentication every day"
 
 | Shown | Rule |
 |---|---|
-| `by_client`: rows of `{day, client, classes}` | `classes` is `{class: count}` over `bad_request` records and `rejected` records whose reason maps through the validation table; `client` is the name. Each record counts once (these records carry no request id) |
+| `by_client`: rows of `{day, client, classes}` | `classes` is `{class: count}` over `rejected` records of an allowed mode whose reason maps through the validation table; `client` is the name. Each record counts once (these records carry no request id) |
 | `by_credential`: rows of `{day, credential, classes}` | the same records, for those that name exactly one credential, with no client column (a client-by-credential matrix is a map of who uses what). Filtered **at read time** against the live catalog, without internal secrets: a name that has since become an alias, been deleted or been made an internal secret drops out at once, even though the rollup still holds it |
 | `auth`: rows of `{day, client_auth_failed, client_disabled_denied}` | totals only: no peer, no client, no client id |
 
@@ -248,6 +248,10 @@ policy read. An entry with no such site is left out: for example, `bad mode` and
   one of two suffixes about the backend's health (`broker.py` has one wording, `sessions.py` and `wssessions.py`
   another). Any reason that *starts with* `unknown secret name` maps to `unknown_credential`, so a refresh that
   approval started cannot change view 4 through the suffix.
+
+- **No `bad_request`.** `do_POST` logs `bad_request` for an exception that escapes `create()`, so it can come after a
+  policy check. For example, a non-string `data_b64` in an `ssh_sign` request raises `TypeError` after the
+  `ssh_agent: "off"` check. The record carries no mode, so it cannot be filtered, and it is not counted.
 
 Every other reason is dropped, including:
 - denial cooldowns (`was denied recently`, `your last rule proposal was denied`);
@@ -556,7 +560,7 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      requests of that mode.
    - A control pair that differs in a *validation* fact (a credential's allowed hosts) shows that the test can see a
      difference when there is one.
-5. **Delay** (`test_admin_delay.py`): a validation `rejected` and a `bad_request` today are not visible; they appear once the UTC day closes. Nothing in view 4 changes between two
+5. **Delay** (`test_admin_delay.py`): a validation `rejected` record today is not visible; they appear once the UTC day closes. Nothing in view 4 changes between two
    reads on the same day.
 6. **Request path unchanged** (`test_admin_request_path_unchanged.py`): the same request from a client with and
    without the role gives the same assessment, decision path, notifications and audit.
@@ -589,7 +593,8 @@ Python tests in `tests/`, using the fake clock wherever time matters:
    - `last_seen` is rounded down to the hour and `created` to the day. With `clients.admin_read_mask_sources: true`,
      IPv4 shows a /24, IPv6 a /64, and an IPv4-mapped IPv6 address a /24 of its IPv4 part; `parse_config` accepts the
      key and rejects a non-boolean;
-   - in view 4, several `bad_request` and validation `rejected` records (which carry no request id) each count once;
+   - in view 4, several validation `rejected` records (which carry no request id) each count once; `bad_request` records are never
+     counted, including one caused by a malformed `ssh_sign` request;
      each validation-table entry is matched by a real exception from the validation code, raised before any policy
      read (a spy on the policy lookup proves the order); a `rejected` reason outside the table is not counted;
      `client_auth_failed` and `client_disabled_denied` carry no client;
@@ -700,3 +705,5 @@ more patching:
 - View 4 counts only `http`, `env` and `session` records instead of excluding modes one at a time (`ssh_sign` was the
   next case: its `ssh_agent: "off"` check runs before validation).
 - "Unknown secret name" is matched by prefix, which covers the third wording, used by sessions.
+- `bad_request` is no longer counted: it is logged after `create()` has run its policy checks, and it has no mode
+  (seventh agy check).
