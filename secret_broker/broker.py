@@ -1086,8 +1086,8 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
             "notifiers": notifiers,
             "features": {"ha_hook": self.ha_hook is not None, "ssh": has_ssh,
                          "webpush_actions": "webpush" in notifiers and self.push is not None,
-                         "auto_approve_max": self._auto_max,
-                         "timed_grants": bool(self.grants_cfg["enabled"]),
+                         # no approval policy here (the auto-approve ceiling, whether timed grants exist): every
+                         # client reads this, and what an agent sees must not say which requests skip the prompt
                          "guidance_proposals": bool(self.proposals_cfg["enabled"]),
                          "credential_requests": bool(self.credreq_cfg["enabled"]),
                          "sudo": bool(self.sudo_cfg["enabled"]),

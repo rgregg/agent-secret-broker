@@ -651,7 +651,7 @@ class Disabled(Base):
         self.assertIn("turned off", pol)
         _, cred = self.get("/credentials/svc?tab=policies")
         self.assertIn("Time-boxed grants are turned off", cred)
-        self.assertFalse(json.loads(self.api("GET", "/v1/status")[1])["features"]["timed_grants"])
+        self.assertNotIn("grant", self.api("GET", "/v1/status")[1])
 
     def test_persisted_grants_ignored(self):
         path = os.path.join(os.path.dirname(self.audit), "grants.json")
@@ -1264,11 +1264,8 @@ class NoLeak(Base):
         self.grant_it()
         for path in ("/v1/secrets", "/v1/secrets?host=127.0.0.1", "/v1/status"):
             _, body = self.api("GET", path)
-            self.assertNotIn("grant", body.replace("timed_grants", ""), path)
+            self.assertNotIn("grant", body, path)      # not even whether grants are enabled (approval policy)
             self.assertNotIn("expires", body, path)
-        st = json.loads(self.api("GET", "/v1/status")[1])
-        self.assertIs(st["features"]["timed_grants"], True)
-        self.assertEqual(sorted(k for k in st["features"] if "grant" in k), ["timed_grants"])
         # the poll result of a grant-approved request looks like any other approval
         rid = self.http(path="/z")
         got = self.result(rid)

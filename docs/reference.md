@@ -1439,8 +1439,8 @@ Prefer `medium` or lower unless you want exactly that.
 
 The effective value is recorded as `auto_max` on `escalated` events and on the
 `approved` event of an auto-approval (shown in the request detail pop-over),
-appears read-only on the Settings page, and is reported as
-`features.auto_approve_max` by `GET /v1/status`. It is validated at startup
+and appears read-only on the Settings page. `GET /v1/status` does not report it: it is approval policy, and every
+client can read that route (the same goes for whether timed grants are enabled). It is validated at startup
 (`risk.auto_approve_max must be one of none, low, medium, high`).
 
 Legacy spelling: `risk.escalate_auto_at` ("prompt at or above this level") is

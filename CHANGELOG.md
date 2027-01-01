@@ -91,6 +91,9 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
+- **`GET /v1/status` no longer reports `features.auto_approve_max` or `features.timed_grants`.** Both are approval
+  policy, and every client can read that route: an agent must not learn which requests skip the prompt. The
+  Settings page still shows the auto-approve ceiling to the human. Nothing in `asb` used either field.
 - **A request rated high is treated as any other.** Its quick places' main button is **Allow for 30 min** (up to
   high, for this machine), the card and the apps' full views pick that by default, older apps get their "Allow N min"
   button, and "up to high" asks no second question (Ryan, 2026-12-31). This includes every SSH login and session.
