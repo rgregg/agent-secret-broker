@@ -238,7 +238,11 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Upgrading
 
-- **`asb` is now 1.3, and the broker expects 1.3.** `asb request-credential --kind oauth2` needs the new `asb`; an
+- **`asb` is now 1.4, and the broker expects 1.4.** `asb update --pin-from`, `--tls-fingerprint` and
+  `--tls-verify ca` need the new Rust `asb`. Once this broker is deployed, an older `asb` prints the update notice
+  (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.3"` to keep the
+  old threshold.
+- **`asb` 1.3, and the broker expects 1.3.** `asb request-credential --kind oauth2` needs the new `asb`; an
   older one rejects `--auth-url` and the other oauth2 flags. Once this broker is deployed, an `asb` 1.2 prints the
   update notice (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.2"`
   to keep the old threshold.
