@@ -237,14 +237,17 @@ policy read. An entry with no such site is left out: for example, `bad mode` and
   `unknown secret name`, exactly like a name that does not exist (and, separately, as the HIDDEN
   `internal_secret_refused`). View 4 counts it as `unknown_credential` in `by_client`, the same as a nonexistent
   name. If it were dropped, an agent could probe a name and see tomorrow whether it was counted.
-- **No `exec`, `sudo` or `plan` records.** `sudo_mod.check_allowed()` and `exec_mod.check_allowed()` run before
-  validation, so whether an exec or sudo request reaches a validation error depends on the client's membership of
-  `exec.clients` / `sudo.clients`. For plans, `plan_client_ok()` (never-auto and per-client `plans.enabled`) and the
-  per-credential plan checks run before `allowed_hosts`, so even `plan: invalid` depends on policy. Records with
-  `mode` `exec`, `sudo` or `plan` are not counted.
-- **One class for both unknown-name texts.** While `_backend_ok` is false, `unknown secret name` gains a suffix
-  about the backend's health. Both texts map to `unknown_credential`, so a refresh that approval started cannot
-  change view 4 through that suffix either.
+- **Only an allowlist of modes.** View 4 counts `rejected` records only for `mode` `http`, `env` and `session`.
+  Every other mode is left out, because in each of them a policy check runs before at least one validation error:
+  `sudo_mod.check_allowed()` and `exec_mod.check_allowed()` (the `exec.clients` / `sudo.clients` lists),
+  `plan_client_ok()` and the per-credential plan checks (even `plan: invalid` comes after them), and the
+  per-credential `ssh_agent: "off"` check in `_validate_ssh_sign`, which turns a malformed signing request into the
+  HIDDEN `ssh_sign_refused`. Store, credential, guidance, rules and ws-message records are left out too. A mode is
+  added to the list only with a test-4 pair that proves its validation comes first.
+- **One class for every unknown-name text, by prefix.** While `_backend_ok` is false, `unknown secret name` gains
+  one of two suffixes about the backend's health (`broker.py` has one wording, `sessions.py` and `wssessions.py`
+  another). Any reason that *starts with* `unknown secret name` maps to `unknown_credential`, so a refresh that
+  approval started cannot change view 4 through the suffix.
 
 Every other reason is dropped, including:
 - denial cooldowns (`was denied recently`, `your last rule proposal was denied`);
@@ -547,8 +550,10 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      one.
    - Every agent view must be **byte-identical** across each pair, with no waiver. Flags that differ by
      configuration and are already public (the `features` entries) are kept the same in both brokers of a pair.
-   - The traffic also makes `backend.warm()` and the catalog read fail, and includes a pair that differs only by
-     `exec.clients` / `sudo.clients` membership and one that differs only by a per-client `plans.enabled`.
+   - The traffic also makes `backend.warm()` and the catalog read fail (so `unknown secret name` takes its suffixes
+     in http and session requests), and includes pairs that differ only by `exec.clients` / `sudo.clients`
+     membership, by a per-client `plans.enabled`, and by a credential's `ssh_agent: "off"`, each with malformed
+     requests of that mode.
    - A control pair that differs in a *validation* fact (a credential's allowed hosts) shows that the test can see a
      difference when there is one.
 5. **Delay** (`test_admin_delay.py`): a validation `rejected` and a `bad_request` today are not visible; they appear once the UTC day closes. Nothing in view 4 changes between two
@@ -589,7 +594,8 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      read (a spy on the policy lookup proves the order); a `rejected` reason outside the table is not counted;
      `client_auth_failed` and `client_disabled_denied` carry no client;
    - a request naming an internal secret adds to `unknown_credential` in `by_client` exactly as a nonexistent name
-     does, with the backend healthy and unhealthy; exec, sudo and plan records are never counted;
+     does, with the backend healthy and unhealthy, in http and session requests; records of any mode other than
+     `http`, `env` and `session` are never counted;
    - after a credential in the rollup is renamed (its old name becomes an alias), deleted, or made the summary-key
      internal secret, its `by_credential` rows disappear from the next read;
    - a log larger than one scan pass, and a response over 256 KB, still give valid JSON with `truncated: true`.
@@ -689,3 +695,8 @@ more patching:
   stay on `/v1/status` as today.
 - View 4 also excludes `plan` records, maps both texts of "unknown secret name" to one class, and no longer lists
   internal-secret refusals as dropped (they count as unknown names, as round two decided).
+
+**Revision 4, fourth round**, from the sixth agy check:
+- View 4 counts only `http`, `env` and `session` records instead of excluding modes one at a time (`ssh_sign` was the
+  next case: its `ssh_agent: "off"` check runs before validation).
+- "Unknown secret name" is matched by prefix, which covers the third wording, used by sessions.
