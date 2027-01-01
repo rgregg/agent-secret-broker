@@ -1,8 +1,7 @@
 """`asb ssh-agent` on the wire: the real CLI serving the ssh-agent protocol on a socket, against a real broker.
 
-Black-box (it runs the CLI as a subprocess), so the same tests check the Python client and, through
-tools/run_tests_against_rust_cli.py, the Rust one. The unit tests that call `agent_reply` directly cover the Python
-functions only; this covers what a real `ssh` would see.
+Black-box: it runs the Rust CLI as a subprocess, so it covers what a real `ssh` would see. The hint table and the
+parsing are unit-tested in crates/asb-cli/src/cmd_ssh_agent.rs.
 """
 import _fast  # noqa: F401
 import json
@@ -24,7 +23,7 @@ import test_ssh as ts  # noqa: E402
 import test_ssh_host as th  # noqa: E402
 from secret_broker import sshkey  # noqa: E402
 
-CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 _s = ts._s
 FAIL, SUCCESS, IDS, SIGN, SIGNED = 5, 6, 12, 14, 14
 
@@ -52,7 +51,7 @@ class WireBase(th.HostBase):
                     "SECRET_BROKER_KEY": th.KEY}
 
     def start(self, *argv):
-        p = subprocess.Popen([sys.executable, "-I", CLI, "ssh-agent", *argv], env=self.env,
+        p = subprocess.Popen([CLI, "ssh-agent", *argv], env=self.env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         return p
@@ -191,7 +190,7 @@ open({out!r}, "w").write(json.dumps({{"replies": replies, "sock": os.environ["SS
 
     def test_usage_errors(self):
         for argv in (["--socket"], ["x"], ["--"], ["--socket", self.sock, "x"]):
-            p = subprocess.run([sys.executable, "-I", CLI, "ssh-agent", *argv], env=self.env,
+            p = subprocess.run([CLI, "ssh-agent", *argv], env=self.env,
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 2, argv)
             self.assertIn("usage: asb ssh-agent", p.stderr)
@@ -202,7 +201,7 @@ class Hints(WireBase):
     `suggested_dest` only to a login whose verified final-hop host key equals the hint's fingerprint."""
 
     def hint(self, *args, sock=True):
-        argv = [sys.executable, "-I", CLI, "ssh-agent", "hint"] + (["--socket", self.sock] if sock else []) + list(args)
+        argv = [CLI, "ssh-agent", "hint"] + (["--socket", self.sock] if sock else []) + list(args)
         p = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)       # never anything ssh would read
         return p
@@ -286,30 +285,24 @@ class Hints(WireBase):
         self.hint("nas.lan", "22", th.Host().fp, sock=False)
 
 
-class HintTable(unittest.TestCase):
-    """The agent's hint table (Python internals; the Rust agent has the same unit tests in cmd_ssh_agent.rs)."""
+class BindOverflow(WireBase):
+    """Past 16 binds the agent says so (`bind_overflow`), and a host policy then refuses the login."""
+    good = th.Host()
+    ssh_hosts = {"known_hosts": [good.line("web.example.com")], "allowed_hosts": ["web.example.com"]}
 
-    def setUp(self):
-        self.asb = th.asb
-        self.asb._HINTS.clear()
-
-    def test_a_stale_hint_is_dropped(self):
-        host = th.Host()
-        self.asb._hint_add("nas.lan", 22, host.fp, now=100.0)
-        self.assertEqual(self.asb._hint_for(host.blob, now=100.0 + self.asb.HINT_TTL_S), "nas.lan")
-        self.assertIsNone(self.asb._hint_for(host.blob, now=100.1 + self.asb.HINT_TTL_S))
-
-    def test_the_table_is_bounded_and_ports_and_v6_are_spelled_for_ssh(self):
-        for i in range(200):
-            self.asb._hint_add(f"h{i}", 22, th.Host().fp if i % 50 == 0 else "SHA256:" + "A" * 43, now=1.0)
-        self.assertLessEqual(len(self.asb._HINTS), self.asb.MAX_HINTS)
-        host = th.Host()
-        self.asb._hint_add("fe80::1", 2222, host.fp, now=2.0)
-        self.assertEqual(self.asb._hint_for(host.blob, now=2.0), "[fe80::1]:2222")
-        self.assertEqual(self.asb._hint_parse("[nas.lan]:2222", "2222", host.fp), ("nas.lan", 2222, host.fp))
-        self.assertIsNone(self.asb._hint_parse("nas.lan", "70000", host.fp))
-        for bad in ("[nas.lan]evil", "[nas.lan] x"):                   # review N5: only a port may follow `]`
-            self.assertIsNone(self.asb._hint_parse(bad, "22", host.fp), bad)
+    def test_a_bound_login_signs_and_an_overflowed_connection_is_refused(self):
+        blob = sshkey.public_blob(self.privkey)
+        data = th.hostbound(th.SID_A, self.good)
+        c = self.connect()
+        self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([SUCCESS]))
+        self.verify(framed(c, self.sign_request(blob, data)), data)
+        self.assertEqual(self.refused(), [])
+        c = self.connect()                                   # a new connection: its own binds
+        for _ in range(16):
+            self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([SUCCESS]))
+        self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([FAIL]))
+        self.assertEqual(framed(c, self.sign_request(blob, data)), bytes([FAIL]))
+        self.assertEqual([r["reason"] for r in self.refused()], ["bind_invalid"])
 
 
 class InstallConfig(WireBase):
@@ -322,7 +315,7 @@ class InstallConfig(WireBase):
         self.env["PATH"] = bindir + os.pathsep + os.environ["PATH"]
 
     def install(self, *argv):
-        return subprocess.run([sys.executable, "-I", CLI, "ssh-agent", *argv, "--install-config"], env=self.env,
+        return subprocess.run([CLI, "ssh-agent", *argv, "--install-config"], env=self.env,
                               capture_output=True, text=True, timeout=30)
 
     def config(self):

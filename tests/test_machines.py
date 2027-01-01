@@ -431,11 +431,11 @@ class DirectPeer(_PeerBase):
 
 
 class Cli(t.Harness):
-    """`asb hosts`: list, and import/set as proposals (run against both CLIs by run_tests_against_rust_cli)."""
+    """`asb hosts`: list, and import/set as proposals (the Rust CLI)."""
 
     def asb(self, *args, stdin=None):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=t.KEY)
-        return subprocess.run([sys.executable, "-I", t.CLI, *args], env=env, capture_output=True, text=True,
+        return subprocess.run([t.CLI, *args], env=env, capture_output=True, text=True,
                               timeout=60, input=stdin)
 
     def test_list(self):

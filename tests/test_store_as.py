@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_e2e as t  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()
-CLI = os.environ.get("ASB_CLI") or os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 MINTED = "sk-or-v1-MINTED-0123456789abcdef"
 

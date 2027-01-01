@@ -20,7 +20,7 @@ from secret_broker.backends import bitwarden as bw_mod  # noqa: E402
 from secret_broker.backends.memory import MemoryBackend  # noqa: E402
 from secret_broker.broker import Broker, serve  # noqa: E402
 _destguard.allow_loopback_for_tests()
-CLI = os.environ.get("ASB_CLI") or os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 
 class Base(t.Harness):
@@ -258,7 +258,7 @@ class BitwardenServe(Base):
 
 
 class Cli(Base):
-    """The real client/asb: no value is read from stdin, the human decides, the hosts change."""
+    """The real asb (the Rust CLI): no value is read from stdin, the human decides, the hosts change."""
 
     def run_cli(self, *args):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp, "SECRET_BROKER_URL": self.base,

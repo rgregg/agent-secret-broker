@@ -248,6 +248,13 @@ mod tests {
     }
 
     #[test]
+    fn safe_text_cannot_carry_terminal_control_characters() {
+        // server text (enrollment, errors) never reaches the terminal with an escape, a bell or a newline
+        assert_eq!(safe_text("ok\x1b[31mred\x07\n", 160), "ok?[31mred??");
+        assert_eq!(safe_text("abcdef", 3), "abc");
+    }
+
+    #[test]
     fn python_str_and_truthiness() {
         assert_eq!(py_str(&json!(null)), "None");
         assert_eq!(py_str(&json!(true)), "True");

@@ -546,7 +546,7 @@ class Api(ApiBase):
 class Cli(ApiBase):
     def asb(self, *args, key=t.KEY, url=None):
         env = dict(os.environ, SECRET_BROKER_URL=url or self.base, SECRET_BROKER_KEY=key)
-        return subprocess.run([sys.executable, "-I", t.CLI, *args], env=env, capture_output=True,
+        return subprocess.run([t.CLI, *args], env=env, capture_output=True,
                               text=True, timeout=60)
 
     def test_formatting_request_and_json(self):
@@ -619,7 +619,7 @@ class Cli(ApiBase):
     def test_tail_prints_recent_then_new_events(self):
         self.run_env()
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=t.KEY)
-        proc = subprocess.Popen([*_fast.FAST_CLI[:1], "-I", *_fast.FAST_CLI[1:], "audit", "--tail", "--json",
+        proc = subprocess.Popen([*_fast.FAST_CLI, "audit", "--tail", "--json",
                                  "--event", "requested"], env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         try:

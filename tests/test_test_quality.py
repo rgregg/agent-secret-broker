@@ -21,8 +21,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # "module.Class.test_name": reason. Keep this short; every entry should be a "must not raise / must not touch X" test.
 NO_ASSERTION_OK = {
-    "test_ssh_host.Claims.test_garbage_does_not_raise": "the only property is that no exception other than the "
-                                                         "documented ones escapes",
     "test_summary_key.Validation.test_build_does_not_read_a_file": "the reader callback raises AssertionError "
                                                                    "if it is called",
     "test_hardening_round4.PlanSubmitChecksTheGuard.test_plan_submit": "self.submit(expect=400) asserts, in a "

@@ -1,7 +1,6 @@
 """The client half of the update notice: what `asb` prints, when, and what it will never print.
 
-Everything runs the CLI as a subprocess (`python -I client/asb ARGS`), so tools/run_tests_against_rust_cli.py runs it
-against the Rust binary too. The broker is a stub whose answers the test chooses: a real broker only ever sends a
+Everything runs the Rust CLI as a subprocess. The broker is a stub whose answers the test chooses: a real broker only ever sends a
 valid version, and the hostile cases need one that does not. See
 docs/superpowers/specs/2026-11-19-client-update-notice-design.md.
 """
@@ -20,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 URL = "https://github.com/rgregg/agent-secret-broker/releases/latest"
 LIST_STDOUT = "svc\tSVC_TOKEN\texample.com\n"
 STUB_KEY = "stub-key"
@@ -81,7 +80,7 @@ class Base(unittest.TestCase):
         return {k: v for k, v in env.items() if v is not None}
 
     def asb(self, *args, **over):
-        return subprocess.run([sys.executable, "-I", CLI, *args], env=self.env(**over), capture_output=True,
+        return subprocess.run([CLI, *args], env=self.env(**over), capture_output=True,
                               text=True, timeout=30)
 
     def state_file(self):
@@ -310,7 +309,7 @@ class AgentInstructions(Base):
     def test_agent_setup_block_tells_the_agent_what_to_do(self):
         proj = os.path.join(self.tmp, "proj")
         os.makedirs(proj)
-        p = subprocess.run([sys.executable, "-I", CLI, "agent-setup", "--agent", "claude", "--scope", "project",
+        p = subprocess.run([CLI, "agent-setup", "--agent", "claude", "--scope", "project",
                             "--dry-run"], env=self.env(), cwd=proj, capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("asb:agent-setup begin", p.stdout)                         # premise: the block is in the output

@@ -2,8 +2,6 @@
 validation, the card, audit, scrubbing and the classifier / description input."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import random
@@ -26,18 +24,8 @@ _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no confi
 from secret_broker import audit_api, description, history, riskmodel, scripts as S, summarize  # noqa: E402
 import test_e2e  # noqa: E402
 
-CLI = os.path.join(HERE, "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
-
-def load_client():
-    loader = importlib.machinery.SourceFileLoader("asb_client", CLI)
-    spec = importlib.util.spec_from_loader("asb_client", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-A = load_client()
 
 
 class Files(unittest.TestCase):
@@ -56,159 +44,6 @@ class Files(unittest.TestCase):
         os.chmod(p, mode)
         return p
 
-    def paths(self, argv):
-        return [e.get("path") or "stdin" for e in A.find_scripts(argv)]
-
-
-class Detection(Files):
-    def test_interpreter_and_script(self):
-        p = self.write("deploy.sh", "#!/bin/sh\necho hi\n")
-        self.write("sync.py", "print(1)\n")
-        for argv in (["bash", "deploy.sh"], ["sh", "deploy.sh", "arg"], ["zsh", "-e", "deploy.sh"],
-                     ["bash", "-x", "-o", "pipefail", "deploy.sh"], ["/bin/bash", "deploy.sh"],
-                     ["dash", "--", "deploy.sh"], ["bash", "-eu", "deploy.sh"]):
-            self.assertEqual(self.paths(argv), [p], argv)
-        sp = os.path.join(self.d, "sync.py")
-        for argv in (["python3", "sync.py"], ["python3.12", "-u", "sync.py"], ["python", "-W", "ignore", "sync.py"],
-                     ["node", "-r", "dotenv/config", "sync.py"], ["ruby", "sync.py"], ["perl", "-w", "sync.py"],
-                     ["php", "sync.py"], ["deno", "run", "-A", "sync.py"], ["bun", "run", "sync.py"],
-                     ["bun", "sync.py"], ["awk", "-f", "sync.py", "data"], ["sed", "-f", "sync.py", "data"]):
-            self.assertEqual(self.paths(argv), [sp], argv)
-
-    def test_wrappers_are_skipped(self):
-        p = self.write("deploy.sh", "#!/bin/sh\n")
-        for argv in (["env", "A=1", "B=2", "bash", "deploy.sh"], ["env", "-u", "X", "bash", "deploy.sh"],
-                     ["sudo", "-u", "root", "bash", "deploy.sh"], ["nohup", "bash", "deploy.sh"],
-                     ["time", "bash", "deploy.sh"], ["timeout", "30", "bash", "deploy.sh"],
-                     ["timeout", "-s", "KILL", "30", "bash", "deploy.sh"],
-                     ["nice", "-n", "5", "bash", "deploy.sh"], ["nice", "-5", "bash", "deploy.sh"],
-                     ["stdbuf", "-oL", "bash", "deploy.sh"], ["exec", "bash", "deploy.sh"],
-                     ["command", "bash", "deploy.sh"],
-                     ["nohup", "nice", "-n", "5", "env", "A=1", "timeout", "9", "bash", "deploy.sh"]):
-            self.assertEqual(self.paths(argv), [p], argv)
-
-    def test_inline_code_reads_no_file(self):
-        self.write("deploy.sh", "#!/bin/sh\n")
-        self.assertEqual(self.paths(["bash", "-c", "./deploy.sh"]), [os.path.join(self.d, "deploy.sh")])  # a shell string
-        for argv in (["python3", "-c", "import x"],
-                     ["python3", "-m", "http.server"], ["python3", "-m", "mod", "deploy.sh"],
-                     ["node", "-e", "1"], ["node", "--eval", "1"], ["ruby", "-e", "1"], ["perl", "-e", "1"],
-                     ["perl", "-ne", "print"], ["php", "-r", "1;"], ["deno", "eval", "1"],
-                     ["awk", "{print}", "deploy.sh"], ["sed", "s/a/b/", "deploy.sh"], ["sed", "-n", "p"]):
-            self.assertEqual(self.paths(argv), [], argv)
-
-    def test_executable_script_itself(self):
-        p = self.write("run.sh", "#!/bin/bash\necho\n", 0o755)
-        q = self.write("noshebang", "echo hi\n", 0o755)
-        self.assertEqual(self.paths(["./run.sh"]), [p])
-        self.assertEqual(self.paths(["sudo", "./run.sh", "--flag"]), [p])
-        self.assertEqual(self.paths([p]), [p])
-        self.assertEqual(self.paths(["./noshebang"]), [q])           # with or without a shebang
-        self.assertEqual(self.paths(["./nothere"]), [])              # not found, and not an interpreter
-
-    def test_path_lookup_needs_a_shebang(self):
-        bindir = os.path.join(self.d, "bin")
-        os.mkdir(bindir)
-        self.write("bin/tool.sh", "#!/bin/sh\necho\n", 0o755)
-        self.write("bin/plain", "just text\n", 0o755)
-        with mock.patch.dict(os.environ, {"PATH": bindir}):
-            self.assertEqual(self.paths(["tool.sh"]), [os.path.join(bindir, "tool.sh")])
-            self.assertEqual(self.paths(["plain"]), [])
-        self.assertEqual(self.paths(["ls", "-l"]), [])               # a compiled program: nothing
-
-    def test_binary_missing_permission(self):
-        self.write("blob.py", b"\x00\x01\x02binary")
-        e = A.find_scripts(["python3", "blob.py"])
-        self.assertEqual(e, [{"path": os.path.join(self.d, "blob.py"), "unreadable": "binary"}])
-        self.assertEqual(A.find_scripts(["bash", "gone.sh"]),
-                         [{"path": os.path.join(self.d, "gone.sh"), "unreadable": "missing"}])
-        self.assertEqual(A.find_scripts(["./blob.py"]), [])          # not executable text; not reported
-        if os.getuid() != 0:
-            p = self.write("secret.sh", "x", 0o000)
-            self.assertEqual(A.find_scripts(["bash", "secret.sh"]), [{"path": p, "unreadable": "permission"}])
-        os.mkdir("adir")
-        self.assertEqual(A.find_scripts(["bash", "adir"]), [])
-
-    def test_refused_paths(self):
-        home = tempfile.mkdtemp()
-        for sub in (".ssh", "tokens", ".config/secret-broker"):
-            os.makedirs(os.path.join(home, sub))
-            with open(os.path.join(home, sub, "x.sh"), "w") as f:
-                f.write("TOPSECRET\n")
-        with mock.patch.dict(os.environ, {"HOME": home}):
-            for sub in (".ssh", "tokens", ".config/secret-broker"):
-                for argv in (["bash", os.path.join(home, sub, "x.sh")], ["bash", f"~/{sub}/x.sh"]):
-                    e = A.find_scripts(argv)
-                    self.assertEqual(len(e), 1)
-                    self.assertEqual(e[0]["unreadable"], "refused", argv)
-                    self.assertNotIn("TOPSECRET", json.dumps(e))
-            for argv in (["bash", "/proc/self/environ"], ["bash", "/sys/kernel/x"], ["bash", "/dev/zero"]):
-                self.assertEqual(A.find_scripts(argv)[0]["unreadable"], "refused", argv)
-
-    def test_symlink_is_resolved_once_and_refusal_checks_the_target(self):
-        real = self.write("real.sh", "#!/bin/sh\necho\n")
-        os.symlink(real, "link.sh")
-        e = A.find_scripts(["bash", "link.sh"])
-        self.assertEqual(e[0]["path"], real)                          # the resolved path is recorded
-        home = tempfile.mkdtemp()
-        os.makedirs(os.path.join(home, ".ssh"))
-        key = os.path.join(home, ".ssh", "id")
-        with open(key, "w") as f:
-            f.write("PRIVATE")
-        os.symlink(key, "innocent.sh")
-        with mock.patch.dict(os.environ, {"HOME": home}):
-            e = A.find_scripts(["bash", "innocent.sh"])
-        self.assertEqual(e[0]["unreadable"], "refused")
-        self.assertNotIn("PRIVATE", json.dumps(e))
-
-    def test_size_caps_and_hash_of_whole_file(self):
-        body = ("echo line\n" * 5000).encode()                       # 50 KB
-        p = self.write("big.sh", body)
-        e = A.find_scripts(["bash", "big.sh"])[0]
-        self.assertTrue(e["truncated"])
-        self.assertLessEqual(len(e["text"].encode()), 32 * 1024)
-        self.assertEqual(e["size"], len(body))
-        self.assertEqual(e["sha256"], hashlib.sha256(body).hexdigest())
-        huge = ("# pad\n" * 60000).encode()                          # 360 KB: head only
-        self.write("huge.sh", huge)
-        e = A.find_scripts(["bash", "huge.sh"])[0]
-        self.assertTrue(e["truncated"])
-        self.assertEqual(e["sha256"], hashlib.sha256(huge).hexdigest())
-        self.assertLessEqual(len(e["text"].encode()), 32 * 1024)
-        self.write("small.sh", "echo\n")
-        self.assertFalse(A.find_scripts(["bash", "small.sh"])[0]["truncated"])
-        with mock.patch.object(A, "SCRIPT_HASH_MAX", 3):
-            self.assertEqual(A.find_scripts(["bash", "small.sh"])[0]["unreadable"], "too_large")
-        self.assertTrue(p)
-
-    def test_utf8_cut_and_replacement(self):
-        self.write("u.sh", ("\u00e9" * 20000).encode())              # 40 KB of 2-byte characters
-        e = A.find_scripts(["bash", "u.sh"])[0]
-        self.assertNotIn("\ufffd", e["text"])
-        self.write("bad.sh", b"echo \xff\xfe ok\n")                  # a stray byte is still text
-        self.assertIn("text", A.find_scripts(["bash", "bad.sh"])[0])
-
-    def test_stdin_markers(self):
-        self.write("x.sh", "echo\n")
-        for argv in (["bash", "-s"], ["sh", "-s", "arg"], ["python3", "-"], ["bash", "-"], ["bash"],
-                     ["python3"], ["sh", "/dev/stdin"], ["bash", "-s", "--", "x"], ["sudo", "bash", "-s"]):
-            self.assertEqual(A.find_scripts(argv), [{"stdin": True}], argv)
-
-    def test_three_file_cap_and_dedupe(self):
-        for n in "abcde":
-            self.write(f"{n}.awk", "{print}\n")
-        argv = ["awk"]
-        for n in "abcde":
-            argv += ["-f", f"{n}.awk"]
-        self.assertEqual(len(A.find_scripts(argv)), 3)
-        self.assertEqual(len(A.find_scripts(["awk", "-f", "a.awk", "-f", "a.awk"])), 1)
-
-    def test_control_chars_in_path_are_sanitized(self):
-        self.write("we\x1bird\u202e.sh", "echo\n")
-        e = A.find_scripts(["bash", "we\x1bird\u202e.sh"])[0]
-        self.assertNotRegex(e["path"], "[\x00-\x1f\u202e]")
-        S.validate([e])                                              # and the broker accepts it
-
 
 # ------------------------------------------------------------------ integrity
 
@@ -217,6 +52,7 @@ class FakeBroker(BaseHTTPRequestHandler):
     run a hook (to edit a script) between the request and the approval."""
     seen = []
     hook = None
+    deny = False
 
     def log_message(self, *a):
         pass
@@ -236,6 +72,8 @@ class FakeBroker(BaseHTTPRequestHandler):
     def do_GET(self):
         if FakeBroker.hook:
             FakeBroker.hook()
+        if FakeBroker.deny:
+            return self._send(200, {"status": "denied"})
         self._send(200, {"status": "approved", "env": {"SVC_TOKEN": "supersecretvalue"}})
 
 
@@ -254,7 +92,7 @@ class Integrity(Files):
     def run_asb(self, *argv):
         env = dict(os.environ, SECRET_BROKER_URL=f"http://127.0.0.1:{self.srv.server_address[1]}",
                    SECRET_BROKER_KEY="k")
-        return subprocess.run([sys.executable, "-I", CLI, "svc", "--", *argv], env=env,
+        return subprocess.run([CLI, "svc", "--", *argv], env=env,
                               capture_output=True, text=True, timeout=30, cwd=self.d)
 
     def test_unchanged_script_runs_and_is_sent(self):
@@ -285,7 +123,7 @@ class Integrity(Files):
         env = {"PATH": os.environ["PATH"], "HOME": self.d,              # only these hooks set (CI may set others)
                "SECRET_BROKER_URL": f"http://127.0.0.1:{self.srv.server_address[1]}", "SECRET_BROKER_KEY": "k",
                "BASH_ENV": hook, "PYTHONPATH": "/nowhere", "KEEP_ME": "yes"}
-        run = lambda *argv: subprocess.run([sys.executable, "-I", CLI, "svc", "--", *argv], env=env,
+        run = lambda *argv: subprocess.run([CLI, "svc", "--", *argv], env=env,
                                            capture_output=True, text=True, timeout=30, cwd=self.d)
         p = run("bash", "job.sh")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -310,7 +148,7 @@ class Integrity(Files):
     def test_exit_code_documented(self):
         for topic in ("guide", "help"):
             args = [topic] if topic == "guide" else [topic, "run"]
-            out = subprocess.run([sys.executable, "-I", CLI, *args], capture_output=True, text=True).stdout
+            out = subprocess.run([CLI, *args], capture_output=True, text=True).stdout
             self.assertRegex(out, r"(?s)exits? 6\b.*|6 env.*changed")
             self.assertIn("changed", out)
 
@@ -1290,21 +1128,20 @@ class ArgvDetectionShared(unittest.TestCase):
             if ok:
                 self.assertEqual(S.argv_runs_script(argv), paths, argv)
 
-    def test_table_client_agrees(self):
-        for argv, paths, ok in DETECT_TABLE:
-            self.assertEqual(A._analyze(argv), S._analyze(argv), argv)
-            self.assertEqual(A.argv_understood(argv), ok, argv)
-            self.assertEqual(A.argv_runs_script(argv), S.argv_runs_script(argv), argv)
-            if ok:
-                self.assertEqual(A.argv_runs_script(argv), paths, argv)
-
-    def test_shared_source_identical(self):
-        def block(path):
-            with open(path, encoding="utf-8") as f:
-                t = f.read()
-            a, b = t.index("# --- shared-detection:begin"), t.index("# --- shared-detection:end ---")
-            return t[a:b]
-        self.assertEqual(block(CLI), block(os.path.join(HERE, "..", "secret_broker", "scripts.py")))
+    def test_the_rust_clis_vectors_are_the_brokers_answers(self):
+        # The Rust asb's analyser (crates/asb-cli/src/analyse.rs) is held to tests/fixtures/cli/analyse.json; the
+        # broker must give the same answer for every one of those commands, so client and broker never disagree
+        # about which scripts a command runs. tools/gen_cli_golden.py records the file from this module.
+        with open(os.path.join(HERE, "fixtures", "cli", "analyse.json")) as f:
+            vectors = json.load(f)
+        for v in vectors:
+            trace = {}
+            items, ok = S._analyze(v["argv"], 0, trace)
+            self.assertEqual(([[p, bool(st)] for p, st in items], bool(ok), trace.get("cmd") or []),
+                             (v["items"], v["ok"], v["cmd"]), v["argv"])
+        have = {json.dumps(v["argv"]) for v in vectors}
+        for argv, _, _ in DETECT_TABLE:
+            self.assertIn(json.dumps(argv), have, "run `python tools/gen_cli_golden.py` so the Rust CLI is held to it")
 
     def test_not_understood_means_not_visible(self):
         for argv, paths, ok in DETECT_TABLE:
@@ -1417,20 +1254,3 @@ class PathMatching(unittest.TestCase):
             S.validate([self.e("/a/b.sh", given="a\x00b")])
 
 
-class HonestClientStaysVisible(Files):
-    def test_entry_from_client_matches_broker(self):
-        os.mkdir(os.path.join(self.d, "sub"))
-        self.write("sub/run.sh", b"#!/bin/sh\necho hi\n")
-        os.symlink(os.path.join(self.d, "sub", "run.sh"), os.path.join(self.d, "link.sh"))
-        for argv in (["bash", "sub/run.sh"], ["./sub/run.sh"], ["bash", "link.sh"], ["bash", "./sub/../sub/run.sh"],
-                     ["env", "-i", "bash", "sub/run.sh"], ["env", "LANG=C", "bash", os.path.join(self.d, "link.sh")],
-                     ["sh", "-c", "echo a && bash sub/run.sh"], ["sh", "-c", "LANG=C bash sub/run.sh"],
-                     ["sudo", "-u", "app", "timeout", "30", "bash", "sub/run.sh"],
-                     ["nohup", "bash", "link.sh"]):
-            entries = A.find_scripts(argv)
-            self.assertTrue(entries, argv)
-            self.assertFalse(S.script_not_visible(argv, S.validate(entries), self.d), argv)
-            self.assertFalse(S.script_not_visible(argv, S.validate(entries)), argv)
-            # an entry for a different file does not satisfy it
-            other = [{**entries[0], "path": "/elsewhere/run.sh", **({"given": "/elsewhere/l.sh"} if "given" in entries[0] else {})}]
-            self.assertTrue(S.script_not_visible(argv, S.validate(other), self.d), argv)

@@ -1,8 +1,7 @@
 """The stale agent-instructions notice: `asb` tells the human, once a day on stderr, when an instruction file holds a
 block that an older asb wrote, and `asb version` always shows the state.
 
-Everything runs the CLI as a subprocess (so tools/run_tests_against_rust_cli.py runs it against the Rust binary too)
-with a temporary HOME, project directory and state directory. The broker is a stub (it only has to answer a call: the
+Everything runs the Rust CLI as a subprocess with a temporary HOME, project directory and state directory. The broker is a stub (it only has to answer a call: the
 notice is local and nothing about it goes to the broker).
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
@@ -18,7 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 from test_client_update_notice_cli import Stub, LIST_STDOUT, STUB_KEY  # noqa: E402
 
-CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 TAIL = "Ask the human to run `asb agent-setup`; agents: do not edit your own instruction files."
 BEGIN, END = "<!-- asb:agent-setup begin v%d -->", "<!-- asb:agent-setup end -->"
 
@@ -48,13 +47,13 @@ class Base(unittest.TestCase):
         return {k: v for k, v in env.items() if v is not None}
 
     def asb(self, *args, cwd=None, **over):
-        return subprocess.run([sys.executable, "-I", CLI, *args], env=self.env(**over), cwd=cwd or self.proj,
+        return subprocess.run([CLI, *args], env=self.env(**over), cwd=cwd or self.proj,
                               capture_output=True, text=True, timeout=30)
 
     def current_version(self):
         scratch = tempfile.mkdtemp(prefix="asb-cur-")
         self.addCleanup(shutil.rmtree, scratch, True)
-        r = subprocess.run([sys.executable, "-I", CLI, "agent-setup", "--agent", "claude"], cwd=scratch,
+        r = subprocess.run([CLI, "agent-setup", "--agent", "claude"], cwd=scratch,
                            env={"HOME": scratch, "PATH": scratch}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(os.path.join(scratch, ".claude", "CLAUDE.md")) as f:

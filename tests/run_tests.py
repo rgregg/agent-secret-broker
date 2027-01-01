@@ -9,6 +9,9 @@ the I-th of N balanced groups of units (the split is a pure function of the test
 every CI job computes the same one). `--record` rewrites tests/timings.json, the per-test cost estimates
 used for balancing. Exit status is non-zero if any test fails or errors.
 
+The CLI tests run the Rust `asb`: the runner builds it once with cargo (or uses the binary `ASB_CLI` names) and
+passes its path to every worker (tests/asb_cli.py).
+
 Temp dirs: tests make directories with `tempfile.mkdtemp()` and nothing removes them (about 3,300 per full run). The runner
 therefore gives every unit's process a private TMPDIR inside one directory it creates under the normal temp dir
 (`$TMPDIR`, so point that at a roomy disk to keep the whole run there) and deletes it when it ends, including on
@@ -175,6 +178,9 @@ def main():
     ap.add_argument("-k", default="", help="only tests whose id contains this")
     ap.add_argument("--durations", type=int, default=15, help="print this many slowest tests")
     a = ap.parse_args()
+    sys.path.insert(0, HERE)
+    import asb_cli      # builds the Rust asb once (unless ASB_CLI names one) and sets ASB_CLI for every worker
+    print(f"asb: {asb_cli.CLI}", flush=True)
     i, n = (int(x) for x in a.shard.split("/"))
     timings = load_timings()
     ids = [t for t in discover() if a.k in t]

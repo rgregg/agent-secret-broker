@@ -1,7 +1,5 @@
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
-import importlib.machinery
-import importlib.util
 import json
 import os
 import struct
@@ -19,6 +17,7 @@ from secret_broker import destguard as _destguard  # noqa: E402
 _destguard.allow_loopback_for_tests()   # test stubs live on 127.0.0.1; no config key does this
 from secret_broker import sshkey  # noqa: E402
 from test_e2e import KEY, Harness  # noqa: E402
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 
 def _openssh(key, password=None):
@@ -240,27 +239,57 @@ class BrokerSsh(Harness):
             "mode": "store", "names": ["deploy"], "op": "update",
             "value": _openssh(ed25519.Ed25519PrivateKey.generate())})[0], 400)
 
+    def rust_agent(self):
+        """A socket connected to the real `asb ssh-agent --socket` (the Rust CLI) talking to this broker."""
+        import socket
+        import subprocess
+        import tempfile
+        import time
+        d = tempfile.mkdtemp()
+        os.chmod(d, 0o700)
+        path = os.path.join(d, "agent.sock")
+        p = subprocess.Popen([CLI, "ssh-agent", "--socket", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             env={"PATH": os.environ["PATH"], "HOME": d, "SECRET_BROKER_URL": self.base,
+                                  "SECRET_BROKER_KEY": KEY})
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(30)
+        for _ in range(200):
+            try:
+                c.connect(path)
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            self.fail("agent socket never appeared")
+        self.addCleanup(c.close)
+
+        def reply(msg):
+            c.sendall(_s(msg))
+            n = struct.unpack(">I", c.recv(4))[0]
+            buf = b""
+            while len(buf) < n:
+                buf += c.recv(n - len(buf))
+            return buf
+        return reply
+
     def test_agent_protocol_end_to_end(self):
-        os.environ["SECRET_BROKER_URL"], os.environ["SECRET_BROKER_KEY"] = self.base, KEY
-        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("SECRET_BROKER_URL", "SECRET_BROKER_KEY")])
-        path = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
-        loader = importlib.machinery.SourceFileLoader("asb_client", path)
-        asb = importlib.util.module_from_spec(importlib.util.spec_from_loader("asb_client", loader))
-        loader.exec_module(asb)
-        ids = asb.agent_reply(bytes([asb.AGENTC_REQUEST_IDENTITIES]))
-        self.assertEqual(ids[0], asb.AGENT_IDENTITIES_ANSWER)
+        REQUEST_IDENTITIES, IDENTITIES_ANSWER, SIGN_REQUEST, SIGN_RESPONSE, FAILURE = 11, 12, 13, 14, 5
+        agent_reply = self.rust_agent()
+        ids = agent_reply(bytes([REQUEST_IDENTITIES]))
+        self.assertEqual(ids[0], IDENTITIES_ANSWER)
         self.assertEqual(struct.unpack_from(">I", ids, 1)[0], 1)
         blob, _ = _read_string(ids, 5)
         data = userauth_blob()
-        reply = asb.agent_reply(bytes([asb.AGENTC_SIGN_REQUEST]) + _s(blob) + _s(data) + struct.pack(">I", 0))
-        self.assertEqual(reply[0], asb.AGENT_SIGN_RESPONSE)
+        reply = agent_reply(bytes([SIGN_REQUEST]) + _s(blob) + _s(data) + struct.pack(">I", 0))
+        self.assertEqual(reply[0], SIGN_RESPONSE)
         sigblob, _ = _read_string(reply, 1)
         _, i = _read_string(sigblob, 0)
         sig, _ = _read_string(sigblob, i)
         self.privkey.public_key().verify(sig, data)
-        unknown = asb.agent_reply(bytes([asb.AGENTC_SIGN_REQUEST]) + _s(b"nope") + _s(data) + struct.pack(">I", 0))
-        self.assertEqual(unknown, bytes([asb.AGENT_FAILURE]))
-        self.assertEqual(asb.agent_reply(bytes([99])), bytes([asb.AGENT_FAILURE]))
+        unknown = agent_reply(bytes([SIGN_REQUEST]) + _s(b"nope") + _s(data) + struct.pack(">I", 0))
+        self.assertEqual(unknown, bytes([FAILURE]))
+        self.assertEqual(agent_reply(bytes([99])), bytes([FAILURE]))
 
 
 class BrokerSshAutoApprove(BrokerSsh):
@@ -319,11 +348,11 @@ class BrokerSshDenied(BrokerSsh):
 
 class AgentSocket(unittest.TestCase):
     """`asb ssh-agent --socket PATH`: the long-lived form a service uses."""
-    CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+    CLI = CLI
 
     def start(self, path):
         import subprocess
-        return subprocess.Popen([sys.executable, self.CLI, "ssh-agent", "--socket", path],
+        return subprocess.Popen([self.CLI, "ssh-agent", "--socket", path],
                                 stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, "SECRET_BROKER_URL": "http://127.0.0.1:1",
                                      "SECRET_BROKER_KEY": "k"})

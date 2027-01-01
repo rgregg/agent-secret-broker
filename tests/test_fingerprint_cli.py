@@ -1,5 +1,4 @@
-"""`asb fingerprint HOST[:PORT]`: black-box, so it checks the Python client and (through
-tools/run_tests_against_rust_cli.py) the Rust one. It needs no broker: a local TLS server with a self-signed
+"""`asb fingerprint HOST[:PORT]`: black-box, against the Rust CLI. It needs no broker: a local TLS server with a self-signed
 certificate is the whole fixture."""
 import datetime
 import hashlib
@@ -17,7 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 
 def self_signed():
@@ -62,10 +61,8 @@ class Fingerprint(unittest.TestCase):
         return srv.getsockname()[1], hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
 
     def asb(self, *argv):
-        p = subprocess.run([sys.executable, "-I", CLI, "fingerprint", *argv], capture_output=True, text=True,
+        p = subprocess.run([CLI, "fingerprint", *argv], capture_output=True, text=True,
                            timeout=60, env={"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp()})
-        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
-        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
         return p
 
     def test_prints_the_sha256_of_a_self_signed_certificate(self):

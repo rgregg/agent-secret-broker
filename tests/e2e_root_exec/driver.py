@@ -80,7 +80,10 @@ class E2E:
         shutil.chown(AGENT_CWD, AGENT, AGENT)
         os.makedirs(WORK, exist_ok=True)
         os.chmod(WORK, 0o755)
-        shutil.copy(os.path.join(ROOT, "client", "asb"), f"{WORK}/asb")
+        cli = os.environ.get("ASB_E2E_CLI") or "/opt/asb.build"
+        if not os.path.exists(cli):
+            sys.exit(f"no asb binary at {cli}: build it (cargo build --release -p asb-cli) and set ASB_E2E_CLI")
+        shutil.copy(cli, f"{WORK}/asb")
         os.chmod(f"{WORK}/asb", 0o755)
         with open(f"{WORK}/ok.sh", "w") as f:       # a script root owns: allowed by the script rules
             f.write("#!/bin/sh\necho script-ran-as-$(id -u)\n")
@@ -176,7 +179,7 @@ class E2E:
     # -- running as the agent -----------------------------------------------------------------------
     def asb(self, words, cwd=AGENT_CWD, env=None, timeout=60):
         e = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": AGENT_HOME, "LANG": "C.UTF-8", **(env or {})}
-        return subprocess.run([PYTHON, f"{WORK}/asb", "sudo", "--", *words], cwd=cwd, env=e, capture_output=True,
+        return subprocess.run([f"{WORK}/asb", "sudo", "--", *words], cwd=cwd, env=e, capture_output=True,
                               text=True, timeout=timeout, user=AGENT, group=AGENT, extra_groups=[])
 
     def as_agent(self, *cmd, env=None):

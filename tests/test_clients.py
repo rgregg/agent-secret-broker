@@ -7,8 +7,6 @@ endpoint and approved on the real approval listener. Every secret and value here
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import contextlib
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -45,14 +43,6 @@ ALICE = {"X-authentik-username": "alice"}
 class NoFollow(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
-
-
-def load_asb():
-    loader = importlib.machinery.SourceFileLoader("asb_under_test", CLI)
-    spec = importlib.util.spec_from_loader("asb_under_test", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 class CBase(tg.Base):
@@ -152,11 +142,12 @@ class Helpers(unittest.TestCase):
         # domain separation: the code is not a slice of the stored hash
         self.assertNotIn(clients_mod.confirm_code(h).replace("-", "").lower(), h)
 
-    def test_client_script_computes_the_same_hash_and_code(self):
-        asb = load_asb()
-        for s in ("asbc1_test", "asbc1_" + "x" * 43, "plain"):
-            self.assertEqual(asb.enroll_hash(s), clients_mod.hash_secret(s))
-            self.assertEqual(asb.enroll_code(asb.enroll_hash(s)), clients_mod.confirm_code(clients_mod.hash_secret(s)))
+    def test_the_client_computes_the_same_hash_and_code(self):
+        # the vector the Rust asb's unit test pins too (crates/asb-cli/src/cmd_enroll.rs); the end-to-end
+        # enrollment tests below also show the code the client prints is the one the broker shows
+        h = clients_mod.hash_secret("asbc1_test-secret")
+        self.assertEqual(h, "c13a9649a1198bd605b79c459f551d8536c02cc564c9ec39556ce6b0dc5f7a3c")
+        self.assertEqual(clients_mod.confirm_code(h), "J2CS-OUVQ")
 
     def test_names(self):
         for ok in ("laptop", "a", "build-box.1", "x_y", "0day"):
@@ -991,7 +982,7 @@ class CliEnroll(CBase):
         env = {"PATH": os.environ["PATH"], "HOME": self.home, "USER": "bob"}
         env.update(env_extra or {})
         p = subprocess.Popen([*_fast.FAST_CLI, *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)           # the real client, poll sleeps capped
+                             stderr=subprocess.PIPE, text=True)           # the real client
         ps = ""
         if human is not None:
             end = time.time() + 20
@@ -1173,10 +1164,6 @@ class CliEnroll(CBase):
         self.assertNotIn(h[:12], blob)
         self.assertIn(h, open(os.path.join(os.path.dirname(self.audit), "clients.json")).read())
         self.assertNotIn("Traceback", "\n".join([out, err, o2, e2, self.audit_text(), *pages]))
-
-    def test_server_text_cannot_inject_terminal_control_characters(self):
-        asb = load_asb()
-        self.assertEqual(asb._safe_text("ok\x1b[31mred\x07\n"), "ok?[31mred??")
 
 
 if __name__ == "__main__":

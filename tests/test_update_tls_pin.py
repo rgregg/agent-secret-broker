@@ -32,6 +32,7 @@ from secret_broker import approver_api  # noqa: E402
 from secret_broker import destguard as _destguard  # noqa: E402
 from secret_broker import errclass, prompt as prompt_mod, tlspin  # noqa: E402
 from secret_broker import broker as broker_mod  # noqa: E402
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 _destguard.allow_loopback_for_tests()
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 STALE = "1" * 64                                     # the pin of the certificate the server no longer presents
@@ -519,11 +520,9 @@ class MismatchText(unittest.TestCase):
 
 
 def rust_cli():
-    subprocess.run(["cargo", "build", "--locked", "-q", "-p", "asb-cli"], cwd=ROOT, check=True)
-    return os.path.join(ROOT, "target", "debug", "asb")
+    return CLI
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class Cli(Base):
     """The Rust asb (the only client with this command): no value is read from stdin, the human decides."""
 
