@@ -64,6 +64,13 @@ jobs:
           ')"
           test -n "$SIM" || { echo "no iPhone simulator available"; exit 1; }
           echo "SIM=$SIM" >> "$GITHUB_ENV"
+      # The self-hosted simulator keeps its state between runs, notification settings included: v0.15.0's UI tests
+      # saw no permission alert and no banner at all. Start every run from a freshly erased device (the UI tests
+      # answer the one-time Allow alert themselves).
+      - name: erase the simulator
+        run: |
+          xcrun simctl shutdown "$SIM" 2>/dev/null || true
+          xcrun simctl erase "$SIM"
       - name: ASBApproverKit tests on the iOS simulator
         working-directory: macos/ASBApproverKit
         run: |
