@@ -48,29 +48,38 @@ jobs:
       - run: xcodebuild -version
       - name: install XcodeGen
         run: command -v xcodegen || brew install xcodegen
-      # The newest available iPhone simulator (names change with every Xcode).
-      - name: pick a simulator
+      # A new iPhone simulator for this run, on the newest iOS runtime (names change with every Xcode), deleted at
+      # the end. The self-hosted Mac mini would otherwise reuse one device and its state between runs, notification
+      # settings included: v0.15.0's UI tests saw no permission alert and no banner at all. Devices a cancelled run
+      # left behind are deleted first. The UI tests answer the one-time Allow alert themselves.
+      - name: create a simulator
         run: |
           xcrun simctl list runtimes
-          SIM="$(xcrun simctl list devices available -j | python3 -c '
+          xcrun simctl list devices -j | python3 -c '
+          import json, sys
+          for ds in json.load(sys.stdin)["devices"].values():
+              for d in ds:
+                  if d["name"].startswith("ASB CI "):
+                      print(d["udid"])
+          ' | while read -r u; do
+            xcrun simctl shutdown "$u" >/dev/null 2>&1 || true
+            xcrun simctl delete "$u" || true
+          done
+          read -r TYPE RUNTIME <<< "$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           devs = json.load(sys.stdin)["devices"]
           ios = sorted((k for k in devs if "iOS" in k), key=lambda k: [int(x) for x in k.rsplit("iOS-", 1)[-1].split("-")])
           for runtime in reversed(ios):
               phones = [d for d in devs[runtime] if d["name"].startswith("iPhone")]
               if phones:
-                  print(phones[0]["udid"])
+                  print(phones[0]["deviceTypeIdentifier"], runtime)
                   break
           ')"
-          test -n "$SIM" || { echo "no iPhone simulator available"; exit 1; }
+          test -n "$RUNTIME" || { echo "no iPhone simulator available"; exit 1; }
+          SIM="$(xcrun simctl create "ASB CI $GITHUB_RUN_ID" "$TYPE" "$RUNTIME")"
+          test -n "$SIM" || { echo "could not create a simulator"; exit 1; }
           echo "SIM=$SIM" >> "$GITHUB_ENV"
-      # The self-hosted simulator keeps its state between runs, notification settings included: v0.15.0's UI tests
-      # saw no permission alert and no banner at all. Start every run from a freshly erased device (the UI tests
-      # answer the one-time Allow alert themselves).
-      - name: erase the simulator
-        run: |
-          xcrun simctl shutdown "$SIM" 2>/dev/null || true
-          xcrun simctl erase "$SIM"
+          xcrun simctl bootstatus "$SIM" -b >/dev/null
       - name: ASBApproverKit tests on the iOS simulator
         working-directory: macos/ASBApproverKit
         run: |
@@ -88,11 +97,11 @@ jobs:
           grep -q "set ASC_KEY_PATH" "$RUNNER_TEMP/asc-ids.err"
       - name: generate the Xcode project
         run: xcodegen --spec ios/ASBApprover/project.yml
-      # The app's unit tests, and its UI tests: the expanded notification (Content extension) really shows. The
-      # self-hosted simulator keeps its settings between runs: start from the default text size.
+      # The app's unit tests, and its UI tests: the expanded notification (Content extension) really shows, from the
+      # default text size.
       - name: app unit and UI tests (simulator)
         run: |
-          xcrun simctl boot "$SIM" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM" -b >/dev/null
           xcrun simctl ui "$SIM" content_size large
           rm -rf "$RUNNER_TEMP/app-tests.xcresult"
           xcodebuild test -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover \
@@ -131,6 +140,12 @@ jobs:
           path: ${{ runner.temp }}/ui-shots
           if-no-files-found: ignore
           retention-days: 14
+      - name: delete the simulator
+        if: always()
+        run: |
+          test -n "${SIM:-}" || exit 0
+          xcrun simctl shutdown "$SIM" >/dev/null 2>&1 || true
+          xcrun simctl delete "$SIM" || true
       - name: device build (unsigned)
         run: |
           xcodebuild build -project ios/ASBApprover/ASBApprover.xcodeproj -scheme ASBApprover -configuration Release \
