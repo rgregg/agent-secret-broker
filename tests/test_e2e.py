@@ -949,10 +949,13 @@ class AutoApproveMax(Harness):
         self.assertEqual(len(self.notifier.sent), 2)
         self.assertEqual(len(self.events("approved")), 1)
 
-    def test_default_is_low_and_status_reports_it(self):
+    def test_default_is_low_and_status_does_not_report_it(self):
         self.assertEqual(self.broker.auto_approve_max(), "low")
-        _, b = self.api("GET", "/v1/status")
-        self.assertEqual(json.loads(b)["features"]["auto_approve_max"], "low")
+        code, b = self.api("GET", "/v1/status")
+        self.assertEqual(code, 200)
+        # approval policy: never told to a client (an agent would favor what skips the prompt)
+        self.assertNotIn("auto_approve_max", json.loads(b)["features"])
+        self.assertNotIn("timed_grants", json.loads(b)["features"])
         self.assertNotIn("escalate", b)
 
     def test_settings_page_shows_the_line(self):
@@ -2967,7 +2970,6 @@ class StatusEndpoint(Harness):
         self.assertEqual(st["backend"], {"type": "file", "ok": True})
         self.assertEqual(st["notifiers"], ["ticker"])
         self.assertEqual(st["features"], {"ha_hook": True, "ssh": False, "webpush_actions": False,
-                                         "auto_approve_max": "low", "timed_grants": True,
                                          "guidance_proposals": True, "credential_requests": True,
                                          "sudo": False, "exec": False, "plans": True, "client_enrollment": True,
                                          "client_list": "ok",
