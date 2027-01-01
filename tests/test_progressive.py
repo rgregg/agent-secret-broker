@@ -97,7 +97,9 @@ class Late(E.Harness):
         self.assertIn("model description pending", page)
         self.release_rating.set()
         self.release_text.set()
-        self.until(lambda: self.req_obj(rid).summary_source == "model", "description did not arrive")
+        # the field is set under the lock and the audit event is written after it: wait for the event
+        self.until(lambda: self.req_obj(rid).summary_source == "model" and self.events("description_updated"),
+                   "description did not arrive")
         v2, page = self.cards()
         self.assertNotEqual(v1, v2)
         self.assertIn("Retrieving the list of things", page)
@@ -115,7 +117,8 @@ class Late(E.Harness):
         v1, page = self.cards()
         self.assertNotIn("rated later", page)
         self.release_rating.set()
-        self.until(lambda: self.req_obj(rid).late_rating == "low", "late rating did not arrive")
+        self.until(lambda: self.req_obj(rid).late_rating == "low" and self.events("rated_late"),
+                   "late rating did not arrive")
         v2, page = self.cards()
         self.assertNotEqual(v1, v2)
         self.assertIn("rated later", page)
@@ -151,7 +154,8 @@ class Late(E.Harness):
             "k", timeout=0.2, hard_timeout=0.2, describer=D.Describer("k", timeout=0.2, hard_timeout=0.8)))
         rid = self.make()
         self.assertTrue(self.req_obj(rid).summary_pending)
-        self.until(lambda: not self.req_obj(rid).summary_pending, "ceiling did not pass", secs=6)
+        self.until(lambda: not self.req_obj(rid).summary_pending and self.events("description_updated"),
+                   "ceiling did not pass", secs=6)
         r = self.req_obj(rid)
         self.assertEqual((r.summary_source, r.summary_reason), ("deterministic", "timeout"))
         self.assertTrue(r.summary.startswith("auto:"))
