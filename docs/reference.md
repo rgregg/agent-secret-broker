@@ -3603,7 +3603,7 @@ offered for such a credential ("already always-allowed").
 ### What the agent can and cannot see
 
 Nothing about standing approvals reaches the agent: discovery, `GET /v1/status`
-(only `features.timed_grants`, a bool), request results, notifications and the
+(not even whether timed grants are enabled), request results, notifications and the
 audit API show a standing-approved request as a plain `approved`. The Policies
 page, approval cards and history are approver-only.
 

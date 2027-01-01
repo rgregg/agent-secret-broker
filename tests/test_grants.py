@@ -651,7 +651,10 @@ class Disabled(Base):
         self.assertIn("turned off", pol)
         _, cred = self.get("/credentials/svc?tab=policies")
         self.assertIn("Time-boxed grants are turned off", cred)
-        self.assertNotIn("grant", self.api("GET", "/v1/status")[1])
+        code, st = self.api("GET", "/v1/status")
+        self.assertEqual(code, 200)
+        self.assertIn("features", json.loads(st))
+        self.assertNotIn("grant", st)
 
     def test_persisted_grants_ignored(self):
         path = os.path.join(os.path.dirname(self.audit), "grants.json")
@@ -1263,7 +1266,9 @@ class NoLeak(Base):
     def test_agent_surfaces_do_not_reveal_grants(self):
         self.grant_it()
         for path in ("/v1/secrets", "/v1/secrets?host=127.0.0.1", "/v1/status"):
-            _, body = self.api("GET", path)
+            code, body = self.api("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("{", body, path)             # a real answer, so the absence below means something
             self.assertNotIn("grant", body, path)      # not even whether grants are enabled (approval policy)
             self.assertNotIn("expires", body, path)
         # the poll result of a grant-approved request looks like any other approval

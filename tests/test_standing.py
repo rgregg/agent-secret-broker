@@ -827,7 +827,6 @@ class AgentCanary(Base):
         blob = json.dumps(got)
         for path in ("/v1/secrets", "/v1/secrets?host=127.0.0.1", "/v1/status"):
             blob += self.api("GET", path)[1]
-        blob = blob.replace("timed_grants", "")
         for word in ("standing", "grant", "always", "Always", "expires", "created_by", "scope"):
             self.assertNotIn(word, blob, word)
         for n in self.notifier.sent:

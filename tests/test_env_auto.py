@@ -447,7 +447,7 @@ class EnvGrants(tg.Base):
         rid = self.env()
         for path in ("/v1/secrets", "/v1/status", f"/v1/requests/{rid}?wait=2"):
             _, body = self.api("GET", path)
-            self.assertNotIn("grant", body.replace("timed_grants", ""), path)
+            self.assertNotIn("grant", body, path)
             self.assertNotIn("run-with-secret", body, path)
 
     def test_policies_page_lists_the_kinds(self):

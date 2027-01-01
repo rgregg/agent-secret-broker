@@ -951,7 +951,8 @@ class AutoApproveMax(Harness):
 
     def test_default_is_low_and_status_does_not_report_it(self):
         self.assertEqual(self.broker.auto_approve_max(), "low")
-        _, b = self.api("GET", "/v1/status")
+        code, b = self.api("GET", "/v1/status")
+        self.assertEqual(code, 200)
         # approval policy: never told to a client (an agent would favor what skips the prompt)
         self.assertNotIn("auto_approve_max", json.loads(b)["features"])
         self.assertNotIn("timed_grants", json.loads(b)["features"])
