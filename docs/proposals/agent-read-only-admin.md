@@ -83,10 +83,9 @@ That allows:
 
 - **Configuration and inventory**: clients, broker build and settings that are not policy, and credential metadata.
   None of it changes with how a request is decided.
-- **Backend health that no request triggers**: catalog loads and the backend warm-up.
 - **Failures that happen before policy is consulted**: authentication failures, malformed requests (`bad_request`),
   and `rejected` records whose reason is a plain input error found during validation (a bad URL, a host the
-  credential does not allow, an unknown placeholder or credential, a body too large). The same request gets the same
+  credential does not allow, an unknown placeholder or credential). The same request gets the same
   refusal whatever the policy says, and the human is never involved.
 
 It excludes, for agents, everything that happens at or after the decision: notifications and their delivery,
@@ -117,7 +116,6 @@ byte-identical across each pair. Under revision 4, that holds by construction.
 ## The views
 
 Each response carries `view` and `generated_at`. View 4 also carries `through` (the last completed day).
-
 
 ### 1. Clients: `GET /v1/admin/clients` (`asb admin clients [--outdated]`)
 
@@ -157,11 +155,9 @@ Health, and a summary of *what is configured*: never where it points, never how 
 |---|---|
 | `version`, `build_time`, `started_at`, `uptime_s` | as in `/v1/status` |
 | `latest_client_version` | `clientver.expected(...)` |
-| `backend`: `type`, `ok` | `backend.kind`, `_backend_ok` (cleared only by a failed catalog load, never by a request) |
-| `backend.failing_days` | the completed days (last 30) with a `catalog_error` or a `backend_error` (logged only by `warm_backend()`), each with its set of error classes. Release-time failures (`failed` records, which `audit_api.error_class` maps to `release_failed`) are **not** used: they happen only to released requests |
-| `catalog`: `count`, `invalid`, `adopted`, `loaded_at` | `_catalog_stats` (its actual keys) |
+| `backend`: `type`, `ok` | `backend.kind`, `_backend_ok`, exactly as `/v1/status` already gives them to every client |
+| `catalog`: `count`, `invalid`, `adopted`, `loaded_at` | `_catalog_stats` (its actual keys), exactly as `/v1/status` already gives them |
 | `notify` | the notifier types configured (`ticker`, `telegram`, `webpush`, `apns`), built as `status()` builds them (from `cfg.notify`, or `ticker` for a legacy `ha_url`-only config). Configuration only, no health |
-| `listeners`: `client_port`, `approval_port` | the configured ports. The broker does not track listener thread state, and a client listener that is down cannot answer this call anyway |
 | `features` | an explicit allowlist of the boolean flags in `status()["features"]`: `ha_hook`, `ssh`, `webpush_actions`, `guidance_proposals`, `credential_requests`, `sudo`, `exec`, `plans`, `client_enrollment`, `http_sessions.enabled`, `ws_sessions.enabled`. These are the same for every request and are already on `/v1/status` |
 | `files.clients` | `ok` / `unreadable` / `unsaved`. Only `ClientStore` has these flags today; other stores are added only when they gain them |
 
@@ -173,6 +169,12 @@ Left out:
 - The HA URL and device, the Telegram chat id, web push subscriptions and VAPID keys, and the APNs key id and team.
 - Any notifier health: send failures, `telegram_poll_error`, subscription state. Whether the approver can be reached
   is presence (see "Human-side health").
+- Backend error history. `backend_error` is logged only by `warm_backend()`, which `create()` calls after the
+  pending-cap and denial-cooldown checks. `catalog_error` also comes from refreshes that requests, approved sessions,
+  plans and the human's Credentials-tab edits start. Both therefore depend on approval, so the history goes to the
+  Health panel; the agent keeps `backend.ok`, which is already public.
+- The listener ports. The agent already knows the client port, and the approval port is one of the destination
+  guard's protected `own_ports`.
 - `approval_trusted_peers` and `approval_trusted_proxies` (not even their counts), and whether a proxy secret is set.
 - `trust_warnings()` and `deprecation_warnings()`: they name approval-listener weaknesses, such as trusting any peer,
   and some carry CIDRs.
@@ -220,13 +222,23 @@ the credential does not have", or "a client is failing authentication every day"
 | Shown | Rule |
 |---|---|
 | `by_client`: rows of `{day, client, classes}` | `classes` is `{class: count}` over `bad_request` records and `rejected` records whose reason maps through the validation table; `client` is the name. Each record counts once (these records carry no request id) |
-| `by_credential`: rows of `{day, credential, classes}` | the same records, for those that name exactly one current catalog credential (no internal secrets, no aliases, no names that are not in the catalog), with no client column: a client-by-credential matrix is a map of who uses what |
+| `by_credential`: rows of `{day, credential, classes}` | the same records, for those that name exactly one credential, with no client column (a client-by-credential matrix is a map of who uses what). Filtered **at read time** against the live catalog, without internal secrets: a name that has since become an alias, been deleted or been made an internal secret drops out at once, even though the rollup still holds it |
 | `auth`: rows of `{day, client_auth_failed, client_disabled_denied}` | totals only: no peer, no client, no client id |
 
 The **validation table** maps `rejected` reasons that are raised by request validation, before any approval policy
-is read, to classes: `bad_url`, `host_not_allowed`, `unknown_var`, `unknown_credential`, `too_large`, `bad_mode`,
-`bad_field`. The build pins each entry to the exact exception text it matches, and a test makes sure each one is
-raised before the policy read. Every other reason is dropped, including:
+is read, to classes such as `bad_url`, `host_not_allowed`, `unknown_var`, `unknown_credential` and `bad_field`. The
+build pins each entry to a real raise site that logs `rejected`, and a test makes sure each one fires before the
+policy read. An entry with no such site is left out: for example, `bad mode` and the 413 size refusals in
+`do_POST` write no audit record at all. Two more rules apply:
+- **Internal secrets look unknown.** A request that names an internal secret is logged as `rejected` with
+  `unknown secret name`, exactly like a name that does not exist (and, separately, as the HIDDEN
+  `internal_secret_refused`). View 4 counts it as `unknown_credential` in `by_client`, the same as a nonexistent
+  name. If it were dropped, an agent could probe a name and see tomorrow whether it was counted.
+- **No `exec` or `sudo` records.** `sudo_mod.check_allowed()` and `exec_mod.check_allowed()` run before validation,
+  so whether an exec or sudo request reaches a validation error depends on the client's membership of
+  `exec.clients` / `sudo.clients`. Records with `mode` `exec` or `sudo` are not counted.
+
+Every other reason is dropped, including:
 - denial cooldowns (`was denied recently`, `your last rule proposal was denied`);
 - pending and session caps, which fire only while requests wait for a human;
 - plan policy (`plan: policy`, `plan: client_policy`, `plans.deny_secrets`, a disabled plan feature);
@@ -238,14 +250,14 @@ emits one per call); `approved`, `denied`, `expired`, `http_executed`, `http_fai
 upstream status classes; plan, session and ws-session events; every `HIDDEN` event; other clients' `admin_read` and
 `admin_read_refused`; and URLs, argv, hosts, approver, channel, peers and ids.
 
-**The rollup.** View 4 and `backend.failing_days` read a daily rollup file kept beside the audit log:
+**The rollup.** View 4 reads a daily rollup file kept beside the audit log:
 - A background thread builds it from the lines added since its last pass. Each pass is bounded by
   `audit_api.MAX_SCAN_LINES` and `INDEX_WINDOW_BYTES`, and never holds `_lock` or `_cfg_lock`.
 - It is written atomically (a temporary file, then rename) with mode `0600`.
 - It detects rotation or truncation of the audit log (an inode change or a smaller size) the way `audit_api` and
   `history` do, and then rebuilds.
 - A corrupt or unwritable rollup is rebuilt from the log. While it rebuilds, or when the broker has no audit log
-  (`audit=None`), view 4 and `backend.failing_days` answer `available: false`.
+  (`audit=None`), view 4 answers `available: false`.
 - Tests drive it with a synchronous `rollup.refresh(now)` hook, so completed-day cutoffs work under the fake clock.
 
 A request reads only the rollup and never scans the log. A response over 256 KB drops the oldest days first and sets
@@ -257,6 +269,7 @@ The signals the boundary keeps from agents are still needed for maintenance, so 
 follow-up, listed here so the boundary does not lose them. It is not part of the agent feature:
 
 - a "Health" panel on the Settings page: per notifier, send failures by day and class, and `telegram_poll_error`;
+  backend and catalog errors by day;
   release failures and upstream 5xx by credential; expired and long-waiting requests by day; proposals waiting more
   than a day;
 - the instrumentation it needs. Today the audit does not record a single failed transport beside a working one
@@ -329,7 +342,8 @@ or *7 days*. There is no "until turned off": the role always ends, and renewing 
 - A failed disk write can never keep or revive a role, a stale file can never bring one back, and there is no
   persisted field to validate or tamper with.
 - Turning it off, disabling, revoking or removing the client deletes the entry at once.
-- Expiry is checked against the clock on every read. `_clients_sweeper` deletes expired entries and logs
+- Expiry is measured on the monotonic clock (`clock.mono()`, as `YoloState` does), so a wall-clock step back cannot
+  stretch the window. It is checked on every read. `_clients_sweeper` deletes expired entries and logs
   `client_admin_read_expired` once; deleting the entry is what stops a repeat.
 - Turning it on is refused for a disabled or revoked client.
 
@@ -356,7 +370,8 @@ from `urllib.parse.urlsplit(self.path).path`, never from the raw `self.path`:
    is not in `_revoked`. Otherwise 403 `{"error": "admin read is not enabled for this client", "code":
    "admin_read_off"}`, the same whatever the reason. `admin_read_ok()` only reads. It never deletes an expired entry,
    because the sweeper's deletion is what logs `client_admin_read_expired` exactly once. (`GET /v1/admin` answers
-   here with `enabled: false` instead of 403.)
+   here with `enabled: false` instead of 403, after checking that it has no query string: `GET /v1/admin?x=1` is 400
+   whatever the role.)
 6. **View and query.** An unknown view is 404 (`view`), a bad query is 400 (`query`), and an unknown credential name
    is 404 (`not_found`).
 7. **Snapshot.** `admin_api` does not receive the `Broker`. It receives an `AdminSnapshot` built by
@@ -368,7 +383,7 @@ from `urllib.parse.urlsplit(self.path).path`, never from the raw `self.path`:
    - never reads a file while holding `_lock` or `_cfg_lock`, because the watchdog treats a stuck lock as a dead
      broker.
 
-   View 4 and `backend.failing_days` read only the rollup.
+   View 4 reads only the rollup.
 
 Across all of these:
 
@@ -488,6 +503,7 @@ Python tests in `tests/`, using the fake clock wherever time matters:
    - an authenticated refused method is audited with `reason: method` and charged by the limiter;
    - HEAD and OPTIONS give 501 and never reach `admin_api`;
    - a client without the role is charged by the limiter, so its 31st call gives 429, not 403;
+   - `/v1/admin?x=1` gives 400 with the role on and off;
    - `/v1/admin/`, `/v1/admin/clients/`, an unknown view, unknown or repeated query parameters, `days` of `0`, `-1`,
      `31` or `abc`, and non-ASCII values give 404 or 400 with fixed text;
    - the egress-marker refusal and the proxy-only peer rules still apply;
@@ -524,10 +540,11 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      one.
    - Every agent view must be **byte-identical** across each pair, with no waiver. Flags that differ by
      configuration and are already public (the `features` entries) are kept the same in both brokers of a pair.
+   - The traffic also makes `backend.warm()` and the catalog read fail, and includes a pair that differs only by
+     `exec.clients` / `sudo.clients` membership and one that differs only by a per-client `plans.enabled`.
    - A control pair that differs in a *validation* fact (a credential's allowed hosts) shows that the test can see a
      difference when there is one.
-5. **Delay** (`test_admin_delay.py`): a catalog error, a warm-up backend error, a validation `rejected` and a
-   `bad_request` today are not visible; they appear once the UTC day closes. Nothing in view 4 changes between two
+5. **Delay** (`test_admin_delay.py`): a validation `rejected` and a `bad_request` today are not visible; they appear once the UTC day closes. Nothing in view 4 changes between two
    reads on the same day.
 6. **Request path unchanged** (`test_admin_request_path_unchanged.py`): the same request from a client with and
    without the role gives the same assessment, decision path, notifications and audit.
@@ -538,6 +555,8 @@ Python tests in `tests/`, using the fake clock wherever time matters:
    - `hours` of `0`, `8` and `168` work, while `1`, `9999`, `-8`, `abc` and a missing value are refused; the role is
      refused for disabled or revoked clients;
    - disable, revoke and remove end the role, and so does a restart (the role is not in `clients.json` afterwards);
+     enabling a client again after a disable does not bring the role back;
+   - moving the wall clock back does not extend the role;
    - the sweeper logs expiry exactly once, and a read after expiry but before the sweep gives 403 without deleting
      the entry;
    - no `/v1/approver/*` route can set the role;
@@ -562,9 +581,13 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      each validation-table entry is matched by a real exception from the validation code, raised before any policy
      read (a spy on the policy lookup proves the order); a `rejected` reason outside the table is not counted;
      `client_auth_failed` and `client_disabled_denied` carry no client;
+   - a request naming an internal secret adds to `unknown_credential` in `by_client` exactly as a nonexistent name
+     does; exec and sudo records are never counted;
+   - after a credential in the rollup is renamed (its old name becomes an alias), deleted, or made the summary-key
+     internal secret, its `by_credential` rows disappear from the next read;
    - a log larger than one scan pass, and a response over 256 KB, still give valid JSON with `truncated: true`.
 10. **Rollup** (`test_admin_rollup.py`): rotation and truncation of the audit log trigger a rebuild; a corrupt or
-    unwritable rollup is rebuilt, and view 4 and `backend.failing_days` say `available: false` meanwhile; the file is
+    unwritable rollup is rebuilt, and view 4 says `available: false` meanwhile; the file is
     mode `0600` and written atomically; `audit=None` gives `available: false`; the rollup never reads the log while
     `_lock` or `_cfg_lock` is held (checked by holding each lock during a refresh).
 11. **Limiter** (`test_admin_rate_limit.py`): the 31st call in a window, index calls and refused methods included,
@@ -642,3 +665,14 @@ more patching:
 - The boundary test: the same traffic, with denials, expiries, `ws_allow`, exec read-only rules and broken
   transports, must give byte-identical views across policy pairs, with a positive control.
 - Noted a small existing signal: `/v1/machines` returns the live count of staged proposals.
+
+**Revision 4, second round**, from the fourth agy review (which called the boundary sound, pending these fixes):
+- `backend.failing_days` removed: `backend_error` and `catalog_error` are triggered by requests, sessions, plans and
+  the human's edits, so they depend on approval. They go to the Health panel.
+- View 4: an internal secret counts as `unknown_credential` exactly like a nonexistent name (dropping it would have
+  been an existence oracle); exec and sudo records are excluded (their per-client allowlists run first);
+  `by_credential` is filtered against the live catalog at read time; `bad mode` and 413 are gone from the table
+  because they are never audited.
+- `listeners` removed (the approval port is a protected own port). Role expiry uses the monotonic clock.
+  `GET /v1/admin` validates its query before answering `enabled: false`.
+- Tests for each of these, and for enable-after-disable.
