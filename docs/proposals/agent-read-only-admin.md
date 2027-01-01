@@ -155,8 +155,7 @@ Health, and a summary of *what is configured*: never where it points, never how 
 |---|---|
 | `version`, `build_time`, `started_at`, `uptime_s` | as in `/v1/status` |
 | `latest_client_version` | `clientver.expected(...)` |
-| `backend`: `type`, `ok` | `backend.kind`, `_backend_ok`, exactly as `/v1/status` already gives them to every client |
-| `catalog`: `count`, `invalid`, `adopted`, `loaded_at` | `_catalog_stats` (its actual keys), exactly as `/v1/status` already gives them |
+| `backend.type` | `backend.kind` |
 | `notify` | the notifier types configured (`ticker`, `telegram`, `webpush`, `apns`), built as `status()` builds them (from `cfg.notify`, or `ticker` for a legacy `ha_url`-only config). Configuration only, no health |
 | `features` | an explicit allowlist of the boolean flags in `status()["features"]`: `ha_hook`, `ssh`, `webpush_actions`, `guidance_proposals`, `credential_requests`, `sudo`, `exec`, `plans`, `client_enrollment`, `http_sessions.enabled`, `ws_sessions.enabled`. These are the same for every request and are already on `/v1/status` |
 | `files.clients` | `ok` / `unreadable` / `unsaved`. Only `ClientStore` has these flags today; other stores are added only when they gain them |
@@ -169,10 +168,14 @@ Left out:
 - The HA URL and device, the Telegram chat id, web push subscriptions and VAPID keys, and the APNs key id and team.
 - Any notifier health: send failures, `telegram_poll_error`, subscription state. Whether the approver can be reached
   is presence (see "Human-side health").
+- `backend.ok` and the catalog stats (`count`, `invalid`, `adopted`, `loaded_at`). `_refresh_if()` sets them, and
+  plan submissions (after the per-client plan check), approved ws-session opens and the session sweeper (only while
+  sessions are open) all start it. They therefore move with approval. `/v1/status` keeps giving them as today, and
+  the admin view does not repeat them; bead `agent-secret-broker-89s` notes them as weak existing signals.
 - Backend error history. `backend_error` is logged only by `warm_backend()`, which `create()` calls after the
   pending-cap and denial-cooldown checks. `catalog_error` also comes from refreshes that requests, approved sessions,
   plans and the human's Credentials-tab edits start. Both therefore depend on approval, so the history goes to the
-  Health panel; the agent keeps `backend.ok`, which is already public.
+  Health panel.
 - The listener ports. The agent already knows the client port, and the approval port is one of the destination
   guard's protected `own_ports`.
 - `approval_trusted_peers` and `approval_trusted_proxies` (not even their counts), and whether a proxy secret is set.
@@ -234,15 +237,19 @@ policy read. An entry with no such site is left out: for example, `bad mode` and
   `unknown secret name`, exactly like a name that does not exist (and, separately, as the HIDDEN
   `internal_secret_refused`). View 4 counts it as `unknown_credential` in `by_client`, the same as a nonexistent
   name. If it were dropped, an agent could probe a name and see tomorrow whether it was counted.
-- **No `exec` or `sudo` records.** `sudo_mod.check_allowed()` and `exec_mod.check_allowed()` run before validation,
-  so whether an exec or sudo request reaches a validation error depends on the client's membership of
-  `exec.clients` / `sudo.clients`. Records with `mode` `exec` or `sudo` are not counted.
+- **No `exec`, `sudo` or `plan` records.** `sudo_mod.check_allowed()` and `exec_mod.check_allowed()` run before
+  validation, so whether an exec or sudo request reaches a validation error depends on the client's membership of
+  `exec.clients` / `sudo.clients`. For plans, `plan_client_ok()` (never-auto and per-client `plans.enabled`) and the
+  per-credential plan checks run before `allowed_hosts`, so even `plan: invalid` depends on policy. Records with
+  `mode` `exec`, `sudo` or `plan` are not counted.
+- **One class for both unknown-name texts.** While `_backend_ok` is false, `unknown secret name` gains a suffix
+  about the backend's health. Both texts map to `unknown_credential`, so a refresh that approval started cannot
+  change view 4 through that suffix either.
 
 Every other reason is dropped, including:
 - denial cooldowns (`was denied recently`, `your last rule proposal was denied`);
 - pending and session caps, which fire only while requests wait for a human;
 - plan policy (`plan: policy`, `plan: client_policy`, `plans.deny_secrets`, a disabled plan feature);
-- internal-secret refusals;
 - anything the table does not recognise.
 
 Left out: `requested` counts (request volume depends on policy: a `ws_allow` frame emits none, and an allowed plan
@@ -582,7 +589,7 @@ Python tests in `tests/`, using the fake clock wherever time matters:
      read (a spy on the policy lookup proves the order); a `rejected` reason outside the table is not counted;
      `client_auth_failed` and `client_disabled_denied` carry no client;
    - a request naming an internal secret adds to `unknown_credential` in `by_client` exactly as a nonexistent name
-     does; exec and sudo records are never counted;
+     does, with the backend healthy and unhealthy; exec, sudo and plan records are never counted;
    - after a credential in the rollup is renamed (its old name becomes an alias), deleted, or made the summary-key
      internal secret, its `by_credential` rows disappear from the next read;
    - a log larger than one scan pass, and a response over 256 KB, still give valid JSON with `truncated: true`.
@@ -676,3 +683,9 @@ more patching:
 - `listeners` removed (the approval port is a protected own port). Role expiry uses the monotonic clock.
   `GET /v1/admin` validates its query before answering `enabled: false`.
 - Tests for each of these, and for enable-after-disable.
+
+**Revision 4, third round**, from the fifth agy check:
+- View 2 no longer repeats `backend.ok` or the catalog stats: request- and session-started refreshes set them. They
+  stay on `/v1/status` as today.
+- View 4 also excludes `plan` records, maps both texts of "unknown secret name" to one class, and no longer lists
+  internal-secret refusals as dropped (they count as unknown names, as round two decided).
