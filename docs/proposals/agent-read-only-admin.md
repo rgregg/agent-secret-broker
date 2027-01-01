@@ -6,8 +6,8 @@ Ryan's decision on item 362: "We need a read-only administrative access to asb f
 information you need to maintain and improve the product, without creating new security risks or being able to work
 around human approval."
 
-Revision 2 follows a read-only review by antigravity (agy). Its findings are folded in and listed under "Review
-changes" at the end.
+Revisions 2 and 3 follow two read-only reviews by antigravity (agy). Their findings are folded in and listed under
+"Review changes" at the end.
 
 ## Problem
 
@@ -34,7 +34,8 @@ Everything else is on the approval listener, behind the sign-in proxy, the ident
 ## Goals
 
 - A maintenance agent can read a fixed set of **operational views**: the client inventory, broker health and a
-  config summary, credential metadata, delivery health, audit failure rates across clients, and request-queue counts.
+  config summary, credential metadata, delivery health, audit failure rates across clients, and whether requests are
+  being left unanswered.
 - Nothing in any view helps an agent get a request approved more easily, pick a credential or shape a request so it
   auto-approves or takes a weaker path, or time a request for when nobody is looking.
 - No secret value, secret hash, token or approval-capable identifier is ever in a view.
@@ -73,12 +74,22 @@ expiring, rate limiting and surfacing the role (see "Network map risk").
 - **Allowlists as data.** `admin_api.VIEWS = {view: {field: (source, kind)}}`, like `audit_api.WHITELIST`. A field not
   in the table is dropped. Every view, including `features`, is an allowlist: nothing is built as "a broker dict minus
   a denylist".
-- **Cleaned values.** Strings are printable ASCII and capped; times are ISO-8601 UTC; counts are integers.
-- **Delay and buckets.** Any count derived from the audit log or the notifier covers **completed UTC days** only,
-  never today. A day is the smallest bucket. A maintainer needs "web push failed 14 times on 2027-01-03", not "in the
-  last hour".
-- **No cross-view subtraction.** No view reports both "requests decided" and "notifications sent", or any other pair
-  whose difference is the number of requests that did not prompt. See view 5.
+- **Cleaned values, fixed classes.** Strings are printable ASCII and capped; times are ISO-8601 UTC. No free text from
+  an audit record ever reaches a view. A reason or error is mapped to a class from a fixed table first, and a record
+  whose text is not in the table is **not counted at all** (deny by default, not an `other` bucket). Many `rejected`
+  reasons are built with `httpcheck.clip(e)` from text that names hosts, credentials, placeholders, OAuth2 variable
+  roles, denial cooldowns and plan policy, so this rule matters.
+- **No number that depends on whether a human was asked.** Notifications go out only for requests a human is asked
+  about. Only those requests can be denied, expire, or wait. Any count of such events, set against any count of
+  requests (in the same view or another one), tells how many requests skipped the prompt. That is the hidden
+  `notified` event, recovered by subtraction. So no view reports a *number* of notifications (sent or failed),
+  approvals, denials, expiries, waiting requests or upstream executions. Where such an event matters for
+  maintenance, it is reported as a **yes/no per completed day**, or a set of classes, never as a count. A day-level
+  yes/no says at most "on that day, at least one request was put to the human". That is true on almost every day,
+  and it cannot be tied to a credential, a client or a time of day.
+- **Nothing live in views 4 to 6.** They cover **completed UTC days** only. Live values appear only in views 1 to 3,
+  and only for things that human actions do not move within minutes: the client inventory, the broker's build and
+  backend health, and credential metadata.
 - **Rows are lists.** Client names are not unique across active and revoked rows (`ClientStore.name_in_use` ignores
   revoked rows), so rows are lists with `state`, never maps keyed by name.
 
@@ -126,9 +137,9 @@ Health, and a summary of *what is configured*: never where it points, never how 
 | `version`, `build_time`, `started_at`, `uptime_s` | as in `/v1/status` |
 | `latest_client_version` | `clientver.expected(...)` |
 | `backend`: `type`, `ok` | `backend.kind`, `_backend_ok` |
-| `backend.errors_by_day` | counts of `backend_error` and `catalog_error` events per completed day, by error class (`audit_api.error_class`). This also covers backend failures at release time, which do not clear `_backend_ok` |
+| `backend.failing_days` | the completed days (last 30) on which the backend failed, each with its set of error classes. Sources: `catalog_error`; `backend_error` (logged only by `warm_backend()`); and `failed` records whose class is `vault` (release-time failures such as `release failed: vault`, which do not clear `_backend_ok`). Days and classes only, no counts, because a count of release failures is a lower bound on released requests |
 | `catalog`: `count`, `invalid`, `adopted`, `loaded_at` | `_catalog_stats` (its actual keys) |
-| `notify` | the notifier types configured: `ticker`, `telegram`, `webpush`, `apns`, from `cfg.notify` |
+| `notify` | the notifier types configured: `ticker`, `telegram`, `webpush`, `apns`, built as `status()` builds them (from `cfg.notify`, or `ticker` for a legacy `ha_url`-only config) |
 | `listeners`: `client_port`, `approval_port` | the configured ports. The broker does not track listener thread state, and a client listener that is down cannot answer this call anyway |
 | `features` | an explicit allowlist of the boolean flags in `status()["features"]`: `ha_hook`, `ssh`, `webpush_actions`, `guidance_proposals`, `credential_requests`, `sudo`, `exec`, `plans`, `client_enrollment`, `http_sessions.enabled`, `ws_sessions.enabled` |
 | `files.clients` | `ok` / `unreadable` / `unsaved`. Only `ClientStore` has these flags today; other stores are added only when they gain them |
@@ -157,10 +168,8 @@ Metadata from the catalog (`Broker._entry` output), with the broker's internal s
 | `kind` | derived: `ssh` when `ssh`, `oauth2` when `_oauth2` is set, `websocket` when `_ws` is set, else `http` (the catalog stores no kind field) |
 | `vars` | the `{{VAR}}` names (already in `/v1/secrets`) |
 | `allowed_hosts` | already in `/v1/secrets` |
-| `tls.mode` | `ca` (the default chain) or `pinned`; see below for `tls_verify: false` |
-| `tls.pins` | the sha256 fingerprints from `tls_fingerprint` (`tlspin.pin_list`) |
-| `ssh.fingerprint` | `sshkey.fingerprint(sshkey.blob_from_line(ssh_public_key))` (the public key is already in `/v1/secrets`) |
-| `attention` | true when the credential needs a human look (see `tls_verify: false` below) |
+| `tls_pins` | the sha256 fingerprints from `tls_fingerprint` (`tlspin.pin_list`), or `[]` |
+| `ssh_fingerprint` | `sshkey.fingerprint(sshkey.blob_from_line(ssh_public_key))` (the public key is already in `/v1/secrets`) |
 
 Left out:
 - Every value and vault field, and the vault item and field mapping (`_item`, `vars[*].item/field`).
@@ -174,77 +183,110 @@ Left out:
 - OAuth2 endpoints and variable roles, and the WebSocket handshake template and origin.
 - `credential_bindings()`: which credential has a live grant, Always approval, plan or session is the weaker path
   itself.
-
-**`tls_verify: false`.** Reporting `tls.mode: off` tells an attacker with a network position which upstreams it can
-intercept. It is also a real maintenance finding. The recommendation is to report such a credential with `tls.mode`
-and `tls.pins` left out and `attention: true`. The agent can then tell the human "this credential needs a TLS look"
-without the view saying that verification is off. This is open question 3.
+- **The TLS mode.** Only the pins are shown. An empty list means either "verify the certificate chain" (the default)
+  or `tls_verify: false`, and the view does not say which. Pins are what a maintainer needs: when a device
+  certificate is renewed, the agent compares them with `asb fingerprint HOST` and proposes
+  `asb update NAME --pin-from HOST`, which a human approves. Saying "verification is off" would tell an attacker
+  with a network position which upstreams it can intercept. Any separate flag for that state (an "attention" mark)
+  would be the same fact under another name, so there is none; the Credentials tab shows it to the human.
 
 ### 4. Delivery: `GET /v1/admin/delivery[?days=N]` (`asb admin delivery [--days N]`)
 
 Today's audit hides delivery events (`notify_failed`, `webpush_send_failed`, `apns_send_failed`,
-`telegram_poll_error`, `approver_app_silent` and others) because they tell when the approver can be reached. This view
-keeps them useful for maintenance and useless for timing:
+`telegram_poll_error`, `approver_app_silent` and others), because they tell when the approver can be reached. A send
+happens only when a human is asked, so a count of failed sends on a day with a broken transport equals the number of
+prompted requests that day. The view therefore carries no counts:
 
 | Shown | Rule |
 |---|---|
-| per notifier type, per completed day (up to 30): `failed` and `failure_classes` (`{class: count}`) | failures only; **no `sent` count** |
+| per notifier type, per completed day (up to 30): `failing` (true/false) and `classes` (a sorted list of fixed failure classes) | from the new `notify_transport_failed` event (below) and `telegram_poll_error` |
 
 Left out:
-- Sends and receipts. A `sent` count per day, set against view 5's request counts, would recover how many requests did
-  not prompt: the hidden `notified` event, by subtraction.
+- Every count: sends, failures, receipts.
 - Subscription and device state. It changes during a send, so it shows live reachability.
 - Per-request events: `notified`, `notify_held`, `notify_released`, `notify_display_ack`, `push_confirmed` and
   `push_unconfirmed`.
 - Approver-app check-ins, and device names and ids.
 - Today.
 
-**Instrumentation needed.** The audit log does not record every transport failure today. `notify._deliver` reports
-only when *all* transports fail, so one failed `ticker` or `telegram` send beside a successful one is not logged. The
-build adds one HIDDEN event, `notify_transport_failed` `{type, error_class}`, logged once per failed transport. It
-carries no request id.
+**Instrumentation needed.** The audit log does not record every transport failure today:
+- `notify._deliver` reports only when *all* transports fail, so one failed `ticker` or `telegram` send beside a
+  successful one is not logged.
+- `notify.build()` returns the transport itself when only one is configured, so `_deliver` is not on that path at
+  all.
+
+The build wraps every transport, whether one or many are configured, in a thin adapter that reports a failure
+through a callback. `broker.py` logs the callback as `notify_transport_failed` `{type, error_class}`, HIDDEN, with no
+request id. It is logged from `broker.py`, as `telegram_poll_error` is, so `notify.py` stays out of the audit
+event scan. View 4 reads only this event and `telegram_poll_error`. `webpush_send_failed` and `apns_send_failed` keep
+their current meaning and are not counted a second time.
 
 ### 5. Audit failure rates: `GET /v1/admin/audit-rates[?days=N]` (`asb admin audit-rates [--days N]`)
 
-Daily aggregates over the whole audit log, all clients, completed days only, up to 30 days.
+Daily aggregates over the whole audit log, all clients, completed days only, up to 30 days. The aim is "what is
+failing, for whom, and why", not traffic accounting.
 
 | Shown | Rule |
 |---|---|
-| `by_client`: rows of `{day, client, requests, failed, failure_classes}` | `requests` counts `requested` events; `failed` counts `failed`, `http_failed`, `rejected` and `bad_request`; classes come from `audit_api.error_class()` and the fixed `rejected` reasons; `client` is the name |
-| `upstream`: rows of `{day, status_class, count}` | `http_executed` status codes by class (2xx, 3xx, 4xx, 5xx, refused), all clients together |
+| `by_client`: rows of `{day, client, requests, failures, failure_classes}` | `requests` counts `requested` events (the client's request volume, whatever path each took). `failures` counts **request ids** (each once, so `failed` plus `http_failed` on one request counts once) whose outcome is a `failed`, `http_failed` or `bad_request` record, or a `rejected` record whose reason is in the fixed validation table. `failure_classes` is `{class: count}` over the same set. `client` is the name |
+| `credentials`: rows of `{day, credential, failure_classes, upstream_classes}` | for each catalog credential (current canonical names only; internal secrets and aliases left out), the **set** of failure classes and the **set** of upstream status classes (2xx, 3xx, 4xx, 5xx, refused) seen that day. Sets, no counts, and no client column: a client-by-credential matrix is a map of who uses what |
 | `auth`: rows of `{day, client_auth_failed, client_disabled_denied}` | totals only: no peer, no client, no client id |
-| `credentials`: rows of `{day, credential, requests, failed}` | totals per credential, **with no client column**: a client-by-credential matrix is a map of who uses what |
+
+The fixed validation table maps `rejected` reasons that are plain input errors (malformed URL or host, a host the
+credential does not allow, an unknown placeholder, an unknown credential, a body too large, a bad mode) to classes
+such as `bad_url`, `host_not_allowed`, `unknown_var`, `unknown_credential`, `too_large` and `bad_request`. Every other
+reason is dropped: denial cooldowns (`was denied recently`, `your last rule proposal was denied`), pending and
+session caps (they fire only while requests wait for a human), plan policy (`plan: policy`, `plan: client_policy`)
+and anything unrecognised.
 
 Left out:
-- `approved`, `denied` and `expired` per client or per credential. Their split, and their timing set against delivery,
-  is approval context. The expired total is in view 6, as a daily number.
+- Any count of `approved`, `denied`, `expired` or `http_executed`, and any count of upstream statuses. Each one
+  either happens only to prompted requests or, set against `requests`, leaves a remainder that does. Upstream status
+  classes appear per credential as a set, which is what finding "this API started answering 5xx" needs.
 - Every `HIDDEN` event, as an event or as a count.
-- Plan, session and ws-session events: they are per-client activity that each agent sees for itself only.
-- Other clients' `admin_read` and `admin_read_refused` events: a `rate` refusal only happens to a client that holds
-  the role.
+- Plan, session and ws-session *events* as their own rows. Their `requested` calls are part of a client's
+  `requests` volume, which does not say which path they took.
+- Other clients' `admin_read` and `admin_read_refused` events (a `rate` refusal happens only to a role holder).
 - URLs, argv, hosts, approver, channel, peers and ids.
 
-**Cost.** The broker keeps a daily rollup file beside the audit log. A background thread builds it, reads only the
-lines added since its last run (each pass is bounded by `audit_api.MAX_SCAN_LINES` and `INDEX_WINDOW_BYTES`), and
-never holds `_lock` or `_cfg_lock`. A request reads only the rollup; it never scans the log. A response over 256 KB
-drops the oldest days first and sets `truncated: true`, and the JSON stays valid.
+**Cost and robustness.** The broker keeps a daily rollup file beside the audit log:
+- It is built by a background thread that reads only the lines added since its last pass. Each pass is bounded by
+  `audit_api.MAX_SCAN_LINES` and `INDEX_WINDOW_BYTES`, and never holds `_lock` or `_cfg_lock`.
+- It is written atomically (a temporary file, then rename) with mode `0600`.
+- It detects rotation or truncation of the audit log (inode change or a smaller size) the way `audit_api` and
+  `history` do, and then rebuilds.
+- A corrupt or unwritable rollup is rebuilt from the log. While a rebuild runs, or when the broker has no audit
+  log (`audit=None`), views 4 and 5 answer `{"available": false}`.
+- Tests drive it through a synchronous `rollup.refresh(now)` hook, so completed-day cutoffs work under the fake
+  clock.
+
+A request reads only the rollup and never scans the log. A response over 256 KB drops the oldest days first and sets
+`truncated: true`, and the JSON stays valid.
 
 ### 6. Queue: `GET /v1/admin/queue` (`asb admin queue`)
 
+Whether requests are being left unanswered, as of completed days only. A request waits only when a human is asked,
+so a live "waiting" number is a presence monitor: polled every 20 seconds, it shows when the human answers. Even
+"waiting over an hour" would say, without putting a card in front of the human, that nobody has answered for an hour.
+
 | Shown | Rule |
 |---|---|
-| `stuck` | the number of requests in `Broker.pending()` (status `pending`, not a session call, not routing) that are **older than one hour**, bucketed `0`, `1-5`, `6-20`, `>20` |
-| `expired_by_day` | `expired` totals per completed day, all clients and modes together, last 7 days |
-| `enrollments_waiting` | bucketed `0` / `1+` |
-| `proposals_waiting` | machine proposals (`machines.staged()`) and guidance and rules proposals as one bucketed count, not counted twice |
+| `expired_days` | the completed days (last 7) on which at least one request expired unanswered, all clients and modes together: yes/no per day |
+| `stuck_days` | the completed days (last 7) on which at least one request waited more than one hour before it was decided or expired: yes/no per day |
+| `proposals_stale` | yes/no: at the start of the current UTC day, at least one machine, guidance or rules proposal had been waiting more than 24 hours |
 
-Left out: live pending counts, counts by mode, the oldest request's age, `deciding` and `running` requests (these
-include auto-approved and policy releases still in flight), and request ids, names, clients, purposes, URLs and
-approvers.
+Left out: every count; every live value, including pending requests, enrollments and proposals now; counts by mode;
+the oldest request's age; `deciding` and `running` requests (they include auto-approved and policy releases in
+flight); and request ids, names, clients, purposes, URLs and approvers. Enrollments are left out entirely: they
+expire after 10 minutes, so any value would be live.
 
-Why: a live pending count polled every 20 seconds shows when the human is answering. A per-mode count shows YOLO
-draining some modes while `store`, `credential`, `rules`, `guidance` and `plan` stay pending. "Stuck for over an
-hour" is the maintenance signal (nobody is working the queue), and it moves too slowly to time a request.
+**Reading without side effects.** `Broker.pending()` and `ClientStore.pending()` expire stale entries as they read,
+which changes `_by_id`, `_pending` and `_cooldown` and writes `expired` events. The snapshot never calls them. Views 4
+to 6 come from the rollup, and the rollup derives `stuck_days` from the timestamps of `requested` and the final event
+of each request.
+
+The task asked for pending and expired request *counts*. This view gives day-level yes/no answers instead, by the
+rule above. If Ryan wants counts, they need a human-side page, not an agent view (open question 3).
 
 ## Never shown, and why
 
@@ -265,8 +307,8 @@ hour" is the maintenance signal (nobody is working the queue), and it moves too 
    An admin-read agent is still an agent that makes requests, so no argument for relaxing this survives the
    compromised-agent model. If a maintenance task needs policy, the human reads the Policies page.
 4. **Approver presence and reachability**: which pages are open, devices, app check-ins, whether a notification was
-   displayed or held, and live delivery or queue state. Every count is for completed days, or (in view 6) for requests
-   older than an hour.
+   displayed or held, and any live delivery or queue state. Views 4 to 6 cover completed days only, and nothing that
+   depends on whether a human was asked is ever a number.
 5. **Approval-site weaknesses**: trust warnings, the trusted peer and proxy configuration, and whether a proxy secret
    is set.
 6. **Human identities**: `allowed_user`, approvers, `approved_by` / `revoked_by` / `disabled_by`, and `created.by`.
@@ -296,7 +338,8 @@ on the approval site. It should not be a `Request`.
 
 **The control.** The Clients tab gets an "Admin read" control for each active client: *Off* (the default), *8 hours*
 or *7 days*. There is no "until turned off": the role always ends, and renewing it is a deliberate human act.
-- It is an approval-site POST, `/clients/admin_read`, handled by `_clients_post` like rename and disable.
+- It is an approval-site POST, `/clients/admin_read`, handled by `_clients_post` like rename and disable. It accepts
+  exactly `hours` = `0` (off), `8` or `168`; anything else is refused with a fixed message.
 - It is **added to the explicit CSRF path tuple** in `approval_handler`. The dispatcher matches the `/clients/`
   prefix, but the CSRF gate lists exact paths, so a new path missing from the tuple would skip CSRF. A test pins this.
 - It is audited as `client_admin_read_set` `{client_id, client_name, hours, by}`, HIDDEN from agents.
@@ -314,34 +357,51 @@ or *7 days*. There is no "until turned off": the role always ends, and renewing 
 
 ### Read-only, enforced at the route
 
-1. **One dispatcher.** In `client_handler` the path is taken from `urllib.parse.urlsplit(self.path).path` and matched
-   as `p == "/v1/admin" or p.startswith("/v1/admin/")`. The check runs after `_authed()`, before every other client
-   route, and after the existing egress-marker and peer checks, which apply unchanged.
-2. **Methods.** Only GET reaches `admin_api`:
-   - `do_POST` answers an admin path with 405 before reading the body and sets `close_connection = True`, so unread
-     body bytes on a keep-alive socket cannot be parsed as the next request.
-   - PUT, PATCH and DELETE already go to `_no_write`, which answers 405 after `_authed()`. That stays, and
-     `close_connection = True` is added for admin paths.
-   - HEAD and OPTIONS have no handler, so `BaseHTTPRequestHandler` answers 501, which is fine.
-   - Each refused method is audited as `admin_read_refused` `{reason: method}`, at most once per client per window.
-3. **Capability check in the broker.** `admin_api.handle` calls `broker.clients.admin_read_ok(client_id)`. It is true
-   only for an `active` client that has a live entry and is not in `_revoked`. Otherwise the answer is 403
-   `{"error": "admin read is not enabled for this client", "code": "admin_read_off"}`, the same whatever the reason.
-4. **A read-only facade.** `admin_api` does not receive the `Broker`. It receives an `AdminSnapshot` built by
+The gates run in this order for any path `p` where `p == "/v1/admin" or p.startswith("/v1/admin/")`. `p` is taken
+from `urllib.parse.urlsplit(self.path).path`, never from the raw `self.path`:
+
+1. **Existing listener checks, unchanged.** The peer refusal in `parse_request()` and the egress-marker refusal run
+   first, as for every client route.
+2. **Method, before authentication and before the body.** Any method but GET on an admin path answers 405 and sets
+   `close_connection = True` without reading the body, so unread body bytes on a keep-alive socket can never be
+   parsed as a next request. This happens before `_authed()` as well, so an unauthenticated POST, PUT, PATCH or
+   DELETE with a body is handled the same way. `do_POST` checks the admin prefix first; `_no_write` (PUT, PATCH,
+   DELETE, which already answer 405 today) checks it before calling `approver_mod.handle` and `_authed()`. HEAD and
+   OPTIONS have no handler, so `BaseHTTPRequestHandler` answers 501 and never reaches `admin_api`. An authenticated
+   caller's refused method is audited as `admin_read_refused` `{reason: method}`; an unauthenticated one is covered
+   by `client_auth_failed`.
+3. **Authentication.** `_authed()` as for every client route (401 or 403).
+4. **Limiter, before the role check.** 30 admin calls per client per 10 minutes, charged for **every** authenticated
+   call on an admin path, whether the role is on or not. A client without the role therefore cannot hammer the 403,
+   and the index counts too. Over the limit is 429, audited once per window.
+5. **Role.** `broker.clients.admin_read_ok(client_id)` is true only for an `active` client that has a live entry and
+   is not in `_revoked`. Otherwise 403 `{"error": "admin read is not enabled for this client", "code":
+   "admin_read_off"}`, the same whatever the reason. `admin_read_ok()` only reads; it never deletes an expired
+   entry, because the sweeper's deletion is what logs `client_admin_read_expired` exactly once. (`GET /v1/admin`
+   answers here with `enabled: false` instead of 403.)
+6. **View and query.** Unknown view is 404 (`view`); bad query is 400 (`query`); an unknown credential name is 404
+   (`not_found`).
+7. **Snapshot.** `admin_api` does not receive the `Broker`. It receives an `AdminSnapshot` built by
    `Broker.admin_snapshot(view)`: plain dicts and lists, already projected through `VIEWS`. The builder:
-   - copies in-memory state under the existing locks;
+   - copies in-memory state under the existing locks, filtering `_by_id` and `_clients` itself instead of calling
+     `pending()` (which expires entries as it reads);
    - never calls `available()` (which can start a vault refresh), `refresh_catalog()`, `machines.rdns()` or any
      backend read;
-   - never reads a file while holding `_lock` or `_cfg_lock` (the watchdog treats a stuck lock as a dead broker).
+   - never reads a file while holding `_lock` or `_cfg_lock`, because the watchdog treats a stuck lock as a dead
+     broker.
 
-   Views 4 and 5 read only the rollup file.
-5. **No side effects on the request path.** Only `admin_api` consults the capability. A test proves that a request
-   from a client with the role gets exactly the same risk assessment, decision path, notification and audit as the
-   same request without it.
-6. **Its own limiter.** 30 admin calls per client per 10 minutes, counting every `/v1/admin*` call including the
-   index. Over the limit is 429, audited once per window. Responses are capped at 256 KB.
-7. **Headers.** Every admin response, 200 or error, sets `Cache-Control: no-store`. `_json()` does not set it today,
-   so `admin_api` passes it explicitly.
+   Views 4 to 6, and `backend.failing_days`, read only the rollup.
+
+Across all of these:
+
+- **`Cache-Control: no-store` on every response for an admin path**, including the 401 from `_authed()`, the peer
+  refusal, the 405s, the 429 and the 403. The simplest way to do this is for `_json()` on the client listener to set
+  it on every response (every client API answer is per-caller and dynamic). The 501 for HEAD and OPTIONS comes from
+  the standard library with no body.
+- **No side effects on the request path.** Only `admin_api` reads the capability. A test proves that a request from
+  a client with the role gets exactly the same risk assessment, decision path, notification and audit as the same
+  request without it.
+- Responses are capped at 256 KB.
 
 ## Exposure
 
@@ -349,7 +409,7 @@ or *7 days*. There is no "until turned off": the role always ends, and renewing 
 
 | Route | View |
 |---|---|
-| `GET /v1/admin` | `{enabled: bool, remaining: "<1h" \| "<8h" \| "<7d", views: [...]}`. It answers with the role off, so an agent can tell why it is refused. The limiter counts it, but it is not an `admin_read` event. `remaining` is bucketed so it does not give away the moment the human turned the role on |
+| `GET /v1/admin` | `{enabled: bool, views: [...]}`, nothing else (no expiry: see below). It answers with the role off, so an agent can tell why it is refused. It goes through the same gates and limiter as every admin route and is audited as `admin_read` with `view: index` |
 | `GET /v1/admin/clients` | 1 |
 | `GET /v1/admin/broker` | 2 |
 | `GET /v1/admin/credentials[?name=N]` | 3 |
@@ -359,6 +419,12 @@ or *7 days*. There is no "until turned off": the role always ends, and renewing 
 
 Responses are JSON only. Unknown views and trailing slashes are 404. Unknown or repeated query parameters, `days`
 outside 1 to 30, and non-ASCII values are 400 with a fixed message.
+
+`GET /v1/admin` says only whether the caller holds the role. It does not give the expiry, even bucketed: polled, a
+bucket crossing gives the moment the human turned the role on. A client can still see its own role switch on or off
+by polling, to within the limiter's 20 seconds. That tells it the human was on the Clients page then, and the human
+usually says so anyway. Every such poll is an audited `admin_read`, so the polling itself is visible on the Clients
+tab.
 
 ### CLI: the Rust `asb` (`crates/asb-cli`)
 
@@ -379,21 +445,37 @@ asb admin queue [--json]
 
 - The command lives in `crates/asb-cli/src/cmd_admin.rs`.
 - Text output is one table per view; `--json` passes the broker's JSON through.
-- Exit codes follow the existing scheme: 401 and 403 `admin_read_off` give the "denied" code, and 429 the rate-limit
-  code.
+- Exit codes are the ones `asb audit` uses (`cmd_audit.rs`): 401, 403 and 429 are all `BROKER` (3). `DENIED` (4)
+  stays reserved for a human denying a request or an enrollment, and `SLOW_DOWN` (9) for plans.
+- **Rust-only without breaking the Python gates**, following the precedent of `asb update --pin-from` (#175) and
+  `asb http -o` (#88):
+  - `client/asb` gets only the help and guide text for `admin`, marked "Rust asb only", and no implementation. This
+    keeps `tools/sync_cli_text.py` and `tests/test_cli_text_sync.py` passing, with the generated
+    `crates/asb-cli/text/*` committed.
+  - The version bump changes `CLI_VERSION` in `client/asb` as well, because `tests/test_client_versions.py` pins it
+    with the Rust `USER_AGENT` and `LATEST_CLIENT_VERSION`.
+  - CLI tests for `asb admin` run the Rust binary directly under `@unittest.skipUnless(shutil.which("cargo"))`, as
+    `tests/test_update_tls_pin.py` does. They never call `python client/asb admin`, so they pass in the normal suite
+    and under `tools/run_tests_against_rust_cli.py` alike.
 - The help and guide text, `docs/cli.md` and `docs/reference.md` each get a section.
 - A CLI version bump moves `LATEST_CLIENT_VERSION` through its usual three-way pin.
 
 ### Audit
 
-- `admin_read` `{view, client_id, client_name, peer, rows, truncated, name?}` for every successful read. The caller's
-  own `/v1/audit` shows it with `view` and `rows` only; the human History page shows all of it.
-- `admin_read_refused` `{client_id, client_name, peer, reason: off | rate | method | view | query}`, at most once per
-  client per reason per window. The caller sees it with `reason` only.
+- `admin_read` `{view, client_id, client_name, peer, rows, truncated, name?}` for every successful read, including
+  the index. The caller's own `/v1/audit` shows it with `view` and `rows` only.
+- `admin_read_refused` `{client_id, client_name, peer, reason: off | rate | method | view | query | not_found}`, at
+  most once per client per reason per window. The caller sees it with `reason` only.
 - `client_admin_read_set`, `client_admin_read_expired` and `notify_transport_failed` are HIDDEN.
+- **Where the human sees the reads.** The History page cannot show them as things stand: `History._fold()` keeps
+  only events with a request id and starts rows only on `requested`. So the Clients tab gets an "Admin reads" panel
+  on each client that has held the role: the last 50 `admin_read` and `admin_read_refused` events (time, view,
+  rows, reason), read from a small in-memory ring that the broker fills as it logs them. The full record stays in
+  `audit.jsonl`.
 - `tests/test_audit_api.py:event_names_in_broker()` scans a fixed list of modules that includes neither `clients.py`
-  nor a new `admin_api.py`, so today's "every event is classified" test would not see these events. The build adds both
-  modules to that list, and `notify.py` too if the new event is logged there.
+  nor a new `admin_api.py`, so today's "every event is classified" test would not see these events. The build adds
+  both modules to that list. `notify_transport_failed` is logged from `broker.py`, so `notify.py` stays off the list:
+  adding it would match its internal `log("internal")` label.
 
 ## Network map risk
 
@@ -409,7 +491,7 @@ design limits it in these ways:
   every client through `/v1/secrets`.
 - **How often**: a dedicated limiter, so the agent cannot poll `last_source` to follow machines as they move.
 - **Visible**: the Clients tab shows "admin read until ..." on the client that holds the role, with the time of its
-  last admin read, and History lists every `admin_read`.
+  last admin read, and its "Admin reads" panel lists the recent reads and refusals.
 - **Exact or masked `last_source`**: exact by default, because the upgrade task is "find the machine" and a /24 does
   not find it. Setting `clients.admin_read_mask_sources: true` shows a /24 (IPv4) or /64 (IPv6) instead.
   `clients.parse_config` rejects unknown keys under `clients` today, so the build adds this key there (open
@@ -427,13 +509,17 @@ Python tests in `tests/`, using the fake clock wherever time matters:
 1. **Routes** (`test_admin_api_routes.py`). For `GET /v1/admin` and each `/v1/admin/*`:
    - no key, a bad key, a revoked or disabled client, the role off, the role expired (exactly at expiry and one second
      after), or the role held by a different client each give the exact 401 or 403; with the role on, 200;
-   - POST with a body and a second request pipelined on the same keep-alive connection gives 405, the body is not
-     read, and the connection closes;
-   - PUT, PATCH and DELETE give 405; HEAD and OPTIONS give 501 and never reach `admin_api`;
+   - POST with a body and a second request pipelined on the same connection gives 405, and the pipelined request is
+     never answered. The test checks `close_connection` directly as well, because `client_handler` speaks HTTP/1.0 by
+     default and would close the socket anyway; a spy on `rfile` shows the body was not read;
+   - the same for PUT, PATCH and DELETE, and for all four without a key (405, not 401: the method gate comes first);
+   - HEAD and OPTIONS give 501 and never reach `admin_api`;
+   - a client without the role is charged by the limiter: its 31st call gives 429, not 403;
    - `/v1/admin/`, `/v1/admin/clients/`, an unknown view, unknown or repeated query parameters, `days` of `0`, `-1`,
      `31` or `abc`, and non-ASCII values give 404 or 400 with fixed text;
    - the egress-marker refusal and proxy-only peer rules still apply;
-   - every admin response, success or error, has `Cache-Control: no-store`.
+   - every admin response, success or error (401, the peer refusal, 403, 404, 400, 405, 429), has
+     `Cache-Control: no-store`.
 2. **Allowlist** (`test_admin_views_allowlist.py`):
    - every view's keys equal its `VIEWS` entry exactly;
    - a new field on a client record or in credential metadata does not appear until it is listed;
@@ -444,63 +530,97 @@ Python tests in `tests/`, using the fake clock wherever time matters:
    - More markers go in trusted CIDRs, vault and HA URLs, the Telegram chat id, guidance text and an invalid guidance,
      an alias, auto and SSH rules, a grant, an Always approval, YOLO state, risk reasons, `auto_approve_max` and trust
      warnings.
+   - And in web push endpoints and VAPID keys, APNs key id, team and device names and ids, OAuth2 endpoints and
+     variable roles, the WebSocket handshake and origin, `ssh_hosts`, destination-guard CIDRs and own ports, the
+     server directory's host keys, other clients' ids, `approved_by` / `disabled_by` / `revoked_by` /
+     `enrolled_from`, and another client's admin-read state.
+   - And in `rejected` records: another client's host name, a denial-cooldown message naming a credential, an
+     internal secret's name, an OAuth2 variable role, and `plan: client_policy`. None of them may reach view 5,
+     whose validation table must drop them.
    - Positive control first: the test asserts that every marker is present in the fixtures and that every view is
      non-empty.
    - Then it fetches every view with every parameter and checks that no marker appears in any response or in the
      `admin_read` record.
 4. **No policy signal** (`test_admin_no_policy_signal.py`):
    - Pairs of brokers differ only by one of: `approval: allow`, `auto_approve_max`, a timed grant, an Always approval,
-     an auto rule, an SSH rule, a plan, YOLO on, or an invalid guidance.
-   - Both run the same traffic, including requests that are `deciding` when read and routing requests.
-   - **All six views** must be byte-identical, with no waiver for counts.
+     an auto rule, an SSH rule, a plan (and `plans: false`, `plans.deny_secrets`), a per-client override, YOLO on, or
+     an invalid guidance.
+   - Both run the same traffic: requests that are `deciding` when read, routing requests, requests the human denies
+     and lets expire on the prompting broker, other clients' plans, sessions and ws-sessions, and, on both, a failing
+     notification transport (the only one configured, and separately a second one beside a working one).
+   - **All six views** must be byte-identical, with no waiver for counts. This is the test that catches a number that
+     depends on whether a human was asked.
 5. **Delay** (`test_admin_delay.py`):
-   - A delivery failure, a failed request and an expired request today are not visible in views 4, 5 or 6; they appear
-     once the UTC day closes.
-   - A request pending 59 minutes is not in `stuck`; at 61 minutes it is.
+   - A delivery failure, a backend failure, a failed request, an expired request and a request waiting over an hour
+     today are not visible in views 2 (`failing_days`), 4, 5 or 6; they appear once the UTC day closes.
+   - A request that waited 59 minutes does not mark its day in `stuck_days`; one that waited 61 minutes does.
+   - Nothing in views 4 to 6 changes between two reads on the same day, whatever happens in between.
 6. **Request path unchanged** (`test_admin_request_path_unchanged.py`): the same request from a client with and
    without the role gives the same assessment, decision path, notifications and audit.
 7. **Capability** (`test_admin_capability.py`):
    - the Clients-page control, with identity and CSRF, refuses a missing CSRF token, and `/clients/admin_read` is in
      the CSRF tuple;
    - the approval site's peer and Origin checks apply;
-   - the two durations work, and the role is refused for disabled or revoked clients;
+   - `hours` of `0`, `8` and `168` work; `1`, `9999`, `-8`, `abc` and a missing value are refused; the role is
+     refused for disabled or revoked clients;
    - disable, revoke and remove end the role, and so does a restart (the role is not in `clients.json` afterwards);
-   - the sweeper logs expiry exactly once;
-   - no `/v1/approver/*` route can set the role.
+   - the sweeper logs expiry exactly once, and a read after expiry (before the sweep) gives 403 without deleting the
+     entry;
+   - no `/v1/approver/*` route can set the role;
+   - the Clients tab shows the role and its "Admin reads" panel; the panel holds at most 50 entries.
 8. **Audit** (`test_admin_audit_events.py`):
-   - each read writes one `admin_read`;
-   - the caller's `/v1/audit` shows its own reads with only `view` and `rows`;
+   - each read, including the index, writes one `admin_read`;
+   - each refusal reason (`off`, `rate`, `method`, `view`, `query`, `not_found`) is logged and coalesced per window,
+     and the caller's `/v1/audit` shows it with `reason` only;
+   - the caller's `/v1/audit` shows its own reads with only `view` and `rows`, and never shows
+     `client_admin_read_set`, `client_admin_read_expired` or `notify_transport_failed`;
+   - `notify_transport_failed` fires on a single-transport broker and on a multi-transport one with one transport
+     failing, once per failed transport;
    - the new events are classified, with `clients.py` and `admin_api.py` added to `event_names_in_broker()`.
 9. **Edge cases in views 3 and 5**:
    - `?name=` with an internal secret or an alias gives the same 404 as an unknown name, while a real name gives 200;
    - other clients' plan, session, ws-session, `admin_read` and `admin_read_refused` events never appear;
    - `client_auth_failed` and `client_disabled_denied` carry no client;
+   - a `failed` and an `http_failed` on one request count as one failure;
    - a log larger than one scan pass, and a response over 256 KB, still give valid JSON with `truncated: true`;
-   - an active and a revoked client with the same name are both listed.
-10. **Limiter** (`test_admin_rate_limit.py`): the 31st call in a window, index calls included, gives 429 and is
+   - an active and a revoked client with the same name are both listed;
+   - `last_seen` is rounded down to the hour and `created` to the day; with `clients.admin_read_mask_sources: true`,
+     IPv4 shows a /24, IPv6 a /64, and an IPv4-mapped IPv6 address a /24 of its IPv4 part; `parse_config` accepts the
+     key and rejects a non-boolean;
+   - `tls_pins` is `[]` both for a chain-verified credential and for one with `tls_verify: false`, and the two rows
+     are otherwise identical.
+10. **Rollup** (`test_admin_rollup.py`): rotation and truncation of the audit log trigger a rebuild; a corrupt or
+    unwritable rollup is rebuilt, and views 4 and 5 say `available: false` meanwhile; the file is mode `0600` and
+    written atomically; `audit=None` gives `available: false`; the rollup never reads the log while `_lock` or
+    `_cfg_lock` is held (checked by holding each lock during a refresh).
+11. **Limiter** (`test_admin_rate_limit.py`): the 31st call in a window, index calls included, gives 429 and is
     audited once.
-11. **Facade and snapshot purity** (`test_admin_facade.py`):
+12. **Facade and snapshot purity** (`test_admin_facade.py`):
     - `admin_api` imports no module that changes state and never receives the `Broker`;
     - for each view, `Broker.admin_snapshot()` makes no backend, vault or `rdns` calls and starts no catalog refresh;
-    - `_clients` and `_by_id` are unchanged afterwards. This is checked with spies, not only by inspecting imports.
-12. **`/v1/status`** (with bead `agent-secret-broker-89s`): `tests/test_e2e.py` asserts that `auto_approve_max` and
+    - with expired requests in `_by_id` and expired enrollments in `ClientStore._pending`, `_by_id`, `_pending`,
+      `_cooldown` and the audit log are unchanged after every view (no `expired` event is written by a read). This
+      is checked with spies, not only by inspecting imports.
+13. **`/v1/status`** (with bead `agent-secret-broker-89s`): `tests/test_e2e.py` asserts that `auto_approve_max` and
     `timed_grants` are absent.
 
 Rust CLI:
 
-13. Unit tests in `cmd_admin.rs`, plus the Python suite run against the Rust binary. They cover each subcommand's text
-    and `--json` output, `--outdated`, empty views, `truncated: true`, and the exit codes for 401, 403 and 429. `cargo
-    fmt`, `clippy` and `test` run as in AGENTS.md.
+14. Unit tests in `cmd_admin.rs`, and `tests/test_cli_admin.py`, which runs the Rust binary directly (skipped without
+    cargo, as `test_update_tls_pin.py` is). They cover each subcommand's text and `--json` output, `--outdated`,
+    empty views, `available: false`, `truncated: true`, and exit code 3 for 401, 403 and 429. `test_cli_text_sync.py`
+    passes with the "Rust asb only" help text in `client/asb`. `cargo fmt`, `clippy` and `test` run as in AGENTS.md.
 
 Manual check, by Ryan on a test broker (not production): turn the role on for one client, run each view, compare
-`asb admin clients` with the Clients tab, and check that History shows each read.
+`asb admin clients` with the Clients tab, and check that the "Admin reads" panel shows each read.
 
 ## Rollout
 
 1. Bead `agent-secret-broker-89s`: drop `auto_approve_max` and `timed_grants` from `/v1/status`. This is small and
    separate.
-2. Server: `admin_api.py`, the snapshot builder, the rollup, `notify_transport_failed`, the capability in
-   `ClientStore`, the Clients-page control, the audit events and the tests. The routes answer 403 for every client
+2. Server: `admin_api.py`, the snapshot builder, the rollup, the notifier adapter and `notify_transport_failed`, the
+   capability in `ClientStore`, the Clients-page control and "Admin reads" panel, `Cache-Control` in the client
+   listener's `_json()`, the audit events and the tests. The routes answer 403 for every client
    until the human turns the role on, so this can ship dark.
 3. The Rust CLI, the docs and the version bump.
 
@@ -508,8 +628,8 @@ Manual check, by Ryan on a test broker (not production): turn the role on for on
 
 1. Is the Clients-page capability (option D), for 8 hours or 7 days and held in memory only, the model you want?
 2. Should `last_source` be exact by default with an option to mask it, or masked by default?
-3. For a credential with TLS verification off: flag it as needing attention without saying "off" (recommended), or
-   report the mode plainly?
+3. Views 4 to 6 give yes/no per completed day instead of the pending and expired *counts* the task asked for, because
+   every such count depends on whether a human was asked. Is that acceptable, with counts left to a human-side page?
 4. Rust CLI only, as AGENTS.md says, or should the frozen Python client get `asb admin` too?
 
 ## Review changes (revision 2)
@@ -550,3 +670,32 @@ From the agy review of revision 1:
   - positive controls;
   - transport and query edge cases;
   - the capability lifecycle, and spies on the snapshot builder.
+
+## Review changes (revision 3)
+
+From the agy review of revision 2:
+
+- **New rule: no number that depends on whether a human was asked.** Delivery failure counts, expiry counts,
+  pending counts and upstream execution counts could each be subtracted from request counts to recover how many
+  requests skipped the prompt. Views 4 to 6 now give yes/no per completed day or sets of classes. View 5 no longer
+  has the `upstream` totals or per-credential counts, and view 6 has nothing live: no `stuck` count, no enrollments,
+  and no live proposals.
+- **Fixed-class mapping with deny by default** for `rejected` reasons, which carry host names, credential names,
+  OAuth2 variable roles, denial cooldowns and plan policy. Failures are counted once per request id.
+- **TLS:** only `tls_pins` is shown. The "attention" flag was the same fact as "verification off" under another name,
+  so it is gone.
+- **Facts:** `backend_error` is logged only by `warm_backend()`, so release-time vault failures come from `failed`
+  records; `notify.build()` skips `_deliver` with one transport, so every transport is wrapped, and the event is
+  logged from `broker.py`; `notify` includes a legacy `ha_url` ticker; `pending()` expires entries as it reads, so
+  the snapshot never calls it; exit codes follow `asb audit` (3 for 401, 403 and 429); History cannot show
+  request-less events, so the reads go in an "Admin reads" panel on the Clients tab.
+- **Rust-only plan made concrete**, following #175: help text in `client/asb` marked "Rust asb only", the version pin
+  kept in both, and CLI tests that run the Rust binary directly.
+- **Route:** the gate order is fixed (method before auth and body, the limiter before the role check);
+  `Cache-Control: no-store` is set by `_json()` for every client-listener response; `admin_read_ok()` never deletes;
+  `hours` accepts only 0, 8 and 168; `GET /v1/admin` gives no expiry and is audited.
+- **Rollup:** `0600`, atomic writes, rotation detection, a rebuild on corruption, `available: false` when there is no
+  log, and a synchronous refresh hook for tests.
+- **Tests:** a failing transport, denials, expiries, overrides and other clients' plans and sessions in the
+  policy-signal test; many more no-leak markers; unauthenticated writes; HTTP/1.0-proof keep-alive checks;
+  `pending()` side effects; rollup resilience; duration validation.
