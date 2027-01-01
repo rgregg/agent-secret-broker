@@ -85,8 +85,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             let center = UNUserNotificationCenter.current()
             center.removePendingNotificationRequests(withIdentifiers: ["asb-uitest"])
             center.removeDeliveredNotifications(withIdentifiers: ["asb-uitest"])
-            // Subscribed before the permission alert: the test may leave the app the moment it taps Allow.
-            let entered = NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification)
             let allowed: Bool
             do {
                 allowed = try await center.requestAuthorization(options: [.alert, .sound])
@@ -98,15 +96,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 print("asb-uitest: notification permission denied")
                 return
             }
-            // Shown on the Home Screen: only once the test has left the app.
+            // Taken before the wait, so iOS does not suspend the app between leaving it and the notification being
+            // scheduled (a background task's time only runs once the app is in the background).
+            let task = UIApplication.shared.beginBackgroundTask(withName: "asb-uitest", expirationHandler: nil)
+            defer { UIApplication.shared.endBackgroundTask(task) }
+            // Shown on the Home Screen: only once the test has left the app. It may have left already (the test
+            // presses Home as soon as it taps Allow); else wait. This task runs on the main actor, so the check and
+            // the start of the wait happen before the main run loop can post the notification.
             if UIApplication.shared.applicationState != .background {
-                for await _ in entered {
+                for await _ in NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification) {
                     break
                 }
             }
-            // Not suspended before the notification is scheduled.
-            let task = UIApplication.shared.beginBackgroundTask(withName: "asb-uitest", expirationHandler: nil)
-            defer { UIApplication.shared.endBackgroundTask(task) }
             let content = UNMutableNotificationContent()
             content.title = "UI test prompt"
             content.body = "Waiting for your approval"
