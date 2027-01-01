@@ -2410,7 +2410,7 @@ creating a new one does not unless `store.create` is `prompt` (below):
   for example `notes`: no value is written).
 - **`update --pin-from HOST[:PORT][,HOST]`, `--tls-fingerprint sha256:HEX [--host H]`
   and `--tls-verify ca` change the TLS pin** (`tls_fingerprint`) of an existing
-  credential and nothing else (Rust `asb` only; the request is `op: update` with
+  credential and nothing else (Rust `asb` only, added in `asb` 1.4; the request is `op: update` with
   `tls_pins: [{"host"} | {"fingerprint", "host"?}]`, `keep_old_pins` or
   `tls_verify: "ca"`). Like a host change it is always a human decision: never
   auto-approved by `approval: allow`, an `auto_approve` rule, an Always or a timed
