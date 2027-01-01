@@ -85,10 +85,28 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             let center = UNUserNotificationCenter.current()
             center.removePendingNotificationRequests(withIdentifiers: ["asb-uitest"])
             center.removeDeliveredNotifications(withIdentifiers: ["asb-uitest"])
-            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
-            // Shown on the Home Screen: only once the test has left the app.
-            for await _ in NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification) {
-                break
+            let allowed: Bool
+            do {
+                allowed = try await center.requestAuthorization(options: [.alert, .sound])
+            } catch {
+                print("asb-uitest: notification permission failed: \(error)")
+                return
+            }
+            guard allowed else {
+                print("asb-uitest: notification permission denied")
+                return
+            }
+            // Taken before the wait, so iOS does not suspend the app between leaving it and the notification being
+            // scheduled (a background task's time only runs once the app is in the background).
+            let task = UIApplication.shared.beginBackgroundTask(withName: "asb-uitest", expirationHandler: nil)
+            defer { UIApplication.shared.endBackgroundTask(task) }
+            // Shown on the Home Screen: only once the test has left the app. It may have left already (the test
+            // presses Home as soon as it taps Allow); else wait. This task runs on the main actor, so the check and
+            // the start of the wait happen before the main run loop can post the notification.
+            if UIApplication.shared.applicationState != .background {
+                for await _ in NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification) {
+                    break
+                }
             }
             let content = UNMutableNotificationContent()
             content.title = "UI test prompt"
@@ -101,7 +119,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             content.userInfo = ["asb": ["v": 1, "id": id, "dev": "uitest-device", "rc": "uitest-nonce-0123456789"],
                                 Self.testRequestKey: json]
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-            try? await center.add(UNNotificationRequest(identifier: "asb-uitest", content: content, trigger: trigger))
+            do {
+                try await center.add(UNNotificationRequest(identifier: "asb-uitest", content: content, trigger: trigger))
+            } catch {
+                print("asb-uitest: could not schedule the notification: \(error)")
+            }
         }
     }
     #endif
