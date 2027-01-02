@@ -18,7 +18,7 @@ Workflow
          -H 'Authorization: Bearer {{VAR}}'
      {{VAR}} is replaced by the broker in the URL, headers and body. Use -d BODY,
      -d @file or -d @- (stdin) for a request body.
-     A large or binary response (a backup, an image)? (Rust asb only) Add -o FILE: the body streams to FILE,
+     A large or binary response (a backup, an image)? Add -o FILE: the body streams to FILE,
      which is replaced only when the whole body arrived (see `asb help http`).
      Only {{UPPER_SNAKE}} credential names and {{session.NAME}} are placeholders; any other {{ ... }}
      (a Jinja/Handlebars template) is sent as written. To send a pair that looks like a
@@ -112,7 +112,7 @@ WebSocket sessions (a service that speaks WebSocket, e.g. Home Assistant's /api/
   spellings, wrapping, splitting): ask the human instead. Even when nothing is blocked, the session was what the
   human approved, so send only what the task needs, and never use it to create new credentials or tokens on the
   server (minting one has its own path: "Minting a credential" below). Frames you receive have the credential masked; binary frames are not shown (a note with
-  the length goes to stderr). (Rust asb only: `recv --json` shows a binary frame as base64 in "b64", or as
+  the length goes to stderr). (`recv --json` shows a binary frame as base64 in "b64", or as
   {"withheld": "credential"} when it carried the credential or part of it.) `recv` prints a note when the broker had to pause reading because you were
   slow to collect frames (nothing is dropped; collect more often). Newlines inside a received frame are
   printed as spaces. Counts, never contents, are logged. The deadline is fixed (15 min by default, never
@@ -241,7 +241,7 @@ Storing and rotating (value ONLY on stdin, never as an argument)
   printf 'A=...\nB=...\n' | asb store NAME --hosts a.example.com --keys   (several values: variables A and B)
   printf '%s' "$VALUE" | asb update NAME [--var V]
   asb update NAME [--add-host H[,H]] [--remove-host H[,H]]     (change the allowed hosts)
-  asb update NAME --pin-from HOST[:PORT][,HOST]   (Rust asb only: the server's certificate changed)
+  asb update NAME --pin-from HOST[:PORT][,HOST]   (the server's certificate changed)
   store creates a credential without a tap; update asks for approval, and a host change is always a human decision.
   A call that fails with "release failed: tls (certificate changed; new fingerprint sha256:...)" means the pinned
   certificate was replaced (a renewal, say): ask for the new pin with --pin-from (the broker reads it from the server

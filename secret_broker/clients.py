@@ -86,7 +86,7 @@ RATE_MAP_CAP = 4096
 # ---------------------------------------------------------------- pure helpers
 def hash_secret(secret):
     """Hex SHA-256 of a client secret, domain separated from every other use of the secret.
-    client/asb carries an identical copy; tests pin both to the same vector."""
+    The Rust asb computes the same (crates/asb-cli/src/cmd_enroll.rs); tests pin both to the same vector."""
     return hashlib.sha256(b"asb-client-secret-v1\0" + secret.encode()).hexdigest()
 
 

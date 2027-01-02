@@ -1,4 +1,4 @@
-//! Exit codes (the same contract as the Python client and `asb guide`) and the way a command ends early.
+//! Exit codes (the contract `asb guide` documents) and the way a command ends early.
 
 pub const NOT_FOUND: i32 = 1;
 pub const USAGE: i32 = 2;

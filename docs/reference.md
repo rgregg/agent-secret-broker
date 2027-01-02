@@ -616,10 +616,9 @@ The broker reads at most 1,000,000 bytes. A body that decodes as strict UTF-8 is
 | binary | `{"body_b64": "..."}`, the exact bytes. If any credential spelling occurs in it, or it starts or ends (at the cut) inside one, nothing is returned and the call fails with `credential_in_response` (audit `http_executed` with `refused: "credential_in_binary"`). A binary body is never altered with `***`. |
 
 Both carry `truncated` (the upstream sent more than the cap) and `body_bytes` (the bytes delivered; for text this
-counts the masked body, so `***` replaces the value's length). Headers are always masked as text. Rust `asb` writes
+counts the masked body, so `***` replaces the value's length). Headers are always masked as text. `asb` writes
 `body_b64` decoded, raw, to stdout and prints `asb: response truncated at the broker's 1000000-byte cap; use -o FILE
-for the whole body` on stderr when `truncated` is true; the exit code is still decided by the status. The Python
-client shows neither.
+for the whole body` on stderr when `truncated` is true; the exit code is still decided by the status.
 
 A response with a `Content-Encoding` other than `identity`, or a `Transfer-Encoding` other than `chunked` (or
 `identity`), is refused with `encoded_response`: bytes the broker cannot match are never passed on. Every header of
@@ -1376,10 +1375,10 @@ credentials with `"risk": {"auto_modes": ["http"]}` in the broker config.
   does not match `/other/dir/deploy.sh` when `cwd` is given and differs). Two
   matching entries is fine; no match means not visible. A not-understood command, a
   missing or mismatched entry, or an interpreter reading stdin is audited
-  `escalated` / `grant_skipped` with `reason: script_not_visible`. The same
-  detection code is in `client/asb` (a test asserts the two copies are identical
-  and agree on a table of examples); the client's part is to find and read the
-  script files. **This catches clients that omit entries. It cannot stop a client
+  `escalated` / `grant_skipped` with `reason: script_not_visible`. The `asb` CLI
+  applies the same detection (`crates/asb-cli/src/analyse.rs`; both are held to
+  the vectors in `tests/fixtures/cli/analyse.json`); the client's part is to find
+  and read the script files. **This catches clients that omit entries. It cannot stop a client
   that lies**: one that reports a harmless script text for a different file,
   sends a false `cwd`, or runs something other than the argv it states is not
   detected. A script can also call other files the client never read, and an
@@ -2410,7 +2409,7 @@ creating a new one does not unless `store.create` is `prompt` (below):
   for example `notes`: no value is written).
 - **`update --pin-from HOST[:PORT][,HOST]`, `--tls-fingerprint sha256:HEX [--host H]`
   and `--tls-verify ca` change the TLS pin** (`tls_fingerprint`) of an existing
-  credential and nothing else (Rust `asb` only, added in `asb` 1.4; the request is `op: update` with
+  credential and nothing else (added in `asb` 1.4; the request is `op: update` with
   `tls_pins: [{"host"} | {"fingerprint", "host"?}]`, `keep_old_pins` or
   `tls_verify: "ca"`). Like a host change it is always a human decision: never
   auto-approved by `approval: allow`, an `auto_approve` rule, an Always or a timed
@@ -5161,7 +5160,7 @@ the human decides; otherwise it fails ("message not sent: ..."). The audit log r
 When a session ends (closed, expired, revoked, idle or ended by the server) while a message waits, its card is settled
 at once as failed ("message not sent: the session ended") and the frame is dropped; whatever way a held message ends,
 the broker forgets its frame. The agent's poll of a sent message answers `approved` with the same counts every time
-(a lost response is not a failure), and both clients also read an older broker's `released` as sent.
+(a lost response is not a failure), and `asb` also reads an older broker's `released` as sent.
 
 A `ws_session` rule with `allow_send` still pins the list as before: once a type is added (by Always or on the
 Policies tab) the credential's list is no longer inside the rule's, so the rule stops matching and the next session
@@ -5434,8 +5433,7 @@ enable (or revoke) disabled clients first.
   (a new enrollment cannot take it) and is not offered as a scope for new rules. Like revoke it takes effect in
   memory first; if the write fails it is retried (an enable that is not yet saved is lost by a restart, which leaves
   the client disabled, the safe side). Revoke still works on a disabled client and wins.
-- **Version tracking.** `asb` names its version in its `User-Agent` (`asb/1.1 (+https://...)`; the Python and Rust
-  CLIs send the same). On every authenticated request the broker keeps the version it reports, parsed strictly
+- **Version tracking.** `asb` names its version in its `User-Agent` (`asb/1.4 (+https://...)`). On every authenticated request the broker keeps the version it reports, parsed strictly
   (`asb/` then digits and dots, at most four fields) and never stored in any other form, so no client-chosen text
   reaches a page or the audit log. A request without a well-formed one (another tool, a missing header) leaves
   the last known version alone. The Clients tab shows it, and an **upgrade recommended** icon when it is older than
@@ -5459,7 +5457,7 @@ enable (or revoke) disabled clients first.
   line tells the *agent* to ask the human first and not to update on its own; `asb version`, `asb guide` and the
   `asb agent-setup` block carry the steps (download only from the release page, verify the `.sha256`, keep a backup,
   replace the binary at `command -v asb`, confirm with `asb version`, never pipe a download into a shell). No part
-  of `asb` downloads or installs anything. A fork changes the release URL in `client/asb` and
+  of `asb` downloads or installs anything. A fork changes the release URL in
   `crates/asb-cli` (`RELEASE_URL`); it is deliberately not configurable at run time.
 
   The same machinery tells the human when the instruction blocks `asb agent-setup` wrote are older than the block this

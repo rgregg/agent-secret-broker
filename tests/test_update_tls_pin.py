@@ -524,7 +524,7 @@ def rust_cli():
 
 
 class Cli(Base):
-    """The Rust asb (the only client with this command): no value is read from stdin, the human decides."""
+    """The asb CLI: no value is read from stdin, the human decides."""
 
     @classmethod
     def setUpClass(cls):

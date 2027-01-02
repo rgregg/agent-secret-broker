@@ -1,4 +1,4 @@
-//! The command dispatcher, in the same order and with the same messages as `main()` in client/asb.
+//! The command dispatcher: which command an argv names, and the usage messages when it names none.
 
 use crate::broker;
 use crate::exit::{die, Die, BROKER, NOT_FOUND, R, USAGE};

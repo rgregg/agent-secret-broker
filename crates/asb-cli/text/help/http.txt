@@ -1,6 +1,6 @@
 usage: asb http NAME[,NAME] METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
                 [--session ID | $ASB_SESSION | --plan ID | $ASB_PLAN] [--capture NAME=header:X|cookie:N|json:$.a.b]...
-                [-o FILE | -o -]   (-o: Rust asb only)
+                [-o FILE | -o -]
                 [--store-as NEW=json:$.a.b|header:X --hosts H[,H] [--var V]]
 
 The broker makes the HTTP call itself and replaces {{VAR}} in the URL, headers and
@@ -13,9 +13,8 @@ Unset ASB_SESSION when the flow is over: while it is set every `asb http` is a s
 --plan ID (or ASB_PLAN=ID) makes the call under an approved plan instead (see `asb help plan`): no prompt if it
 matches a rule, refused (exit 8) if not, exit 7 if the plan is not usable, exit 9 to slow down. A call uses a
 session or a plan, never both.
-Without -o the body is cut at 1000000 bytes. The Rust asb says so on stderr (truncated), and it delivers a
-binary body exactly; this Python asb does neither.
--o FILE (Rust asb only) streams the whole body, binary-safe, up to the broker's download limit (256 MB by
+Without -o the body is cut at 1000000 bytes (asb says so on stderr: truncated); a binary body arrives exactly.
+-o FILE streams the whole body, binary-safe, up to the broker's download limit (256 MB by
 default), to a temporary file beside FILE (mode 0600). FILE is replaced (a symlink is replaced, not written
 through) only when the broker confirms the transfer completed with exactly the bytes received; asb prints
 "asb: wrote N bytes to FILE". If the download is aborted (the credential was in the response, too large, the

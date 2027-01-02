@@ -181,7 +181,7 @@ pub fn run(argv: &[String]) -> R {
         }
         return Ok(if events.is_empty() { NOT_FOUND } else { 0 });
     }
-    // Ctrl-C ends the follow quietly with exit 0, as `KeyboardInterrupt` does in the Python client
+    // Ctrl-C ends the follow quietly with exit 0
     // SAFETY: the handler only stores to an atomic flag.
     unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
     let mut last: Option<Value> = None;

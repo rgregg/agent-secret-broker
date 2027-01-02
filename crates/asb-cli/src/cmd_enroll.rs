@@ -370,8 +370,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_and_code_match_the_python_client() {
-        // values produced by client/asb: enroll_hash("asbc1_test-secret") and enroll_code of it
+    fn hash_and_code_match_the_broker() {
+        // the broker's hash_secret and confirm_code of "asbc1_test-secret" (tests/test_clients.py pins the same vector)
         assert_eq!(
             enroll_hash("asbc1_test-secret"),
             "c13a9649a1198bd605b79c459f551d8536c02cc564c9ec39556ce6b0dc5f7a3c"

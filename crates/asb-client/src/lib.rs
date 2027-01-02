@@ -121,7 +121,7 @@ impl Client {
         )
     }
 
-    /// A client that names itself `user_agent` (the `asb` command does, as the Python one always has).
+    /// A client that names itself `user_agent` (the `asb` command does).
     pub fn with_user_agent(cfg: Config, user_agent: &str) -> Client {
         // No redirects: the key header must only ever go to the configured broker.
         let agent = ureq::AgentBuilder::new()
@@ -224,7 +224,7 @@ impl Client {
     }
 
     /// One JSON call, for the CLI: `(HTTP status, parsed body)`. A GET when `body` is `None`, else a POST of it.
-    /// An error status whose body is not JSON becomes `{"error": <reason phrase>}`, as the Python client does; a
+    /// An error status whose body is not JSON becomes `{"error": <reason phrase>}`; a
     /// 2xx whose body is not JSON is a protocol error. `Error::Unreachable` means the broker could not be reached.
     pub fn json(
         &self,
@@ -368,7 +368,7 @@ pub fn waiting_note(id: &str, expires_in: i64) -> String {
     )
 }
 
-/// The most of an anonymous reply that is read (the Python client's discovery cap): a longer body is cut there and so
+/// The most of an anonymous reply that is read (the discovery cap): a longer body is cut there and so
 /// fails to parse.
 const ANONYMOUS_MAX_REPLY: u64 = 256 * 1024;
 
@@ -381,7 +381,7 @@ fn read_capped(resp: ureq::Response) -> std::io::Result<String> {
 }
 
 /// An unauthenticated JSON call, for enrollment (which happens before the client has a key). `Err` is the CLASS of a
-/// network failure and never its text: the secret is not involved, but the Python client reports class only. An
+/// network failure and never its text: the secret is not involved, but only the class is reported. An
 /// error status with a body that is not a JSON object gives an empty object.
 pub fn anonymous_json(
     base: &str,

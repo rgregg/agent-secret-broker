@@ -1,7 +1,7 @@
-//! Which script files does a command run, and is the whole command one we positively understand? A port of the
-//! "shared-detection" block of client/asb (`_analyze` and what it calls), which secret_broker/scripts.py carries an
-//! identical copy of: the broker applies the same rules to the argv it receives. Held to Python's answers by
-//! tests/fixtures/cli/analyse.json (tools/gen_cli_golden.py), so "ported" means "reproduces Python".
+//! Which script files does a command run, and is the whole command one we positively understand? The broker
+//! applies the same rules to the argv it receives (the "shared-detection" block of secret_broker/scripts.py,
+//! `_analyze`), so both are held to tests/fixtures/cli/analyse.json, which tools/gen_cli_golden.py records from the
+//! broker's copy: a change to the rules changes both, and the fixture.
 //!
 //! PRINCIPLE: a command is "understood" only when it is positively recognised; anything else (a parse doubt, an
 //! unknown option on a wrapper, unusual shell syntax, a program that can run other programs) is NOT understood and
