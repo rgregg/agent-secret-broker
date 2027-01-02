@@ -3,7 +3,7 @@
 Notable changes to the broker, the `asb` CLI and the approver apps. Releases and their binaries are on the
 [release page](https://github.com/rgregg/agent-secret-broker/releases).
 
-## Unreleased
+## v0.16.1 (2027-01-01)
 
 ### Fixed
 
@@ -12,6 +12,13 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   Clients tab shows "sudo helper 0.1.0", `asb admin clients` labels it (a new `kind` field: `asb` or `sudo_helper`),
   and a helper is never compared with the newest `asb`. The `asb` version stored when root ran `asb enroll` is
   replaced the first time the updated helper asks for approval; an older helper keeps showing it until reinstalled.
+
+### Upgrading
+
+- **Reinstall `asb-root-exec`** from this release's `asb-root-exec-linux-amd64.tar.gz` or `-linux-arm64.tar.gz`
+  (docs/install.md) on each machine that uses `asb sudo`; the config in `/etc/secret-broker` is unchanged.
+- **`asb` stays 1.4.** Only `asb admin clients` changed (it labels a sudo helper's version); install this release's
+  binary where that matters. Older 1.4 binaries get no update notice.
 
 ## v0.16.0 (2027-01-01)
 
