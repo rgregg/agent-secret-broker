@@ -31,6 +31,7 @@ BODY_CAP = 256 * 1024
 RING = 50                       # recent admin reads kept per client for the Clients tab
 HOURS = (8, 168)                # the only durations the human can choose (0 turns it off)
 MODES = ("http", "env", "session")      # modes whose validation runs before any policy (see the proposal)
+NAMES_PER_DAY = 1000            # distinct client / credential names kept per day in view 4; the rest are "(other)"
 
 # -- the allowlist -------------------------------------------------------------------------------------------
 _S, _I, _B, _L, _N = "str", "int", "bool", "strlist", "nullable_str"
@@ -223,11 +224,13 @@ class Rollup:
                 extra = extra if isinstance(extra, int) and not isinstance(extra, bool) and extra > 0 else 0
                 d["auth"][event] = d["auth"].get(event, 0) + 1 + min(extra, 10 ** 9)
                 return
-            if isinstance(client, str):
-                m = d["client"].setdefault(client[:64], {})
-                m[cls] = m.get(cls, 0) + 1
-            if cred is not None:
-                m = d["cred"].setdefault(cred[:64], {})
+            for kind, key in (("client", client), ("cred", cred)):
+                if not isinstance(key, str):
+                    continue
+                key = key[:64]
+                if key not in d[kind] and len(d[kind]) >= NAMES_PER_DAY:
+                    key = "(other)"         # bounded memory: made-up names cannot grow the map without limit
+                m = d[kind].setdefault(key, {})
                 m[cls] = m.get(cls, 0) + 1
 
     def _trim_locked(self):

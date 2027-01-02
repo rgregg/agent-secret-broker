@@ -296,7 +296,7 @@ Read-only facts for an agent that maintains the broker, available while the huma
 **Admin read** for this client (Clients tab, the client's Details dialog, 8 hours or 7 days). There is no approval
 prompt and nothing can change: the views hold no secret value and nothing about approvals, policy, rules, grants,
 risk or notifications. Each read is audited and listed for the human. 30 calls per 10 minutes. Exit 0 ok, 1 nothing
-to show (`--outdated` with none, or no such credential), 2 usage, 3 Admin read is off, rate limited or refused.
+to show (an empty list, `--outdated` with none, or no such credential), 2 usage, 3 Admin read is off, rate limited or refused.
 Details: [reference.md](reference.md#admin-read-read-only-admin-views-for-an-agent).
 
 ### Proposing risk guidance

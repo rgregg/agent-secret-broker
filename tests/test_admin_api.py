@@ -296,9 +296,12 @@ class Views(ABase):
                     b.pop("uptime_s")
                 out[v] = b
             return out
-        # count today as completed, so anything a request, decision or policy change logs would show in view 4
-        self.broker.admin_rollup.clock = lambda: time.time() + 86400
+        # Events are counted at the real time; each snapshot reads one day later, so today counts as completed
+        # and anything the requests, decisions or the policy change below fed into view 4 would show.
+        shift = [86400]
+        self.broker.admin_rollup.clock = lambda: time.time() + shift[0]
         before = snap()
+        shift[0] = 0
         rid = self.http()                           # a real request, then a denial
         self.decide(rid, "deny")
         self.assertTrue(self.events("denied"))
@@ -309,7 +312,14 @@ class Views(ABase):
         rid = self.http(names=("other",))
         self.assertEqual(self.decide(rid, "approve")[0], 303)
         self.assertEqual(self.result(rid).get("status"), "approved")
+        shift[0] = 86400
         self.assertEqual(snap(), before)
+        # positive control: a validation rejection made the same way does show
+        shift[0] = 0
+        self.api("POST", "/v1/requests", {"mode": "http", "names": ["svc"], "method": "GET", "url": "ftp://x",
+                                          "headers": {}})
+        shift[0] = 86400
+        self.assertEqual(snap()["failures"]["by_client"][0]["classes"], {"bad_url": 1})
 
     def test_encode_drops_whole_oldest_days(self):
         days = ["2026-01-%02d" % d for d in range(1, 11)]
@@ -386,6 +396,16 @@ class Failures(ABase):
         self.assertEqual(s["auth"], [{"day": "1970-01-10", "client_auth_failed": 5, "client_disabled_denied": 1}])
         # a credential no longer in the live catalog (or internal) is dropped at read time
         self.assertEqual(r.snapshot(7, frozenset())["by_credential"], [])
+
+    def test_names_per_day_are_bounded(self):
+        r = admin_api.Rollup(clock=lambda: 86400 * 10)
+        for i in range(admin_api.NAMES_PER_DAY + 50):
+            r.feed("rejected", {"mode": "http", "reason": "unknown secret name", "client_name": "a",
+                                "names": ["bogus-%d" % i]}, ts=86400 * 9)
+        day = r._days["1970-01-10"]
+        self.assertEqual(len(day["cred"]), admin_api.NAMES_PER_DAY + 1)
+        self.assertEqual(day["cred"]["(other)"], {"unknown_credential": 50})
+        self.assertEqual(day["client"]["a"], {"unknown_credential": admin_api.NAMES_PER_DAY + 50})
 
     def test_days_window_and_trim(self):
         r = admin_api.Rollup(clock=lambda: 86400 * 100)
