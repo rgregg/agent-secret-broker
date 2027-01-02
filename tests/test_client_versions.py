@@ -34,6 +34,27 @@ class Parse(unittest.TestCase):
                    "asb/" + "9" * 5, "asb/1." + "9" * 5, "asb/1" + "." * 500):
             self.assertEqual(clientver.parse_user_agent(ua), "", repr(ua))
 
+    def test_the_sudo_helper_is_read_as_its_own_program(self):
+        ua = "asb-root-exec/0.1.0 (+https://github.com/rgregg/agent-secret-broker)"
+        self.assertEqual(clientver.parse_client(ua), (clientver.HELPER, "0.1.0"))
+        self.assertEqual(clientver.parse_client("asb/1.4 (+x)"), (clientver.ASB, "1.4"))
+        self.assertEqual(clientver.parse_user_agent(ua), "")             # never taken for an `asb` version
+        for bad in ("asb-root-exec/", "asb-root-exec/x", "asb-client/0.1.0", "asb-root-exec/1.2.3.4.5", None,
+                    "ASB-ROOT-EXEC/1", "asb-root-exec/1<b>"):
+            self.assertEqual(clientver.parse_client(bad), ("", ""), repr(bad))
+
+    def test_a_helper_is_never_judged_outdated(self):
+        self.assertIsNone(clientver.judge("0.1.0", clientver.HELPER, "1.4"))
+        self.assertTrue(clientver.judge("1.2", clientver.ASB, "1.4"))
+        self.assertTrue(clientver.judge("1.2", "", "1.4"))               # a record from before client_kind
+        self.assertIsNone(clientver.judge("1.2", clientver.ASB, None))
+
+    def test_the_helpers_user_agent_is_the_one_parsed(self):
+        rs = open(os.path.join(ROOT, "crates/asb-root-exec/src/lib.rs")).read()
+        self.assertIn('"asb-root-exec/",\n    env!("CARGO_PKG_VERSION"),', rs)
+        self.assertIn("Client::with_user_agent(cfg, USER_AGENT)", rs)
+        self.assertNotIn("Client::new(", rs)
+
     def test_what_is_kept_is_digits_dots_and_short(self):
         for ua in ("asb/1.1 " + "A" * 5000, "asb/1.1 " + "<b>" * 100):
             v = clientver.parse_user_agent(ua)

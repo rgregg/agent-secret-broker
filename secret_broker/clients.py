@@ -234,6 +234,7 @@ def _record(r):
             "enrolled_from": text(r.get("enrolled_from"), 64), "revoked_at": r.get("revoked_at"),
             "revoked_by": text(r.get("revoked_by"), 120),
             "client_version": r.get("client_version") if clientver.valid(r.get("client_version")) else "",
+            "client_kind": r.get("client_kind") if r.get("client_kind") in clientver.KINDS else "",
             "disabled_at": r.get("disabled_at") if num(r.get("disabled_at")) else None,
             "disabled_by": text(r.get("disabled_by"), 120)}
 
@@ -424,9 +425,11 @@ class ClientStore:
             return None, "clients_unavailable", None    # could be a per-client key we cannot check
         return None, "bad_key", None
 
-    def touch(self, view, source, version=""):
-        """Count one authenticated request and remember where it came from and which `asb` version it
-        reported (kept only when well formed; an absent or odd one never erases a known one). A request
+    def touch(self, view, source, version="", kind=clientver.ASB):
+        """Count one authenticated request and remember where it came from and which version of which program
+        (`kind`: `asb` or the sudo helper) it reported (kept only when well formed; an absent or odd one never erases
+        a known one, and a reported one replaces both, so a helper's client enrolled with `asb` stops showing that
+        `asb` version the first time the helper calls in). A request
         refused because the client is disabled is not counted but is still seen. Buffered: written at
         most every STATS_FLUSH_S seconds."""
         now = self.clock()
@@ -438,8 +441,9 @@ class ClientStore:
             if tgt.get("state") != "disabled":
                 tgt["requests"] += 1
             tgt["last_source"] = str(source)[:64]
-            if clientver.valid(version):
+            if clientver.valid(version) and kind in clientver.KINDS:
                 tgt["client_version"] = version
+                tgt["client_kind"] = kind
             self._dirty = True
             self._retry_locked()
             if now - self._saved_at >= STATS_FLUSH_S:
@@ -658,7 +662,7 @@ class ClientStore:
             rec = {"id": cid, "name": final, "hash": e["hash"], "state": "active", "created": now,
                    "last_seen": None, "requests": 0, "last_source": "", "approved_by": actor[:120],
                    "claim": e["claim"], "enrolled_from": e["source"], "revoked_at": None,
-                   "revoked_by": "", "client_version": "", "disabled_at": None, "disabled_by": ""}
+                   "revoked_by": "", "client_version": "", "client_kind": "", "disabled_at": None, "disabled_by": ""}
             self._clients[cid] = rec
             if not self._save_locked():
                 del self._clients[cid]
@@ -866,10 +870,10 @@ class ClientsMixin:
         window (client_auth_failed), never with key material. A DISABLED client is identified but
         refused before anything else is looked at: no rule, grant, plan or session is consulted, nobody
         is notified, and the refusal is audited at most once per client per window (client_disabled_denied)."""
-        version = clientver.parse_user_agent(user_agent)
+        kind, version = clientver.parse_client(user_agent)
         view, why, who = self.clients.identify(presented)
         if why == "disabled":
-            self.clients.touch(who, peer, version)
+            self.clients.touch(who, peer, version, kind)
             ok, skipped = self.clients.fail_should_log("disabled:" + who["id"])
             if ok:
                 fields = {"client_id": who["id"], "client_name": who["name"], "peer": peer, "method": method,
@@ -886,7 +890,7 @@ class ClientsMixin:
                     fields["suppressed"] = skipped
                 self.log("client_auth_failed", **fields)
             return None, why
-        self.clients.touch(view, peer, version)
+        self.clients.touch(view, peer, version, kind)
         return view, why
 
     # -- enrollment ------------------------------------------------------------

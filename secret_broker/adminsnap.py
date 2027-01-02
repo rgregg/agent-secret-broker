@@ -63,8 +63,9 @@ class AdminMixin:
         rows = []
         for c in self.clients.rows():               # copies, newest first; revoked rows included
             version = c.get("client_version") or ""
-            rows.append({"name": c["name"], "state": c["state"], "version": clientver.label(version),
-                         "outdated": clientver.outdated(version, threshold) if threshold else None,
+            kind = clientver.kind_of(c.get("client_kind")) if clientver.valid(version) else ""
+            rows.append({"name": c["name"], "state": c["state"], "version": clientver.label(version), "kind": kind,
+                         "outdated": clientver.judge(version, kind, threshold),
                          "last_seen": _hour(c.get("last_seen")), "last_source": c.get("last_source") or "",
                          "claim_unverified": c.get("claim") or "", "created": _date(c.get("created")),
                          "self": c["id"] == client["id"]})

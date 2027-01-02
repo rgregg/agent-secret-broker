@@ -865,7 +865,8 @@ class Persistence(CBase):
         self.assertEqual(set(data["clients"][0]), {"id", "name", "hash", "state", "created", "last_seen",
                                                    "requests", "last_source", "approved_by", "claim",
                                                    "enrolled_from", "revoked_at", "revoked_by",
-                                                   "client_version", "disabled_at", "disabled_by"})
+                                                   "client_version", "client_kind", "disabled_at",
+                                                   "disabled_by"})
 
     def test_pending_enrollments_do_not_survive_a_restart(self):
         self.enr("laptop")

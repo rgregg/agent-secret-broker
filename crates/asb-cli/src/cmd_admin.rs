@@ -28,6 +28,16 @@ fn cell(v: &Value) -> String {
     }
 }
 
+/// The VERSION column: a sudo helper's client shows the helper's own version, labelled so it is not read as `asb`'s.
+fn version_cell(c: &Value) -> String {
+    let v = cell(&c["version"]);
+    if c.get("kind").and_then(Value::as_str) == Some("sudo_helper") {
+        format!("{v} (sudo helper)")
+    } else {
+        v
+    }
+}
+
 fn rows<'a>(r: &'a Value, key: &str) -> &'a [Value] {
     r.get(key)
         .and_then(Value::as_array)
@@ -173,7 +183,7 @@ pub fn run(argv: &[String]) -> R {
                     "{}{me}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     cell(&c["name"]),
                     cell(&c["state"]),
-                    cell(&c["version"]),
+                    version_cell(c),
                     cell(&c["outdated"]),
                     cell(&c["last_seen"]),
                     cell(&c["last_source"]),
@@ -296,6 +306,21 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_sudo_helpers_version_is_labelled_as_the_helpers() {
+        let helper = json!({"version": "0.1.0", "kind": "sudo_helper", "outdated": null});
+        assert_eq!(version_cell(&helper), "0.1.0 (sudo helper)");
+        assert_eq!(
+            version_cell(&json!({"version": "1.4", "kind": "asb"})),
+            "1.4"
+        );
+        assert_eq!(
+            version_cell(&json!({"version": "unknown", "kind": ""})),
+            "unknown"
+        );
+        assert_eq!(version_cell(&json!({"version": "1.2"})), "1.2"); // an older broker sends no kind
     }
 
     #[test]

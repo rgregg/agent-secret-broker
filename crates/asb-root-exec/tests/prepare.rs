@@ -145,6 +145,20 @@ fn an_approved_command_becomes_a_plan_for_the_resolved_file() {
         (Some("ryan"), Some("ryan@box"))
     );
     assert_eq!(broker.requests()[0].key.as_deref(), Some("HELPER-KEY"));
+    // named as the helper, so the broker does not take it for an `asb` client (see clientver.py)
+    for r in broker.requests() {
+        assert_eq!(
+            r.user_agent.as_deref(),
+            Some(asb_root_exec::USER_AGENT),
+            "{}",
+            r.path
+        );
+    }
+    assert!(asb_root_exec::USER_AGENT.starts_with(concat!(
+        "asb-root-exec/",
+        env!("CARGO_PKG_VERSION"),
+        " "
+    )));
 }
 
 #[test]

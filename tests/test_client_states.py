@@ -179,6 +179,30 @@ class StoreVersions(unittest.TestCase):
         s.touch(self.view(s, cid), "127.0.0.1", "1.1")
         self.assertEqual(s.get(cid)["client_version"], "1.1")
 
+    def test_a_helper_replaces_the_asb_version_it_was_enrolled_with(self):
+        s = store()
+        cid, _ = enrol(s)
+        s.touch(self.view(s, cid), "127.0.0.1", "1.2")                  # root ran `asb enroll`
+        self.assertEqual((s.get(cid)["client_version"], s.get(cid)["client_kind"]), ("1.2", "asb"))
+        s.touch(self.view(s, cid), "127.0.0.1", "0.1.0", "sudo_helper")  # then the helper calls in
+        self.assertEqual((s.get(cid)["client_version"], s.get(cid)["client_kind"]), ("0.1.0", "sudo_helper"))
+        s.touch(self.view(s, cid), "127.0.0.1", "")
+        self.assertEqual(s.get(cid)["client_kind"], "sudo_helper")
+        s.touch(self.view(s, cid), "127.0.0.1", "9.9", "nonsense")
+        self.assertEqual((s.get(cid)["client_version"], s.get(cid)["client_kind"]), ("0.1.0", "sudo_helper"))
+
+    def test_client_kind_survives_a_restart_and_odd_values_are_dropped(self):
+        p = os.path.join(tempfile.mkdtemp(), "clients.json")
+        s = store(p)
+        cid, _ = enrol(s)
+        s.touch(self.view(s, cid), "127.0.0.1", "0.1.0", "sudo_helper")
+        s.flush()
+        self.assertEqual(store(p).get(cid)["client_kind"], "sudo_helper")
+        data = json.load(open(p))
+        data["clients"][0]["client_kind"] = "<script>"
+        json.dump(data, open(p, "w"))
+        self.assertEqual(store(p).get(cid)["client_kind"], "")
+
     def test_touch_ignores_anything_that_is_not_a_version(self):
         s = store()
         cid, _ = enrol(s)
@@ -367,6 +391,13 @@ class VersionsOverHttp(tc.CBase):
         self.assertEqual(self.broker.clients.get(a["id"])["client_version"], "1.1")
         self.assertEqual(self.call(a["secret"], "asb/1.0"), 200)
         self.assertEqual(self.broker.clients.get(a["id"])["client_version"], "1.0")
+
+    def test_the_sudo_helper_reports_its_own_version(self):
+        a = self.new_client("box_sudo-access")
+        self.assertEqual(self.call(a["secret"], "asb/1.2 (+https://github.com/rgregg/agent-secret-broker)"), 200)
+        self.assertEqual(self.call(a["secret"], "asb-root-exec/0.1.0 (+https://github.com/rgregg/agent-secret-broker)"), 200)
+        rec = self.broker.clients.get(a["id"])
+        self.assertEqual((rec["client_version"], rec["client_kind"]), ("0.1.0", "sudo_helper"))
 
     def test_a_failed_authentication_records_nothing(self):
         a = self.new_client("alpha")
