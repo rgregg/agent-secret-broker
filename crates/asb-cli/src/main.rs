@@ -8,6 +8,7 @@ mod analyse;
 mod approval;
 mod broker;
 mod cmd;
+mod cmd_admin;
 mod cmd_agent_setup;
 mod cmd_audit;
 mod cmd_enroll;

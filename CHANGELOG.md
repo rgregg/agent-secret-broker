@@ -7,6 +7,14 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
+- **Admin read: read-only admin views for an agent** (`asb admin`). On the Clients tab, a client's
+  Details dialog has an **Admin read** switch (8 hours or 7 days, memory only: it ends on restart, disable, revoke or
+  remove). While it is on, that client can `GET /v1/admin/clients`, `/broker`, `/credentials` and `/failures`: client
+  names, versions and last addresses, the build and configured features, credential metadata (hosts, TLS pins, SSH
+  fingerprints, never a value) and daily counts of requests rejected by validation. Nothing about approvals, policy,
+  risk, grants or notifications is in any view. Reads are rate limited (30 per 10 minutes), audited (`admin_read`,
+  `admin_read_refused`) and listed in the client's dialog. Every client-API JSON answer now carries
+  `Cache-Control: no-store`.
 - **`asb update NAME --pin-from HOST[:PORT]` re-pins a credential whose server certificate changed**.
   The broker reads the certificate the host presents and proposes its sha256; `--tls-fingerprint sha256:HEX
   [--host H]` proposes a given one (checked against the server), and `--tls-verify ca` drops the pin for normal

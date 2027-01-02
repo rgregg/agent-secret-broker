@@ -1,6 +1,8 @@
 # Proposal: read-only admin access for agents (`asb admin`, `/v1/admin/*`)
 
-Status: **proposal, not built.** Waiting for Ryan's review. Nothing here is implemented.
+Status: **approved and built** (2027-01-01). Ryan approved revision 4.4 with the four answers under "Decisions"
+below; "As built" lists where the implementation differs from this text. User docs:
+[reference.md](../reference.md#admin-read-read-only-admin-views-for-an-agent) and [cli.md](../cli.md#admin-read).
 
 Ryan's decision on item 362: "We need a read-only administrative access to asb for agents, so that you can find
 information you need to maintain and improve the product, without creating new security risks or being able to work
@@ -640,14 +642,33 @@ Manual check, by Ryan on a test broker (not production): turn the role on for on
    pin).
 4. Separately: the human-side Health panel and `notify_transport_failed` (bead `agent-secret-broker-ytv`).
 
-## Open questions for Ryan
+## Decisions
 
-1. Is the Clients-page capability (option D), for 8 hours or 7 days and held in memory only, the model you want?
-2. Should `last_source` be exact by default with an option to mask it, or masked by default?
-3. **The boundary.** Agents get no delivery, expiry, pending or upstream-failure data, because each one depends on
-   whether a human was asked; those go to a human-side Health panel instead. The task listed them as agent views.
-   Is the boundary right, or do you want to accept some of that signal knowingly (and if so, which)?
-4. Rust CLI only, as AGENTS.md says, or should the frozen Python client get `asb admin` too?
+Ryan's answers to the open questions of revision 4.4:
+
+1. **Access model:** as proposed. A per-client **Admin read** switch on the Clients page, for 8 hours or 7 days,
+   held in memory only.
+2. **`last_source`:** shown exactly, not masked.
+3. **The boundary:** as proposed. Agents get no delivery, expiry, pending or upstream-failure counts. Those go to the
+   human-side Health panel (bead `agent-secret-broker-ytv`), which is a later change.
+4. **CLI:** the Rust `asb` only. (Since #182 it is the only client: `client/asb` was removed, so the help text
+   lives in `crates/asb-cli/text/help/admin.txt` and needs no "Rust asb only" mark.)
+
+## As built
+
+- **The rollup is in memory, not a file.** `admin_api.Rollup` is fed from `Broker.log` as each event is written (a
+  few dict updates under its own small lock, never any I/O) and, once at startup in a background thread, from the
+  last 64 MB of the audit log (records older than the process's first sequence number). So there is no rollup file
+  to rotate, corrupt, rebuild or protect, and test 10 is replaced by tests of `feed`, `backfill` and `snapshot`
+  (completed days only, the `MAX_DAYS` trim, a missing log, a missing directory). View 4 answers
+  `available: false` until the startup scan finishes, and when there is no audit log.
+- **No CLI version bump.** `LATEST_CLIENT_VERSION` stays at 1.4: bumping it would mark every freshly upgraded 1.4
+  client as outdated for a command most of them never need. An older `asb` just says "unknown command admin".
+- **The role check comes before the view name**, so without the role an agent cannot probe which views or
+  credentials exist (every `/v1/admin/<anything>` is 403); with the role an unknown view is 404.
+- **`Cache-Control: no-store`** is on every client-API JSON answer, not only the admin views.
+- Bead `agent-secret-broker-89s` (`/v1/status` no longer reports `auto_approve_max` or `timed_grants`) shipped
+  separately, in PR #180.
 
 ## Review history
 

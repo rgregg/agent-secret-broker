@@ -55,6 +55,8 @@ from . import masking
 from . import notify as notify_mod
 from . import oauth2refresh as oauth2_mod
 from . import oauth2login as oauth2login_mod
+from . import admin_api
+from . import adminsnap as adminsnap_mod
 from . import approver_api as approver_mod
 from . import approver_history as approver_history_mod
 from . import presence as presence_mod
@@ -295,7 +297,7 @@ class _InternalRefused(ValueError):
 
 
 class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.ClientsMixin, sessions_mod.SessionsMixin,
-             ws_mod.WsMixin, planflow.PlansMixin, yolo_mod.YoloMixin):
+             ws_mod.WsMixin, planflow.PlansMixin, yolo_mod.YoloMixin, adminsnap_mod.AdminMixin):
     def __init__(self, config, backend, notifier, audit=None, summarizer=None,
                  background_load=False, push=None, dest_guard=None):
         self.push = push                # PushStore when the webpush transport is configured
@@ -427,6 +429,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
         for kp in getattr(summarizer, "key_providers", ()):
             kp.attach(self._summary_key_read, self.log)     # internal vault read; see below
         self._init_clients(config)
+        self._init_admin()
         self._init_sessions(config)
         self._init_ws(config)
         self._init_grants(config)
@@ -1131,6 +1134,7 @@ class Broker(sshrules_mod.SshRulesMixin, uirules_mod.UiRulesMixin, clients_mod.C
     # -- audit ------------------------------------------------------------
     def log(self, event, **fields):
         self._audit.log(event, **fields)
+        self._admin_feed(event, fields)      # view 4's daily counts (admin_api.Rollup): a few dict updates, no I/O
 
     def audit(self, event, req, **extra):
         rec = {"id": req.id, "mode": req.mode, "names": req.names, "client_id": req.client["id"],
@@ -7905,10 +7909,12 @@ def _exchange_frozen(frozen, values, tls, timeout=30, guard=None, entries=None):
 
 
 # -- HTTP layer -------------------------------------------------------------
-def _json(h, code, obj, headers=None):
-    raw = json.dumps(obj).encode()
+def _json(h, code, obj, headers=None, raw=None):
+    raw = json.dumps(obj).encode() if raw is None else raw
     h.send_response(code)
     h.send_header("Content-Type", "application/json")
+    if not any(k.lower() == "cache-control" for k in (headers or {})):
+        h.send_header("Cache-Control", "no-store")      # every JSON answer is per caller and dynamic
     for k, v in (headers or {}).items():
         h.send_header(k, v)
     h.send_header("Content-Length", str(len(raw)))
@@ -9417,7 +9423,11 @@ _CLIENT_NOTES = {"planrevoked": "Plan revoked: it stops matching before its next
                  "it is retried, and a restart before then leaves it disabled.",
                  "notdisabled": "That client is not disabled.", "isrevoked": "That client is revoked, which is permanent.", "taken": "That name is taken or not allowed.",
                  "nosave": "Could not save the client list.", "missing": "No such client.",
-                 "active": "Only a revoked client can be removed."}
+                 "active": "Only a revoked client can be removed.",
+                 "adminon": "Admin read is on: this client can read the admin views (asb admin) until it ends.",
+                 "adminoff": "Admin read is off for that client.",
+                 "adminbad": "Admin read was not changed: choose 8 hours, 7 days or off.",
+                 "adminnotact": "Admin read can only be turned on for an active client."}
 _AUTO_LABEL = {"none": "off (every request asks a human)", "low": "up to low risk",
                "medium": "up to medium risk",
                "high": "any risk level, including requests with no model verdict"}
@@ -10397,7 +10407,63 @@ def client_handler(broker):
             return _json(self, 202, {"proposal": sid, "entries": len(entries), "problems": problems[:20],
                                      "status": "staged: the approver applies or discards it on the Policies page"})
 
+        # -- read-only admin views (admin_api.py, adminsnap.py). Gates, in order: the listener's own peer and
+        # egress-marker checks (parse_request), authentication, the admin limiter (every authenticated admin call,
+        # role or not), the method (GET only; a write is never read), the role, then the view and its query.
+        def _admin_refuse(self, reason, code, message):
+            cid = self.client["id"]
+            broker.clients.admin_note(cid, {"view": None, "rows": None, "reason": reason})
+            ok, skipped = broker.clients.fail_should_log(f"admin:{reason}:{cid}")
+            if ok:
+                fields = {"client_id": cid, "client_name": self.client["name"], "peer": self._ip, "reason": reason}
+                if skipped:
+                    fields["suppressed"] = skipped
+                broker.log("admin_read_refused", **fields)
+            return _json(self, code, {"error": message, "code": "admin_" + reason},
+                         {"Retry-After": "60"} if code == 429 else None)
+
+        def _admin_write(self):
+            self.close_connection = True        # set before anything else: a refused body is never read
+            if not self._authed():
+                return
+            if not broker.admin_limiter.hit(self.client["id"]):
+                return self._admin_refuse("rate", 429, "admin read rate limit: try again in a few minutes")
+            return self._admin_refuse("method", 405, "the admin views are read-only (GET only)")
+
+        def _admin_get(self, u):
+            if not self._authed():
+                return
+            cid = self.client["id"]
+            if not broker.admin_limiter.hit(cid):
+                return self._admin_refuse("rate", 429, "admin read rate limit: try again in a few minutes")
+            enabled = broker.clients.admin_read_ok(cid)
+            try:
+                if u.path == admin_api.PREFIX:
+                    admin_api.parse(u.path, u.query)        # no query allowed, whatever the role
+                    view, params = "index", {}
+                    snap = {"enabled": enabled, "views": list(admin_api.VIEW_NAMES)}
+                else:
+                    if not enabled:
+                        return self._admin_refuse("off", 403, "admin read is not enabled for this client (the "
+                                                              "human turns it on on the Clients page)")
+                    view, params = admin_api.parse(u.path, u.query)
+                    snap = broker.admin_snapshot(view, params, self.client)
+            except admin_api.Refused as e:
+                return self._admin_refuse(e.reason, e.status, e.message)
+            body = admin_api.project(view, snap)
+            raw, truncated = admin_api.encode(body)
+            rows = sum(len(v) for v in body.values() if isinstance(v, list))
+            fields = {"view": view, "client_id": cid, "client_name": self.client["name"], "peer": self._ip,
+                      "rows": rows, "truncated": truncated}
+            if params.get("name"):
+                fields["name"] = params["name"]
+            broker.log("admin_read", **fields)
+            broker.clients.admin_note(cid, {"view": view, "rows": rows, "reason": None})
+            return _json(self, 200, None, raw=raw)
+
         def do_POST(self):
+            if admin_api.is_admin_path(urllib.parse.urlsplit(self.path).path):
+                return self._admin_write()
             if approver_mod.handle(self, broker, "POST", self.path):
                 return
             if self.path.split("?")[0] == "/v1/hooks/ha/decide":
@@ -10570,6 +10636,8 @@ def client_handler(broker):
             _json(self, 200, out)
 
         def _no_write(self):
+            if admin_api.is_admin_path(urllib.parse.urlsplit(self.path).path):
+                return self._admin_write()
             if approver_mod.handle(self, broker, self.command, self.path):
                 return
             if self._authed():
@@ -10591,6 +10659,8 @@ def client_handler(broker):
                 return self.wfile.write(raw)
             if u.path.startswith("/v1/enroll/"):
                 return self._enroll_get(u.path)
+            if admin_api.is_admin_path(u.path):
+                return self._admin_get(u)
             if not self._authed():
                 return
             if u.path == "/v1/status":
@@ -11196,6 +11266,12 @@ def approval_handler(broker):
             elif path == "/clients/remove":
                 res = broker.remove_client(cid, user, peer, fwd)
                 tag = {"removed": "removed", "active": "active", "not_saved": "nosave"}.get(res, "missing")
+            elif path == "/clients/admin_read":
+                raw = one("hours")
+                hours = int(raw) if raw in ("0", "8", "168") else None
+                res = broker.set_admin_read(cid, hours, user, peer, fwd) if hours is not None else "bad"
+                tag = {"on": "adminon", "off": "adminoff", "already_off": "adminoff", "bad": "adminbad",
+                       "inactive": "adminnotact"}.get(res, "missing")
             else:
                 return _page(self, 404, "<h1>Not found</h1>", nav=False)
             return self._redirect("/clients?note=" + tag)
@@ -12065,7 +12141,7 @@ def approval_handler(broker):
             link = path.startswith("/a/") and not broker.dest_guard.allow_loopback   # the notification link page
             if (link or cred_edit or path in ("/decide", "/credential", "/request/retry", "/policies", "/policies/guidance", "/policies/guidance/suggest", "/policies/ssh_hosts", "/grants/revoke", "/grants/revoke_all",
                         "/enroll/decide", "/clients/rename", "/clients/revoke", "/clients/remove", "/clients/disable",
-                        "/clients/enable", "/sessions/revoke",
+                        "/clients/enable", "/clients/admin_read", "/sessions/revoke",
                         "/policies/ssh_rules/add", "/policies/ssh_rules/revoke", "/policies/auto_rules/add",
                         "/policies/auto_rules/revoke", "/policies/exec_readonly/remove", "/policies/ws_allow",
                         "/policies/servers/remove", "/policies/machines/save", "/policies/machines/remove",

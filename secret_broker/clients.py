@@ -35,6 +35,7 @@ administration events are approval context (HIDDEN in audit_api); an agent sees 
 client NAME on its own `requested` events.
 """
 import base64
+import collections
 import hashlib
 import hmac
 import html
@@ -48,6 +49,7 @@ import time
 from . import risk as risk_mod
 from . import emailsafe
 from . import clientver
+from . import clock as clock_mod
 from .clientver import LATEST_CLIENT_VERSION  # noqa: F401  (re-exported: the newest client this build knows)
 
 ANY = "*"                       # a rule scope that applies to every client
@@ -81,6 +83,8 @@ STATS_FLUSH_S = 300             # buffered statistics (counts, last seen, versio
 RETRY_S = 5                     # after a failed write, retry on the next operation this much later
 FAIL_LOG_S = 30                 # one auth-failure audit record per source per window
 RATE_MAP_CAP = 4096
+ADMIN_HOURS = (8, 168)          # the durations the human can give the admin-read role (0 turns it off)
+ADMIN_RING = 50                 # recent admin reads kept per client for the Clients tab
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -287,6 +291,10 @@ class ClientStore:
         self.unreadable = False         # the file exists but cannot be read
         self._fail_log = {}             # source -> {"t", "n"}
         self.broken = False             # the file exists but could not be read: never overwritten
+        # Admin read (docs/proposals/agent-read-only-admin.md): MEMORY ONLY, never written to the file, so a
+        # restart ends every role and no failed or stale write can keep or bring one back.
+        self._admin = {}                # id -> {"until": monotonic deadline, "until_wall": epoch, "hours", "by"}
+        self._admin_reads = {}          # id -> deque of recent admin reads and refusals (the Clients tab panel)
         self._load()
 
     # -- persistence -------------------------------------------------------
@@ -688,6 +696,7 @@ class ClientStore:
             if rec["state"] == "revoked":
                 return "already", dict(rec)
             self._revoked.add(cid)      # in memory first, under the lock: effective before anything else
+            self._admin.pop(cid, None)
             rec.update(state="revoked", revoked_at=self.clock(), revoked_by=by[:120])
             saved = self._save_locked()
             return ("revoked" if saved else "memory_only"), dict(rec)
@@ -705,6 +714,7 @@ class ClientStore:
             if rec["state"] == "disabled":
                 return "already", dict(rec)
             rec.update(state="disabled", disabled_at=self.clock(), disabled_by=by[:120])
+            self._admin.pop(cid, None)  # enabling it again does not bring the role back
             saved = self._save_locked()
             return ("disabled" if saved else "memory_only"), dict(rec)
 
@@ -730,10 +740,66 @@ class ClientStore:
             if rec["state"] != "revoked":
                 return "active"
             del self._clients[cid]
+            self._admin.pop(cid, None)
+            self._admin_reads.pop(cid, None)
             if not self._save_locked():
                 self._clients[cid] = rec
                 return "not_saved"
             return "removed"
+
+    # -- admin read (memory only) ----------------------------------------------
+    def admin_read_set(self, cid, hours, by):
+        """Turn the role on for `hours` (8 or 168) or off (0). on | off | already_off | bad | missing | inactive."""
+        if hours not in (0,) + ADMIN_HOURS:
+            return "bad"
+        with self._lock:
+            rec = self._clients.get(cid)
+            if rec is None:
+                return "missing"
+            if hours == 0:
+                return "off" if self._admin.pop(cid, None) is not None else "already_off"
+            if rec["state"] != "active" or cid in self._revoked:
+                return "inactive"
+            self._admin[cid] = {"until": clock_mod.mono() + hours * 3600,
+                                "until_wall": clock_mod.now() + hours * 3600, "hours": hours, "by": by[:120]}
+            return "on"
+
+    def admin_read_ok(self, cid):
+        """True while `cid` is active, not revoked, and holds an unexpired role. Only reads: the sweeper deletes
+        an expired entry (that is what logs its expiry exactly once)."""
+        with self._lock:
+            ent = self._admin.get(cid)
+            rec = self._clients.get(cid)
+            return (ent is not None and rec is not None and rec["state"] == "active" and cid not in self._revoked
+                    and clock_mod.mono() < ent["until"])
+
+    def admin_read_state(self, cid):
+        """{"until_wall", "hours"} while the role is on (for the Clients tab), else None."""
+        with self._lock:
+            ent = self._admin.get(cid)
+            if ent is None or clock_mod.mono() >= ent["until"]:
+                return None
+            return {"until_wall": ent["until_wall"], "hours": ent["hours"]}
+
+    def admin_read_sweep(self):
+        """Delete expired roles; [(id, name)] of the ones just deleted."""
+        now = clock_mod.mono()
+        with self._lock:
+            gone = [cid for cid, ent in self._admin.items() if now >= ent["until"]]
+            for cid in gone:
+                del self._admin[cid]
+            return [(cid, (self._clients.get(cid) or {}).get("name")) for cid in gone]
+
+    def admin_note(self, cid, entry):
+        """Remember one admin read or refusal for the Clients tab (the last ADMIN_RING per client)."""
+        with self._lock:
+            if cid in self._clients:
+                q = self._admin_reads.setdefault(cid, collections.deque(maxlen=ADMIN_RING))
+                q.append(dict(entry, t=self.clock()))
+
+    def admin_reads(self, cid):
+        with self._lock:
+            return list(reversed(self._admin_reads.get(cid) or ()))
 
 
 def _make_room(m, now, window):
@@ -763,6 +829,7 @@ class ClientsMixin:
             time.sleep(10)
             try:
                 self.sweep_enrollments()
+                self.sweep_admin_read()
                 self.clients.flush_due()
             except Exception:  # noqa: BLE001 -- never let the sweeper die
                 pass
@@ -935,6 +1002,19 @@ class ClientsMixin:
             self.log("client_removed", client_id=cid, client_name=rec["name"] if rec else None,
                      user=actor, peer=peer, client_ip=client_ip)
         return status
+
+    def set_admin_read(self, cid, hours, actor, peer=None, client_ip=None):
+        """The Clients tab's Admin read switch (approval site only). Returns the ClientStore status."""
+        status = self.clients.admin_read_set(cid, hours, actor)
+        if status in ("on", "off"):
+            rec = self.clients.get(cid) or {}
+            self.log("client_admin_read_set", client_id=cid, client_name=rec.get("name"), hours=hours if status == "on"
+                     else 0, user=actor, peer=peer, client_ip=client_ip)
+        return status
+
+    def sweep_admin_read(self):
+        for cid, name in self.clients.admin_read_sweep():
+            self.log("client_admin_read_expired", client_id=cid, client_name=name)
 
     def _deny_client_pending(self, cid, error="this client was revoked", via="client_revoked"):
         """Deny every open request of this client (not counting against the deny cooldown)."""

@@ -134,6 +134,9 @@ WHITELIST = {
     "plan_revoked": {"plan_id": ("plan_id", _S)},
     "plan_used": {"plan_id": ("plan_id", _S), "rule": ("rule", _I), "uses_left": ("uses_left_rule", _I)},
     "plan_miss": {"plan_id": ("plan_id", _S), "reason": ("reason", _S)},
+    # the agent's own read-only admin reads (admin_api.py): which view and how many rows, or why it was refused
+    "admin_read": {"view": ("view", _S), "rows": ("rows", _I)},
+    "admin_read_refused": {"reason": ("reason", _S)},
 }
 
 # Not returned at all. Several of these carry policy or risk outright; `notified`
@@ -225,6 +228,7 @@ HIDDEN = frozenset({
     "enroll_requested", "enroll_decided", "enroll_refused", "enroll_notify_failed",
     "client_disabled", "client_enabled", "client_disabled_denied",
     "client_revoked", "client_renamed", "client_rename_refused", "client_removed",
+    "client_admin_read_set", "client_admin_read_expired",
     "client_auth_failed", "clients_file_corrupt", "clients_file_write_failed", "clients_file_recovered",
     # an internal plan error is an operator matter (a class name only)
     "plan_internal_error",

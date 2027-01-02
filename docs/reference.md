@@ -5559,9 +5559,57 @@ rules), `client_disabled` (denied requests, ended sessions), `client_enabled`, `
 client per 30 s window; `suppressed` count), `client_renamed`, `client_rename_refused`, `client_removed`, `client_auth_failed` (reason
 `bad_key`/`revoked`/`clients_unavailable`; one record per source per 30 s with a
 `suppressed` count; never key material), `clients_file_corrupt`, `clients_file_write_failed`,
-`clients_file_recovered`. Request events gain `client_id` and `client_name`; `grant_created` and
+`clients_file_recovered`, `client_admin_read_set`, `client_admin_read_expired`. Request events gain `client_id` and `client_name`; `grant_created` and
 `ssh_rule_created` gain `rule_client`. None of the new events reaches the agent API. Neither the
 secret nor its hash is ever logged (the code is the only derived value), and no exception text.
+
+### Admin read: read-only admin views for an agent
+
+An agent that maintains the broker sometimes needs facts the human sees on the Clients tab: which clients run an old
+`asb`, what the broker was built from, which hosts and TLS pins a credential has, whether requests are failing
+validation. **Admin read** lets one client read those, and nothing else. Design:
+[proposals/agent-read-only-admin.md](proposals/agent-read-only-admin.md).
+
+**Turning it on.** In a client's **Details** dialog (click its name on the Clients tab), under **Admin read**, pick
+**8 hours** or **7 days** and press **Turn on** (`POST /clients/admin_read`, `hours=8|168`, with the usual SSO,
+trusted-peer, CSRF and same-origin checks; `hours=0` is **Turn off**). The row then shows "admin read until ...".
+The role is held **in memory only**: it is never written to `clients.json`, so it ends when its time runs out
+(monotonic clock), when you turn it off, disable, revoke or remove the client, or when the broker restarts. Enabling a
+disabled client does not bring it back. Only an active client can get it. The same dialog lists the client's last 50
+admin reads and refusals.
+
+**The routes** (client listener, the client's own key, `GET` only):
+
+| Path | What it returns |
+|---|---|
+| `/v1/admin` | `{"enabled": bool, "views": [...]}`; works without the role, so an agent can tell whether it has it |
+| `/v1/admin/clients` | `threshold`, and per client: `name`, `state`, `version`, `outdated`, `last_seen` (rounded down to the hour), `last_source` (the exact address), `claim_unverified` (the claimed `user@host`), `created` (day), `self` |
+| `/v1/admin/broker` | `version`, `build_time`, `started_at`, `uptime_s`, `latest_client_version`, `backend_type`, `notify` (transport types), `features` (which features are configured, booleans), `client_list` |
+| `/v1/admin/credentials[?name=N]` | per credential (internal secrets excluded): `name`, `kind` (`http`, `ssh`, `oauth2`, `websocket`), `vars` (`[]` for SSH), `allowed_hosts`, `tls_pins`, `ssh_fingerprint`. Never a value |
+| `/v1/admin/failures[?days=1..30]` | completed UTC days only (default 7): `by_client` and `by_credential` counts of requests rejected by validation, by class (`unknown_credential`, `bad_url`, `host_not_allowed`, `bad_body`, `unknown_var`, `var_conflict`, `wrong_kind`), and `auth` (`client_auth_failed`, `client_disabled_denied` per day); `available` is false until the startup scan of the audit log finishes |
+
+**The boundary.** A view holds only facts fixed before any approval decision, or that do not depend on one. So
+no view says anything about approval policy, risk, grants, rules, YOLO, guidance, approver presence, notifications
+or their delivery, approvals, denials, expiries, waiting requests, or upstream results, and none is changed by them.
+View 4 counts only `http`, `env` and `session` requests whose rejection text is in a fixed validation table
+(`admin_api.VALIDATION`, each entry pinned by a test to where the broker raises it); every other rejection (cooldowns,
+caps, plan policy, exec, sudo, SSH signing) is not counted. A credential that is no longer in the catalog drops out
+of `by_credential` when it is read. The counts live in memory, built from the audit events as they are logged plus a
+scan of the last 64 MB of the audit log at startup; there is no separate file.
+
+**Gates, in order:** the listener's peer checks, the client key, a limit of 30 admin calls per client per 10 minutes
+(every authenticated admin call counts, with the role or without; 429 `admin_rate` with `Retry-After`), the method
+(anything but `GET` is 405 `admin_method` and its body is never read), the role (403 `admin_off`), then the view and
+query (404 `view` / `not_found`, 400 `query`). Every response is `Cache-Control: no-store` (as are all client-API JSON
+answers now). A body over 256 KB drops the oldest days and says `truncated: true`.
+
+**Audit.** `admin_read` (view, client, peer, rows, truncated, and `name` for one credential) and
+`admin_read_refused` (reason) are in the caller's own `/v1/audit` (`view`, `rows` and `reason` only).
+`client_admin_read_set` (hours, 0 for off; who and from where) and `client_admin_read_expired` are human-side events
+the agent API never returns.
+
+**The CLI** is `asb admin`: `asb admin`, `asb admin clients [--outdated]`, `asb admin broker`,
+`asb admin credentials [NAME]`, `asb admin failures [--days N]`, each with `--json`. See [cli.md](cli.md#admin-read).
 
 ### What a client sees of the audit log
 
