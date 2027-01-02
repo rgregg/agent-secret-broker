@@ -254,8 +254,8 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.3"` to keep the
   old threshold.
 - **A machine that still runs the Python `asb`** (a copy of `client/asb`) keeps working against this broker, but
-  that copy gets no fixes. Install the release binary (docs/install.md), remove the old file, and check with
-  `asb version`. If `asb` was a symlink into a git checkout, it breaks when that checkout reaches this commit.
+  that copy gets no fixes. Remove the old file, then install the release binary (docs/install.md) and check
+  with `asb version`. If `asb` was a symlink into a git checkout, it breaks when that checkout reaches this commit.
   `client.json` and `SECRET_BROKER_URL`/`SECRET_BROKER_KEY` work unchanged. Homebrew and release-archive installs
   need nothing.
 - **`asb` 1.3 (earlier in this cycle):** `asb request-credential --kind oauth2` needs `asb` 1.3 or later; an older

@@ -70,10 +70,10 @@ To upgrade, repeat with the new `TAG`. `asb` tells you (on stderr, at most once 
 newer version.
 
 A machine that still runs the old Python `asb` (a copy of `client/asb` from before January 2027, or a symlink to
-one in a git checkout) should switch to the binary. Install it as above (or with Homebrew), remove the old file or
-symlink (`command -v asb` shows where it is; a dangling symlink shows nothing, so also check `ls -l ~/.local/bin/asb
-/usr/local/bin/asb`), then run `asb version`: it must print a version line, and `command -v asb` must name the
-binary you installed. Its `client.json` works unchanged, so it needs no new enrollment.
+one in a git checkout) should switch to the binary. First remove the old file or symlink (`command -v asb` shows
+where it is; a dangling symlink shows nothing, so also check `ls -l ~/.local/bin/asb /usr/local/bin/asb`). Then
+install the binary as above (or with Homebrew), and run `asb version`: it must print a version line, and
+`command -v asb` must name the binary you installed. Its `client.json` works unchanged, so it needs no new enrollment.
 
 **Then connect the machine to the broker.** Each machine gets its own key, and nothing is copied by hand:
 
