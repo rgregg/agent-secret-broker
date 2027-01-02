@@ -16,7 +16,7 @@ and unrelated to this file.)
 | `client/asb` | The `asb` CLI (Python, no dependencies). **The specification** while the Rust port exists |
 | `crates/` | Rust: `asb-cli` (the port of `client/asb`), `asb-client`, `asb-proto`, `asb-root-exec` (root helper) |
 | `tests/` | The suite (unittest style). `run_tests.py` is the runner; `_fast.py` has the fake clocks |
-| `tools/` | Generators and checks (`sync_cli_text.py`, `gen_cli_golden.py`, `mutation_check.py`, `run_tests_against_rust_cli.py`) |
+| `tools/` | Generators and checks (`sync_cli_text.py`, `gen_cli_golden.py`, `mutation_check.py`) |
 | `docs/` | `reference.md` (behavior and threat model), `setup.md`, `cli.md`, `deploy.md`, `proposals/` |
 | `deploy/` | Example compose and config |
 | `relay/` | The push relay for the App Store app (its own service, image, tests and CI job): `relay/README.md` |
@@ -29,8 +29,9 @@ and unrelated to this file.)
     python -m pytest tests/test_x.py -k name # one test (see "Mind how classes inherit tests")
     cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 
-Run the whole Python suite before you open a PR, and the Rust commands if you touched `crates/`. CI also builds the
-CLI for four platforms and runs the Python suite against the Rust binary (`tools/run_tests_against_rust_cli.py`).
+Run the whole Python suite before you open a PR, and the Rust commands if you touched `crates/`. The suite's CLI tests
+run the Rust binary (`tests/asb_cli.py` builds it, or set `ASB_CLI`), so it needs a Rust toolchain. CI also builds the
+CLI for four platforms.
 
 ## Working in this repo
 

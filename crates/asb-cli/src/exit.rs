@@ -32,3 +32,21 @@ pub fn die(msg: impl std::fmt::Display, code: i32) -> Die {
     eprintln!("asb: {msg}");
     Die(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exit_code_contract_is_the_guides() {
+        // `asb guide` documents these numbers; agents and scripts branch on them, so they never move
+        assert_eq!(
+            (NOT_FOUND, USAGE, BROKER, DENIED, EXPIRED, SCRIPT_CHANGED),
+            (1, 2, 3, 4, 5, 6)
+        );
+        assert_eq!(
+            (ENDED, REFUSED, SLOW_DOWN, UNREACHABLE, HTTP_ERROR),
+            (7, 8, 9, 10, 22)
+        );
+    }
+}

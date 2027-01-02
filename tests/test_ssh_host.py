@@ -2,8 +2,6 @@
 verification, known_hosts names and the allowed_hosts policy."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shlex
@@ -27,17 +25,6 @@ from test_e2e import KEY, Harness, req  # noqa: E402
 
 _s = ts._s
 SID_A, SID_B = bytes(range(32)), bytes(range(100, 132))
-
-
-def load_client():
-    path = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
-    loader = importlib.machinery.SourceFileLoader("asb_client_h", path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("asb_client_h", loader))
-    loader.exec_module(mod)
-    return mod
-
-
-asb = load_client()
 
 
 class Host:
@@ -226,49 +213,14 @@ class Claims(unittest.TestCase):
     ]
 
     def test_table(self):
+        # The Rust asb (crates/asb-cli/src/ssh_claim.rs) is held to tests/fixtures/cli/ssh_claim.json, recorded from
+        # the Python client before it was removed; this table is part of it and states the rules.
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "cli", "ssh_claim.json")) as f:
+            golden = {json.dumps(c["argv"]): c["claim"] for c in json.load(f)}
         for cmd, want in self.TABLE:
-            self.assertEqual(asb.claimed_destination(shlex.split(cmd)), want, cmd)
-
-    def test_control_characters_in_a_host_give_no_claim(self):
-        for host in ("h\nevil", "h\x1b[2J", "h<b>", "h;x", "h x", "-oFoo=bar", "h" * 1 + "\u202e", "h\n", "::1\n"):
-            self.assertIsNone(asb.claimed_destination(["ssh", host]), repr(host))
-
-    def test_garbage_does_not_raise(self):
-        for argv in ([None], ["ssh", None], ["ssh", "-p"], ["rsync", "-e"], ["git", ""], ["scp", "-P"],
-                      ["ssh"] + ["-o"] * 5):
-            try:
-                asb.claimed_destination(argv)
-            except (TypeError, AttributeError):
-                pass        # non-string argv never happens (subprocess would refuse it)
-
-
-class AgentExtension(unittest.TestCase):
-    def test_session_bind_is_remembered_per_connection(self):
-        h = Host()
-        conn = {"binds": [], "claim": None}
-        self.assertEqual(asb.agent_reply(h.wire(SID_A, True), conn), bytes([asb.AGENT_SUCCESS]))
-        self.assertEqual(len(conn["binds"]), 1)
-        self.assertTrue(conn["binds"][0]["forwarding"])
-        self.assertEqual(base64.b64decode(conn["binds"][0]["session_id_b64"]), SID_A)
-        self.assertEqual(asb.agent_reply(h.wire(SID_B), {"binds": [], "claim": None}), bytes([6]))
-
-    def test_everything_else_is_a_plain_failure(self):
-        h, fail = Host(), bytes([asb.AGENT_FAILURE])
-        conn = {"binds": [], "claim": None}
-        ok = h.wire(SID_A)
-        self.assertEqual(asb.agent_reply(ok), fail)                              # no connection state
-        self.assertEqual(asb.agent_reply(bytes([27]) + _s(b"query"), conn), fail)  # other extension
-        self.assertEqual(asb.agent_reply(ok[:-1], conn), fail)                   # missing bool
-        self.assertEqual(asb.agent_reply(ok + b"x", conn), fail)                 # trailing byte
-        self.assertEqual(asb.agent_reply(ok[:30], conn), fail)                   # truncated string
-        self.assertEqual(asb.agent_reply(bytes([27]), conn), fail)
-        self.assertEqual(conn["binds"], [])
-        for _ in range(asb.MAX_BINDS):
-            asb.agent_reply(ok, conn)
-        self.assertFalse(conn.get("overflow"))
-        self.assertEqual(asb.agent_reply(ok, conn), fail)                        # bounded
-        self.assertEqual(len(conn["binds"]), asb.MAX_BINDS)
-        self.assertTrue(conn["overflow"])                                        # and flagged
+            argv = json.dumps(shlex.split(cmd))
+            self.assertIn(argv, golden, f"{cmd}: add it to tests/fixtures/cli/ssh_claim.json")
+            self.assertEqual(golden[argv], want, cmd)
 
 
 class HostBase(Harness):
@@ -627,23 +579,6 @@ class NoPolicy(HostBase):
         self.assertEqual(code, 202)
         self.assertIn("Server identity not verified", self.card(body))
         self.assertEqual(self.refused(), [])
-
-    def test_agent_end_to_end_with_bind_and_claim(self):
-        os.environ["SECRET_BROKER_URL"], os.environ["SECRET_BROKER_KEY"] = self.base, KEY
-        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("SECRET_BROKER_URL", "SECRET_BROKER_KEY")])
-        self.decision = "approve"
-        host = Host()
-        # drive the real handler logic through agent_reply with a connection state
-        conn = {"binds": [], "claim": "deploy@web.example.com:22"}
-        self.assertEqual(asb.agent_reply(host.wire(SID_A, True), conn), bytes([6]))
-        ids = asb.agent_reply(bytes([asb.AGENTC_REQUEST_IDENTITIES]), conn)
-        blob, _ = ts._read_string(ids, 5)
-        data = login(SID_A)
-        reply = asb.agent_reply(bytes([asb.AGENTC_SIGN_REQUEST]) + _s(blob) + _s(data) + struct.pack(">I", 0), conn)
-        self.assertEqual(reply[0], asb.AGENT_SIGN_RESPONSE)
-        ev = self.events("requested")[0]
-        self.assertEqual((ev["host_fp"], ev["forwarding"], ev["claimed_dest"]),
-                         (host.fp, True, "deploy@web.example.com:22"))
 
 
 class NoLeaks(HostBase):

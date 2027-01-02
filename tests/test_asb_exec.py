@@ -1,7 +1,7 @@
 """`asb exec`: ask the broker to run one command or script over SSH and print what comes back.
 
-Black-box: every test runs the CLI as a subprocess (`python -I client/asb ARGS`) against a stub broker whose answers the
-test scripts, so tools/run_tests_against_rust_cli.py runs the same tests against the Rust binary. The stub follows the
+Black-box: every test runs the Rust CLI as a subprocess against a stub broker whose answers the test scripts. The stub
+follows the
 wire contract in docs/superpowers/plans/2026-11-19-remote-exec.md (Task 7); there is no real broker with `exec` here, so
 nothing below shows the two ends agreeing, only that this end does what the contract says.
 """
@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 ID = "r" * 32
 PENDING = {"id": ID, "status": "pending", "expires_in": 300}
 RUNNING = {"status": "running"}
@@ -86,9 +86,7 @@ class Base(unittest.TestCase):
         if "USER" not in drop:
             env["USER"] = "localuser"
         env.update(env_extra or {})
-        p = subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
-        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
-        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
+        p = subprocess.run([CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
         return p
 
     def run_ok(self, *argv, gets=(released("ok\n"),)):
@@ -466,36 +464,23 @@ class Usage(Base):
 
 
 class ExecmodeInSync(unittest.TestCase):
-    """Imports client/asb's quoting, so it is Python-internal (tests/rust_cli_python_internal.txt); the Rust side is
-    held to the same table by the black-box Quoting test above and by its own unit test."""
+    """The broker rebuilds the command text from the words exactly as the client joins them. The Rust asb is held to
+    Quoting.TABLE by the black-box test above and to tests/fixtures/cli/exec.json by its own unit test."""
 
-    def load(self):
-        import importlib.machinery
-        import importlib.util
-        loader = importlib.machinery.SourceFileLoader("asb_exec_src", CLI)
-        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("asb_exec_src", loader))
-        loader.exec_module(mod)
-        return mod
-
-    def test_the_client_quoting_is_the_brokers_rebuild_once_the_broker_has_it(self):
-        try:
-            from secret_broker import execmode
-        except ImportError:
-            self.skipTest("secret_broker/execmode.py is not on this branch yet; run this again after merging "
-                          "the broker branch: the two must agree on every simple argv")
-        asb = self.load()
-        for words, _ in Quoting.TABLE:
-            text = asb.exec_join(words)
-            self.assertEqual(text, execmode.rebuild(words), words)
+    def test_the_client_quoting_is_the_brokers_rebuild(self):
+        from secret_broker import execmode
+        for words, text in Quoting.TABLE:
+            self.assertEqual(execmode.rebuild(words), text, words)
             if execmode.parse_simple(text) is not None:                 # shell syntax inside a word is quoted away
                 self.assertEqual(execmode.parse_simple(text), words, words)
 
-    def test_exec_join_matches_shlex_quote_for_every_word(self):
+    def test_the_recorded_quoting_is_shlex_quote_word_by_word(self):
         import shlex
-        asb = self.load()
-        words = ["", "a", "a b", "it's", "$x", "`x`", "a\\b", "~", "caf\u00e9", "a=b", "@%+=:,./-_", "x;y", "\n", "'", "''"]
-        for w in words:
-            self.assertEqual(asb.exec_join([w]), shlex.quote(w), w)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "cli", "exec.json")) as f:
+            quote = json.load(f)["quote"]
+        self.assertGreater(len(quote), 600)
+        for words, text in quote:
+            self.assertEqual(" ".join(shlex.quote(w) for w in words), text, words)
 
 
 if __name__ == "__main__":

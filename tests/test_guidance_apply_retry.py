@@ -413,7 +413,7 @@ class StatusCli(unittest.TestCase):
     def status(self, rid):
         env = dict(os.environ, SECRET_BROKER_URL=f"http://127.0.0.1:{self.srv.server_port}",
                    SECRET_BROKER_KEY=g.KEY)
-        p = subprocess.run([sys.executable, "-I", g.CLI, "guidance", "status", rid], env=env,
+        p = subprocess.run([g.CLI, "guidance", "status", rid], env=env,
                            capture_output=True, text=True, timeout=30)
         return p.returncode, p.stdout.splitlines()
 

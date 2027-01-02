@@ -13,7 +13,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_e2e as t  # noqa: E402
 from secret_broker import structured  # noqa: E402
-CLI = os.environ.get("ASB_CLI") or os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 V1, V2, V3 = "S3CR3T-keys-a1", "S3CR3T-keys-b2", "S3CR3T-keys-c3"
 LINES = f"API_TOKEN={V1}\nCF_CLIENT_ID={V2}\n# a comment\nCF_CLIENT_SECRET={V3}\n"

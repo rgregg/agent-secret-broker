@@ -483,6 +483,24 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_in_a_host_give_no_claim() {
+        for host in [
+            "h\nevil",
+            "h\x1b[2J",
+            "h<b>",
+            "h;x",
+            "h x",
+            "-oFoo=bar",
+            "h\u{202e}",
+            "h\n",
+            "::1\n",
+        ] {
+            let argv = vec!["ssh".to_string(), host.to_string()];
+            assert_eq!(claimed_destination(&argv), None, "{host:?}");
+        }
+    }
+
+    #[test]
     fn shlex_matches_python_on_the_cases_that_matter() {
         let w = |s| shlex_split(s);
         assert_eq!(

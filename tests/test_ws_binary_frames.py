@@ -1,7 +1,7 @@
 """WebSocket binary frames: delivered as base64 when clean, withheld (and audited) when they carry the
 credential, judged against one rolling byte buffer per session shared with text frames, so a secret split over
 any number of frames of either type gives away at most MIN_LEN - 1 bytes. The CLI cases run the
-real Rust binary (the Python client gets no new features)."""
+real Rust binary."""
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
 import base64
 import json
@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_ws_sessions as tw  # noqa: E402
 from test_sessions import KEY  # noqa: E402
 from secret_broker import masking, wssessions as W  # noqa: E402
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TOKEN = tw.TOKEN
@@ -363,17 +364,13 @@ class CrossFrame(unittest.TestCase):
         self.assertLessEqual(longest_piece(x.delivered().lower(), SEC.lower()), 7)
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class RustRecv(tw.WsBase):
     binary = None
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        r = subprocess.run(["cargo", "build", "-q", "-p", "asb-cli"], cwd=ROOT, capture_output=True, text=True)
-        if r.returncode:
-            raise unittest.SkipTest("cargo build failed: " + r.stderr[-300:])
-        cls.binary = os.path.join(ROOT, "target", "debug", "asb")
+        cls.binary = CLI
 
     def asb(self, sid, *args):
         env = {"PATH": os.environ["PATH"], "HOME": self.dir, "SECRET_BROKER_URL": self.base,

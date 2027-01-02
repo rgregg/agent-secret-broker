@@ -1,8 +1,7 @@
 //! `asb`: the agent secret broker's command line, a Rust port of client/asb.
 //!
-//! While both exist the Python client is the specification: this prints the same text, exits with the same codes and
-//! sends the same requests, and tools/run_tests_against_rust_cli.py runs the existing test-suite against this binary.
-//! See docs/proposals/rust-cli.md for the order the commands move over in.
+//! It kept the Python client's text, exit codes and requests when it replaced it; the Python test-suite (tests/) runs
+//! this binary as a subprocess (tests/asb_cli.py).
 
 mod agent_notice;
 mod analyse;

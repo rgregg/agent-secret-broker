@@ -1,7 +1,6 @@
 """`asb sudo -- command`: the client hands the command to the root helper through the one sudoers rule.
 
-Black-box: it runs the CLI as a subprocess with a fake `sudo` on PATH, so the same tests check the Python client and,
-through tools/run_tests_against_rust_cli.py, the Rust one. The helper (crates/asb-root-exec) asks the broker itself;
+Black-box: it runs the Rust CLI as a subprocess with a fake `sudo` on PATH. The helper (crates/asb-root-exec) asks the broker itself;
 the client never requests a credential and no password exists: these runs have no broker config at all.
 """
 import http.server
@@ -13,7 +12,8 @@ import tempfile
 import threading
 import unittest
 
-CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "asb")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 
 class AsbSudo(unittest.TestCase):
@@ -37,9 +37,7 @@ class AsbSudo(unittest.TestCase):
     def asb(self, *argv, path=None, extra_env=None):
         env = {"PATH": path if path is not None else self.bin + os.pathsep + os.environ["PATH"], "HOME": self.home,
                **(extra_env or {})}
-        p = subprocess.run([sys.executable, "-I", CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
-        # the Python client's one-line deprecation notice (stderr) is not part of what these tests pin
-        p.stderr = "".join(l for l in p.stderr.splitlines(True) if not l.startswith("asb: this Python client is deprecated"))
+        p = subprocess.run([CLI, *argv], env=env, capture_output=True, text=True, timeout=60)
         return p
 
     def test_it_calls_the_root_helper_through_sudo_n(self):

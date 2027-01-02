@@ -619,16 +619,6 @@ class WithSessions(PBase):
         self.assertEqual(rc, 2, err)
         self.assertIn("not both", err)
 
-    def test_one_exit_code_contract(self):
-        import importlib.machinery
-        import importlib.util
-        from plan_base import CLI
-        loader = importlib.machinery.SourceFileLoader("asb_codes", CLI)
-        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("asb_codes", loader))
-        loader.exec_module(mod)
-        self.assertEqual((mod.EXIT_ENDED, mod.EXIT_REFUSED, mod.EXIT_SLOW_DOWN), (7, 8, 9))
-        self.assertEqual((mod.EXIT_SESSION_ENDED, mod.EXIT_SESSION_REFUSED, mod.EXIT_PLAN_GONE, mod.EXIT_OUTSIDE), (7, 8, 7, 8))
-
     def test_features_shape_has_both(self):
         f = self.api("GET", "/v1/status")[1]["features"]
         self.assertIs(f["plans"], True)
@@ -1295,15 +1285,6 @@ class Cli(PBase):
             self.assertIn(frag, out, frag)
         self.assertIn("--plan", self.cli("help", "http")[1])
         self.assertIn("asb plan", self.cli()[1] if False else self.cli("--help")[1])
-
-    def test_the_cli_source_stays_stdlib_only_ascii(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "asb"), "rb") as f:
-            raw = f.read()
-        raw.decode("ascii")
-        mods = set(re.findall(r"^(?:import|from) ([a-z0-9_.]+)", raw.decode(), re.M))
-        self.assertLessEqual(mods, {"base64", "difflib", "hashlib", "shutil", "shlex", "json", "os", "re", "socket", "stat",
-                                    "subprocess", "sys", "tempfile", "time", "urllib.error", "urllib.parse",
-                                    "urllib.request", "getpass"})
 
 
 class Leaks(PBase):

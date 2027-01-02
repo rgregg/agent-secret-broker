@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 
-CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 BEGIN = re.compile(r"<!-- asb:agent-setup begin v\d+ -->")
 END = "<!-- asb:agent-setup end -->"
 
@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
     def asb(self, *args, env_extra=None):
         env = {"HOME": self.home, "PATH": self.bin, "LANG": "C.UTF-8"}
         env.update(env_extra or {})
-        r = subprocess.run([sys.executable, CLI, "agent-setup", *args], cwd=self.proj, env=env,
+        r = subprocess.run([CLI, "agent-setup", *args], cwd=self.proj, env=env,
                            capture_output=True, text=True)
         return r
 
@@ -494,10 +494,10 @@ class Misc(Base):
     def test_help_and_guide_mention_it(self):
         env = {"HOME": self.home, "PATH": self.bin}
         for argv in (["help", "agent-setup"], ["agent-setup", "--help"]):
-            r = subprocess.run([sys.executable, CLI, *argv], env=env, capture_output=True, text=True)
+            r = subprocess.run([CLI, *argv], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0)
             self.assertIn("--dry-run", r.stdout)
-        g = subprocess.run([sys.executable, CLI, "guide"], env=env, capture_output=True, text=True)
+        g = subprocess.run([CLI, "guide"], env=env, capture_output=True, text=True)
         self.assertIn("asb agent-setup", g.stdout)
 
     def test_needs_no_broker_config_and_never_reads_client_json(self):

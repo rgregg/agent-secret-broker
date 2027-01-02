@@ -1136,7 +1136,7 @@ class Replace(H):
 
 
 class CliFlow(H):
-    """The real client/asb against the throwaway broker, in a scratch HOME. The human is simulated
+    """The real asb (the Rust CLI) against the throwaway broker, in a scratch HOME. The human is simulated
     by posting to the approval page; the CLI is never given a value and never reads stdin."""
     ttl = 30
 

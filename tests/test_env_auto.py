@@ -67,7 +67,7 @@ class AutoUnderCeiling(EnvAutoBase):
 
     def test_the_cli_does_not_say_it_is_waiting_for_a_phone_when_policy_approved_it(self):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        p = subprocess.run([sys.executable, "-I", CLI, "svc", "--", "sh", "-c", "echo ok"], env=env,
+        p = subprocess.run([CLI, "svc", "--", "sh", "-c", "echo ok"], env=env,
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("waiting for approval", p.stderr)

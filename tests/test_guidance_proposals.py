@@ -898,7 +898,7 @@ class Surfaces(Base):
 class Cli(Base):
     def cli(self, *args, stdin=None):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        return subprocess.run([sys.executable, "-I", CLI, *args], env=env, input=stdin,
+        return subprocess.run([CLI, *args], env=env, input=stdin,
                               capture_output=True, text=True, timeout=60)
 
     def pending_rid(self, wait=10):
@@ -913,7 +913,7 @@ class Cli(Base):
     def run_propose(self, args, stdin=None, decide=None, rid_after=None):
         """Start `asb guidance propose`, let `decide(rid)` act, return the finished process."""
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        p = subprocess.Popen([sys.executable, "-I", CLI, "guidance", "propose", *args], env=env,
+        p = subprocess.Popen([CLI, "guidance", "propose", *args], env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if stdin is not None:
             p.stdin.write(stdin)
@@ -1015,7 +1015,7 @@ class Cli(Base):
 
     def test_unreachable_broker_exit_3(self):
         env = dict(os.environ, SECRET_BROKER_URL="http://127.0.0.1:1", SECRET_BROKER_KEY=KEY)
-        p = subprocess.run([sys.executable, "-I", CLI, "guidance", "propose", "-"], env=env,
+        p = subprocess.run([CLI, "guidance", "propose", "-"], env=env,
                            input=json.dumps([{"name": "alpha", "text": "x"}]), capture_output=True, text=True,
                            timeout=30)
         self.assertEqual(p.returncode, 3)

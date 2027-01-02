@@ -45,7 +45,7 @@ MUTATIONS = [
  ("P12","secret_broker/broker.py",'or match.mode in ("guidance", "credential", "plan", "session", "sudo")):','or match.mode in ("guidance", "credential", "plan", "session")):',"py","token cannot decide"),
  ("P13","secret_broker/broker.py",'for r in self._by_id.values()) >= self.sudo_cfg["max_pending_per_client"]:','for r in self._by_id.values()) > self.sudo_cfg["max_pending_per_client"]:',"py","pending cap"),
  ("P15","secret_broker/destguard.py",'opener.addheaders = [("User-Agent", USER_AGENT)]','pass',"py","User-Agent default"),
- ("P16","client/asb",'code = subprocess.run(["sudo", "-n", helper] + extra + ["--"] + cmd).returncode','code = subprocess.run(["sudo", helper] + extra + ["--"] + cmd).returncode',"py","asb sudo uses sudo -n"),
+ ("P16","crates/asb-cli/src/cmd_sudo.rs",'cmd.arg("-n").arg(&helper);','cmd.arg(&helper);',"py","asb sudo uses sudo -n"),
  ("R1","crates/asb-root-exec/src/trust.rs",'& 0o022 != 0','& 0o002 != 0',"rs","group-writable refused"),
  ("R2","crates/asb-root-exec/src/lib.rs",'if list.iter().any(|p| p == real) {','if true {',"rs","allow-list enforced"),
  ("R3","crates/asb-root-exec/src/lib.rs",'if again != resolved {','if false {',"rs","re-check the program after approval"),
@@ -109,7 +109,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="asb-mutation-")
     wt = os.path.join(tmp, "wt")
     subprocess.run(["git", "worktree", "add", "-q", "--detach", wt, "HEAD"], cwd=REPO, check=True)
-    env = {**os.environ, "CARGO_TARGET_DIR": os.path.join(tmp, "target")}
+    # the Python tests run the Rust asb (tests/asb_cli.py): with no ASB_CLI they build it from the mutated worktree
+    env = {**{k: v for k, v in os.environ.items() if k != "ASB_CLI"}, "CARGO_TARGET_DIR": os.path.join(tmp, "target")}
     bad, skipped = [], []
     try:
         for mid, rel, old, new, runner, what in todo:
@@ -130,13 +131,14 @@ def main():
                     r = subprocess.run([os.path.join(wt, "tests", "e2e_root_exec", "run.sh")], cwd=wt,
                                        capture_output=True, text=True, timeout=900)
                 elif runner in ("py", "pyx"):
-                    r = subprocess.run(PY if runner == "py" else PYX, cwd=os.path.join(wt, "tests"), capture_output=True, text=True, timeout=300)
+                    r = subprocess.run(PY if runner == "py" else PYX, cwd=os.path.join(wt, "tests"), capture_output=True, text=True, timeout=600, env=env)
                 else:
                     r = subprocess.run(RS, cwd=wt, capture_output=True, text=True, timeout=500, env=env)
             finally:
                 open(path, "w").write(src)
             result = "KILLED" if r.returncode != 0 else "SURVIVED"
-            if runner == "rs" and r.returncode != 0 and "error[" in r.stderr and "test result" not in r.stdout:
+            if (runner == "rs" or rel.endswith(".rs")) and r.returncode != 0 and "error[" in r.stderr \
+                    and "test result" not in r.stdout:
                 result = "COMPILE-ERROR"      # the mutation did not build: it proves nothing, fix the entry
             if result != "KILLED":
                 bad.append(mid)

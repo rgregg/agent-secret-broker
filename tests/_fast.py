@@ -175,11 +175,6 @@ class RawUpstream:
         self.sock.close()
 
 
-# the real client with its poll sleeps capped (see asb_fastpoll.py)
-import os as _os
-import sys as _sys
-
-FAST_CLI = [_sys.executable, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "asb_fastpoll.py")]
 
 
 def wait_until(pred, timeout=10.0, what="condition"):

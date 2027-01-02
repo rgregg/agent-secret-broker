@@ -1,7 +1,7 @@
 """`asb http ... -o FILE` in the Rust client, run as the real binary against a real broker and a local upstream
 (the generating `Big` server of test_downloads_relay). FILE is replaced only after the broker has said the
 download was `complete` with exactly the bytes received: a cut body, a credential hit or a broken connection
-leaves FILE as it was and no temporary file behind. The Python client (client/asb) is not involved.
+leaves FILE as it was and no temporary file behind.
 
 A second part runs the binary against a tiny fake broker whose relay closes in the MIDDLE of a chunk's data, the
 case ureq reads as a clean end: the broker's recorded outcome is what decides.
@@ -24,21 +24,15 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import test_downloads_relay as tdr  # noqa: E402
 import test_sessions as ts  # noqa: E402
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MB = tdr.MB
 ORIGINAL = b"ORIGINAL-FILE-CONTENT-kept-intact\n"
-BINARY = None
 
 
 def build():
-    global BINARY
-    if BINARY is None:
-        r = subprocess.run(["cargo", "build", "-q", "-p", "asb-cli"], cwd=ROOT, capture_output=True, text=True)
-        if r.returncode:
-            raise unittest.SkipTest("cargo build failed: " + r.stderr[-300:])
-        BINARY = os.path.join(ROOT, "target", "debug", "asb")
-    return BINARY
+    return CLI
 
 
 def leftovers(directory):
@@ -51,7 +45,6 @@ def run(base, key, args, extra_env=None):
     return subprocess.run([build(), *args], env=env, capture_output=True, timeout=120)
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class CliDownload(tdr.DBase):
     @classmethod
     def setUpClass(cls):
@@ -181,7 +174,6 @@ class CliDownload(tdr.DBase):
         self.assertEqual(leftovers(self.tmp), [])
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class CliDownloadLimits(tdr.DBase):
     def tweak(self, cfg):
         super().tweak(cfg)
@@ -198,7 +190,6 @@ class CliDownloadLimits(tdr.DBase):
         self.assertEqual(os.listdir(tmp), [])
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class CliPlanDownload(tdr.BigMixin, tdr.plan_base.PBase):
     secret = tdr.plan_base.SVC_VALUE.encode()
 
@@ -320,7 +311,6 @@ class FakeBroker(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class MidChunkCut(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -389,7 +379,6 @@ class MidChunkCut(unittest.TestCase):
             self.assertEqual(f.read(), b"P" * PARTIAL)
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs a Rust toolchain")
 class HelpText(unittest.TestCase):
     def test_help_http_describes_o(self):
         p = subprocess.run([build(), "help", "http"], capture_output=True, timeout=30)

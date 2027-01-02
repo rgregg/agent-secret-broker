@@ -33,7 +33,7 @@ def N(title, text, url, tag, names=(), risk=None, actions=(), token=None):
 from secret_broker.summarize import OpenRouterSummarizer  # noqa: E402
 
 SECRET = "s3cr3t-token-value"
-CLI = os.path.join(os.path.dirname(__file__), "..", "client", "asb")
+from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 KEY = "client-key"
 
 
@@ -3020,7 +3020,7 @@ class StatusEndpoint(Harness):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY,
                    BROKER_GIT_SHA="abc1234def")
         run = lambda *a, e=env: subprocess.run(  # noqa: E731
-            [sys.executable, "-I", CLI, *a], env=e, capture_output=True, text=True, timeout=30)
+            [CLI, *a], env=e, capture_output=True, text=True, timeout=30)
         p = run("status")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("catalog:  1 secrets, 1 invalid, 0 adopted", p.stdout)
@@ -3039,7 +3039,7 @@ class StatusEndpoint(Harness):
 class Cli(Harness):
     def run_cli(self, *args):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        return subprocess.run([sys.executable, "-I", CLI, *args], env=env,
+        return subprocess.run([CLI, *args], env=env,
                               capture_output=True, text=True, timeout=30)
 
     def test_env_mode_masks_output(self):
@@ -3089,7 +3089,7 @@ class Cli(Harness):
 
     def test_store_value_from_stdin_never_argv(self):
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        p = subprocess.run([sys.executable, "-I", CLI, "store", "cliapi", "--hosts", "127.0.0.1"],
+        p = subprocess.run([CLI, "store", "cliapi", "--hosts", "127.0.0.1"],
                            env=env, input="cli-supplied-value-XYZ\n", capture_output=True,
                            text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -3097,7 +3097,7 @@ class Cli(Harness):
         self.assertEqual(self.broker.backend._data["cliapi"]["notes"], "cli-supplied-value-XYZ")
         self.assertNotIn("cli-supplied-value-XYZ", p.stdout + p.stderr)
         # a value flag does not exist
-        q = subprocess.run([sys.executable, "-I", CLI, "update", "svc", "--value", "x"],
+        q = subprocess.run([CLI, "update", "svc", "--value", "x"],
                            env=env, input="y", capture_output=True, text=True, timeout=30)
         self.assertEqual(q.returncode, 2)
 
@@ -3124,13 +3124,13 @@ class Cli(Harness):
         self.assertEqual(self.run_cli("help", "nope").returncode, 2)
         # a flag piped to store must not create an item called "--help"
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=KEY)
-        q = subprocess.run([sys.executable, "-I", CLI, "store", "--help"], env=env,
+        q = subprocess.run([CLI, "store", "--help"], env=env,
                            input="v", capture_output=True, text=True, timeout=30)
         self.assertEqual(q.returncode, 0)
         self.assertNotIn("--help", self.broker.backend._data)
         for argv in (["store", "-x", "--hosts", "h"], ["http", "-x", "GET", "http://h/"],
                      ["which", "-x"], ["-x", "--", "true"]):
-            r = subprocess.run([sys.executable, "-I", CLI, *argv], env=env, input="v",
+            r = subprocess.run([CLI, *argv], env=env, input="v",
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 2, argv)
             self.assertIn("flag", r.stderr)
@@ -3161,7 +3161,7 @@ class Cli(Harness):
         self.assertEqual(self.run_cli("http", "svc", "GET", url).returncode, 4)
         self.assertEqual(self.run_cli("http", "nosuch", "GET", url).returncode, 3)
         env = dict(os.environ, SECRET_BROKER_URL="http://127.0.0.1:9", SECRET_BROKER_KEY=KEY)
-        r = subprocess.run([sys.executable, "-I", CLI, "list"], env=env, capture_output=True,
+        r = subprocess.run([CLI, "list"], env=env, capture_output=True,
                            text=True, timeout=30)
         self.assertEqual(r.returncode, 3)
 
