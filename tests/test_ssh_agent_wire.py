@@ -28,14 +28,19 @@ _s = ts._s
 FAIL, SUCCESS, IDS, SIGN, SIGNED = 5, 6, 12, 14, 14
 
 
-def framed(sock, payload):
-    sock.sendall(_s(payload))
-    head = sock.recv(4)
-    n = struct.unpack(">I", head)[0]
+def recv_exact(sock, n):
     buf = b""
     while len(buf) < n:
-        buf += sock.recv(n - len(buf))
+        part = sock.recv(n - len(buf))
+        if not part:
+            raise AssertionError(f"the agent closed the connection after {len(buf)} of {n} bytes")
+        buf += part
     return buf
+
+
+def framed(sock, payload):
+    sock.sendall(_s(payload))
+    return recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
 
 
 class WireBase(th.HostBase):
@@ -69,13 +74,18 @@ class WireBase(th.HostBase):
         self.fail("agent socket never appeared")
 
     def connect(self):
+        """Start the agent on self.sock and return a connection to it."""
         p = self.start("--socket", self.sock)
         self.wait_for(self.sock)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        return self.dial()
+
+    def dial(self):
+        """Another connection to the agent that connect() started."""
         c = socket.socket(socket.AF_UNIX)
+        self.addCleanup(c.close)
         c.settimeout(30)
         c.connect(self.sock)
-        self.addCleanup(c.close)
-        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
         return c
 
     def blob(self, c):
@@ -124,6 +134,9 @@ class Wire(WireBase):
         wire = host.wire(th.SID_A)
         self.assertEqual(framed(c, wire[:-1]), bytes([FAIL]))                     # missing flag byte
         self.assertEqual(framed(c, wire + b"x"), bytes([FAIL]))                   # trailing byte
+        self.assertEqual(framed(c, wire[:-1] + b"\x02"), bytes([FAIL]))          # a flag that is not 0 or 1
+        self.assertEqual(framed(c, wire[:30]), bytes([FAIL]))                     # cut inside a string
+        self.assertEqual(framed(c, bytes([27])), bytes([FAIL]))                   # no extension name
         for _ in range(16):
             self.assertEqual(framed(c, wire), bytes([SUCCESS]))
         self.assertEqual(framed(c, wire), bytes([FAIL]))                          # the 17th is refused
@@ -290,18 +303,19 @@ class BindOverflow(WireBase):
     good = th.Host()
     ssh_hosts = {"known_hosts": [good.line("web.example.com")], "allowed_hosts": ["web.example.com"]}
 
-    def test_a_bound_login_signs_and_an_overflowed_connection_is_refused(self):
+    def test_sixteen_binds_sign_and_the_seventeenth_overflows_and_is_refused(self):
         blob = sshkey.public_blob(self.privkey)
         data = th.hostbound(th.SID_A, self.good)
         c = self.connect()
-        self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([SUCCESS]))
-        self.verify(framed(c, self.sign_request(blob, data)), data)
-        self.assertEqual(self.refused(), [])
-        c = self.connect()                                   # a new connection: its own binds
         for _ in range(16):
             self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([SUCCESS]))
-        self.assertEqual(framed(c, self.good.wire(th.SID_A)), bytes([FAIL]))
-        self.assertEqual(framed(c, self.sign_request(blob, data)), bytes([FAIL]))
+        self.verify(framed(c, self.sign_request(blob, data)), data)           # 16 binds: not an overflow
+        self.assertEqual(self.refused(), [])
+        c2 = self.dial()                                                   # a new connection: its own binds
+        for _ in range(16):
+            self.assertEqual(framed(c2, self.good.wire(th.SID_A)), bytes([SUCCESS]))
+        self.assertEqual(framed(c2, self.good.wire(th.SID_A)), bytes([FAIL]))   # the 17th
+        self.assertEqual(framed(c2, self.sign_request(blob, data)), bytes([FAIL]))
         self.assertEqual([r["reason"] for r in self.refused()], ["bind_invalid"])
 
 

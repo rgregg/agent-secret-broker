@@ -55,9 +55,11 @@ class Base(unittest.TestCase):
     def sent(self, argv, env=None):
         """The `scripts` the CLI sends for this command (None when it sends no such key). The stub denies it."""
         ts.FakeBroker.seen, ts.FakeBroker.deny = [], True
-        self.addCleanup(setattr, ts.FakeBroker, "deny", False)
-        p = subprocess.run([CLI, "svc", "--", *argv], env=env or self.env, cwd=self.d,
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        try:
+            p = subprocess.run([CLI, "svc", "--", *argv], env=env or self.env, cwd=self.d,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        finally:
+            ts.FakeBroker.deny = False
         self.assertEqual(len(ts.FakeBroker.seen), 1, (argv, p.stderr))
         return ts.FakeBroker.seen[0].get("scripts")
 
@@ -348,7 +350,9 @@ class Detection(Base):
 
     def test_utf8_cut_and_replacement(self):
         self.write("u.sh", ("\u00e9" * 20000).encode())              # 40 KB of 2-byte characters
-        self.assertNotIn("\ufffd", self.found(["bash", "u.sh"])[0]["text"])
+        text = self.found(["bash", "u.sh"])[0]["text"]
+        self.assertIn("\u00e9", text)
+        self.assertNotIn("\ufffd", text)
         self.write("bad.sh", b"echo \xff\xfe ok\n")                  # a stray byte is still text
         self.assertIn("text", self.found(["bash", "bad.sh"])[0])
 

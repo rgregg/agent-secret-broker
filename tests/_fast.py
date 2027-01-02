@@ -175,10 +175,6 @@ class RawUpstream:
         self.sock.close()
 
 
-# the real client (the Rust asb), as an argv prefix
-from asb_cli import CLI as _CLI
-
-FAST_CLI = [_CLI]
 
 
 def wait_until(pred, timeout=10.0, what="condition"):

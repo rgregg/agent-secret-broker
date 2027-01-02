@@ -619,7 +619,7 @@ class Cli(ApiBase):
     def test_tail_prints_recent_then_new_events(self):
         self.run_env()
         env = dict(os.environ, SECRET_BROKER_URL=self.base, SECRET_BROKER_KEY=t.KEY)
-        proc = subprocess.Popen([*_fast.FAST_CLI, "audit", "--tail", "--json",
+        proc = subprocess.Popen([t.CLI, "audit", "--tail", "--json",
                                  "--event", "requested"], env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         try:

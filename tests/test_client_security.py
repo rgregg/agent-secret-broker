@@ -88,7 +88,7 @@ class AuditScope(ClientMixin, tg.Base):
                 self.assertNotIn(needle, p.stdout + p.stderr, args)
         # `--tail` never ends by itself: read its first batch, then make new events for BOTH clients and wait
         # until A's own new request shows up (so the follow-up polling has run) before stopping it
-        p = subprocess.Popen([*_fast.FAST_CLI, "audit", "--tail", "--json"], env=env, stdout=subprocess.PIPE,
+        p = subprocess.Popen([t.CLI, "audit", "--tail", "--json"], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
         lines = queue.Queue()
         threading.Thread(target=lambda: [lines.put(ln) for ln in p.stdout], daemon=True).start()

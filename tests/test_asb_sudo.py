@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 

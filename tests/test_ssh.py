@@ -240,7 +240,8 @@ class BrokerSsh(Harness):
             "value": _openssh(ed25519.Ed25519PrivateKey.generate())})[0], 400)
 
     def rust_agent(self):
-        """A socket connected to the real `asb ssh-agent --socket` (the Rust CLI) talking to this broker."""
+        """A function that sends one ssh-agent message to the real `asb ssh-agent --socket` (the Rust CLI, talking
+        to this broker) and returns the reply."""
         import socket
         import subprocess
         import tempfile
@@ -251,10 +252,23 @@ class BrokerSsh(Harness):
         p = subprocess.Popen([CLI, "ssh-agent", "--socket", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              env={"PATH": os.environ["PATH"], "HOME": d, "SECRET_BROKER_URL": self.base,
                                   "SECRET_BROKER_KEY": KEY})
-        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+
+        def stop():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            p.stderr.close()
+        self.addCleanup(stop)
         c = socket.socket(socket.AF_UNIX)
+        self.addCleanup(c.close)
         c.settimeout(30)
         for _ in range(200):
+            if p.poll() is not None:
+                self.fail(f"asb ssh-agent exited {p.returncode}: {p.stderr.read()}")
             try:
                 c.connect(path)
                 break
@@ -262,15 +276,19 @@ class BrokerSsh(Harness):
                 time.sleep(0.05)
         else:
             self.fail("agent socket never appeared")
-        self.addCleanup(c.close)
+
+        def exact(n):
+            buf = b""
+            while len(buf) < n:
+                part = c.recv(n - len(buf))
+                if not part:
+                    self.fail(f"the agent closed the connection after {len(buf)} of {n} bytes")
+                buf += part
+            return buf
 
         def reply(msg):
             c.sendall(_s(msg))
-            n = struct.unpack(">I", c.recv(4))[0]
-            buf = b""
-            while len(buf) < n:
-                buf += c.recv(n - len(buf))
-            return buf
+            return exact(struct.unpack(">I", exact(4))[0])
         return reply
 
     def test_agent_protocol_end_to_end(self):

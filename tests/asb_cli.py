@@ -17,16 +17,16 @@ def build(release=False):
     """Build the Rust `asb` and return its path. Raises when cargo fails."""
     cmd = ["cargo", "build", "--quiet", "--locked", "-p", "asb-cli"] + (["--release"] if release else [])
     subprocess.run(cmd, cwd=ROOT, check=True)
-    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
-    return os.path.join(target, "release" if release else "debug", "asb")
+    target = os.path.join(ROOT, os.environ.get("CARGO_TARGET_DIR") or "target")     # cargo resolves it from ROOT
+    return os.path.abspath(os.path.join(target, "release" if release else "debug", "asb"))
 
 
 def _path():
     given = os.environ.get("ASB_CLI")
-    if given:
-        return os.path.abspath(given)
-    path = build()
-    os.environ["ASB_CLI"] = path
+    path = os.path.abspath(given) if given else build()
+    if not os.access(path, os.X_OK):
+        raise FileNotFoundError(f"ASB_CLI={given!r}: no executable there" if given else f"cargo built no {path}")
+    os.environ["ASB_CLI"] = path            # absolute, so workers started in another directory find it too
     return path
 
 

@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asb_cli import CLI                 # the Rust asb (tests/asb_cli.py)
 
 

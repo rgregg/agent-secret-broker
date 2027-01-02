@@ -981,7 +981,7 @@ class CliEnroll(CBase):
     def run_cli(self, *args, human=None, timeout=60, env_extra=None, snapshot_ps=False, on_request=None):
         env = {"PATH": os.environ["PATH"], "HOME": self.home, "USER": "bob"}
         env.update(env_extra or {})
-        p = subprocess.Popen([*_fast.FAST_CLI, *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.Popen([CLI, *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)           # the real client
         ps = ""
         if human is not None:

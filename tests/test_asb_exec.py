@@ -478,6 +478,7 @@ class ExecmodeInSync(unittest.TestCase):
         import shlex
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "cli", "exec.json")) as f:
             quote = json.load(f)["quote"]
+        self.assertGreater(len(quote), 600)
         for words, text in quote:
             self.assertEqual(" ".join(shlex.quote(w) for w in words), text, words)
 
