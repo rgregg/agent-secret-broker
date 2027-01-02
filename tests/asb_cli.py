@@ -24,7 +24,7 @@ def build(release=False):
 def _path():
     given = os.environ.get("ASB_CLI")
     path = os.path.abspath(given) if given else build()
-    if not os.access(path, os.X_OK):
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
         raise FileNotFoundError(f"ASB_CLI={given!r}: no executable there" if given else f"cargo built no {path}")
     os.environ["ASB_CLI"] = path            # absolute, so workers started in another directory find it too
     return path

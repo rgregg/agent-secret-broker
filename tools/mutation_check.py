@@ -137,7 +137,8 @@ def main():
             finally:
                 open(path, "w").write(src)
             result = "KILLED" if r.returncode != 0 else "SURVIVED"
-            if runner == "rs" and r.returncode != 0 and "error[" in r.stderr and "test result" not in r.stdout:
+            if (runner == "rs" or rel.endswith(".rs")) and r.returncode != 0 and "error[" in r.stderr \
+                    and "test result" not in r.stdout:
                 result = "COMPILE-ERROR"      # the mutation did not build: it proves nothing, fix the entry
             if result != "KILLED":
                 bad.append(mid)
