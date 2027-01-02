@@ -5440,6 +5440,10 @@ enable (or revoke) disabled clients first.
   the threshold: `clients.min_version` in the config when set (`"1.2"`; `"none"` turns the recommendation off),
   else the newest version this broker build knows. Comparison is numeric field by field. A client whose version is
   unknown shows "version unknown" and is never flagged. The icon is informational; nothing is refused for it.
+  The sudo helper (`asb-root-exec`) has its own client and names itself `asb-root-exec/<version>`: the record keeps
+  which program reported the version (`client_kind`), the tab shows "sudo helper 0.1.0", and a helper is never
+  compared with the newest `asb` (a helper client enrolled by `asb enroll` shows that `asb` version only until the
+  helper's first request replaces it).
 - **Update notice.** The same threshold drives a notice in `asb` itself. The broker adds one field,
   `latest_client_version`, to the answers a client already reads (`GET /v1/status`, `GET /v1/secrets`, and the
   `202` answer to `POST /v1/requests`), built in one place (`clientver.expected`, `Broker.with_client_version`). It
@@ -5583,7 +5587,7 @@ admin reads and refusals.
 | Path | What it returns |
 |---|---|
 | `/v1/admin` | `{"enabled": bool, "views": [...]}`; works without the role, so an agent can tell whether it has it |
-| `/v1/admin/clients` | `threshold`, and per client: `name`, `state`, `version`, `outdated`, `last_seen` (rounded down to the hour), `last_source` (the exact address), `claim_unverified` (the claimed `user@host`), `created` (day), `self` |
+| `/v1/admin/clients` | `threshold`, and per client: `name`, `state`, `version`, `kind` (`asb`, `sudo_helper` for the sudo helper's client, or empty when the version is unknown), `outdated` (never true for a helper), `last_seen` (rounded down to the hour), `last_source` (the exact address), `claim_unverified` (the claimed `user@host`), `created` (day), `self` |
 | `/v1/admin/broker` | `version`, `build_time`, `started_at`, `uptime_s`, `latest_client_version`, `backend_type`, `notify` (transport types), `features` (which features are configured, booleans), `client_list` |
 | `/v1/admin/credentials[?name=N]` | per credential (internal secrets excluded): `name`, `kind` (`http`, `ssh`, `oauth2`, `websocket`), `vars` (`[]` for SSH), `allowed_hosts`, `tls_pins`, `ssh_fingerprint`. Never a value |
 | `/v1/admin/failures[?days=1..30]` | completed UTC days only (default 7): `by_client` and `by_credential` counts of requests rejected by validation, by class (`unknown_credential`, `bad_url`, `host_not_allowed`, `bad_body`, `unknown_var`, `var_conflict`, `wrong_kind`), and `auth` (`client_auth_failed`, `client_disabled_denied` per day); `available` is false until the startup scan of the audit log finishes |

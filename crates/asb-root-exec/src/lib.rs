@@ -292,6 +292,14 @@ pub const USAGE: &str = "usage: asb-root-exec [--ticket TICKET] -- COMMAND [ARGS
 /// only to a helper whose answer names `tickets`: an older helper refuses the option.
 pub const VERSION_LINE: &str = concat!("asb-root-exec ", env!("CARGO_PKG_VERSION"), " (tickets)");
 
+/// What the helper's requests send. The broker reads `asb-root-exec/<version>` as a sudo helper's own version
+/// (shown as such on the Clients tab and never compared with the newest `asb`): it is not an `asb` client.
+pub const USER_AGENT: &str = concat!(
+    "asb-root-exec/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/rgregg/agent-secret-broker)"
+);
+
 /// An optional leading `--ticket TICKET` -> (the ticket, the rest). The ticket comes from the agent's own `asb` and
 /// only lets that agent's client follow the request in its audit view, so a wrong one costs nothing; a malformed one
 /// is still a usage error, so a typo is not silently dropped.
@@ -362,7 +370,7 @@ pub fn prepare(
     request.ticket = ticket;
     request.check().map_err(|m| fail(exit::USAGE, m))?;
 
-    Client::new(cfg)
+    Client::with_user_agent(cfg, USER_AGENT)
         .approve_sudo(&request, note)
         .map_err(|e| fail(e.exit_code(), clean(&e.to_string(), 200)))?;
 

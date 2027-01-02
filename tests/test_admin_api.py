@@ -227,9 +227,30 @@ class Views(ABase):
         self.broker.clients.flush_due()
         rows = {r["name"]: r for r in self.jadmin("/clients")[1]["clients"]}
         self.assertEqual(rows["laptop2"]["last_source"], "127.0.0.1")
+        self.assertEqual((rows["laptop2"]["kind"], rows["test-agent"]["kind"]), ("", ""))   # no version reported
         self.assertRegex(rows["laptop2"]["last_seen"] or "", r"\A\d{4}-\d\d-\d\dT\d\d:00:00Z\Z")
         self.assert_no_leaks(json.dumps(body))
         self.assertNotIn(other["hash"], json.dumps(body))
+
+    def test_a_sudo_helpers_client_is_labelled_and_never_outdated(self):
+        helper = self.new_client("box_sudo-access")
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": helper["secret"], "User-Agent": "asb/1.2 (+x)"})
+        row = {r["name"]: r for r in self.jadmin("/clients")[1]["clients"]}["box_sudo-access"]
+        self.assertEqual((row["version"], row["kind"], row["outdated"]), ("1.2", "asb", True))     # premise
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": helper["secret"], "User-Agent": "asb-root-exec/0.1.0 (+x)"})
+        body = self.jadmin("/clients")[1]
+        row = {r["name"]: r for r in body["clients"]}["box_sudo-access"]
+        self.assertEqual((row["version"], row["kind"], row["outdated"]), ("0.1.0", "sudo_helper", None))
+        self.assertEqual(set(row), set(admin_api.CLIENT_ROW))
+
+    def test_a_record_from_before_client_kind_is_an_asb_client(self):
+        other = self.new_client("old-box")
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": other["secret"], "User-Agent": "asb/1.2 (+x)"})
+        with self.broker.clients._lock:
+            del self.broker.clients._clients[other["id"]]["client_kind"]     # as loaded from an older clients.json
+        row = {r["name"]: r for r in self.jadmin("/clients")[1]["clients"]}["old-box"]
+        self.assertEqual((row["version"], row["kind"], row["outdated"]), ("1.2", "asb", True))
+        self.assertIn("aria-label='Upgrade recommended", self.get("/clients")[1])
 
     def test_broker_view(self):
         code, body, _ = self.jadmin("/broker")

@@ -119,7 +119,8 @@ environment.
   * Unless you send your own `User-Agent`, the broker identifies itself as
     `agent-secret-broker/<build> (+https://github.com/rgregg/agent-secret-broker)` instead of urllib's default,
     which Cloudflare and similar services block. The same default is used for its WebSocket handshakes and
-    its own notification and model calls; the `asb` clients send `asb/1 (+...)` and `asb-client/<version> (+...)`.
+    its own notification and model calls; the `asb` clients send `asb/1 (+...)` and `asb-client/<version> (+...)`,
+    and the sudo helper sends `asb-root-exec/<version> (+...)`.
     To allow-list it, match on the `agent-secret-broker/` prefix.
   * `Set-Cookie` is removed from the response in plain `http` mode. Cookie flows need an HTTP
     session (below).
@@ -287,7 +288,7 @@ already waiting). Details: [reference.md](reference.md#machine-names-the-machine
 ### Admin read
 
     asb admin [--json]                               is Admin read on for this client? (works without it)
-    asb admin clients [--outdated] [--json]          every client: name, state, version, last seen, address, claim
+    asb admin clients [--outdated] [--json]          every client: name, state, version (a sudo helper's labelled), last seen, address, claim
     asb admin broker [--json]                        build, uptime, backend type, notifiers, configured features
     asb admin credentials [NAME] [--json]            kind, variable names, allowed hosts, TLS pins, SSH fingerprint
     asb admin failures [--days N] [--json]           daily counts of requests rejected by validation (1-30 days)

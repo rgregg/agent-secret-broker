@@ -163,11 +163,13 @@ def _rule_li(r, csrf):
 
 
 # ---------------------------------------------------------------- the rows and dialogs
-def _version_bits(view_version, threshold):
-    """(short text for the row, upgrade tooltip or '')."""
+def _version_bits(view_version, threshold, kind=clientver.ASB):
+    """(short text for the row, upgrade tooltip or ''). A sudo helper's version is its own: never an upgrade."""
     label = clientver.label(view_version)
     if not clientver.valid(view_version):
         return "version unknown", ""
+    if not clientver.judged(kind):
+        return f"sudo helper {label}", ""
     if clientver.outdated(view_version, threshold):
         return f"asb {label}", (f"Upgrade recommended: this client runs asb {label}; {threshold} or newer is "
                                 "current. Run the installer again on that machine.")
@@ -181,7 +183,7 @@ def _kv(rows):
 def _client(broker, c, rules, csrf, now, threshold):
     """(row html, dialogs html) for one enrolled client record."""
     cid, name, state = c["id"], c["name"], c["state"]
-    vtext, upgrade = _version_bits(c.get("client_version"), threshold)
+    vtext, upgrade = _version_bits(c.get("client_version"), threshold, c.get("client_kind"))
     seen = _ago(c["last_seen"], now)
     return _row_and_dialogs(
         broker, cid=cid, name=name, state=state, seen=seen, seen_abs=C.iso(c["last_seen"]) if c["last_seen"] else "",

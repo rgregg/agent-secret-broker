@@ -257,6 +257,15 @@ class Layout(tc.CBase):
         self.assertIn("version unknown", rows["test-agent"])
         self.assertNotIn("Upgrade recommended", rows["test-agent"])                        # unknown is never flagged
 
+    def test_a_sudo_helper_shows_its_own_version_and_is_never_flagged(self):
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": self.ca["secret"], "User-Agent": "asb/1.2 (+x)"})
+        self.assertIn("aria-label='Upgrade recommended", rows_of(self.page())["alpha"])   # premise
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": self.ca["secret"], "User-Agent": "asb-root-exec/0.1.0 (+x)"})
+        page = self.page()
+        self.assertIn("sudo helper 0.1.0", rows_of(page)["alpha"])
+        self.assertNotIn("Upgrade recommended", rows_of(page)["alpha"])
+        self.assertIn("sudo helper 0.1.0", dialog(page, "cd-" + self.ca["id"]))
+
     def test_min_version_config_moves_the_threshold(self):
         self.raw("GET", "/v1/status", headers={"X-Client-Key": self.ca["secret"], "User-Agent": f"asb/{clientver.LATEST_CLIENT_VERSION}"})
         self.assertNotIn("Upgrade recommended", rows_of(self.page())["alpha"])

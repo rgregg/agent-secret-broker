@@ -36,7 +36,7 @@ NAMES_PER_DAY = 1000            # distinct client / credential names kept per da
 # -- the allowlist -------------------------------------------------------------------------------------------
 _S, _I, _B, _L, _N = "str", "int", "bool", "strlist", "nullable_str"
 
-CLIENT_ROW = {"name": _S, "state": _S, "version": _S, "outdated": "tri", "last_seen": _N, "last_source": _S,
+CLIENT_ROW = {"name": _S, "state": _S, "version": _S, "kind": _S, "outdated": "tri", "last_seen": _N, "last_source": _S,
               "claim_unverified": _S, "created": _S, "self": _B}
 CRED_ROW = {"name": _S, "kind": _S, "vars": _L, "allowed_hosts": _L, "tls_pins": _L, "ssh_fingerprint": _N}
 FEATURES = ("ha_hook", "ssh", "webpush_actions", "guidance_proposals", "credential_requests", "sudo", "exec",
