@@ -14,10 +14,13 @@ data, like audit_api.WHITELIST: a field that is not listed is dropped) and `pars
 `Rollup` keeps the daily counts view 4 reads, fed from the audit events as they are logged.
 """
 import json
+import os
 import re
 import threading
 import time
 from collections import deque
+
+from . import clock as clock_mod
 
 PREFIX = "/v1/admin"
 VIEW_NAMES = ("clients", "broker", "credentials", "failures")
@@ -90,22 +93,25 @@ def project(view, snap):
 
 
 def encode(body):
-    """JSON bytes, at most BODY_CAP: the oldest rows of a time series go first, and `truncated` says so."""
+    """(JSON bytes of at most BODY_CAP, the body actually sent). A view 4 body that is too big drops whole days,
+    oldest first, from all three series together, and says `truncated: true`; any other view that big is refused
+    (Refused 500) rather than sent cut."""
     raw = json.dumps(body).encode()
     if len(raw) <= BODY_CAP:
-        return raw, False
-    body = dict(body)
-    series = [k for k in ("by_client", "by_credential", "auth") if isinstance(body.get(k), list)]
-    while len(raw) > BODY_CAP and any(body[k] for k in series):
+        return raw, body
+    series = ("by_client", "by_credential", "auth")
+    if body.get("view") != "failures" or not all(isinstance(body.get(k), list) for k in series):
+        raise Refused(500, "too_large", "this admin view is too large to send")
+    body = dict(body, truncated=True)
+    days = sorted({r.get("day") for k in series for r in body[k]})
+    while len(raw) > BODY_CAP and days:
+        oldest = days.pop(0)
         for k in series:
-            if body[k]:
-                body[k] = body[k][len(body[k]) // 4 or 1:] if len(body[k]) > 1 else []
-        body["truncated"] = True
+            body[k] = [r for r in body[k] if r.get("day") != oldest]
         raw = json.dumps(body).encode()
-    if len(raw) > BODY_CAP:     # a non-series view cannot get this big; refuse rather than send a cut document
-        body = {"view": body.get("view"), "error": "view too large", "truncated": True}
-        raw = json.dumps(body).encode()
-    return raw, True
+    if len(raw) > BODY_CAP:
+        raise Refused(500, "too_large", "this admin view is too large to send")
+    return raw, body
 
 
 # -- path and query ------------------------------------------------------------------------------------------
@@ -124,7 +130,7 @@ def is_admin_path(path):
 def parse(path, query):
     """(view, params) for a GET. `view` is "index" for /v1/admin. Refused(404 view | 400 query) otherwise."""
     view = "index" if path == PREFIX else path[len(PREFIX) + 1:]
-    if view not in ("index",) + VIEW_NAMES:
+    if path != PREFIX and view not in VIEW_NAMES:      # "index" is only the bare prefix, never /v1/admin/index
         raise Refused(404, "view", "no such admin view")
     allowed = {"credentials": ("name",), "failures": ("days",)}.get(view, ())
     params = {}
@@ -186,7 +192,7 @@ class Rollup:
     WINDOW_BYTES = 64 * 1024 * 1024
     MAX_LINES = 2_000_000
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=clock_mod.now):
         self.clock = clock
         self._lock = threading.Lock()
         self._days = {}             # day -> {"client": {name: {cls: n}}, "cred": {name: {cls: n}}, "auth": {k: n}}
@@ -213,7 +219,9 @@ class Rollup:
                 d = self._days[day] = {"client": {}, "cred": {}, "auth": {}}
                 self._trim_locked()
             if cls is None:
-                d["auth"][event] = d["auth"].get(event, 0) + 1 + max(0, int(fields.get("suppressed") or 0))
+                extra = fields.get("suppressed")
+                extra = extra if isinstance(extra, int) and not isinstance(extra, bool) and extra > 0 else 0
+                d["auth"][event] = d["auth"].get(event, 0) + 1 + min(extra, 10 ** 9)
                 return
             if isinstance(client, str):
                 m = d["client"].setdefault(client[:64], {})
@@ -232,7 +240,6 @@ class Rollup:
         """Count the records with seq < before_seq from the last WINDOW_BYTES of the log, then mark available."""
         try:
             if path:
-                import os
                 if not os.path.exists(os.path.dirname(os.path.abspath(path))):
                     raise OSError("no audit directory")
                 size = os.path.getsize(path) if os.path.exists(path) else 0
@@ -247,11 +254,15 @@ class Rollup:
                             rec = json.loads(line)
                         except ValueError:
                             continue
-                        if not isinstance(rec, dict) or not isinstance(rec.get("seq"), int) or rec["seq"] >= before_seq:
+                        seq = rec.get("seq") if isinstance(rec, dict) else None
+                        if not isinstance(seq, int) or isinstance(seq, bool) or seq >= before_seq:
                             continue
                         ts = rec.get("ts")
                         if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-                            self.feed(rec.get("event"), rec, ts)
+                            try:
+                                self.feed(rec.get("event"), rec, ts)
+                            except (ValueError, TypeError, OverflowError, OSError):
+                                continue        # one odd record is skipped, not the whole scan
             self.available = bool(path)
         except OSError:
             self.available = False
@@ -277,7 +288,7 @@ class Rollup:
 
 # -- the per-client limiter and the recent-reads ring --------------------------------------------------------
 class Limiter:
-    def __init__(self, limit=RATE_LIMIT, clock=time.monotonic):
+    def __init__(self, limit=RATE_LIMIT, clock=clock_mod.mono):
         self.limit, self.window = limit
         self.clock = clock
         self._lock = threading.Lock()

@@ -740,11 +740,11 @@ class ClientStore:
             if rec["state"] != "revoked":
                 return "active"
             del self._clients[cid]
-            self._admin.pop(cid, None)
-            self._admin_reads.pop(cid, None)
+            self._admin.pop(cid, None)      # a revoked client holds none anyway
             if not self._save_locked():
                 self._clients[cid] = rec
                 return "not_saved"
+            self._admin_reads.pop(cid, None)
             return "removed"
 
     # -- admin read (memory only) ----------------------------------------------

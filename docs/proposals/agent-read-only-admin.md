@@ -667,6 +667,15 @@ Ryan's answers to the open questions of revision 4.4:
 - **The role check comes before the view name**, so without the role an agent cannot probe which views or
   credentials exist (every `/v1/admin/<anything>` is 403); with the role an unknown view is 404.
 - **`Cache-Control: no-store`** is on every client-API JSON answer, not only the admin views.
+- **View 2 is flat:** `backend_type` (not `backend.type`), `client_list` (the `files.clients` state), and
+  `features` as booleans (`http_sessions: true`, not `{"enabled": true}`).
+- **Error codes** are `admin_` plus the reason: `admin_off` (not `admin_read_off`), `admin_rate`, `admin_method`,
+  `admin_view`, `admin_query`, `admin_not_found`, and `admin_too_large` (500) for a non-series view over 256 KB.
+  View 4 truncation drops whole days from all three series together.
+- **`admin_read_refused` is coalesced per client and reason for 30 s** (the client store's auth-failure window,
+  with a `suppressed` count), not per limiter window.
+- **TLS pins** are shown as `sha256:<hex>` (`tlspin.show`), the way `asb fingerprint` prints them.
+- `HEAD`, `OPTIONS` and unknown verbs keep the listener's stdlib 501, answered before authentication.
 - Bead `agent-secret-broker-89s` (`/v1/status` no longer reports `auto_approve_max` or `timed_grants`) shipped
   separately, in PR #180.
 

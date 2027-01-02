@@ -95,8 +95,12 @@ class Gates(ABase):
         self.assertEqual(self.admin("/credentials?name=svc")[0], 403)
         self.turn_on()
         self.assertEqual(self.admin("/nosuch")[0], 404)
+        code, body, _ = self.jadmin("/index")           # the index is only the bare prefix
+        self.assertEqual(code, 404)
+        self.assertEqual(body["code"], "admin_view")
+        self.assertEqual(self.admin("/")[0], 404)
 
-    def test_writes_are_405_and_close_the_connection(self):
+    def test_writes_are_405(self):
         self.turn_on()
         for m in ("POST", "PUT", "DELETE", "PATCH"):
             code, text, hdr = self.admin("/clients", method=m, body={"x": 1})
@@ -171,10 +175,26 @@ class Gates(ABase):
         self.assertEqual(reads[0]["client_id"], self.agent_id)
         self.assertEqual(self.events("admin_read_refused")[0]["reason"], "off")
         self.assertEqual(self.events("client_admin_read_set")[0]["hours"], 8)
-        # the caller sees its own admin_read records through /v1/audit; the human's switch stays hidden
-        self.assertIn("admin_read", audit_api.WHITELIST)
-        self.assertIn("client_admin_read_set", audit_api.HIDDEN)
-        self.assertIn("client_admin_read_expired", audit_api.HIDDEN)
+        # the caller sees its own admin_read records through /v1/audit, with view/rows/reason only; the
+        # human's switch stays hidden, and another client's reads are not returned
+        other = self.new_client("other")
+        self.turn_on(other["id"])
+        self.admin("/broker", key=other["secret"])
+        self.mono.t += 8 * 3600
+        self.broker.sweep_admin_read()
+        code, text = self.api("GET", "/v1/audit")
+        self.assertEqual(code, 200, text)
+        evs = json.loads(text)["events"]
+        mine = [e for e in evs if e["event"] == "admin_read"]
+        self.assertEqual(sorted(e.get("view") for e in mine), ["clients", "credentials"])
+        for e in mine:
+            for k in ("name", "peer", "truncated", "client_name"):
+                self.assertNotIn(k, e)
+        self.assertEqual([e.get("reason") for e in evs if e["event"] == "admin_read_refused"], ["off"])
+        for hidden in ("client_admin_read_set", "client_admin_read_expired"):
+            self.assertTrue(self.events(hidden), hidden)
+            self.assertNotIn(hidden, text)
+        self.assertNotIn('"broker"', text)
 
 
 # ---------------------------------------------------------------------------------------------- the views
@@ -236,6 +256,13 @@ class Views(ABase):
         one = self.jadmin("/credentials?name=svc")[1]["credentials"]
         self.assertEqual([r["name"] for r in one], ["svc"])
 
+    def test_tls_pins_are_written_as_everywhere_else(self):
+        secrets_ = dict(self.broker.cfg["secrets"])
+        secrets_["svc"] = dict(secrets_["svc"], _tls={"fingerprint": ("ab" * 32,)})
+        self.broker.cfg["secrets"] = secrets_
+        row = self.jadmin("/credentials?name=svc")[1]["credentials"][0]
+        self.assertEqual(row["tls_pins"], ["sha256:" + "ab" * 32])
+
     def test_internal_secrets_are_not_listed(self):
         self.broker._internal_secrets = lambda: (frozenset({"other"}),) + tuple(
             type(self.broker)._internal_secrets(self.broker)[1:])
@@ -269,18 +296,42 @@ class Views(ABase):
                     b.pop("uptime_s")
                 out[v] = b
             return out
+        # count today as completed, so anything a request, decision or policy change logs would show in view 4
+        self.broker.admin_rollup.clock = lambda: time.time() + 86400
         before = snap()
         rid = self.http()                           # a real request, then a denial
         self.decide(rid, "deny")
-        self.broker.cfg["auto_approve_max"] = "high"
+        self.assertTrue(self.events("denied"))
+        self.broker._auto_max = "high"              # a policy change (what risk.auto_approve_max sets)
+        code, text = self.api("POST", "/v1/requests", {   # refused by the denial cooldown (policy): not counted
+            "mode": "http", "names": ["svc"], "method": "GET", "url": "http://127.0.0.1/x", "headers": {}})
+        self.assertEqual(code, 403, text)
+        rid = self.http(names=("other",))
+        self.assertEqual(self.decide(rid, "approve")[0], 303)
+        self.assertEqual(self.result(rid).get("status"), "approved")
         self.assertEqual(snap(), before)
 
-    def test_encode_truncates_series(self):
-        rows = [{"day": "2026-01-01", "client": "c%05d" % i, "classes": {"bad_url": 1}} for i in range(20000)]
-        raw, cut = admin_api.encode({"view": "failures", "by_client": rows, "by_credential": [], "auth": []})
-        self.assertTrue(cut)
+    def test_encode_drops_whole_oldest_days(self):
+        days = ["2026-01-%02d" % d for d in range(1, 11)]
+        rows = [{"day": d, "client": "c%05d" % i, "classes": {"bad_url": 1}} for d in days for i in range(1000)]
+        auth = [{"day": d, "client_auth_failed": 1, "client_disabled_denied": 0} for d in days]
+        raw, body = admin_api.encode({"view": "failures", "by_client": rows, "by_credential": [], "auth": auth})
         self.assertLessEqual(len(raw), admin_api.BODY_CAP)
-        self.assertTrue(json.loads(raw)["truncated"])
+        sent = json.loads(raw)
+        self.assertEqual(sent, body)
+        self.assertTrue(sent["truncated"])
+        kept = sorted({r["day"] for r in sent["by_client"]})
+        self.assertEqual(kept, days[-len(kept):])                   # the newest days, each one whole
+        self.assertTrue(all(sum(r["day"] == d for r in sent["by_client"]) == 1000 for d in kept))
+        self.assertEqual([r["day"] for r in sent["auth"]], kept)    # the series stay aligned
+        small = {"view": "failures", "by_client": [], "by_credential": [], "auth": []}
+        self.assertNotIn("truncated", admin_api.encode(small)[1])
+
+    def test_a_non_series_view_too_large_is_refused_not_cut(self):
+        big = {"view": "clients", "clients": [{"name": "x" * 200}] * 5000}
+        with self.assertRaises(admin_api.Refused) as cm:
+            admin_api.encode(big)
+        self.assertEqual(cm.exception.status, 500)
 
 
 # ---------------------------------------------------------------------------------------------- view 4
@@ -351,10 +402,17 @@ class Failures(ABase):
                 f.write(json.dumps({"seq": seq, "ts": 86400 * 5, "event": "rejected", "mode": "http",
                                     "reason": reason, "client_name": "a", "names": ["svc"]}) + "\n")
             f.write("not json\n")
+            for odd in ({"seq": True, "ts": 86400 * 5, "event": "client_auth_failed"},
+                        {"seq": 1, "ts": 1e300, "event": "client_auth_failed"},
+                        {"seq": 1, "ts": 86400 * 5, "event": "client_auth_failed", "suppressed": "x"},
+                        {"seq": 1, "ts": 86400 * 5, "event": "rejected", "mode": "http", "reason": ["x"]}):
+                f.write(json.dumps(odd) + "\n")
         r = admin_api.Rollup(clock=lambda: 86400 * 6)
         r.backfill(p, 3)
         self.assertTrue(r.available)
-        self.assertEqual(r.snapshot(7, frozenset({"svc"}))["by_client"][0]["classes"], {"bad_url": 2})
+        snap = r.snapshot(7, frozenset({"svc"}))
+        self.assertEqual(snap["by_client"][0]["classes"], {"bad_url": 2})
+        self.assertEqual(snap["auth"][0]["client_auth_failed"], 1)       # the odd "suppressed" counts as none
         r2 = admin_api.Rollup()
         r2.backfill(os.path.join(d, "missing"), 1)          # no log yet: nothing to count, still available
         self.assertTrue(r2.available)
@@ -381,8 +439,21 @@ class Failures(ABase):
         self.assertEqual(by_client["test-agent"], {"bad_url": 1, "unknown_credential": 1})
         self.assertEqual([r["credential"] for r in body["by_credential"]], ["svc"])   # "nosuch" is not live
 
-    def test_internal_secret_is_counted_as_unknown(self):
-        self.assertEqual(admin_api.classify("unknown secret name"), "unknown_credential")
+    def test_internal_secret_is_counted_as_unknown_and_never_by_name(self):
+        real = type(self.broker)._internal_secrets
+        self.broker._internal_secrets = lambda: (frozenset({"other"}), frozenset({"other"}))
+        self.addCleanup(lambda: setattr(self.broker, "_internal_secrets", real.__get__(self.broker)))
+        self.turn_on()
+        code, text = self.api("POST", "/v1/requests", {"mode": "http", "names": ["other"], "method": "GET",
+                                                       "url": "http://127.0.0.1/", "headers": {}})
+        self.assertEqual(code, 400, text)
+        self.assertIn("unknown secret name", text)
+        self.assertTrue(self.events("internal_secret_refused"))
+        self.broker.admin_rollup.clock = lambda: time.time() + 86400
+        body = self.jadmin("/failures")[1]
+        self.assertEqual({r["client"]: r["classes"] for r in body["by_client"]},
+                         {"test-agent": {"unknown_credential": 1}})
+        self.assertEqual(body["by_credential"], [])                 # "other" is internal: not live for agents
 
 
 # ---------------------------------------------------------------------------------------------- the switch
@@ -432,6 +503,11 @@ class Switch(ABase):
         self.assertFalse(self.broker.clients.admin_read_ok(c["id"]))
         _, _, hdr = self.turn_on(c["id"])
         self.assertIn("note=adminnotact", hdr["Location"])
+        self.assertTrue(self.broker.clients.admin_reads(c["id"]))
+        _, _, hdr = self.post("/clients/remove", {"id": c["id"]})
+        self.assertIn("note=removed", hdr["Location"])
+        self.assertEqual(self.broker.clients.admin_reads(c["id"]), [])
+        self.assertNotIn(c["id"], self.broker.clients._admin)
 
     def test_missing_client(self):
         _, _, hdr = self.turn_on("nosuch")
@@ -439,11 +515,15 @@ class Switch(ABase):
 
     def test_the_role_is_never_written_to_the_client_file(self):
         self.turn_on()
-        self.broker.clients.flush_due()
-        path = self.broker.clients._path
-        if path and os.path.exists(path):
-            with open(path) as f:
-                self.assertNotIn("admin", f.read())
+        self.admin("/clients")
+        store = self.broker.clients
+        with store._lock:
+            self.assertTrue(store._save_locked())
+        with open(store._path) as f:
+            text = f.read()
+        self.assertIn(self.agent_id, text)                          # positive control: this is the file
+        for w in ("until_wall", "admin_read", '"hours"', "admin"):
+            self.assertNotIn(w, text)
 
     def test_a_new_store_starts_with_every_role_off(self):
         self.turn_on()

@@ -19,6 +19,6 @@ a grant, risk, notifications or what the human decided: only facts fixed before 
                host not allowed, bad body, unknown or conflicting variable, wrong kind) by client and
                by credential, and failed client sign-ins. Today is not included.
 Each read is audited (admin_read) and listed for the human on the Clients page. Limit: 30 calls per
-10 minutes. Exit 0 ok, 1 nothing to show (--outdated with none), 2 usage, 3 Admin read is off, rate
-limited, or the broker refused.
+10 minutes. Exit 0 ok, 1 nothing to show (an empty list, --outdated with none, or no such credential),
+2 usage, 3 Admin read is off, rate limited, or the broker refused.
 example: asb admin credentials grafana --json

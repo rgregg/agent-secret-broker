@@ -5599,12 +5599,16 @@ scan of the last 64 MB of the audit log at startup; there is no separate file.
 
 **Gates, in order:** the listener's peer checks, the client key, a limit of 30 admin calls per client per 10 minutes
 (every authenticated admin call counts, with the role or without; 429 `admin_rate` with `Retry-After`), the method
-(anything but `GET` is 405 `admin_method` and its body is never read), the role (403 `admin_off`), then the view and
-query (404 `view` / `not_found`, 400 `query`). Every response is `Cache-Control: no-store` (as are all client-API JSON
-answers now). A body over 256 KB drops the oldest days and says `truncated: true`.
+(`POST`, `PUT`, `PATCH` and `DELETE` are 405 `admin_method` and the body is never read; `HEAD`, `OPTIONS` and other
+verbs get the listener's usual 501 before any of this), the role (403 `admin_off`, so without it every admin path
+looks the same), then the view and query (404 `admin_view` / `admin_not_found`, 400 `admin_query`). Every response is
+`Cache-Control: no-store` (as are all client-API JSON answers now). A `failures` answer over 256 KB drops whole days,
+oldest first, from all three series and says `truncated: true`; any other view that large is 500
+`admin_too_large`. TLS pins are written `sha256:<hex>`, as `asb fingerprint` prints them.
 
 **Audit.** `admin_read` (view, client, peer, rows, truncated, and `name` for one credential) and
-`admin_read_refused` (reason) are in the caller's own `/v1/audit` (`view`, `rows` and `reason` only).
+`admin_read_refused` (reason; at most one record per client and reason per 30 s, with a `suppressed` count) are in
+the caller's own `/v1/audit` (`view`, `rows` and `reason` only).
 `client_admin_read_set` (hours, 0 for off; who and from where) and `client_admin_read_expired` are human-side events
 the agent API never returns.
 

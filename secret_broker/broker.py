@@ -10448,13 +10448,12 @@ def client_handler(broker):
                                                               "human turns it on on the Clients page)")
                     view, params = admin_api.parse(u.path, u.query)
                     snap = broker.admin_snapshot(view, params, self.client)
+                raw, body = admin_api.encode(admin_api.project(view, snap))
             except admin_api.Refused as e:
                 return self._admin_refuse(e.reason, e.status, e.message)
-            body = admin_api.project(view, snap)
-            raw, truncated = admin_api.encode(body)
             rows = sum(len(v) for v in body.values() if isinstance(v, list))
             fields = {"view": view, "client_id": cid, "client_name": self.client["name"], "peer": self._ip,
-                      "rows": rows, "truncated": truncated}
+                      "rows": rows, "truncated": body.get("truncated") is True}
             if params.get("name"):
                 fields["name"] = params["name"]
             broker.log("admin_read", **fields)

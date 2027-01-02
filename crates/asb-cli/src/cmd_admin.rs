@@ -128,13 +128,14 @@ pub fn run(argv: &[String]) -> R {
             list.retain(|c| c.get("outdated") == Some(&Value::Bool(true)));
         }
     }
+    // clients and credentials: an empty list is exit 1, with --json or without
+    let empty = match a.view.as_deref() {
+        Some(v @ ("clients" | "credentials")) => rows(&r, v).is_empty(),
+        _ => false,
+    };
     if a.json {
         println!("{}", json_dumps(&r, Some(2)));
-        return Ok(if a.outdated && rows(&r, "clients").is_empty() {
-            NOT_FOUND
-        } else {
-            0
-        });
+        return Ok(if empty { NOT_FOUND } else { 0 });
     }
     if r.get("truncated") == Some(&Value::Bool(true)) {
         eprintln!("asb: the answer was cut to fit (oldest days first); ask for fewer --days");

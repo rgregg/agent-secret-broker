@@ -11,6 +11,7 @@ import time
 from . import admin_api
 from . import clientver
 from . import sshkey
+from . import tlspin
 
 
 def _hour(t):
@@ -28,10 +29,13 @@ class AdminMixin:
     """Mixed into Broker. Needs: clients, cfg, status, _internal_secrets, _audit."""
 
     def _init_admin(self):
-        self.admin_rollup = admin_api.Rollup()
-        self.admin_limiter = admin_api.Limiter()
+        # The first sequence number this process writes, read BEFORE the rollup is published: a record logged
+        # from here on is fed live (seq >= before), one logged earlier is read by the backfill (seq < before).
         path = getattr(self._audit, "_path", None)
-        before = getattr(self._audit, "_seq", 0)
+        with getattr(self._audit, "_lock", threading.Lock()):
+            before = getattr(self._audit, "_seq", 0)
+        self.admin_limiter = admin_api.Limiter()
+        self.admin_rollup = admin_api.Rollup()
         threading.Thread(target=self.admin_rollup.backfill, args=(path, before), daemon=True).start()
 
     def _admin_feed(self, event, fields):
@@ -96,7 +100,8 @@ class AdminMixin:
                 except Exception:  # noqa: BLE001 -- a bad stored key shows no fingerprint
                     fp = None
             tls = (sc.get("_tls") or {}).get("fingerprint")
-            pins = sorted({p for p in (tls if isinstance(tls, (list, tuple)) else [tls] if tls else []) if isinstance(p, str)})
+            pins = sorted({tlspin.show(p) for p in (tls if isinstance(tls, (list, tuple)) else [tls] if tls else [])
+                           if isinstance(p, str)})
             kind = "ssh" if ssh else "oauth2" if sc.get("_oauth2") else "websocket" if sc.get("_ws") else "http"
             rows.append({"name": n, "kind": kind, "vars": [] if ssh else sorted(sc.get("vars") or {}),
                          "allowed_hosts": list(sc.get("allowed_hosts") or []), "tls_pins": pins,
