@@ -3,7 +3,7 @@
 Notable changes to the broker, the `asb` CLI and the approver apps. Releases and their binaries are on the
 [release page](https://github.com/rgregg/agent-secret-broker/releases).
 
-## Unreleased
+## v0.16.0 (2027-01-01)
 
 ### Added
 
@@ -15,6 +15,39 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   risk, grants or notifications is in any view. Reads are rate limited (30 per 10 minutes), audited (`admin_read`,
   `admin_read_refused`) and listed in the client's dialog. Every client-API JSON answer now carries
   `Cache-Control: no-store`.
+
+### Changed
+
+- **`GET /v1/status` no longer reports `features.auto_approve_max` or `features.timed_grants`.** Both are approval
+  policy, and every client can read that route: an agent must not learn which requests skip the prompt. The
+  Settings page still shows the auto-approve ceiling to the human. Nothing in `asb` used either field.
+
+### Removed
+
+- **The Python `asb` client (`client/asb`).** The Rust `asb` is the only client now. The Python one had been
+  deprecated since `asb` 1.2 (a notice on every run, and none of the features added since). No release file ever installed it: the archives,
+  the Homebrew formula and the update steps in `asb version` have always been the Rust binary, the apt repository
+  carries only the approver app, and the broker image never included it. The help text no longer marks anything
+  "Rust asb only". For contributors: the test suite runs every CLI test against the Rust binary, so it needs a
+  Rust toolchain (`ASB_CLI` names a prebuilt binary). The `rust-cli-parity` CI job is gone. What the Python
+  client computed is kept as fixtures the Rust tests check (`tests/fixtures/cli/`), and the CLI's version is
+  written in one place (`cli_version!` in `crates/asb-cli/src/broker.rs`).
+
+### Upgrading
+
+- **`asb admin` needs the `asb` from this release.** Its version is still 1.4, the same as the v0.15.1 binary, so an
+  older 1.4 gets no update notice; install this release's binary (or `brew upgrade asb`) on a machine that should
+  use it.
+- **A machine that still runs the Python `asb`** (a copy of `client/asb`) keeps working against this broker, but
+  that copy gets no fixes. Remove the old file, then install the release binary (docs/install.md) and check
+  with `asb version`. If `asb` was a symlink into a git checkout, it breaks when that checkout reaches this commit.
+  `client.json` and `SECRET_BROKER_URL`/`SECRET_BROKER_KEY` work unchanged. Homebrew and release-archive installs
+  need nothing.
+
+## v0.15.1 and earlier
+
+### Added
+
 - **`asb update NAME --pin-from HOST[:PORT]` re-pins a credential whose server certificate changed**.
   The broker reads the certificate the host presents and proposes its sha256; `--tls-fingerprint sha256:HEX
   [--host H]` proposes a given one (checked against the server), and `--tls-verify ca` drops the pin for normal
@@ -99,9 +132,6 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Changed
 
-- **`GET /v1/status` no longer reports `features.auto_approve_max` or `features.timed_grants`.** Both are approval
-  policy, and every client can read that route: an agent must not learn which requests skip the prompt. The
-  Settings page still shows the auto-approve ceiling to the human. Nothing in `asb` used either field.
 - **A request rated high is treated as any other.** Its quick places' main button is **Allow for 30 min** (up to
   high, for this machine), the card and the apps' full views pick that by default, older apps get their "Allow N min"
   button, and "up to high" asks no second question (Ryan, 2026-12-31). This includes every SSH login and session.
@@ -240,14 +270,6 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Removed
 
-- **The Python `asb` client (`client/asb`).** The Rust `asb` is the only client now. The Python one had been
-  deprecated since `asb` 1.2 (a notice on every run, and none of the features added since). No release file ever installed it: the archives,
-  the Homebrew formula and the update steps in `asb version` have always been the Rust binary, the apt repository
-  carries only the approver app, and the broker image never included it. The help text no longer marks anything
-  "Rust asb only". For contributors: the test suite runs every CLI test against the Rust binary, so it needs a
-  Rust toolchain (`ASB_CLI` names a prebuilt binary). The `rust-cli-parity` CI job is gone. What the Python
-  client computed is kept as fixtures the Rust tests check (`tests/fixtures/cli/`), and the CLI's version is
-  written in one place (`cli_version!` in `crates/asb-cli/src/broker.rs`).
 - **The shared client key.** The broker no longer accepts one key shared by every machine. Every request must
   come from an enrolled client (`asb enroll`), which gets its own credential that you approve once and can
   disable or revoke on the Clients tab. Removed with it: the `client_key_file` and `legacy_client_key` settings,
@@ -261,11 +283,6 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
   `--tls-verify ca` need the new `asb`. Once this broker is deployed, an older `asb` prints the update notice
   (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.3"` to keep the
   old threshold.
-- **A machine that still runs the Python `asb`** (a copy of `client/asb`) keeps working against this broker, but
-  that copy gets no fixes. Remove the old file, then install the release binary (docs/install.md) and check
-  with `asb version`. If `asb` was a symlink into a git checkout, it breaks when that checkout reaches this commit.
-  `client.json` and `SECRET_BROKER_URL`/`SECRET_BROKER_KEY` work unchanged. Homebrew and release-archive installs
-  need nothing.
 - **`asb` 1.3 (earlier in this cycle):** `asb request-credential --kind oauth2` needs `asb` 1.3 or later; an older
   one rejects `--auth-url` and the other oauth2 flags.
 - Enroll every machine before you upgrade: a machine still sending the old key gets `401 bad client key`
