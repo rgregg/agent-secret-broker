@@ -37,7 +37,7 @@ const UNREACHABLE_REASONS: [&str; 7] = [
     "ssh_unavailable",
 ];
 
-/// What to print when the broker could not reach the server who, why (a
+/// What to print when the broker could not reach the server: who, why (a
 /// fixed word), whether anyone was asked, and the broker's one-line hint.
 pub fn unreachable_text(u: &Map<String, Value>) -> String {
     let reason = u

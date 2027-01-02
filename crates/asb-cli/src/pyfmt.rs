@@ -1,4 +1,4 @@
-//! Python-compatible formatting, so the Rust CLI prints the same bytes the Python one does: `json.dumps`,
+//! Python-compatible formatting, so the CLI keeps printing the bytes it always has (it began as a Python client): `json.dumps`,
 //! `urllib.parse.quote`, `repr(str)`, and the broker-text sanitisers.
 
 use serde_json::Value;

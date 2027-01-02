@@ -7,7 +7,7 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 
 ### Added
 
-- **`asb update NAME --pin-from HOST[:PORT]` re-pins a credential whose server certificate changed** (Rust `asb`).
+- **`asb update NAME --pin-from HOST[:PORT]` re-pins a credential whose server certificate changed**.
   The broker reads the certificate the host presents and proposes its sha256; `--tls-fingerprint sha256:HEX
   [--host H]` proposes a given one (checked against the server), and `--tls-verify ca` drops the pin for normal
   certificate verification. Always a human decision, rated high, never auto-approved; the card shows the
@@ -233,7 +233,7 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 ### Removed
 
 - **The Python `asb` client (`client/asb`).** The Rust `asb` is the only client now. The Python one had been
-  deprecated since 1.3 (a notice on every run, no new features). No release file ever installed it: the archives,
+  deprecated since `asb` 1.2 (a notice on every run, and none of the features added since). No release file ever installed it: the archives,
   the Homebrew formula and the update steps in `asb version` have always been the Rust binary, the apt repository
   carries only the approver app, and the broker image never included it. The help text no longer marks anything
   "Rust asb only". For contributors: the test suite runs every CLI test against the Rust binary, so it needs a
@@ -250,12 +250,14 @@ Notable changes to the broker, the `asb` CLI and the approver apps. Releases and
 ### Upgrading
 
 - **`asb` is now 1.4, and the broker expects 1.4.** `asb update --pin-from`, `--tls-fingerprint` and
-  `--tls-verify ca` need the new Rust `asb`. Once this broker is deployed, an older `asb` prints the update notice
+  `--tls-verify ca` need the new `asb`. Once this broker is deployed, an older `asb` prints the update notice
   (at most once a day) and `asb version` says an update is available. Set `clients.min_version: "1.3"` to keep the
   old threshold.
-- **A machine that still runs a hand-copied `client/asb`** keeps working against this broker, but that copy gets no
-  fixes. Replace it with the release binary at the same path (`command -v asb`; docs/install.md). `client.json`
-  and `SECRET_BROKER_URL`/`SECRET_BROKER_KEY` work unchanged. Homebrew and release-archive installs need nothing.
+- **A machine that still runs the Python `asb`** (a copy of `client/asb`) keeps working against this broker, but
+  that copy gets no fixes. Install the release binary (docs/install.md), remove the old file, and check with
+  `asb version`. If `asb` was a symlink into a git checkout, it breaks when that checkout reaches this commit.
+  `client.json` and `SECRET_BROKER_URL`/`SECRET_BROKER_KEY` work unchanged. Homebrew and release-archive installs
+  need nothing.
 - **`asb` 1.3 (earlier in this cycle):** `asb request-credential --kind oauth2` needs `asb` 1.3 or later; an older
   one rejects `--auth-url` and the other oauth2 flags.
 - Enroll every machine before you upgrade: a machine still sending the old key gets `401 bad client key`

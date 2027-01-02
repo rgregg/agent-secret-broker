@@ -5160,7 +5160,7 @@ the human decides; otherwise it fails ("message not sent: ..."). The audit log r
 When a session ends (closed, expired, revoked, idle or ended by the server) while a message waits, its card is settled
 at once as failed ("message not sent: the session ended") and the frame is dropped; whatever way a held message ends,
 the broker forgets its frame. The agent's poll of a sent message answers `approved` with the same counts every time
-(a lost response is not a failure), and both clients also read an older broker's `released` as sent.
+(a lost response is not a failure), and `asb` also reads an older broker's `released` as sent.
 
 A `ws_session` rule with `allow_send` still pins the list as before: once a type is added (by Always or on the
 Policies tab) the credential's list is no longer inside the rule's, so the rule stops matching and the next session
@@ -5433,8 +5433,7 @@ enable (or revoke) disabled clients first.
   (a new enrollment cannot take it) and is not offered as a scope for new rules. Like revoke it takes effect in
   memory first; if the write fails it is retried (an enable that is not yet saved is lost by a restart, which leaves
   the client disabled, the safe side). Revoke still works on a disabled client and wins.
-- **Version tracking.** `asb` names its version in its `User-Agent` (`asb/1.1 (+https://...)`; the Python and Rust
-  CLIs send the same). On every authenticated request the broker keeps the version it reports, parsed strictly
+- **Version tracking.** `asb` names its version in its `User-Agent` (`asb/1.4 (+https://...)`). On every authenticated request the broker keeps the version it reports, parsed strictly
   (`asb/` then digits and dots, at most four fields) and never stored in any other form, so no client-chosen text
   reaches a page or the audit log. A request without a well-formed one (another tool, a missing header) leaves
   the last known version alone. The Clients tab shows it, and an **upgrade recommended** icon when it is older than

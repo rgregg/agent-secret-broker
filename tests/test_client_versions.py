@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -116,9 +117,12 @@ class SendersAgree(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         from asb_cli import CLI
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
         out = subprocess.run([CLI, "version"], capture_output=True, text=True, timeout=30,
-                             env={"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(), "SECRET_BROKER_KEY": "k",
+                             env={"PATH": os.environ["PATH"], "HOME": home, "SECRET_BROKER_KEY": "k",
                                   "SECRET_BROKER_URL": f"http://127.0.0.1:{srv.server_address[1]}"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertRegex(out.stdout, rf"(?m)^asb:\s+{re.escape(v)}$", out.stdout + out.stderr)
         self.assertTrue(seen, out.stderr)                       # premise: it called the stub
         self.assertEqual({clientver.parse_user_agent(ua) for ua in seen}, {v}, seen)
