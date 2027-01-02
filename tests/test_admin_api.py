@@ -243,6 +243,15 @@ class Views(ABase):
         self.assertEqual((row["version"], row["kind"], row["outdated"]), ("0.1.0", "sudo_helper", None))
         self.assertEqual(set(row), set(admin_api.CLIENT_ROW))
 
+    def test_a_record_from_before_client_kind_is_an_asb_client(self):
+        other = self.new_client("old-box")
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": other["secret"], "User-Agent": "asb/1.2 (+x)"})
+        with self.broker.clients._lock:
+            del self.broker.clients._clients[other["id"]]["client_kind"]     # as loaded from an older clients.json
+        row = {r["name"]: r for r in self.jadmin("/clients")[1]["clients"]}["old-box"]
+        self.assertEqual((row["version"], row["kind"], row["outdated"]), ("1.2", "asb", True))
+        self.assertIn("aria-label='Upgrade recommended", self.get("/clients")[1])
+
     def test_broker_view(self):
         code, body, _ = self.jadmin("/broker")
         self.assertEqual(code, 200)

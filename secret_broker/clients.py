@@ -234,7 +234,8 @@ def _record(r):
             "enrolled_from": text(r.get("enrolled_from"), 64), "revoked_at": r.get("revoked_at"),
             "revoked_by": text(r.get("revoked_by"), 120),
             "client_version": r.get("client_version") if clientver.valid(r.get("client_version")) else "",
-            "client_kind": r.get("client_kind") if r.get("client_kind") in clientver.KINDS else "",
+            "client_kind": r.get("client_kind") if r.get("client_kind") in clientver.KINDS
+            and clientver.valid(r.get("client_version")) else "",
             "disabled_at": r.get("disabled_at") if num(r.get("disabled_at")) else None,
             "disabled_by": text(r.get("disabled_by"), 120)}
 

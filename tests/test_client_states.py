@@ -202,6 +202,9 @@ class StoreVersions(unittest.TestCase):
         data["clients"][0]["client_kind"] = "<script>"
         json.dump(data, open(p, "w"))
         self.assertEqual(store(p).get(cid)["client_kind"], "")
+        data["clients"][0].update(client_kind="sudo_helper", client_version="x")   # no kind without a version
+        json.dump(data, open(p, "w"))
+        self.assertEqual((store(p).get(cid)["client_version"], store(p).get(cid)["client_kind"]), ("", ""))
 
     def test_touch_ignores_anything_that_is_not_a_version(self):
         s = store()
@@ -414,6 +417,9 @@ class VersionsOverHttp(tc.CBase):
         self.post("/clients/disable", {"id": a["id"]})
         self.assertEqual(self.call(a["secret"], "asb/1.1 x"), 403)
         self.assertEqual(self.broker.clients.get(a["id"])["client_version"], "1.1")
+        self.assertEqual(self.call(a["secret"], "asb-root-exec/0.1.0 (+x)"), 403)
+        rec = self.broker.clients.get(a["id"])
+        self.assertEqual((rec["client_version"], rec["client_kind"]), ("0.1.0", "sudo_helper"))
 
 
 if __name__ == "__main__":

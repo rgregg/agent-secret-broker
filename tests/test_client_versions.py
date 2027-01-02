@@ -51,9 +51,17 @@ class Parse(unittest.TestCase):
 
     def test_the_helpers_user_agent_is_the_one_parsed(self):
         rs = open(os.path.join(ROOT, "crates/asb-root-exec/src/lib.rs")).read()
-        self.assertIn('"asb-root-exec/",\n    env!("CARGO_PKG_VERSION"),', rs)
+        m = re.search(r'pub const USER_AGENT: &str = concat!\(\s*"asb-root-exec/",\s*env!\("CARGO_PKG_VERSION"\),', rs)
+        self.assertIsNotNone(m, "the helper's User-Agent must be asb-root-exec/<its crate version>")
         self.assertIn("Client::with_user_agent(cfg, USER_AGENT)", rs)
         self.assertNotIn("Client::new(", rs)
+        # the helper's crate version (the workspace's) is one the broker parses: a `-rc1` suffix would not be
+        crate = open(os.path.join(ROOT, "crates/asb-root-exec/Cargo.toml")).read()
+        self.assertRegex(crate, r"(?m)^version\.workspace = true$")
+        ws = re.search(r'(?ms)^\[workspace\.package\]\s*\nversion = "([^"]+)"', open(os.path.join(ROOT, "Cargo.toml")).read())
+        self.assertIsNotNone(ws)
+        v = ws.group(1)
+        self.assertEqual(clientver.parse_client(f"asb-root-exec/{v} (+https://x)"), (clientver.HELPER, v))
 
     def test_what_is_kept_is_digits_dots_and_short(self):
         for ua in ("asb/1.1 " + "A" * 5000, "asb/1.1 " + "<b>" * 100):

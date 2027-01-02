@@ -52,6 +52,21 @@ class Cli(ta.ABase):
         self.assertEqual(self.run_cli("failures", "--days", "31").returncode, 2)
         self.assertEqual([r["view"] for r in self.events("admin_read")][-1], "failures")
 
+    def test_a_sudo_helper_is_labelled_and_not_outdated(self):
+        helper = self.new_client("box_sudo-access")
+        old = self.new_client("old-box")
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": helper["secret"], "User-Agent": "asb/1.2 (+x)"})
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": helper["secret"], "User-Agent": "asb-root-exec/0.1.0 (+x)"})
+        self.turn_on()
+        p = self.run_cli("clients")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("box_sudo-access\tactive\t0.1.0 (sudo helper)\t-\t", p.stdout)
+        self.assertEqual(self.run_cli("clients", "--outdated").returncode, 1)          # the helper is not outdated
+        self.raw("GET", "/v1/status", headers={"X-Client-Key": old["secret"], "User-Agent": "asb/1.2 (+x)"})
+        p = self.run_cli("clients", "--outdated")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([ln.split("\t")[0] for ln in p.stdout.splitlines()], ["old-box"])
+
 
 if __name__ == "__main__":
     unittest.main()
