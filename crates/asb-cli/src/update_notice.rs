@@ -1,5 +1,5 @@
-//! The "an update is available" notice and `asb version`: the port of `maybe_update_notice` and `run_version` in
-//! client/asb (see docs/superpowers/specs/2026-11-19-client-update-notice-design.md).
+//! The "an update is available" notice and `asb version` (see
+//! docs/superpowers/specs/2026-11-19-client-update-notice-design.md).
 //!
 //! The broker sends one thing, `latest_client_version`, and it is untrusted: only a string that passes the version
 //! grammar (the one secret_broker/clientver.py parses) is used. The link and every word printed are this crate's own.

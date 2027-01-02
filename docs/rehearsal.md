@@ -3,7 +3,7 @@
 `tools/rehearse_local_backend.py` is an end-to-end check that the encrypted local
 store (`backend.type: local`) behaves as documented when the **real broker** runs on
 it. It is not a unit test (those are in `tests/`); it starts real processes, talks
-to them over loopback HTTP and with the real `client/asb`, and prints one `PASS` or
+to them over loopback HTTP and with the real `asb` (the Rust CLI), and prints one `PASS` or
 `FAIL` line per check. Run it before you move a live broker from Bitwarden to the
 local store, and after any change to `secret_broker/backends/local*.py`, the admin
 CLI, or the policy-write paths (`set_meta`).
@@ -11,6 +11,7 @@ CLI, or the policy-write paths (`set_meta`).
 ## What it needs
 
 - Python 3.12 with the broker's requirements (`pip install -r requirements.txt`).
+- A Rust toolchain: the `asb` it drives is built from `crates/asb-cli` with cargo (or set `ASB_CLI` to a built one).
 - `ssh-keygen` and `ssh-add` (group E).
 - `docker` (group H only; skipped with a `SKIP` line when it is missing). Group H
   builds the image from the worktree `Dockerfile` (needs network the first time) as

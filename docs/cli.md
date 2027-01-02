@@ -3,10 +3,8 @@
 `asb` is a single binary (Rust; Linux and macOS). An agent (or you) runs it to find a credential and use it;
 each use waits for your approval.
 
-**The Python client is deprecated.** It prints `asb: this Python client is deprecated; install the Rust asb (see
-docs/cli.md)` on stderr once per run and gets no new features. The Rust `asb` (`crates/asb-cli`, from the release page)
-takes the same commands and adds `-o FILE` downloads, exact binary bodies, a `truncated` warning and binary WebSocket
-frames. Where this page marks something *Rust asb only*, the Python client does not have it.
+The old Python client (`client/asb`) was removed in January 2027; if a machine still runs it, install the release
+binary in its place (see [Install](#install)). Its `client.json` works unchanged.
 
 ## Install
 
@@ -23,9 +21,6 @@ you approve it on the approval page (see [Several machines and several users](#s
 Instead of `client.json` you can set `SECRET_BROKER_URL` and `SECRET_BROKER_KEY` (an enrolled client's key) in the
 environment.
 
-The deprecated Python client (`client/asb`, needs Python 3) still works with the same `client.json`, but gets no
-new features.
-
 ## Everyday use
 
     asb which api.example.com             # which credential covers this host?
@@ -39,7 +34,7 @@ new features.
     asb http NAME METHOD URL [-H 'K: V']... [-d BODY | -d @file | -d @-]
         e.g.  asb http grafana GET https://grafana.example.com/api/health \
                   -H 'Authorization: Bearer {{GRAFANA_TOKEN}}'
-    asb http NAME METHOD URL ... -o FILE  # Rust asb only: stream a large or binary body to FILE (-o - for stdout)
+    asb http NAME METHOD URL ... -o FILE  # stream a large or binary body to FILE (-o - for stdout)
 
     asb NAME[,NAME] -- command args...    # run a command with the value in its environment
     asb sudo -- command args...           # run a command as root through the root helper (you approve it)
@@ -50,8 +45,8 @@ new features.
     printf 'A=...\nB=...\n' | asb store NAME --hosts a.example.com --keys   # one credential, variables A and B
     printf '%s' "$VALUE" | asb update NAME                        # rotate one (needs approval)
     asb update NAME --add-host H[,H] --remove-host H[,H]          # change its allowed hosts (a human always decides)
-    asb update NAME --pin-from HOST[:PORT][,HOST]                 # Rust asb 1.4+: re-pin a renewed TLS certificate (a human always decides)
-    asb update NAME --tls-fingerprint sha256:HEX [--host H] | --tls-verify ca   # Rust asb 1.4+: a given pin, or drop the pin
+    asb update NAME --pin-from HOST[:PORT][,HOST]                 # asb 1.4+: re-pin a renewed TLS certificate (a human always decides)
+    asb update NAME --tls-fingerprint sha256:HEX [--host H] | --tls-verify ca   # asb 1.4+: a given pin, or drop the pin
     asb http MGMT POST URL ... --store-as NEW=json:$.key --hosts H  # mint a key: stored as NEW, never shown (a human always decides)
     asb ssh-agent [-- command args...]    # use broker-held SSH keys with ssh/git (see reference.md)
 
@@ -206,9 +201,9 @@ new features.
 - `asb help COMMAND` gives usage and an example for one command, and `asb guide`
   prints the manual written for agents.
 
-### Large and binary responses: `asb http ... -o FILE` (Rust asb only)
+### Large and binary responses: `asb http ... -o FILE`
 
-Without `-o` the broker returns at most 1,000,000 bytes. A body that is not text arrives exactly (the Rust `asb` writes the
+Without `-o` the broker returns at most 1,000,000 bytes. A body that is not text arrives exactly (`asb` writes the
 bytes), unless it contains the credential, in which case the call fails with `credential_in_response`. If the upstream sent
 more than the cap, `asb` prints `asb: response truncated at the broker's 1000000-byte cap; use -o FILE for the whole body` on
 stderr (the exit code is still decided by the status).
@@ -430,10 +425,10 @@ it. Details, limits, the threat model and the audit events are in
 For services that speak WebSocket (Home Assistant's `/api/websocket`). The broker connects, signs in with the credential's
 operator-configured handshake and relays **text** frames; the token never reaches you. The card is always high risk and is
 never auto-approved. Once approved, **what you send is not filtered**, so send only what the task needs. `export
-ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked. Rust `asb` only: a binary frame arrives with
+ASB_WS_SESSION=ID` lets the later commands omit the id. Received frames have the credential masked. A binary frame arrives with
 `recv --json` (base64 in `b64`, inside the one JSON object `recv --json` prints, whose `frames` array holds text and binary
 frames), or as `withheld: "credential"` when it carried the credential or part of it (the broker audits `ws_frame_withheld`);
-without `--json` a note with its length goes to stderr. The Python client never shows binary frames; `recv` says when the broker paused reading because the buffer was full
+without `--json` a note with its length goes to stderr. `recv` says when the broker paused reading because the buffer was full
 (nothing is dropped). In the line relay, newlines inside a received frame print as spaces.
 
     ID=$(asb ws ha wss://ha.example.com:8123/api/websocket --ttl 10m)

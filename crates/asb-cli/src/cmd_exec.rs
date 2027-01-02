@@ -1,8 +1,8 @@
 //! `asb exec NAME HOST [flags] -- command...` or `--script FILE`: the broker runs it over SSH and returns the output.
-//! A port of `run_exec` in client/asb (the specification). The quoting (`quote`, `join`) must stay in step with
+//! The quoting (`quote`, `join`) must stay in step with
 //! `rebuild` in secret_broker/execmode.py: the broker classifies the text this sends, so a word quoted differently
-//! here would be classified as something the person did not type. tests/fixtures/cli/exec.json holds what Python
-//! computes for both pure functions.
+//! here would be classified as something the person did not type. tests/fixtures/cli/exec.json holds the expected
+//! answers of both pure functions (recorded from the Python client before it was removed).
 
 use crate::approval::status_exit;
 use crate::broker;
@@ -37,7 +37,7 @@ const UNREACHABLE_REASONS: [&str; 7] = [
     "ssh_unavailable",
 ];
 
-/// What to print when the broker could not reach the server (`exec_unreachable_text` in client/asb): who, why (a
+/// What to print when the broker could not reach the server who, why (a
 /// fixed word), whether anyone was asked, and the broker's one-line hint.
 pub fn unreachable_text(u: &Map<String, Value>) -> String {
     let reason = u
@@ -71,7 +71,7 @@ pub fn unreachable_text(u: &Map<String, Value>) -> String {
     text
 }
 
-/// Characters a reviewer cannot see but a model reads (the same list as `_EXEC_HIDDEN` in client/asb).
+/// Characters a reviewer cannot see but a model reads.
 const HIDDEN: [(u32, u32); 20] = [
     (0xA0, 0xA0),
     (0xAD, 0xAD),

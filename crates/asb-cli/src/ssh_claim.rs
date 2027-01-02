@@ -1,7 +1,7 @@
 //! The destination a wrapped command line *claims* it will connect to (`user@host:port`), for the approval card.
 //! Unverified by construction (ssh_config can rename hosts, a script can do anything): the broker shows it as
-//! "claimed by the client". A port of `claimed_destination` in client/asb, held to its output by
-//! tests/fixtures/cli/ssh_claim.json. Never runs anything.
+//! "claimed by the client". Held to tests/fixtures/cli/ssh_claim.json
+//! (recorded from the Python client before it was removed). Never runs anything.
 //!
 //! One deliberate difference: a port written with Unicode digits (`２２`) or a number Python's `int()` would take
 //! in some other exotic spelling gives no claim here. Fewer claims is the safe direction.

@@ -682,10 +682,10 @@ CSS = (".scripts{margin-top:.5rem}.scripts summary{cursor:pointer;color:var(--mu
 
 # -- broker-side check: does the command run a script the client did not report? --
 # The client decides what goes in `scripts`; a client that leaves it out would make a
-# script run look like a plain command. This mirrors the client's detection (kept in
-# step with client/asb by hand) so the broker can notice the omission. It catches
+# script run look like a plain command. This mirrors the client's detection (the Rust
+# asb's crates/asb-cli/src/analyse.rs) so the broker can notice the omission. It catches
 # clients that omit entries; it cannot stop a client that reports false contents.
-# --- shared-detection:begin (identical in client/asb; tests/test_scripts.py compares them) ---
+# --- shared-detection:begin (the Rust asb reproduces it: both are held to tests/fixtures/cli/analyse.json) ---
 # PRINCIPLE: a command is "understood" only when it is positively recognised; anything
 # else (a parse doubt, an unknown option on a wrapper, unusual shell syntax, a program
 # that can run other programs) is NOT understood and the broker prompts for it.

@@ -1,5 +1,5 @@
 //! `asb agent-setup`: install, update or remove the broker's instruction block in a coding agent's instruction file.
-//! Local only (no broker). A port of `run_agent_setup` and its helpers in client/asb, including the safety checks:
+//! Local only (no broker), with safety checks:
 //! resolved paths, ownership, a backup of anything it changes, and exclusive, symlink-proof temp and backup files.
 
 use crate::difflib::unified_diff;
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn splitlines_of_the_block_text_is_stable() {
-        // the embedded body is the Python client's, byte for byte (tests/test_cli_text_sync.py keeps it so)
+        // text/agent_block_body.txt; bump AGENT_BLOCK_VERSION when its meaning changes
         assert!(AGENT_BLOCK_BODY.starts_with("## Credentials (asb)"));
         assert_eq!(AGENT_BLOCK_VERSION, 5);
     }

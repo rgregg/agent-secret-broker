@@ -1,5 +1,5 @@
 //! Talking to the broker for the CLI: where the config comes from, one JSON call, and the "ask a human and wait"
-//! flow every approved command shares. The messages and exit codes are the Python client's.
+//! flow every approved command shares.
 
 use crate::exit::{die, Die, BROKER};
 use crate::pyfmt::srv;
@@ -7,9 +7,20 @@ use asb_client::{Client, Config, Error};
 use serde_json::Value;
 use std::time::Duration;
 
-/// Keep in step with `CLI_VERSION` in client/asb, `USER_AGENT` below and secret_broker/clientver.py (a test pins all).
-pub const CLI_VERSION: &str = "1.4";
-pub const USER_AGENT: &str = "asb/1.4 (+https://github.com/rgregg/agent-secret-broker)";
+/// The client's version: the one place it is written. The broker's idea of the newest client
+/// (`LATEST_CLIENT_VERSION` in secret_broker/clientver.py) is pinned to it by tests/test_client_versions.py.
+macro_rules! cli_version {
+    () => {
+        "1.4"
+    };
+}
+pub const CLI_VERSION: &str = cli_version!();
+/// What every request sends (not the HTTP library's default: Cloudflare blocks that).
+pub const USER_AGENT: &str = concat!(
+    "asb/",
+    cli_version!(),
+    " (+https://github.com/rgregg/agent-secret-broker)"
+);
 
 /// `SECRET_BROKER_URL` and `SECRET_BROKER_KEY`, else `~/.config/secret-broker/client.json`.
 pub fn config() -> Result<Config, Die> {

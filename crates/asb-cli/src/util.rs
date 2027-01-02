@@ -1,4 +1,4 @@
-//! Small helpers several commands share, each a port of the Python function of the same name.
+//! Small helpers several commands share (several keep the semantics of a Python function of the same name).
 
 use crate::exit::{die, Die, USAGE};
 use crate::pyfmt::repr;

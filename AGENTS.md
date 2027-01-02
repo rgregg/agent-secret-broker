@@ -13,10 +13,9 @@ and unrelated to this file.)
 | Path | What lives there |
 |---|---|
 | `secret_broker/` | The broker (Python 3.12). `broker.py` is the large core: the request lifecycle, the HTTP handlers, the approval pages. The rest is one concern per module: `masking`, `httpcheck`, `errclass`, `destguard`, `placeholders`, `sessions`/`wssessions`, `plans`, `standing`, `clients`, `audit`, `riskmodel`, `backends/` |
-| `client/asb` | The `asb` CLI (Python, no dependencies). **The specification** while the Rust port exists |
-| `crates/` | Rust: `asb-cli` (the port of `client/asb`), `asb-client`, `asb-proto`, `asb-root-exec` (root helper) |
+| `crates/` | Rust: `asb-cli` (the `asb` CLI, the only client), `asb-client`, `asb-proto`, `asb-root-exec` (root helper), the Linux approver app |
 | `tests/` | The suite (unittest style). `run_tests.py` is the runner; `_fast.py` has the fake clocks |
-| `tools/` | Generators and checks (`sync_cli_text.py`, `gen_cli_golden.py`, `mutation_check.py`) |
+| `tools/` | Generators and checks (`gen_cli_golden.py`, `mutation_check.py`) |
 | `docs/` | `reference.md` (behavior and threat model), `setup.md`, `cli.md`, `deploy.md`, `proposals/` |
 | `deploy/` | Example compose and config |
 | `relay/` | The push relay for the App Store app (its own service, image, tests and CI job): `relay/README.md` |
@@ -39,12 +38,13 @@ CLI for four platforms.
   issue (`Fixes #N`). Look at `git log` for the house style.
 - **Docs move with behavior.** If you change what the broker or CLI does, update `docs/reference.md` (and
   `docs/cli.md` or the README table where relevant) in the same PR.
-- **The Rust `asb` (`crates/asb-cli`) is the source of truth for CLI text and behavior** and the only maintained
-  client (decided 2026-11-27). `client/asb` (Python) is deprecated and frozen: fix nothing there but breakage, and
-  add new CLI features to Rust only. After editing any help, guide or usage text in `client/asb`, run
-  `python tools/sync_cli_text.py` and commit the regenerated `crates/asb-cli/text/*` (`tests/test_cli_text_sync.py`
-  fails otherwise). Parsing/analysis logic the Rust port reproduces is pinned by `python tools/gen_cli_golden.py`
-  (`--check` to verify).
+- **The `asb` CLI is Rust (`crates/asb-cli`) and is the only client.** The Python client (`client/asb`) was removed
+  in January 2027; do not bring one back. Help, guide and usage text live in `crates/asb-cli/text/` and are edited
+  there (a new `asb help` topic also needs its entry and arm in `src/text_gen.rs`). The script analyser is shared
+  with the broker and pinned by `python tools/gen_cli_golden.py` (`--check` to verify). `tests/fixtures/cli/exec.json`,
+  `ssh_claim.json` and `find_scripts.json` were recorded from the Python client and are the specification now.
+  The client's version is written once, `cli_version!` in `src/broker.rs`; `LATEST_CLIENT_VERSION` in
+  `secret_broker/clientver.py` must match it.
 - Put a new protocol or policy rule in one shared place, not in each caller. Where two code paths must agree on what
   something *is* (what counts as a `{{placeholder}}`, what is a credential header), they call one function. The two
   disagreeing is how a card shows one thing and the send does another.

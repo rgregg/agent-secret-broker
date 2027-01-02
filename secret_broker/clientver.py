@@ -5,9 +5,9 @@ only a bounded digits-and-dots version is ever kept: anything else (another tool
 "unknown", which is shown as such and is never flagged as outdated. The comparison is numeric, field by field.
 
 Outdated means older than the threshold: `clients.min_version` in the broker config when set (`none` turns the
-recommendation off), else the newest client this build of the broker knows (`LATEST_CLIENT_VERSION`). Bump the
-latter, with `CLI_VERSION` in client/asb and `USER_AGENT` in crates/asb-cli/src/broker.rs, when a CLI release should
-make older ones show "upgrade recommended"; tests pin the three together.
+recommendation off), else the newest client this build of the broker knows (`LATEST_CLIENT_VERSION`). It must equal
+the CLI's own version (`cli_version!` in crates/asb-cli/src/broker.rs, the one place it is written; a test pins the
+two): bump both when a CLI release should make older ones show "upgrade recommended".
 """
 import re
 

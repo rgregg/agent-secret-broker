@@ -127,8 +127,9 @@ Tests never sleep for a timeout: time-bounded behavior (request ttls, idle locks
 fake clocks or by expiring the request directly (`tests/_fast.py`).
 See `AGENTS.md` ("Writing tests") before adding tests: it covers how to avoid tests that cannot fail.
 
-Python 3.12. Runtime dependency: `pywebpush` (pinned in `requirements.txt`). The
-CLI (`client/asb`) has no dependencies.
+The broker is Python 3.12; runtime dependency: `pywebpush` (pinned in `requirements.txt`). The CLI is Rust
+(`crates/asb-cli`); the suite runs it as a subprocess, so it needs a Rust toolchain (`tests/asb_cli.py` builds it
+with cargo, or set `ASB_CLI` to a built binary).
 
 ## License
 

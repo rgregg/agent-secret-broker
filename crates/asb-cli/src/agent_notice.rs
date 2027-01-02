@@ -1,5 +1,4 @@
-//! The "your agent instructions are out of date" notice and the `agent instructions:` line of `asb version`: the port
-//! of `installed_agent_blocks`, `maybe_agent_notice` and `agent_instructions_state` in client/asb.
+//! The "your agent instructions are out of date" notice and the `agent instructions:` line of `asb version`.
 //!
 //! Local only: it reads the instruction files `asb agent-setup` writes (never writes one, sends nothing anywhere) and
 //! says something only for a well-formed block whose version is lower than the one this asb writes. A missing file,
@@ -20,7 +19,7 @@ const READ_MAX: u64 = 256 * 1024;
 static DONE: AtomicBool = AtomicBool::new(false);
 
 /// A path for a terminal with control and bidi/format characters shown as `\xNN` or `\uNNNN`, so a hostile directory
-/// name cannot move the cursor, recolour the line or hide text. The same rule as `_escape_path` in client/asb.
+/// name cannot move the cursor, recolour the line or hide text.
 pub fn escape_path(path: &str) -> String {
     let mut out = String::new();
     for ch in path.chars() {

@@ -4,9 +4,14 @@ The version arrives in the client's own `User-Agent`, so it is untrusted text: o
 version is ever kept; anything else is "unknown", which is shown as such and never flagged as outdated.
 """
 import _fast  # noqa: F401  (test-only: prompt server shutdown, fake-clock helpers)
+import http.server
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -80,22 +85,43 @@ class ConfigKey(unittest.TestCase):
 
 
 class SendersAgree(unittest.TestCase):
-    """The Python CLI, the Rust CLI and the broker's idea of the newest client carry the same number."""
+    """The CLI's version (written once, in crates/asb-cli/src/broker.rs) is the broker's idea of the newest client."""
 
-    def test_both_clis_send_the_version_the_broker_knows(self):
+    def test_the_cli_sends_the_version_the_broker_knows(self):
         from secret_broker import clients as clients_mod
-        py = open(os.path.join(ROOT, "client", "asb")).read()
         rs = open(os.path.join(ROOT, "crates", "asb-cli", "src", "broker.rs")).read()
         v = clients_mod.LATEST_CLIENT_VERSION
         self.assertRegex(v, r"^\d+(\.\d+)*$")
-        self.assertIn(f'CLI_VERSION = "{v}"', py)
-        self.assertRegex(py, r'USER_AGENT = f"asb/\{CLI_VERSION\} ')
-        m = re.search(r'pub const USER_AGENT: &str = "(asb/[^"]*)";', rs)
-        self.assertIsNotNone(m)                                 # premise: the Rust constant was found
-        self.assertIn(f'pub const CLI_VERSION: &str = "{v}";', rs)     # the notice compares this one
-        self.assertTrue(m.group(1).startswith(f"asb/{v} "), m.group(1))
-        # and what each sends parses back to exactly that version
-        self.assertEqual(clientver.parse_user_agent(m.group(1)), v)
+        m = re.search(r'macro_rules! cli_version \{\s*\(\) => \{\s*"([^"]+)"', rs)
+        self.assertIsNotNone(m)                                 # premise: the one version literal was found
+        self.assertEqual(m.group(1), v, "bump LATEST_CLIENT_VERSION in secret_broker/clientver.py with the CLI")
+        self.assertEqual(len(re.findall(r'"asb/\d', rs)), 0, "the User-Agent must take its version from cli_version!")
+        # and what the built CLI sends parses back to exactly that version
+        seen = []
+
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("User-Agent"))
+                raw = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        from asb_cli import CLI
+        out = subprocess.run([CLI, "version"], capture_output=True, text=True, timeout=30,
+                             env={"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(), "SECRET_BROKER_KEY": "k",
+                                  "SECRET_BROKER_URL": f"http://127.0.0.1:{srv.server_address[1]}"})
+        self.assertRegex(out.stdout, rf"(?m)^asb:\s+{re.escape(v)}$", out.stdout + out.stderr)
+        self.assertTrue(seen, out.stderr)                       # premise: it called the stub
+        self.assertEqual({clientver.parse_user_agent(ua) for ua in seen}, {v}, seen)
 
 
 if __name__ == "__main__":

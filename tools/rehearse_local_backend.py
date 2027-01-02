@@ -3,7 +3,7 @@
 
 Stands up a THROWAWAY broker (the real `python -m secret_broker`) on a scratch
 encrypted store, a local stub upstream and a stub model/notification endpoint, and
-drives it with the real `client/asb` and the real approval web app. Prints one
+drives it with the real `asb` (the Rust CLI, built with cargo) and the real approval web app. Prints one
 PASS/FAIL line per check, never a secret value. Only fake secrets are used.
 
     python3 tools/rehearse_local_backend.py [--groups ABCDEFGH] [--root DIR] [--keep]
@@ -36,7 +36,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ASB = REPO / "client" / "asb"
+ASB = None                          # the Rust asb, built on first use (or the binary ASB_CLI names)
+
+
+def _asb():
+    global ASB
+    if ASB is None:
+        sys.path.insert(0, str(REPO / "tests"))
+        import asb_cli                      # noqa: E402  (builds crates/asb-cli; see tests/asb_cli.py)
+        ASB = asb_cli.CLI
+    return ASB
 CLIENT_KEY = "asbc1_rehearsal-client-key-0001"     # the agent's enrolled credential (seeded in clients.json)
 USER = "tester"
 
@@ -426,14 +435,14 @@ class Rehearsal:
         return env
 
     def asb(self, b, *args, stdin=None, timeout=90, extra_env=None, cwd=None):
-        """Run the repo's client/asb against the throwaway broker `b`. Clean environment."""
-        cp = subprocess.run([str(ASB), *args], env=self.asb_env(b, extra_env), cwd=cwd or str(self.root),
+        """Run the repo's asb against the throwaway broker `b`. Clean environment."""
+        cp = subprocess.run([_asb(), *args], env=self.asb_env(b, extra_env), cwd=cwd or str(self.root),
                             input=stdin, capture_output=True, text=True, timeout=timeout)
         self.outputs.append((f"asb {args[:2]}", cp.stdout + cp.stderr))
         return cp.returncode, cp.stdout, cp.stderr
 
     def asb_popen(self, b, *args, extra_env=None, cwd=None):
-        p = subprocess.Popen([str(ASB), *args], env=self.asb_env(b, extra_env), cwd=cwd or str(self.root),
+        p = subprocess.Popen([_asb(), *args], env=self.asb_env(b, extra_env), cwd=cwd or str(self.root),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return p
 
@@ -1361,7 +1370,7 @@ def scenario_E(rh):
     rh.check(g, "asb list shows the key with no placeholder VARS but with its public key",
              "sshreh" in lst and lst["sshreh"]["vars"] == [] and lst["sshreh"].get("ssh_public_key"), "")
     sock = rh.root / "agent.sock"
-    ag = subprocess.Popen([str(ASB), "ssh-agent", "--socket", str(sock)], env=rh.asb_env(b), cwd=str(rh.root),
+    ag = subprocess.Popen([_asb(), "ssh-agent", "--socket", str(sock)], env=rh.asb_env(b), cwd=str(rh.root),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     rh.pids.add(ag.pid)
     end = time.time() + 10
