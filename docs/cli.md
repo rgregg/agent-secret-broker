@@ -284,6 +284,21 @@ approval. An agent cannot name a machine itself, because a name shown next to an
 once staged; invalid entries are skipped and listed on stderr; exit 3 when nothing was valid or 5 proposals are
 already waiting). Details: [reference.md](reference.md#machine-names-the-machine-list).
 
+### Admin read
+
+    asb admin [--json]                               is Admin read on for this client? (works without it)
+    asb admin clients [--outdated] [--json]          every client: name, state, version, last seen, address, claim
+    asb admin broker [--json]                        build, uptime, backend type, notifiers, configured features
+    asb admin credentials [NAME] [--json]            kind, variable names, allowed hosts, TLS pins, SSH fingerprint
+    asb admin failures [--days N] [--json]           daily counts of requests rejected by validation (1-30 days)
+
+Read-only facts for an agent that maintains the broker, available while the human has turned on
+**Admin read** for this client (Clients tab, the client's Details dialog, 8 hours or 7 days). There is no approval
+prompt and nothing can change: the views hold no secret value and nothing about approvals, policy, rules, grants,
+risk or notifications. Each read is audited and listed for the human. 30 calls per 10 minutes. Exit 0 ok, 1 nothing
+to show (an empty list, `--outdated` with none, or no such credential), 2 usage, 3 Admin read is off, rate limited or refused.
+Details: [reference.md](reference.md#admin-read-read-only-admin-views-for-an-agent).
+
 ### Proposing risk guidance
 
     asb guidance propose FILE|-            JSON: a list of {"name","text"} or {"entries": [...]}

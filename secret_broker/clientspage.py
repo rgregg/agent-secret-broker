@@ -45,6 +45,7 @@ _ICONS = {
     "info": "<circle cx=12 cy=12 r=10 /><path d='M12 16v-4m0-4h.01'/>",
     "upgrade": "<circle cx=12 cy=12 r=10 /><path d='m16 12-4-4-4 4m4 4V8'/>",
     "trash": "<path d='M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14'/>",
+    "eye": "<path d='M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z'/><circle cx=12 cy=12 r=3 />",
 }
 _STATE_TONE = {"active": "ok", "approved": "ok", "disabled": "warn", "pending": "warn", "revoked": "bad",
                "denied": "bad", "expired": "mute"}
@@ -214,7 +215,10 @@ def _row_and_dialogs(broker, cid, name, state, seen, seen_abs, source, vtext, up
         burst_txt = (f"<span class=burst>{icon('info', 'More than 10 exec requests a minute for servers that did not '
                                             'answer (audited exec_probe_burst)', 'warn')}"
                      f" exec probe burst {esc(_ago(burst[0], time.time()))}</span>")
-    meta = f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>{burst_txt}"
+    admin = broker.clients.admin_read_state(cid) if state == "active" else None
+    admin_txt = (f"<span class=adm>{icon('eye', 'Admin read is on: this client can read the admin views', 'warn')}"
+                 f" admin read until {localtime.tag(admin['until_wall'])}</span>") if admin else ""
+    meta = f"<span>{seen_txt}</span><span class=ver>{esc(vtext)}{up}</span>{admin_txt}{burst_txt}"
     row = (f"<li class='crow st-{esc(state)}' id='{row_id}'>"
            f"<span class=cstat>{st}</span>"
            f"<div class=cmain><a class=cname href='#{d_id}' data-dlg='{d_id}' aria-haspopup=dialog>{esc(name)}</a>"
@@ -262,7 +266,43 @@ def _details(broker, cid, name, state, rec, seen, source, vtext, upgrade, n, r_i
                  "</div><p><small class=muted><b>Disable</b> refuses every request from this client until you enable it "
                  "again, without asking you; its rules are kept but cannot be used. <b>Revoke</b> is permanent: "
                  "the key stops working and its rules are removed.</small></p>")
+    body += _admin_read_block(broker, cid, name, state, csrf)
     return body
+
+
+def _admin_read_block(broker, cid, name, state, csrf):
+    """The Admin read switch (active clients) and the recent admin reads of this client."""
+    out = ""
+    if state == "active":
+        cur = broker.clients.admin_read_state(cid)
+        now_txt = (f"On until {localtime.tag(cur['until_wall'])}" if cur else "Off")
+        opts = "".join(f"<option value='{v}'>{t}</option>" for v, t in (("8", "8 hours"), ("168", "7 days")))
+        out += ("<h3 class=admh>Admin read</h3>"
+                f"<p>{now_txt}. <small class=muted>While it is on, {esc(name)} can read the admin views with "
+                "<code>asb admin</code>: the client list (names, versions, last address and claimed host), the "
+                "broker's build and configured features, credential metadata (hosts, TLS pins, never a value) and "
+                "daily counts of malformed requests. It never shows approval policy, rules, grants, risk, "
+                "notifications or anything you decided, and it cannot change anything. It ends on its own, when "
+                "you turn it off, disable or revoke the client, or when the broker restarts.</small></p>"
+                "<div class=dacts>"
+                + _form("/clients/admin_read", csrf, {"id": cid},
+                        f"<label for='ar-{esc(cid)}' class=sr>Duration</label>"
+                        f"<select id='ar-{esc(cid)}' name=hours>{opts}</select> "
+                        f"<button class='btn'>{_svg('eye')} Turn on</button>")
+                + (_form("/clients/admin_read", csrf, {"id": cid, "hours": "0"},
+                         f"<button class='btn deny'>{_svg('revoke')} Turn off</button>") if cur else "")
+                + "</div>")
+    reads = broker.clients.admin_reads(cid)
+    if reads:
+        items = "".join(
+            f"<li>{localtime.tag(r['t'])} "
+            + (f"read <b>{esc(str(r['view']))}</b> ({int(r['rows'] or 0)} row{'' if r['rows'] == 1 else 's'})"
+               if r.get("view") else f"refused: {esc(str(r.get('reason')))}")
+            + "</li>" for r in reads)
+        out += (f"<h3 class=admh>Admin reads</h3><ul class=admreads>{items}</ul>"
+                f"<p><small class=muted>The last {C.ADMIN_RING} admin reads and refusals of this client since the "
+                "broker started; the audit log has all of them (admin_read, admin_read_refused).</small></p>")
+    return out
 
 
 def _rules_body(rules, csrf, name, cid=None):
@@ -353,6 +393,8 @@ border:1px solid var(--line);border-radius:.5rem;background:var(--card);color:va
 .ib.bad{color:var(--bad)}.ib.warn{color:var(--wfg)}.ib.ok{color:var(--okfg)}
 .ib .cnt{font-size:.8rem;font-weight:600}
 .cwait{display:flex;align-items:center;gap:.5rem}
+.adm{display:inline-flex;align-items:center;gap:.25rem}.admh{font-size:.95rem;margin:1rem 0 .3rem}
+.admreads{margin:.2rem 0;padding-left:1.2rem;font-size:.85rem}.sr{position:absolute;left:-9999px}
 .cl dialog.cdlg:target{display:flex;flex-direction:column;position:fixed;inset:0;margin:auto;height:fit-content;z-index:5}
 .rules2{list-style:none;margin:0;padding:0}.rrow{display:flex;gap:.8rem;align-items:center;justify-content:space-between;
 padding:.6rem 0;border-top:1px solid var(--line)}.rrow:first-child{border-top:0}.rtxt{min-width:0;overflow-wrap:anywhere}

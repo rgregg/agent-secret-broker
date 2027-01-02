@@ -1,0 +1,24 @@
+usage: asb admin [--json]                            is Admin read on for this client?
+       asb admin clients [--outdated] [--json]       every enrolled client: name, state, version, last seen
+       asb admin broker [--json]                     build, uptime, backend type, notifiers, features
+       asb admin credentials [NAME] [--json]         credential metadata: kind, vars, hosts, TLS pins, SSH key
+       asb admin failures [--days N] [--json]        daily counts of malformed requests (1-30 days, default 7)
+
+Read-only facts for maintaining the broker. They work only while the human has turned
+on Admin read for this client on the Clients page of the approval site (8 hours or 7 days; it also ends
+when they turn it off, disable or revoke the client, or restart the broker). There is no approval
+prompt and nothing can be changed. A view never contains a secret value, an approval decision, a rule,
+a grant, risk, notifications or what the human decided: only facts fixed before any approval.
+  clients      name, state, version (outdated?), last seen (to the hour), last address, the claimed
+               user@host (unverified), created day; "self" marks this client. --outdated: only those.
+  broker       version, build time, start time, uptime, newest client version, backend type,
+               notifier types and which features are configured.
+  credentials  every credential (or just NAME): kind, variable names, allowed hosts, TLS pins, and the
+               SSH key fingerprint. Never a value.
+  failures     per completed UTC day: requests rejected by validation (unknown credential, bad URL,
+               host not allowed, bad body, unknown or conflicting variable, wrong kind) by client and
+               by credential, and failed client sign-ins. Today is not included.
+Each read is audited (admin_read) and listed for the human on the Clients page. Limit: 30 calls per
+10 minutes. Exit 0 ok, 1 nothing to show (an empty list, --outdated with none, or no such credential),
+2 usage, 3 Admin read is off, rate limited, or the broker refused.
+example: asb admin credentials grafana --json
